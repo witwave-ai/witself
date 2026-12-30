@@ -265,7 +265,7 @@ if [[ $1 == test ]]; then
     printf '{"Package":"%s","Action":"%s","Test":"%s"}\n' "$pkg" "$1" "$2"
   }
   printf '{"Package":"%s","Action":"start"}\n' "$pkg"
-  event run "$suite"
+  if [[ $scenario != proof-parent-missing ]]; then event run "$suite"; fi
   result=pass
   for leaf in own previous marked repeated bad_marker other exec_failure; do
     name=$suite/$leaf
@@ -285,9 +285,13 @@ if [[ $1 == test ]]; then
     event "$action" "$name"
   done
   if [[ $scenario == proof-parent ]]; then result=skip; fi
-  event "$result" "$suite"
+  if [[ $scenario != proof-parent-missing ]]; then event "$result" "$suite"; fi
   printf '{"Package":"%s","Action":"%s"}\n' "$pkg" "$result"
   if [[ $scenario == proof-status || $scenario == proof-fail ]]; then exit 1; fi
+  if [[ $scenario == proof-archive-changed ]]; then
+    # Change the proved archive after emitting the successful proof events.
+    printf 'changed after proof\n' >> "$WITSELF_HANDOVER_PACK/postgresql-16.16-linux-amd64.zip"
+  fi
   exit 0
 fi
 symbol=github.com/witwave-ai/witself/internal/version
@@ -410,15 +414,17 @@ other=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 cd "$work"
 
 # Require the specific refusal, no outputs, and no side effects before publish.
-invoke() {
-  local expected=$1
-  shift
-  local file
+invoke_checked() {
+  local required_status=$1 expected=$2
+  shift 2
+  local file status
   for file in calls pauses uploads downloads invalid cosign builds output err; do : > "$work/$file"; done
   if bash "$script" "$@" > "$work/stdout" 2> "$work/err"; then
     [[ -z $expected && ! -s $work/err ]] || fail "$1 should refuse $expected"
   else
+    status=$?
     [[ -n $expected ]] || fail "$1 should pass"
+    [[ -z $required_status || $status -eq $required_status ]] || fail "$1 refusal exit status $status, wanted $required_status"
     [[ $(wc -l < "$work/err") -eq 1 && ! -s $GITHUB_OUTPUT ]] || fail "$1 must refuse once without outputs"
     grep -Fq "$1: $expected" "$work/err" || fail "$1 refused for another reason, wanted $expected"
   fi
@@ -429,9 +435,10 @@ invoke() {
   esac
 }
 
+invoke() { invoke_checked '' "$@"; }
 pass() { invoke '' "$@"; }
 exact_refusal() {
-  invoke "$@"
+  invoke_checked 1 "$@"
   printf '%s: %s\n' "$2" "$1" | cmp -s - "$work/err" || fail "$2 must say exactly $1"
 }
 sums() {
@@ -698,7 +705,7 @@ for bad in set-app service-host server worker modified revision INTERP DYNAMIC e
 done
 suite=TestHostHandoverRelease
 for bad in proof-skip proof-rename proof-fail proof-empty proof-missing proof-wrong-package \
-  proof-json proof-parent proof-mac proof-arm proof-host proof-status; do
+  proof-json proof-parent proof-parent-missing proof-mac proof-arm proof-host proof-status proof-archive-changed; do
   case $bad in
     proof-skip) expected="handover proof failed for $suite/previous" ;;
     proof-rename) expected="handover proof failed for $suite/marked" ;;
@@ -706,10 +713,11 @@ for bad in proof-skip proof-rename proof-fail proof-empty proof-missing proof-wr
     proof-empty|proof-json) expected="handover proof failed for $suite/own" ;;
     proof-missing) expected="handover proof failed for $suite/other" ;;
     proof-wrong-package) expected="handover proof failed for $suite/repeated" ;;
-    proof-parent) expected="handover proof failed for $suite" ;;
+    proof-parent|proof-parent-missing) expected="handover proof failed for $suite" ;;
     proof-mac|proof-arm) expected='handover proof requires Linux amd64' ;;
     proof-host) expected='packed service host differs from host artifact' ;;
     proof-status) expected="go test failed for $suite" ;;
+    proof-archive-changed) expected='component checksums differ' ;;
   esac
   : > "$work/proofs"
   scenario=$bad exact_refusal "$expected" "${pack_args[@]}"
@@ -720,11 +728,15 @@ for bad in proof-skip proof-rename proof-fail proof-empty proof-missing proof-wr
   esac
   rm -rf "$pack" "$records"
 done
+: > "$work/proofs"
 GITHUB_REF_TYPE=branch GITHUB_REF_NAME=topic GITHUB_REF=refs/heads/topic GITHUB_SHA=$other \
   scenario=proof-skip exact_refusal "handover proof failed for $suite/previous" "${pack_args[@]}"
+[[ $(wc -l < "$work/proofs") -eq 1 ]] || fail 'need one refused branch release proof'
 rm -rf "$pack" "$records"
+: > "$work/proofs"
 GITHUB_REF_TYPE=branch GITHUB_REF_NAME=topic GITHUB_REF=refs/heads/topic GITHUB_SHA=$other \
   pass "${pack_args[@]}"
+[[ $(wc -l < "$work/proofs") -eq 1 ]] || fail 'need one branch release proof'
 sums "$pack" > /dev/null
 rm -rf "$pack" "$records"
 grep -Fxq '  Use the first stable tag containing LC-HOST-HANDOVER1 or a later tag containing it.' \

@@ -448,31 +448,10 @@ func curatorDriverConnectionArgs(t *testing.T, endpoint string) []string {
 	return []string{"--endpoint", endpoint, "--token-file", tokenFile, "--json"}
 }
 
-func runMemoryCuratorCLI(t *testing.T, args []string) (stdout, stderr string, code int) {
+func runMemoryCuratorCLI(t *testing.T, args []string) (string, string, int) {
 	t.Helper()
 	t.Setenv("CURATOR_DRIVER_HELPER", "1")
-	outR, outW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	errR, errW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldOut, oldErr := os.Stdout, os.Stderr
-	os.Stdout, os.Stderr = outW, errW
-	code = memoryCurateRun(args)
-	os.Stdout, os.Stderr = oldOut, oldErr
-	_ = outW.Close()
-	_ = errW.Close()
-	outRaw, outReadErr := io.ReadAll(outR)
-	errRaw, errReadErr := io.ReadAll(errR)
-	_ = outR.Close()
-	_ = errR.Close()
-	if outReadErr != nil || errReadErr != nil {
-		t.Fatalf("capture output: %v, %v", outReadErr, errReadErr)
-	}
-	return string(outRaw), string(errRaw), code
+	return captureCLIOutput(t, func() int { return memoryCurateRun(args) })
 }
 
 type curatorDriverFixture struct {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/witwave-ai/witself/internal/localcell"
@@ -37,8 +38,9 @@ func TestRegistrationLifecycle(t *testing.T) {
 				}
 			}
 			adapter := localcell.NewServiceAdapter()
-			inspections := 0
+			inspections, commands := 0, 0
 			removeReplaceCallback(t, adapter, "command", func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				commands++
 				switch {
 				case slices.Contains(args, "--property=Version"), slices.Contains(args, "Version"), slices.Contains(args, "daemon-reload"):
 					return nil, nil
@@ -150,9 +152,13 @@ func TestRegistrationLifecycle(t *testing.T) {
 				removeMust(t, err)
 				removeMust(t, os.Remove(record))
 				before := removeSnapshot(t, filepath.Dir(r.Root))
+				commands = 0
 				got, err = c.run(ctx, r.Root, true)
 				if err != nil || !got.AlreadyHealthy || !got.MayHaveChanged {
 					t.Fatal("healthy repeat did not backfill")
+				}
+				if commands != 6 {
+					t.Fatalf("healthy backfill ran %d manager commands, want 6 for the two health inspections", commands)
 				}
 				check()
 				after := removeSnapshot(t, filepath.Dir(r.Root))
@@ -162,10 +168,14 @@ func TestRegistrationLifecycle(t *testing.T) {
 				}
 				old, err := os.Lstat(record)
 				removeMust(t, err)
+				commands = 0
 				got, err = c.run(ctx, r.Root, true)
 				next, statErr := os.Lstat(record)
 				if err != nil || !got.AlreadyHealthy || got.MayHaveChanged || statErr != nil || !os.SameFile(old, next) || !old.ModTime().Equal(next.ModTime()) {
 					t.Fatal("healthy repeat rewrote the record")
+				}
+				if commands != 6 {
+					t.Fatalf("healthy repeat ran %d manager commands, want 6 for the two health inspections", commands)
 				}
 				return
 			}
@@ -179,6 +189,117 @@ func TestRegistrationLifecycle(t *testing.T) {
 			removeGone(t, r, "account")
 			if !maps.Equal(before, removeSnapshot(t, home)) || !slices.Equal(manager.calls, []string{"inspect", "inspect"}) {
 				t.Fatal("offline removal changed the login or missed an inspection")
+			}
+		})
+	}
+}
+
+func TestRepairAdmission(t *testing.T) {
+	for _, name := range []string{"empty_root", "missing_owner", "missing_operation", "held_operation", "replaced_unit", "replaced_link"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			r, _ := serviceFixture(t)
+			home := removeLogin(t, r.Root)
+			removeMust(t, os.Mkdir(filepath.Join(home, "runtime"), 0700))
+			removeStage(t, r.Root)
+			removeMust(t, serviceDefaults().prepare(ctx, r.Root, r.InstallationID))
+			cell, err := localcell.New(localcell.Config{Root: r.Root})
+			removeMust(t, err)
+			removeMust(t, cell.SetServiceDesiredState(ctx, "running"))
+			d := serviceDescriptor(t, r.Root)
+			adapter := localcell.NewServiceAdapter()
+			paths := plannedPaths(adapter, d)
+			unit, link := paths.unit, paths.link
+			want, err := localcell.RenderSystemdUserUnit(d)
+			removeMust(t, err)
+			removeWrite(t, filepath.Dir(unit), filepath.Base(unit), want)
+			removeMust(t, os.Mkdir(filepath.Dir(link), 0700))
+			removeMust(t, os.Symlink(unit, link))
+			commands := 0
+			removeReplaceCallback(t, adapter, "command", func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				commands++
+				switch {
+				case slices.Contains(args, "--property=Version"), slices.Contains(args, "Version"):
+					return nil, nil
+				case slices.Contains(args, "show"):
+					return []byte("Id=" + removeUnit + "\nLoadState=not-found\nFragmentPath=\nDropInPaths=\n"), nil
+				default:
+					t.Fatal("unexpected manager command")
+					return nil, nil
+				}
+			})
+			observation, err := adapter.Inspect(ctx, d)
+			if err != nil || !observation.Owned || !observation.Registered {
+				t.Fatalf("initial inspection = %+v, %v", observation, err)
+			}
+
+			var removed, replaced string
+			step := "enablement_repair:root"
+			wantErr := localcell.ErrServiceOwnershipConflict
+			run := filepath.Join(r.Root, "run")
+			switch name {
+			case "empty_root":
+				// Leave behind the directory with no installation or locks in it.
+				moved := r.Root + "-old"
+				removeMust(t, os.Rename(r.Root, moved))
+				t.Cleanup(func() {
+					removeMust(t, os.RemoveAll(r.Root))
+					removeMust(t, os.Rename(moved, r.Root))
+				})
+				removeMust(t, os.Mkdir(r.Root, 0700))
+			case "missing_owner":
+				removed = filepath.Join(r.Root, ".owner.lock")
+			case "missing_operation":
+				removed = filepath.Join(run, "operation.lock")
+			case "held_operation":
+				removeHeld(t, run, "operation.lock")
+				serviceGuard(t, r.Root, ".owner.lock", false)
+				step, wantErr = "", localcell.ErrLocked
+			case "replaced_unit":
+				removeMust(t, os.Remove(unit))
+				removeMust(t, os.WriteFile(unit, []byte("foreign unit"), 0600))
+				replaced, step = unit, "unit_file:content"
+			case "replaced_link":
+				removeMust(t, os.Remove(link))
+				removeMust(t, os.Symlink(unit+".foreign", link))
+				replaced, step = link, "enablement_link:target"
+			}
+			if removed != "" {
+				removeMust(t, os.Remove(removed))
+			}
+			if replaced != "" {
+				removeReplaceCallback(t, adapter, "inspectFile", func(path string) (os.FileInfo, error) {
+					if path == replaced {
+						serviceGuard(t, r.Root, ".owner.lock", true)
+					}
+					return os.Lstat(path)
+				})
+			}
+			before := removeSnapshot(t, filepath.Dir(unit))
+			commands = 0
+			changed, err := adapter.(systemdEnablementRepairer).RepairEnablement(ctx, d)
+			switch name {
+			case "missing_owner":
+				serviceGuard(t, run, "operation.lock", false)
+			case "missing_operation", "held_operation":
+				serviceGuard(t, r.Root, ".owner.lock", false)
+			}
+			if name == "empty_root" {
+				entries, readErr := os.ReadDir(r.Root)
+				if readErr != nil || len(entries) != 0 {
+					t.Fatalf("repair repopulated the empty installation directory: %v, %v", entries, readErr)
+				}
+			}
+			if removed != "" {
+				if _, statErr := os.Lstat(removed); !errors.Is(statErr, os.ErrNotExist) {
+					t.Fatalf("repair recreated a missing lock: %v", statErr)
+				}
+			}
+			if changed || !errors.Is(err, wantErr) || !strings.Contains(err.Error(), step) || commands != 0 {
+				t.Fatalf("repair returned changed=%t, err=%v after %d manager commands", changed, err, commands)
+			}
+			if !maps.Equal(before, removeSnapshot(t, filepath.Dir(unit))) {
+				t.Fatal("refused repair changed user units")
 			}
 		})
 	}

@@ -72,6 +72,7 @@ type systemdUserAdapter struct {
 	inspectFile                                       func(string) (os.FileInfo, error)
 	removeFile                                        func(string) error
 	writeUnit                                         func(*os.File, []byte) error
+	syncDir                                           func(string) error
 	unavailable                                       bool
 }
 
@@ -98,16 +99,36 @@ func (a *systemdUserAdapter) lstat(path string) (os.FileInfo, error) {
 	return os.Lstat(path)
 }
 
+func (a *systemdUserAdapter) sync(path string) error {
+	if a.syncDir != nil {
+		return a.syncDir(path)
+	}
+	return syncDirectory(path)
+}
+
 func (a *systemdUserAdapter) capability(ctx context.Context) error {
 	return a.capabilityForRoot(ctx, "")
 }
 
 func (a *systemdUserAdapter) capabilityForRoot(ctx context.Context, root string) error {
-	// Probe the current non-root identity, absolute tools, private owned session
-	// directory, resolvable safe unit path, search/write access to its existing
-	// directories (or nearest existing parent), and bus reachability through both
-	// tools. Plan creates nothing and does not probe daemon-reload/enable permission;
+	// Plan creates nothing and does not probe daemon-reload/enable permission;
 	// failures of those operations are registration failures during Apply.
+	if err := a.localCapability(root); err != nil {
+		return err
+	}
+	if err := a.inspectDirectories(false); err != nil {
+		return err
+	}
+	if _, err := a.command(ctx, a.systemctl, "--user", "show", "--property=Version", "--value"); err != nil {
+		return a.commandError(ErrServiceManagerUnavailable, "bus:systemctl_show", err, root)
+	}
+	if _, err := a.command(ctx, a.busctl, "--user", "--json=short", "get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "Version"); err != nil {
+		return a.commandError(ErrServiceManagerUnavailable, "bus:busctl_version", err, root)
+	}
+	return nil
+}
+
+func (a *systemdUserAdapter) localCapability(root string) error {
 	for _, check := range []struct {
 		step string
 		ok   bool
@@ -136,15 +157,6 @@ func (a *systemdUserAdapter) capabilityForRoot(ctx context.Context, root string)
 	}
 	if a.owned == nil || !a.owned(a.runtimeDir, info) {
 		return serviceSystemdError(ErrServiceManagerUnavailable, "runtime_dir_owner", "not_current_uid")
-	}
-	if err := a.inspectDirectories(false); err != nil {
-		return err
-	}
-	if _, err := a.command(ctx, a.systemctl, "--user", "show", "--property=Version", "--value"); err != nil {
-		return a.commandError(ErrServiceManagerUnavailable, "bus:systemctl_show", err, root)
-	}
-	if _, err := a.command(ctx, a.busctl, "--user", "--json=short", "get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "Version"); err != nil {
-		return a.commandError(ErrServiceManagerUnavailable, "bus:busctl_version", err, root)
 	}
 	return nil
 }
@@ -332,11 +344,15 @@ func (a *systemdUserAdapter) ownedUnit(ctx context.Context, d ServiceDescriptor,
 }
 
 func (a *systemdUserAdapter) inspectEnablement(d ServiceDescriptor) error {
+	return a.checkEnablement(d, false)
+}
+
+func (a *systemdUserAdapter) checkEnablement(d ServiceDescriptor, required bool) error {
 	_, link := a.SystemdUnitPaths(d)
 	dir := filepath.Dir(link)
 	info, err := a.lstat(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return a.missingEnablement(d, required, err)
 	}
 	if err != nil {
 		return a.commandError(ErrServiceOwnershipConflict, "enablement_dir:stat", err, d.Root)
@@ -349,7 +365,7 @@ func (a *systemdUserAdapter) inspectEnablement(d ServiceDescriptor) error {
 	}
 	info, err = a.lstat(link)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return a.missingEnablement(d, required, err)
 	}
 	if err != nil {
 		return a.commandError(ErrServiceOwnershipConflict, "enablement_link:stat", err, d.Root)
@@ -361,6 +377,9 @@ func (a *systemdUserAdapter) inspectEnablement(d ServiceDescriptor) error {
 		return serviceSystemdError(ErrServiceOwnershipConflict, "enablement_link:owner", "not_current_uid")
 	}
 	target, err := os.Readlink(link)
+	if required && errors.Is(err, os.ErrNotExist) {
+		return a.missingEnablement(d, required, err)
+	}
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(dir, target)
 	}
@@ -369,6 +388,13 @@ func (a *systemdUserAdapter) inspectEnablement(d ServiceDescriptor) error {
 	}
 	if filepath.Clean(target) != a.unitPath(d) {
 		return serviceSystemdError(ErrServiceOwnershipConflict, "enablement_link:target", "mismatch")
+	}
+	return nil
+}
+
+func (a *systemdUserAdapter) missingEnablement(d ServiceDescriptor, required bool, err error) error {
+	if required {
+		return a.commandError(ErrServiceRegistrationFailed, "post_enablement_repair:link", err, d.Root)
 	}
 	return nil
 }
@@ -613,7 +639,7 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 			return a.commandError(reason, "unit_file:link", errors.Unwrap(err), d.Root) // The cause alone: a link's error holds both paths.
 		}
 		_ = os.Remove(pending)
-		if err := syncDirectory(a.unitDir); err != nil {
+		if err := a.sync(a.unitDir); err != nil {
 			a.removeCreatedUnit(d, identity)
 			return a.commandError(ErrServiceRegistrationFailed, "unit_dir:sync_created", err, d.Root)
 		}
@@ -637,10 +663,106 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 	if _, err := a.command(ctx, a.systemctl, "--user", "enable", "--now", serviceUnitLabel(d)); err != nil {
 		return a.commandError(ErrServiceRegistrationFailed, "enable_now", err, d.Root)
 	}
+	if err := a.syncEnabled(d); err != nil {
+		return err
+	}
 	if observation, err := a.Inspect(ctx, d); err != nil || !observation.Owned {
 		return serviceAdapterReadFailure(ctx, err, serviceRegistrationError("post_enable", err))
 	}
 	return nil
+}
+
+func (a *systemdUserAdapter) syncEnabled(d ServiceDescriptor) error {
+	if err := a.inspectEnablement(d); err != nil {
+		return err
+	}
+	_, link := a.SystemdUnitPaths(d)
+	if err := a.sync(filepath.Dir(link)); err != nil {
+		return a.commandError(ErrServiceRegistrationFailed, "enablement_dir:sync_enabled", err, d.Root)
+	}
+	if err := a.sync(a.unitDir); err != nil {
+		return a.commandError(ErrServiceRegistrationFailed, "unit_dir:sync_enabled", err, d.Root)
+	}
+	return nil
+}
+
+// RepairEnablement persists automatic start for an already healthy host.
+// The operation lock serializes both the ownership check and the link write
+// with Remove. The host keeps its lifetime lock throughout.
+func (a *systemdUserAdapter) RepairEnablement(ctx context.Context, d ServiceDescriptor) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	cell, fresh, unlock, err := serviceAdapterRepairAdmission(ctx, a.uid, d, a.unitDir)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if err := cell.maintenanceFenceAllows(ctx, 0); err != nil {
+		return false, err
+	}
+	if !reflect.DeepEqual(fresh, d) {
+		return false, serviceSystemdError(ErrServiceOwnershipConflict, "enablement_repair:descriptor", "stale_plan")
+	}
+	if d.DesiredState != "running" || d.Faulted {
+		return false, serviceSystemdError(ErrServiceOwnershipConflict, "enablement_repair:descriptor", "not_running")
+	}
+	want, err := RenderSystemdUserUnit(d)
+	if err != nil {
+		return false, err
+	}
+	if err := a.localCapability(d.Root); err != nil {
+		return false, err
+	}
+	if exists, err := a.ownedUnit(ctx, d, want); err != nil {
+		return false, err
+	} else if !exists {
+		return false, serviceSystemdError(ErrServiceOwnershipConflict, "enablement_repair:unit_file", "missing")
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	unit, link := a.SystemdUnitPaths(d)
+	_, err = a.lstat(link)
+	missing := errors.Is(err, os.ErrNotExist)
+	if err != nil && !missing {
+		return false, a.commandError(ErrServiceOwnershipConflict, "enablement_link:stat", err, d.Root)
+	}
+	var changed bool
+	if missing {
+		if observation, err := a.Inspect(ctx, d); err != nil || !observation.Owned {
+			return false, serviceAdapterReadFailure(ctx, err, serviceRegistrationError("pre_enablement_repair", err))
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		switch err := os.Mkdir(filepath.Dir(link), 0o755); {
+		case err == nil:
+			changed = true
+		case errors.Is(err, os.ErrExist):
+			if err := a.inspectEnablement(d); err != nil {
+				return false, err
+			}
+		default:
+			return false, a.commandError(ErrServiceRegistrationFailed, "enablement_repair:mkdir", err, d.Root)
+		}
+		// At the next login the user manager reads default.target.wants.
+		if err := os.Symlink(unit, link); err == nil {
+			changed = true
+		} else if !errors.Is(err, os.ErrExist) {
+			return changed, a.commandError(ErrServiceRegistrationFailed, "enablement_repair:symlink", errors.Unwrap(err), d.Root)
+		}
+	}
+	// An earlier attempt may have been interrupted before the directory syncs.
+	if err := a.syncEnabled(d); err != nil {
+		return changed, err
+	}
+	if missing {
+		if observation, err := a.Inspect(ctx, d); err != nil || !observation.Owned {
+			return changed, serviceAdapterReadFailure(ctx, err, serviceRegistrationError("post_enablement_repair", err))
+		}
+	}
+	return changed, a.checkEnablement(d, true)
 }
 
 func serviceRegistrationError(step string, err error) error {
@@ -665,7 +787,7 @@ func (a *systemdUserAdapter) removeCreatedUnit(d ServiceDescriptor, identity os.
 			continue
 		}
 		if os.Remove(path) == nil {
-			_ = syncDirectory(a.unitDir)
+			_ = a.sync(a.unitDir)
 		}
 	}
 }
@@ -749,14 +871,29 @@ func (a *systemdUserAdapter) Remove(ctx context.Context, d ServiceIdentity) erro
 	} else if !exists {
 		return serviceSystemdError(ErrServiceOwnershipConflict, "remove:unit_file", "missing")
 	}
+	_, link := a.SystemdUnitPaths(d)
+	enablementDir := filepath.Dir(link)
+	if _, err := a.lstat(enablementDir); err == nil {
+		if err := a.sync(enablementDir); err != nil {
+			return a.commandError(ErrServiceRemovalFailed, "enablement_dir:sync_disabled", err, d.Root)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return a.commandError(ErrServiceRemovalFailed, "enablement_dir:stat_disabled", err, d.Root)
+	}
 	removeFile := a.removeFile
 	if removeFile == nil {
 		removeFile = os.Remove
 	}
+	// An enable command can outlive the process that held the operation lock.
+	if _, err := a.lstat(link); err == nil {
+		return serviceSystemdError(ErrServiceRemovalFailed, "enablement_link:present_after_disable", "still_present")
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return a.commandError(ErrServiceRemovalFailed, "enablement_link:stat_disabled", err, d.Root)
+	}
 	if err := removeFile(a.unitPath(d)); err != nil {
 		return a.commandError(ErrServiceRemovalFailed, "unit_file:remove", err, d.Root)
 	}
-	if err := syncDirectory(a.unitDir); err != nil {
+	if err := a.sync(a.unitDir); err != nil {
 		return a.commandError(ErrServiceRemovalFailed, "unit_dir:sync_removed", err, d.Root)
 	}
 	if _, err := a.command(ctx, a.systemctl, "--user", "daemon-reload"); err != nil {

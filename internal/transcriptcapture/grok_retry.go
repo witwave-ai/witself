@@ -11,6 +11,10 @@ import (
 // native correlation cannot be polled; their detached retry is due at expiry.
 const grokNativeRetryWindow = dshNativeRetryWindow
 
+// Grok sends one more Stop with this reason when a session ends. It names the
+// transcript but no prompt, because it belongs to none.
+const grokShutdownReason = "shutdown"
+
 type grokNativeRetryState struct {
 	Deadline time.Time `json:"grok_native_retry_deadline"`
 }
@@ -18,14 +22,18 @@ type grokNativeRetryState struct {
 func grokStopWithoutNativeIdentity(event Event) bool {
 	if event.Runtime != RuntimeGrokBuild || event.HookEvent != "Stop" ||
 		event.Kind != "turn.completed" || event.Role != "system" || event.NativeTurnFinalized ||
-		strings.TrimSpace(event.TurnID) != "" || strings.TrimSpace(event.SourceTranscriptPath) != "" ||
+		strings.TrimSpace(event.TurnID) != "" ||
 		eventSyntheticFence(event.Data) || eventSealedContentOmitted(event.Data) {
 		return false
 	}
 	var data struct {
 		PromptID string `json:"prompt_id"`
+		Reason   string `json:"reason"`
 	}
-	return (len(event.Data) == 0 || json.Unmarshal(event.Data, &data) == nil) && strings.TrimSpace(data.PromptID) == ""
+	if len(event.Data) != 0 && json.Unmarshal(event.Data, &data) != nil || strings.TrimSpace(data.PromptID) != "" {
+		return false
+	}
+	return strings.TrimSpace(event.SourceTranscriptPath) == "" || data.Reason == grokShutdownReason
 }
 
 func finalizeGrokOrphanStop(pending PendingEvent) (PendingEvent, bool, error) {
@@ -62,11 +70,15 @@ func finalizeGrokOrphanStop(pending PendingEvent) (PendingEvent, bool, error) {
 		data["grok_native_retry_deadline"] = state.Deadline
 		event.Data, _ = json.Marshal(data)
 	} else {
+		finalization := "unresolved_prompt_without_transcript"
+		if strings.TrimSpace(event.SourceTranscriptPath) != "" {
+			finalization = "session_shutdown_without_prompt"
+		}
 		event.NativeTurnFinalized = true
 		event.Body, event.Model, event.ModelProvider = "", "", ""
 		event.ModelSource, event.ModelProviderSource = "", ""
 		event.Raw, event.RecoveredMessages = nil, nil
-		event.Data = json.RawMessage(`{"grok_native_finalization":"unresolved_prompt_without_transcript"}`)
+		event.Data = json.RawMessage(`{"grok_native_finalization":"` + finalization + `"}`)
 	}
 	if err := validatePendingRewritePath(pending.Path, event); err != nil {
 		return pending, false, err
@@ -78,8 +90,8 @@ func finalizeGrokOrphanStop(pending PendingEvent) (PendingEvent, bool, error) {
 }
 
 // GrokNativeRetryAt returns the durable terminal retry for only a Stop with no
-// turn, prompt, or transcript. Stops carrying a real transcript keep their
-// existing native-completion behavior.
+// turn, prompt, or transcript, and for the Stop of a session's end. Other Stops
+// carrying a real transcript keep their existing native-completion behavior.
 func GrokNativeRetryAt(pending PendingEvent) (time.Time, bool) {
 	if !grokStopWithoutNativeIdentity(pending.Event) {
 		return time.Time{}, false

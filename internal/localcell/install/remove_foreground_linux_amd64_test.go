@@ -1,10 +1,15 @@
 package install
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/local"
 	"github.com/witwave-ai/witself/internal/localcell"
@@ -87,7 +92,7 @@ func TestRemoveHostReceipt(t *testing.T) {
 				want = unverifiedProcessMessage
 			}
 			removeProcess(t, r.Root, "server", pid, start)
-			checkBusyReceipt(t, cli, r, want)
+			checkBusyReceipt(t.Context(), t, cli, r, want)
 		})
 	}
 }
@@ -97,16 +102,26 @@ const (
 	unverifiedProcessMessage = "A process with a number this installation recorded is running, but it cannot be identified as this installation's. Check that process before removing."
 )
 
-func checkBusyReceipt(t *testing.T, cli string, r RemoveRequest, want string) {
+func checkBusyReceipt(ctx context.Context, t *testing.T, cli string, r RemoveRequest, want string) {
 	t.Helper()
-	s := managedService{t: t, cli: cli, root: r.Root, id: r.InstallationID}
 	parent := filepath.Dir(r.Root)
-	before := removeSnapshot(t, parent)
-	got := s.local(1, "remove", "--installation-id", r.InstallationID, "--account", "test")
-	if got.Outcome != "failed" || got.Reason != "busy" || got.Message != want {
+	before := serviceTree(t, parent)
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, cli, "local", "remove", "--root", r.Root, "--installation-id", r.InstallationID, "--account", "test")
+	cmd.WaitDelay = serviceExecPipeWait
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	raw, err := cmd.Output()
+	if ctx.Err() != nil || err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 || stderr.Len() != 0 {
+		t.Fatal("remove did not exit 1 with a receipt")
+	}
+	var got managedReceipt
+	if bytes.Count(raw, []byte("\n")) != 1 || json.Unmarshal(raw, &got) != nil || got.Operation != "remove" || got.InstallationID != "" ||
+		got.Outcome != "failed" || got.Reason != "busy" || got.Message != want {
 		t.Fatal("wrong busy guidance")
 	}
-	if !maps.Equal(before, removeSnapshot(t, parent)) {
+	if !maps.Equal(before, serviceTree(t, parent)) {
 		t.Fatal("busy removal changed the cell or login")
 	}
 }

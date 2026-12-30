@@ -9,21 +9,17 @@ import (
 )
 
 func TestPasswordGenerateCLI(t *testing.T) {
-	stdout, stderr, code := captureFactDeleteCLI(t, func() int {
-		return run([]string{
-			"password", "generate", "--length", "48", "--symbols=false",
-			"--exclude-ambiguous",
-		})
-	})
+	args := []string{"password", "generate", "--length", "48", "--symbols=false", "--exclude-ambiguous"}
+	stdout, stderr, code := captureFactDeleteCLI(t, func() int { return run(args) })
 	if code != 0 || stderr != "" {
-		t.Fatalf("code=%d stderr=%q", code, stderr)
+		t.Fatalf("run(%q) = code %d, stdout length %d, stderr length %d", args, code, len(stdout), len(stderr))
 	}
 	password := strings.TrimSuffix(stdout, "\n")
 	if len(password) != 48 {
-		t.Fatalf("password length = %d, want 48", len(password))
+		t.Fatalf("run(%q) = password length %d, want 48", args, len(password))
 	}
 	if strings.ContainsAny(password, "!@#$%^&*()-_=+[]{}:,.?01IOilo|") {
-		t.Fatalf("password contains an excluded character")
+		t.Fatalf("run(%q) = password of length %d with an excluded character", args, len(password))
 	}
 }
 
@@ -52,26 +48,23 @@ func TestPasswordGenerateCLILongLengths(t *testing.T) {
 }
 
 func TestPasswordGenerateJSONAndAmbiguityAlias(t *testing.T) {
-	stdout, stderr, code := captureFactDeleteCLI(t, func() int {
-		return run([]string{"password", "generate", "--length", "48", "--no-ambiguous", "--json"})
-	})
+	args := []string{"password", "generate", "--length", "48", "--no-ambiguous", "--json"}
+	stdout, stderr, code := captureFactDeleteCLI(t, func() int { return run(args) })
 	if code != 0 || stderr != "" {
-		t.Fatalf("run = %d stdout=%q stderr=%q", code, stdout, stderr)
+		t.Fatalf("run(%q) = code %d, stdout length %d, stderr length %d", args, code, len(stdout), len(stderr))
 	}
 	var result struct {
 		Password string `json:"password"`
 		Length   int    `json:"length"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &result); err != nil {
-		t.Fatalf("decode output: %v (%q)", err, stdout)
+		t.Fatalf("run(%q) = JSON decode error type %T, stdout length %d", args, err, len(stdout))
 	}
 	if result.Length != 48 || len(result.Password) != 48 {
-		t.Fatalf("result = %+v", result)
+		t.Fatalf("run(%q) = password length %d, reported length %d, want both 48", args, len(result.Password), result.Length)
 	}
-	for _, ambiguous := range "Il1O0o" {
-		if strings.ContainsRune(result.Password, ambiguous) {
-			t.Fatalf("password contains ambiguous character %q", ambiguous)
-		}
+	if strings.ContainsAny(result.Password, "Il1O0o") {
+		t.Fatalf("run(%q) = password of length %d with an ambiguous character", args, len(result.Password))
 	}
 }
 
@@ -84,7 +77,7 @@ func TestPasswordGenerateCLIRejectsUnsafeOrImpossiblePolicy(t *testing.T) {
 	} {
 		stdout, _, code := captureFactDeleteCLI(t, func() int { return run(args) })
 		if code != 2 || stdout != "" {
-			t.Fatalf("run(%q) = code %d stdout %q, want 2 and no value", args, code, stdout)
+			t.Fatalf("run(%q) = code %d, stdout length %d, want code 2 and empty stdout", args, code, len(stdout))
 		}
 	}
 }

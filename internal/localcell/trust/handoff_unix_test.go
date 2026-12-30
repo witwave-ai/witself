@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -61,6 +62,16 @@ func TestRetireRunningFixtureHostIdentity(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	t.Setenv("DSH_HOME", t.TempDir())
 	body := handoffFixtureHost(t)
+	t.Run("present_executable_after_replacement", func(t *testing.T) {
+		testRetireRunningFixtureHostIdentity(t, body, false)
+	})
+	t.Run("recorded_executable_after_replacement", func(t *testing.T) {
+		testRetireRunningFixtureHostIdentity(t, body, true)
+	})
+}
+
+func testRetireRunningFixtureHostIdentity(t *testing.T, body []byte, runRecorded bool) {
+	t.Helper()
 	f := payloadInput(t)
 	manifest, err := ParseComponentSet(f.set.Document)
 	if err != nil {
@@ -105,6 +116,66 @@ func TestRetireRunningFixtureHostIdentity(t *testing.T) {
 	if err != nil || VerifyPayloadIdentity(payload, receipt) != nil {
 		t.Fatal("fixture host activation failed")
 	}
+	// Keep the recorded inode allocated even in the row that never runs it.
+	original, err := os.Open(payload.Host)
+	if err != nil {
+		t.Fatal("fixture original executable unavailable")
+	}
+	t.Cleanup(func() { _ = original.Close() })
+	info, err := original.Stat()
+	if err != nil {
+		t.Fatal("fixture original executable stat failed")
+	}
+	var child *exec.Cmd
+	if runRecorded {
+		child = startHandoffFixtureHost(t, payload)
+	}
+	replacement := filepath.Join(f.root, "replacement-host")
+	mode := info.Mode().Perm()
+	if os.WriteFile(replacement, body, mode) != nil || os.Chmod(replacement, mode) != nil || os.Rename(replacement, payload.Host) != nil {
+		t.Fatal("fixture identical executable replacement failed")
+	}
+	present, err := readHostIdentity(payload.Host)
+	if err != nil || present.Inode == receipt.Identity.Inode || present.Device != receipt.Identity.Device ||
+		present.Size != receipt.Identity.Size || present.Digest != receipt.Identity.Digest {
+		t.Fatal("fixture replacement must have a different inode and identical contents")
+	}
+	want := receipt.Identity
+	if !runRecorded {
+		want = present
+		child = startHandoffFixtureHost(t, payload)
+	}
+	loaded, err := os.Stat(filepath.Join("/proc", strconv.Itoa(child.Process.Pid), "exe"))
+	if err != nil {
+		t.Fatal("fixture process executable unavailable")
+	}
+	running, err := hostFileIdentity(nil, loaded)
+	if err != nil || running.Device != want.Device || running.Inode != want.Inode {
+		t.Fatal("fixture process must run the expected executable inode")
+	}
+
+	f = payloadNext(t, f, 3)
+	second, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
+	if err != nil {
+		t.Fatalf("next fixture host stage: %s", reasonOf(err))
+	}
+	if _, _, err := Activate(t.Context(), f.root, second.Name, f.clock); err != nil {
+		t.Fatalf("next fixture activation: %s", reasonOf(err))
+	}
+	journal, err := loadHandoff(f.root)
+	if err != nil || journal.Generations[first.Name].State != "superseded" {
+		t.Fatal("running generation not retained as superseded")
+	}
+	if err := Retire(t.Context(), f.root, first.Name); !errors.Is(err, ReasonGenerationReferenced) {
+		t.Fatalf("running executable identity not protected: got %s, want %s", reasonOf(err), ReasonGenerationReferenced)
+	}
+	if _, err := LoadGeneration(f.root, first.Name); err != nil {
+		t.Fatal("retirement refusal damaged running generation")
+	}
+}
+
+func startHandoffFixtureHost(t *testing.T, payload ServicePayload) *exec.Cmd {
+	t.Helper()
 	child := exec.CommandContext(t.Context(), payload.Host, payload.Args...)
 	stdout, err := child.StdoutPipe()
 	if err != nil {
@@ -130,22 +201,5 @@ func TestRetireRunningFixtureHostIdentity(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("fixture host readiness timeout")
 	}
-	f = payloadNext(t, f, 3)
-	second, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
-	if err != nil {
-		t.Fatalf("next fixture host stage: %s", reasonOf(err))
-	}
-	if _, _, err := Activate(t.Context(), f.root, second.Name, f.clock); err != nil {
-		t.Fatalf("next fixture activation: %s", reasonOf(err))
-	}
-	journal, err := loadHandoff(f.root)
-	if err != nil || journal.Generations[first.Name].State != "superseded" {
-		t.Fatal("running generation not retained as superseded")
-	}
-	if err := Retire(t.Context(), f.root, first.Name); !errors.Is(err, ReasonGenerationReferenced) {
-		t.Fatalf("running executable identity not protected: %s", reasonOf(err))
-	}
-	if _, err := LoadGeneration(f.root, first.Name); err != nil {
-		t.Fatal("retirement refusal damaged running generation")
-	}
+	return child
 }

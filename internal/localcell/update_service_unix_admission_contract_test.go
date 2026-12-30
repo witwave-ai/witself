@@ -41,9 +41,24 @@ if owned { return nil }
 want, err := RenderLaunchdAgentPlist(d)`,
 }
 
+const maintenanceSystemdRepairBoundary = `if err := ctx.Err(); err != nil { return false, err }
+cell, fresh, unlock, err := serviceAdapterRepairAdmission(ctx, a.uid, d, a.unitDir)
+if err != nil { return false, err }
+defer unlock()
+if err := cell.maintenanceFenceAllows(ctx, 0); err != nil { return false, err }
+if !reflect.DeepEqual(fresh, d) { return false, serviceSystemdError(ErrServiceOwnershipConflict, "enablement_repair:descriptor", "stale_plan") }`
+
+func maintenanceSystemdRepair(fn *ast.FuncDecl) bool {
+	return fn.Name.Name == "RepairEnablement" && updateReceiverName(fn) == "systemdUserAdapter"
+}
+
 func maintenanceUnixAdapterCellBinding(fn *ast.FuncDecl) *ast.Ident {
 	if fn.Body == nil {
 		return nil
+	}
+	admission := "serviceAdapterAdmission"
+	if maintenanceSystemdRepair(fn) {
+		admission = "serviceAdapterRepairAdmission"
 	}
 	for _, statement := range fn.Body.List {
 		assignment, ok := statement.(*ast.AssignStmt)
@@ -55,7 +70,7 @@ func maintenanceUnixAdapterCellBinding(fn *ast.FuncDecl) *ast.Ident {
 			continue
 		}
 		callee, ok := call.Fun.(*ast.Ident)
-		if ok && (callee.Name == "serviceAdapterAdmission" || (fn.Name.Name == "Remove" && callee.Name == "serviceAdapterRemovalAdmission")) {
+		if ok && (callee.Name == admission || (fn.Name.Name == "Remove" && callee.Name == "serviceAdapterRemovalAdmission")) {
 			identifier, _ := assignment.Lhs[0].(*ast.Ident)
 			return identifier
 		}
@@ -66,14 +81,19 @@ func maintenanceUnixAdapterCellBinding(fn *ast.FuncDecl) *ast.Ident {
 func maintenanceUnixAdapterAdmissionOwner(filename string, fn *ast.FuncDecl) string {
 	receiverName := updateReceiverName(fn)
 	file, known := maintenanceUnixAdapterFiles[receiverName]
-	if !known || filename != file || fn.Name.Name != "Apply" || fn.Type.TypeParams != nil || fn.Recv == nil || len(fn.Recv.List) != 1 {
+	repair := maintenanceSystemdRepair(fn)
+	if !known || filename != file || (fn.Name.Name != "Apply" && !repair) || fn.Type.TypeParams != nil || fn.Recv == nil || len(fn.Recv.List) != 1 {
 		return "signature"
+	}
+	signature, boundary := "func(ctx context.Context, plan ServicePlan) error", maintenanceUnixAdapterBoundaries[receiverName]
+	if repair {
+		signature, boundary = "func(ctx context.Context, d ServiceDescriptor) (bool, error)", maintenanceSystemdRepairBoundary
 	}
 	receiver := fn.Recv.List[0]
-	if len(receiver.Names) != 1 || receiver.Names[0].Name != "a" || receiver.Names[0].Obj == nil || admissionNodeText(receiver.Type) != "*"+receiverName || admissionNodeText(fn.Type) != "func(ctx context.Context, plan ServicePlan) error" {
+	if len(receiver.Names) != 1 || receiver.Names[0].Name != "a" || receiver.Names[0].Obj == nil || admissionNodeText(receiver.Type) != "*"+receiverName || admissionNodeText(fn.Type) != signature {
 		return "signature"
 	}
-	want := admissionStatements(maintenanceUnixAdapterBoundaries[receiverName])
+	want := admissionStatements(boundary)
 	if fn.Body == nil || len(fn.Body.List) < len(want) {
 		return "position"
 	}
@@ -106,7 +126,7 @@ func maintenanceUnixAdapterAdmissionOwner(filename string, fn *ast.FuncDecl) str
 					valid = valid && node.Obj == expected.Obj
 				}
 			}
-			if node.Name == "serviceAdapterAdmission" {
+			if node.Name == "serviceAdapterAdmission" || node.Name == "serviceAdapterRepairAdmission" {
 				counts["helper"]++
 			}
 		case *ast.SelectorExpr:
@@ -139,7 +159,12 @@ const maintenanceUnixAdapterHelperBody = `if owner == "" { return nil, ServiceDe
 if err := serviceAdapterConfinementForStep(d.Root, artifactDir, step); err != nil { return nil, ServiceDescriptor{}, nil, err }
 cell, err := New(Config{Root: d.Root, Timeout: 60 * time.Second})
 if err != nil { return nil, ServiceDescriptor{}, nil, serviceSystemdError(ErrServiceOwnershipConflict, step+":root", "unavailable") }
-lock, err := cell.own(ctx, false)
+var lock *operationLock
+if existingOnly {
+ lock, err = serviceAdapterExistingLocks(ctx, cell)
+} else {
+ lock, err = cell.own(ctx, false)
+}
 if err != nil {
  if errors.Is(err, ErrLocked) { return nil, ServiceDescriptor{}, nil, err }
  return nil, ServiceDescriptor{}, nil, serviceAdapterReadFailure(ctx, err, serviceSystemdError(ErrServiceOwnershipConflict, step+":root", "unavailable"))
@@ -164,7 +189,7 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 			continue
 		}
 		methods := map[string]*ast.FuncDecl{}
-		owners := 0
+		owners, repairs := 0, 0
 		for _, declaration := range file.Decls {
 			fn, ok := declaration.(*ast.FuncDecl)
 			if !ok {
@@ -189,12 +214,19 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 				}
 				continue
 			}
+			if maintenanceSystemdRepair(fn) {
+				repairs++
+				if maintenanceUnixAdapterAdmissionOwner(filename, fn) != "" || len(updateOrdinaryAdmissions(filename, fn)) != 1 {
+					failures = append(failures, receiver+"_repair_admission")
+				}
+				continue
+			}
 			removalOwner := fn.Name.Name == "Remove" && updateReceiverName(fn) == receiver && maintenanceRemovalAdmissionOwner(filename, fn) == ""
 			ast.Inspect(fn, func(node ast.Node) bool {
 				if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "maintenanceFenceAllows" && !removalOwner {
 					failures = append(failures, receiver+"_unexpected_fence")
 				}
-				if identifier, ok := node.(*ast.Ident); ok && identifier.Name == "serviceAdapterAdmission" {
+				if identifier, ok := node.(*ast.Ident); ok && (identifier.Name == "serviceAdapterAdmission" || identifier.Name == "serviceAdapterRepairAdmission") {
 					failures = append(failures, receiver+"_unexpected_helper")
 				}
 				return true
@@ -202,6 +234,13 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 		}
 		if owners != 1 {
 			failures = append(failures, receiver+"_owner_count")
+		}
+		wantRepairs := 0
+		if receiver == "systemdUserAdapter" {
+			wantRepairs = 1
+		}
+		if repairs != wantRepairs {
+			failures = append(failures, receiver+"_repair_owner_count")
 		}
 		// Follow receiver method calls from Apply, including cleanup closures.
 		// Remove and its stop commands remain outside this reachable subgraph.
@@ -253,7 +292,7 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 			}
 			owners++
 			want := admissionStatements(maintenanceUnixAdapterHelperBody)
-			if fn.Recv != nil || admissionNodeText(fn.Type) != "func(ctx context.Context, owner string, d ServiceDescriptor, artifactDir, step string) (*Cell, ServiceDescriptor, func(), error)" || fn.Body == nil || len(fn.Body.List) != len(want) {
+			if fn.Recv != nil || admissionNodeText(fn.Type) != "func(ctx context.Context, owner string, d ServiceDescriptor, artifactDir, step string, existingOnly bool) (*Cell, ServiceDescriptor, func(), error)" || fn.Body == nil || len(fn.Body.List) != len(want) {
 				failures = append(failures, "helper_order")
 				continue
 			}
@@ -502,7 +541,7 @@ func TestUnixServiceMaintenanceAdmissionSourceContract(t *testing.T) {
 		{"helper_owner_missing", statement(`if owner == "" { return nil, ServiceDescriptor{}, nil, serviceSystemdError(ErrServiceOwnershipConflict, step+":descriptor", "owner") }`), ""},
 		{"helper_confinement_missing", statement(`if err := serviceAdapterConfinementForStep(d.Root, artifactDir, step); err != nil { return nil, ServiceDescriptor{}, nil, err }`), ""},
 		{"helper_double_new", "cell, err := New", "_, _ = New(Config{})\ncell, err := New"},
-		{"helper_no_lock", "lock, err := cell.own(ctx, false)", "lock, err := fakeLock, fakeError"},
+		{"helper_no_lock", "lock, err = cell.own(ctx, false)", "lock, err = fakeLock, fakeError"},
 		{"helper_positive_own", "cell.own(ctx, false)", "cell.own(ctx, true)"},
 		{"helper_wrapped_contention", "if errors.Is(err, ErrLocked) {\n\t\t\treturn nil, ServiceDescriptor{}, nil, err", "if errors.Is(err, ErrLocked) {\n\t\t\treturn nil, ServiceDescriptor{}, nil, ErrServiceOwnershipConflict"},
 		{"helper_public_reader", "cell.serviceDescriptorForOwner(ctx, owner)", "cell.ServiceDescriptor()"},

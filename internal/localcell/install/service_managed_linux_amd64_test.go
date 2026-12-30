@@ -515,6 +515,25 @@ func (s *managedService) recordChildren(parent context.Context) {
 	s.childProofFailed = false
 }
 
+func (s *managedService) requireActivatedChildren(binaries localcell.Binaries) {
+	s.t.Helper()
+	executables := map[string]string{
+		"postgres": filepath.Join(binaries.PostgresDir, "postgres"),
+		"server":   binaries.Server,
+		"worker":   binaries.Worker,
+	}
+	for _, child := range s.children {
+		if !slices.Contains(s.currentChildren, child.fd) {
+			continue
+		}
+		image, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(child.record.PID), "exe"))
+		if err != nil || image != executables[child.record.Component] {
+			s.t.Fatalf("%s did not load its activated executable", child.record.Component)
+		}
+	}
+	s.childrenLive(true)
+}
+
 func (s *managedService) openChild(ctx context.Context, name string, p localcell.ProcessState) managedChild {
 	t := s.t
 	t.Helper()
@@ -701,16 +720,16 @@ func (s *managedService) launched() *exec.Cmd {
 func (s *managedService) foreground() *exec.Cmd {
 	s.childProofFailed = true
 	cmd := s.launched()
-	s.waitHealthy("authenticated foreground health")
+	s.waitHealthy(s.t.Context(), "authenticated foreground health", 5*time.Minute)
 	s.recordChildren(s.t.Context())
 	s.host(cmd.Process.Pid, false)
 	return cmd
 }
 
-func (s *managedService) waitHealthy(what string) {
+func (s *managedService) waitHealthy(parent context.Context, what string, timeout time.Duration) {
 	t := s.t
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	serviceWait(ctx, t, what, func() bool {
 		h, err := s.cell.Control(ctx, "health")
@@ -1001,6 +1020,40 @@ func (s *managedService) managerShow(ctx context.Context, properties string) ([]
 	return cmd.Output()
 }
 
+func (s *managedService) stopMainCleanly(ctx context.Context, pid int) {
+	t := s.t
+	t.Helper()
+	const startProperty = "ExecMainStartTimestampMonotonic="
+	const process = "MainPID,ExecMainPID,ExecMainStartTimestampMonotonic"
+	before, err := s.managerShow(ctx, process)
+	removeMust(t, err)
+	lines := strings.Split(string(before), "\n")
+	mainPID, execPID := "MainPID="+strconv.Itoa(pid), "ExecMainPID="+strconv.Itoa(pid)
+	started := ""
+	for _, line := range lines {
+		if value, ok := strings.CutPrefix(line, startProperty); ok {
+			if timestamp, err := strconv.ParseUint(value, 10, 64); err == nil && timestamp > 0 {
+				started = line
+			}
+		}
+	}
+	if started == "" || !slices.Contains(lines, mainPID) || !slices.Contains(lines, execPID) {
+		t.Fatal("systemd did not report the observed main invocation before stop")
+	}
+	s.manager(ctx, "stop")
+	after, err := s.managerShow(ctx, process+",ExecMainCode,ExecMainStatus")
+	removeMust(t, err)
+	lines = strings.Split(string(after), "\n")
+	// systemd retains the last main PID and start time in ExecMain properties.
+	if !slices.Contains(lines, "MainPID=0") || !slices.Contains(lines, execPID) || !slices.Contains(lines, started) {
+		t.Fatal("systemd did not report the same main invocation after stop")
+	}
+	// ExecMainCode=1 is Linux CLD_EXITED.
+	if !slices.Contains(lines, "ExecMainCode=1") || !slices.Contains(lines, "ExecMainStatus=0") {
+		t.Fatal("unit main process did not exit normally with status 0")
+	}
+}
+
 func (s *managedService) blocked() {
 	t := s.t
 	path := filepath.Join(s.root, "service", "lease.json")
@@ -1220,7 +1273,7 @@ func TestManagedService(t *testing.T) {
 	config, err := os.UserConfigDir()
 	removeMust(t, err)
 	req, set := fixture(t, pg)
-	for _, name := range []string{"exec-start", "lifecycle", "immediate-exit", "lost-binding", "stale-entry", "lost-entry-cut", "lost-entry-new"} {
+	for _, name := range []string{"exec-start", "lifecycle", "immediate-exit", "lost-binding", "lost-enablement", "stale-entry", "lost-entry-cut", "lost-entry-new"} {
 		t.Run(name, func(t *testing.T) {
 			s, account, got := managedInstallation(t, req, cli, rows, config)
 			switch name {
@@ -1243,6 +1296,8 @@ func TestManagedService(t *testing.T) {
 				repairEntryGone(t, s.root, repairBinding)
 				s.expectUnitRefusal("service_mismatch")
 				s.recoverRegistration()
+			case "lost-enablement":
+				s.checkNativeEnablementRepair()
 			case "stale-entry":
 				s.checkNativeStaleEntry(req, set)
 			case "lost-entry-cut", "lost-entry-new":
@@ -1270,13 +1325,44 @@ func TestManagedService(t *testing.T) {
 	}
 }
 
+func (s *managedService) checkNativeEnablementRepair() {
+	t := s.t
+	t.Helper()
+	started := s.local(0, "register")
+	pid, unit, _ := s.registered(false)
+	removeMust(t, os.Remove(s.link))
+	managedAbsent(t, s.link)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
+	defer cancel()
+	repeat := func(wantChange bool) {
+		t.Helper()
+		// The Go result reports MayHaveChanged on a successful repeat.
+		s.childProofFailed = true
+		got, err := Register(ctx, s.root)
+		s.recordChildren(ctx)
+		if err != nil || !got.AlreadyHealthy || got.MayHaveChanged != wantChange || got.Endpoint != started.Endpoint {
+			t.Fatalf("register with wantChange=%t returned %+v, %v", wantChange, got, err)
+		}
+		current, currentUnit, _ := s.registered(true)
+		if current != pid || !os.SameFile(unit, currentUnit) || unit.ModTime() != currentUnit.ModTime() {
+			t.Fatal("enablement repair changed the host or unit file")
+		}
+	}
+	repeat(true)
+	repaired := s.registrationFiles()
+	repeat(false)
+	managedUnchanged(t, repaired, "repeat after enablement repair")
+	s.remove()
+}
+
 func (s *managedService) recoverRegistration() {
 	t := s.t
 	t.Helper()
 	s.local(0, "repair")
 	s.local(0, "register")
 	s.registered(false)
-	s.waitHealthy("authenticated health of the recovered generation")
+	s.waitHealthy(t.Context(), "authenticated health of the recovered generation", 5*time.Minute)
 }
 
 const managedRepairHint = " If the cell is stopped, witself local repair with the same --root may fix this. Then run this command again."
@@ -1359,7 +1445,8 @@ func (s *managedService) expectUnitRefusal(word string) {
 func (s *managedService) checkUnchangedRefusal(action string, refuse func()) {
 	t := s.t
 	t.Helper()
-	paths := []string{"service/lease.json", "run/postgres.json", "run/server.json", "run/worker.json", "journal/operations.jsonl"}
+	paths := []string{"service/lease.json", "run/postgres.json", "run/server.json", "run/worker.json", "journal/operations.jsonl",
+		repairBinding, repairEntryName, removeDescriptor}
 	for i, path := range paths {
 		paths[i] = filepath.Join(s.root, path)
 	}
@@ -1403,17 +1490,22 @@ func (s *managedService) checkNativeStaleEntry(req Request, set trust.ComponentS
 	s.cell, err = localcell.New(cfg)
 	removeMust(t, err)
 	s.manager(t.Context(), "start")
-	s.observed("running")
-	s.registered(true)
+	s.waitHealthy(t.Context(), "authenticated health of the activated unit", 2*time.Minute)
+	pid, _, _ := s.registered(true)
 	requireNativeHandoverProjection(t, s.root, before, active)
 	s.recordChildren(t.Context())
-	s.manager(t.Context(), "stop")
+	s.requireActivatedChildren(cfg.Binaries)
+	s.stopMainCleanly(t.Context(), pid)
 	s.childrenLive(false)
 	cmd := s.foreground()
 	requireNativeHandoverProjection(t, s.root, before, active)
-	s.recordChildren(t.Context())
+	s.requireActivatedChildren(cfg.Binaries)
 	s.reap(cmd, false)
 	serviceWriteBinding(t, s.root, old)
+	written, kind, err := readServiceBinding(s.root)
+	if err != nil || kind != bindingRecord || written != old {
+		t.Fatal("fixture binding did not name the predecessor pair")
+	}
 	s.checkUnchangedRefusal("unit refusal with the predecessor binding", func() {
 		s.expectUnitRefusal("service_mismatch")
 	})

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -377,28 +376,7 @@ func setupAutomaticCuratorCLI(t *testing.T, endpoint string) (transcriptcapture.
 	return binding, curatorTestExecutable(t, "claude-code")
 }
 
-func runMemoryCuratorAutoCLI(t *testing.T, args []string) (stdout, stderr string, code int) {
+func runMemoryCuratorAutoCLI(t *testing.T, args []string) (string, string, int) {
 	t.Helper()
-	outR, outW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	errR, errW, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	oldOut, oldErr := os.Stdout, os.Stderr
-	os.Stdout, os.Stderr = outW, errW
-	code = memoryCurateAuto(args)
-	os.Stdout, os.Stderr = oldOut, oldErr
-	_ = outW.Close()
-	_ = errW.Close()
-	outRaw, outReadErr := io.ReadAll(outR)
-	errRaw, errReadErr := io.ReadAll(errR)
-	_ = outR.Close()
-	_ = errR.Close()
-	if outReadErr != nil || errReadErr != nil {
-		t.Fatalf("capture output: %v, %v", outReadErr, errReadErr)
-	}
-	return string(outRaw), string(errRaw), code
+	return captureCLIOutput(t, func() int { return memoryCurateAuto(args) })
 }

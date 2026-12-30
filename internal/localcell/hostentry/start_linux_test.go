@@ -85,8 +85,8 @@ func TestOpenHost(t *testing.T) {
 	if next.Close() != nil {
 		t.Fatal("could not release second host lock")
 	}
-	if refused, err := open(); refused != nil || err == nil || errors.Is(err, lockfile.ErrBusy) {
-		t.Fatal("changed member did not fail trust verification")
+	if refused, err := open(); refused != nil || !errors.Is(err, trust.ExtractEntrySize) {
+		t.Fatalf("O4 changed server: expected %s with no start, got %v", trust.ExtractEntrySize, err)
 	}
 	guard, err := lockfile.AcquireExisting(t.Context(), root, ".service-host.lock")
 	if err != nil || guard.Close() != nil {
@@ -541,7 +541,7 @@ func TestPrepareRefuses(t *testing.T) {
 }
 
 func TestPrepareSocket(t *testing.T) {
-	base := t.TempDir()
+	base := shortMappingTempDir(t)
 	if len(base) >= 85 {
 		t.Fatal("temporary directory too long for socket boundary")
 	}

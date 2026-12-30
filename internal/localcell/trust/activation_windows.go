@@ -16,6 +16,6 @@ func hostFileIdentity(file *os.File, _ os.FileInfo) (HostIdentity, error) {
 	}
 	return HostIdentity{Device: uint64(info.VolumeSerialNumber), Inode: uint64(info.FileIndexHigh)<<32 | uint64(info.FileIndexLow)}, nil
 }
-func generationProcessReferenced(context.Context, string) (bool, error) {
+func generationProcessReferenced(context.Context, string, HostIdentity) (bool, error) {
 	return false, ReasonProcessObservationUnavailable
 }

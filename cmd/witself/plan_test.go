@@ -3,10 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -508,30 +506,7 @@ func TestRootHelpAdvertisesPlanAndEmailSurfaces(t *testing.T) {
 	}
 }
 
-func capturePlanCLI(t *testing.T, command func() int) (stdout, stderr string, code int) {
+func capturePlanCLI(t *testing.T, command func() int) (string, string, int) {
 	t.Helper()
-	outReader, outWriter, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	errReader, errWriter, err := os.Pipe()
-	if err != nil {
-		_ = outReader.Close()
-		_ = outWriter.Close()
-		t.Fatal(err)
-	}
-	oldStdout, oldStderr := os.Stdout, os.Stderr
-	os.Stdout, os.Stderr = outWriter, errWriter
-	code = command()
-	os.Stdout, os.Stderr = oldStdout, oldStderr
-	_ = outWriter.Close()
-	_ = errWriter.Close()
-	outBytes, outErr := io.ReadAll(outReader)
-	errBytes, errErr := io.ReadAll(errReader)
-	_ = outReader.Close()
-	_ = errReader.Close()
-	if outErr != nil || errErr != nil {
-		t.Fatalf("read captured output: stdout=%v stderr=%v", outErr, errErr)
-	}
-	return string(outBytes), string(errBytes), code
+	return captureCLIOutput(t, command)
 }

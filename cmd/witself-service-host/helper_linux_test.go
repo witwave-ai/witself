@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -262,12 +263,20 @@ func startStagedHost(t *testing.T, host, targetRuntime string, args []string, ro
 
 func startStagedHostWith(t *testing.T, host string, environment, args []string, roots ...string) *stagedProcess {
 	t.Helper()
+	return startStagedHostWithStderr(t, host, environment, args, nil, roots...)
+}
+
+func startStagedHostWithStderr(t *testing.T, host string, environment, args []string, stderr io.Writer, roots ...string) *stagedProcess {
+	t.Helper()
 	child := &stagedProcess{command: exec.Command(host, args...), done: make(chan struct{})}
 	child.command.Dir = t.TempDir()
 	child.command.Env = environment
 	child.command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	child.command.WaitDelay = hostHangLimit
 	child.command.Stdout, child.command.Stderr = &child.stdout, &child.stderr
+	if stderr != nil {
+		child.command.Stderr = io.MultiWriter(&child.stderr, stderr)
+	}
 	readPermit, writePermit, err := os.Pipe()
 	if err != nil {
 		t.Fatal("could not open the helper permit pipe")

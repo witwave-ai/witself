@@ -322,14 +322,29 @@ func inertRefusalFixture(t *testing.T) stagedHost {
 
 func stageHost(t *testing.T, binary string, alternate bool) (stagedHost, string) {
 	t.Helper()
+	return stageHostWithAlternate(t, binary, alternate, "")
+}
+
+func stageHostWithAlternate(t *testing.T, binary string, alternate bool, alternateBinary string) (stagedHost, string) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		return inertRefusalFixture(t), ""
 	}
-	root := filepath.Join(t.TempDir(), "local cell")
+	// The staged host binds a Unix socket below the installation root.
+	parent, err := os.MkdirTemp("/tmp", "lcsh-")
+	if err != nil {
+		t.Fatal("could not create a short cell fixture parent")
+	}
+	t.Cleanup(func() {
+		if os.RemoveAll(parent) != nil {
+			t.Error("could not remove the short cell fixture parent")
+		}
+	})
+	root := filepath.Join(parent, "local cell")
 	if os.Mkdir(root, 0700) != nil {
 		t.Fatal("could not create private cell fixture")
 	}
-	root, err := localcell.CanonicalRoot(root)
+	root, err = localcell.CanonicalRoot(root)
 	if err != nil {
 		t.Fatal("could not canonicalize the cell fixture")
 	}
@@ -434,6 +449,13 @@ func stageHost(t *testing.T, binary string, alternate bool) (stagedHost, string)
 	if alternate {
 		set.ReleaseSequence++
 		set.ReleaseTag = "v1.2.4"
+		if alternateBinary != "" {
+			image, err := os.ReadFile(alternateBinary)
+			if err != nil {
+				t.Fatal("could not read the alternate host fixture")
+			}
+			archives = hostArchives(t, &set, image)
+		}
 		other := stage()
 		return fixture, filepath.Join(root, "payload", other.Name, "server", "server", "witself-server")
 	}

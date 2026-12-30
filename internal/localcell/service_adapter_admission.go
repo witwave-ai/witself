@@ -12,14 +12,19 @@ import (
 )
 
 func serviceAdapterAdmission(ctx context.Context, owner string, d ServiceDescriptor, artifactDir string) (*Cell, ServiceDescriptor, func(), error) {
-	return serviceAdapterAdmissionForStep(ctx, owner, d, artifactDir, "apply")
+	return serviceAdapterAdmissionForStep(ctx, owner, d, artifactDir, "apply", false)
 }
 
 func serviceAdapterRemovalAdmission(ctx context.Context, owner string, d ServiceDescriptor, artifactDir string) (*Cell, ServiceDescriptor, func(), error) {
-	return serviceAdapterAdmissionForStep(ctx, owner, d, artifactDir, "remove")
+	return serviceAdapterAdmissionForStep(ctx, owner, d, artifactDir, "remove", false)
 }
 
-func serviceAdapterAdmissionForStep(ctx context.Context, owner string, d ServiceDescriptor, artifactDir, step string) (*Cell, ServiceDescriptor, func(), error) {
+//nolint:unused // The Windows build has no adapter that repairs automatic start.
+func serviceAdapterRepairAdmission(ctx context.Context, owner string, d ServiceDescriptor, artifactDir string) (*Cell, ServiceDescriptor, func(), error) {
+	return serviceAdapterAdmissionForStep(ctx, owner, d, artifactDir, "enablement_repair", true)
+}
+
+func serviceAdapterAdmissionForStep(ctx context.Context, owner string, d ServiceDescriptor, artifactDir, step string, existingOnly bool) (*Cell, ServiceDescriptor, func(), error) {
 	if owner == "" {
 		return nil, ServiceDescriptor{}, nil, serviceSystemdError(ErrServiceOwnershipConflict, step+":descriptor", "owner")
 	}
@@ -30,7 +35,12 @@ func serviceAdapterAdmissionForStep(ctx context.Context, owner string, d Service
 	if err != nil {
 		return nil, ServiceDescriptor{}, nil, serviceSystemdError(ErrServiceOwnershipConflict, step+":root", "unavailable")
 	}
-	lock, err := cell.own(ctx, false)
+	var lock *operationLock
+	if existingOnly {
+		lock, err = serviceAdapterExistingLocks(ctx, cell)
+	} else {
+		lock, err = cell.own(ctx, false)
+	}
 	if err != nil {
 		if errors.Is(err, ErrLocked) {
 			return nil, ServiceDescriptor{}, nil, err
@@ -47,6 +57,27 @@ func serviceAdapterAdmissionForStep(ctx context.Context, owner string, d Service
 		return nil, ServiceDescriptor{}, nil, serviceSystemdError(ErrServiceOwnershipConflict, step+":descriptor", "stale_identity")
 	}
 	return cell, fresh, func() { _ = lock.Close() }, nil
+}
+
+// An enablement repair can only act on a complete lock pair left by an
+// installation. Use the caller's lease context and let it retry contention.
+func serviceAdapterExistingLocks(ctx context.Context, cell *Cell) (*operationLock, error) {
+	if err := cell.validateRoot(false); err != nil {
+		return nil, err
+	}
+	lock, err := acquireLock(ctx, cell.cfg.Root, false)
+	if err != nil {
+		return nil, err
+	}
+	if lock == nil || len(lock.files) != 2 {
+		_ = lock.Close()
+		return nil, os.ErrNotExist
+	}
+	if err := cell.validateRoot(false); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	return lock, nil
 }
 
 // Preserve the interrupted read and its site only when this operation ended

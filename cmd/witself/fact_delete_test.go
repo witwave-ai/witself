@@ -419,7 +419,29 @@ func TestCaptureFactDeleteCLIRestoresOutputWhenCallbackExitsEarly(t *testing.T) 
 	}
 }
 
-func captureFactDeleteCLI(t *testing.T, fn func() int) (stdout, stderr string, code int) {
+func TestCaptureFactDeleteCLIDrainsLargeOutput(t *testing.T) {
+	wantOut := strings.Repeat("o", 200_000)
+	wantErr := strings.Repeat("e", 200_000)
+	stdout, stderr, code := captureFactDeleteCLI(t, func() int {
+		if _, err := io.WriteString(os.Stdout, wantOut); err != nil {
+			t.Fatalf("write stdout: %v", err)
+		}
+		if _, err := io.WriteString(os.Stderr, wantErr); err != nil {
+			t.Fatalf("write stderr: %v", err)
+		}
+		return 7
+	})
+	if stdout != wantOut || stderr != wantErr || code != 7 {
+		t.Fatalf("captured stdout/stderr lengths and exit code = %d/%d/%d, want 200000/200000/7 with exact content", len(stdout), len(stderr), code)
+	}
+}
+
+func captureFactDeleteCLI(t *testing.T, fn func() int) (string, string, int) {
+	t.Helper()
+	return captureCLIOutput(t, fn)
+}
+
+func captureCLIOutput(t *testing.T, command func() int) (stdout, stderr string, code int) {
 	t.Helper()
 	outR, outW, err := os.Pipe()
 	if err != nil {
@@ -431,32 +453,34 @@ func captureFactDeleteCLI(t *testing.T, fn func() int) (stdout, stderr string, c
 		_ = outW.Close()
 		t.Fatal(err)
 	}
+	type captured struct {
+		data []byte
+		err  error
+	}
+	drain := func(reader *os.File) <-chan captured {
+		result := make(chan captured, 1)
+		go func() {
+			data, err := io.ReadAll(reader)
+			_ = reader.Close()
+			result <- captured{data: data, err: err}
+		}()
+		return result
+	}
+	outResult, errResult := drain(outR), drain(errR)
 	oldOut, oldErr := os.Stdout, os.Stderr
 	os.Stdout, os.Stderr = outW, errW
-	returned := false
 	defer func() {
-		// A Fatal inside fn must not leave later tests writing into these pipes.
-		if !returned {
-			os.Stdout, os.Stderr = oldOut, oldErr
-			_ = outW.Close()
-			_ = errW.Close()
-			_ = outR.Close()
-			_ = errR.Close()
+		// Restore the streams and finish both readers even if the callback calls t.Fatal.
+		os.Stdout, os.Stderr = oldOut, oldErr
+		_ = outW.Close()
+		_ = errW.Close()
+		out, errOut := <-outResult, <-errResult
+		if out.err != nil || errOut.err != nil {
+			t.Fatalf("read captured output: stdout=%v stderr=%v", out.err, errOut.err)
 		}
+		stdout, stderr = string(out.data), string(errOut.data)
 	}()
-	code = fn()
-	returned = true
-	os.Stdout, os.Stderr = oldOut, oldErr
-	_ = outW.Close()
-	_ = errW.Close()
-	outBytes, outReadErr := io.ReadAll(outR)
-	errBytes, errReadErr := io.ReadAll(errR)
-	_ = outR.Close()
-	_ = errR.Close()
-	if outReadErr != nil || errReadErr != nil {
-		t.Fatalf("read captured output: stdout=%v stderr=%v", outReadErr, errReadErr)
-	}
-	return string(outBytes), string(errBytes), code
+	return "", "", command()
 }
 
 // factDeletionOutputIssue returns only fixed categories, never captured output.

@@ -520,6 +520,96 @@ func TestRemoveContinues(t *testing.T) {
 	})
 }
 
+func TestRemoveSyncsRecordedAbsence(t *testing.T) {
+	for _, row := range []struct {
+		name              string
+		dirs              []string
+		fail              string
+		offline, noRecord bool
+		unreadable        bool
+	}{
+		{name: "both", dirs: []string{"wants", "unit"}},
+		{name: "wants_failure", dirs: []string{"wants", "unit"}, fail: "wants"},
+		{name: "unit_failure", dirs: []string{"wants", "unit"}, fail: "unit"},
+		{name: "offline_parent", dirs: []string{"unit"}, offline: true},
+		{name: "offline_parent_failure", dirs: []string{"unit"}, fail: "unit", offline: true},
+		{name: "both_missing"},
+		{name: "no_record", dirs: []string{"wants", "unit"}, noRecord: true},
+		{name: "unreadable", dirs: []string{"wants", "unit"}, unreadable: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r, manager := removeFixture(t)
+			removeServiceRecord(t, r.Root, "systemd-user")
+			if row.offline {
+				manager.inspectErr = localcell.ErrServiceManagerUnavailable
+			}
+			var unit, link string
+			if row.noRecord {
+				home := removeLogin(t, r.Root)
+				dir := filepath.Join(home, "config", "systemd", "user")
+				unit, link = filepath.Join(dir, removeUnit), filepath.Join(dir, "default.target.wants", removeUnit)
+			} else {
+				unit, link = recordedUnit(t, r)
+			}
+			unitDir, wantsDir := filepath.Dir(unit), filepath.Dir(link)
+			// Resume after the unit and the dependency link were unlinked.
+			if slices.Contains(row.dirs, "unit") {
+				removeWrite(t, unitDir, filepath.Base(unit), []byte("fixture"))
+				removeMust(t, os.Remove(unit))
+			}
+			if slices.Contains(row.dirs, "wants") {
+				removeMust(t, os.Mkdir(wantsDir, 0700))
+				removeMust(t, os.Symlink(unit, link))
+				removeMust(t, os.Remove(link))
+			}
+			if row.unreadable {
+				for _, dir := range []string{wantsDir, unitDir} {
+					t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+					removeMust(t, os.Chmod(dir, 0100))
+				}
+			}
+			before := removeSnapshot(t, r.Root)
+			var syncs []string
+			original := removeSyncDir
+			t.Cleanup(func() { removeSyncDir = original })
+			removeSyncDir = func(dir *os.File) error {
+				if !slices.Equal(manager.calls, []string{"inspect", "inspect"}) ||
+					!maps.Equal(before, removeSnapshot(t, r.Root)) {
+					t.Fatal("directory flush did not follow the last inspection with the installation intact")
+				}
+				name := map[string]string{unitDir: "unit", wantsDir: "wants"}[dir.Name()]
+				if name == "" {
+					t.Fatalf("unexpected directory flush at %q", dir.Name())
+				}
+				syncs = append(syncs, name)
+				if name == row.fail {
+					return errors.New("fixture directory sync failure")
+				}
+				return original(dir)
+			}
+			want := row.dirs
+			if row.noRecord || row.unreadable {
+				want = nil
+			}
+			if row.fail != "" {
+				want = want[:slices.Index(want, row.fail)+1]
+				removeUnchanged(t.Context(), t, r, RemoveFailed, "account")
+			} else {
+				got, err := Remove(t.Context(), r)
+				if err != nil || got.AccountID != "account" || got.Offline != row.offline {
+					t.Fatalf("removal returned %v and offline=%t", err, got.Offline)
+				}
+				if _, err := os.Lstat(r.Root); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("installation survived removal")
+				}
+			}
+			if !slices.Equal(syncs, want) {
+				t.Fatalf("directory flushes = %v, want %v", syncs, want)
+			}
+		})
+	}
+}
+
 // Two installs that start in the same moment can leave one installation inside
 // the other. The outer removal refuses, and the inner installation goes first.
 func TestRemoveInnerInstallation(t *testing.T) {

@@ -402,10 +402,17 @@ func updateOrdinaryAdmissions(file string, fn *ast.FuncDecl) map[*ast.SelectorEx
 		left, leftOK := condition.X.(*ast.Ident)
 		right, rightOK := condition.Y.(*ast.Ident)
 		returned, returnOK := conditional.Body.List[0].(*ast.ReturnStmt)
-		if !leftOK || !rightOK || left.Obj != errIdent.Obj || right.Name != "nil" || right.Obj != nil || !returnOK || len(returned.Results) != 1 {
+		if !leftOK || !rightOK || left.Obj != errIdent.Obj || right.Name != "nil" || right.Obj != nil || !returnOK {
 			continue
 		}
-		result, ok := returned.Results[0].(*ast.Ident)
+		results := returned.Results
+		if maintenanceSystemdRepair(fn) && len(results) == 2 && admissionNodeText(results[0]) == "false" {
+			results = results[1:]
+		}
+		if len(results) != 1 {
+			continue
+		}
+		result, ok := results[0].(*ast.Ident)
 		if !ok || result.Obj != errIdent.Obj {
 			continue
 		}
@@ -419,7 +426,7 @@ func updateOrdinaryAdmissions(file string, fn *ast.FuncDecl) map[*ast.SelectorEx
 
 // Only released checkpoint owners and the context-aware service admissions pass their own context.
 func maintenanceFenceContext(fn *ast.FuncDecl, argument ast.Expr) bool {
-	if _, unixAdapter := maintenanceUnixAdapterFiles[updateReceiverName(fn)]; unixAdapter && (fn.Name.Name == "Apply" || fn.Name.Name == "Remove") {
+	if _, unixAdapter := maintenanceUnixAdapterFiles[updateReceiverName(fn)]; unixAdapter && (fn.Name.Name == "Apply" || fn.Name.Name == "Remove" || maintenanceSystemdRepair(fn)) {
 		return leaseWaitOwnContext(fn, argument)
 	}
 	switch fn.Name.Name {

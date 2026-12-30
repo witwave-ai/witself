@@ -186,6 +186,11 @@ func maintenanceRemovalAdmissionOwner(filename string, fn *ast.FuncDecl) string 
 func maintenanceRemovalSourceContract(sources map[string]string) []string {
 	var failures []string
 	owners := map[string]int{}
+	admissionArguments := map[string]string{
+		"serviceAdapterAdmission":        `"apply", false`,
+		"serviceAdapterRemovalAdmission": `"remove", false`,
+		"serviceAdapterRepairAdmission":  `"enablement_repair", true`,
+	}
 	for filename, source := range sources {
 		if strings.HasSuffix(filename, "_test.go") {
 			continue
@@ -206,12 +211,8 @@ func maintenanceRemovalSourceContract(sources map[string]string) []string {
 					failures = append(failures, filename+"_"+invariant)
 				}
 			}
-			if fn.Name.Name == "serviceAdapterAdmission" || fn.Name.Name == "serviceAdapterRemovalAdmission" {
-				step := "apply"
-				if fn.Name.Name == "serviceAdapterRemovalAdmission" {
-					step = "remove"
-				}
-				want := admissionStatements(`return serviceAdapterAdmissionForStep(ctx, owner, d, artifactDir, "` + step + `")`)
+			if arguments := admissionArguments[fn.Name.Name]; arguments != "" {
+				want := admissionStatements(`return serviceAdapterAdmissionForStep(ctx, owner, d, artifactDir, ` + arguments + `)`)
 				if filename != "service_adapter_admission.go" || fn.Body == nil || len(fn.Body.List) != 1 || admissionNodeText(fn.Body.List[0]) != want[0] {
 					failures = append(failures, "admission_step_binding")
 				}

@@ -770,10 +770,11 @@ changes during it, can leave a file `.handoff-tmp-*` in `service`, which every
 reader ignores and nothing sweeps.
 
 Retirement refuses an activated generation, a generation named by the private
-service descriptor, binding or entry, or a running process with the
-generation host's executable identity. A binding or entry that cannot be read
-or has no valid form also prevents retirement. Retirement still compares the
-stored device and inode numbers of the host file too. `witself local repair`
+service descriptor, binding or entry, or a process running either the host
+file currently at the recorded path or the file with the recorded device and
+inode numbers. An unreadable or invalid binding or entry also prevents
+retirement. Retirement checks the generation, host path, arguments, file size
+and SHA-256 against the saved record. `witself local repair`
 writes a damaged binding again when the `systemd-user` descriptor names the
 installation's entry. Without a descriptor the first start writes the binding.
 For a descriptor that names a generation's host, the damaged binding stays
