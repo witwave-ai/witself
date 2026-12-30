@@ -708,6 +708,165 @@ func TestServiceSystemdDirectoryWalkSyncFailure(t *testing.T) {
 	}
 }
 
+func TestServiceSystemdExternalBaseRetry(t *testing.T) {
+	a, d, manager := systemdEnablementFixture(t)
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(parent, "config")
+	home := func() (string, error) { return a.home, nil }
+	a.resolveDirectories(home, home, config)
+	if a.unitBase != parent {
+		t.Fatal("first adapter did not start at the existing external parent")
+	}
+	a.syncDir = func(path string) error {
+		if path == parent {
+			if info, err := os.Lstat(config); err != nil || !info.IsDir() {
+				t.Fatal("first adapter reached the flush before creating the external config")
+			}
+			return errors.New("interrupted external config flush")
+		}
+		return syncDirectory(path)
+	}
+	plan := ServicePlan{Spec: d, RequiredPrivilege: "user"}
+	if err := a.Apply(t.Context(), plan); !errors.Is(err, ErrServiceRegistrationFailed) || !strings.Contains(err.Error(), "unit_dir_walk:1:sync: interrupted external config flush") {
+		t.Fatalf("first adapter did not interrupt registration at the external config flush: %v", err)
+	}
+
+	retry := &systemdUserAdapter{
+		uid: a.uid, runtimeDir: a.runtimeDir, systemctl: a.systemctl, busctl: a.busctl,
+		owned: a.owned, command: manager.command,
+	}
+	manager.adapter = retry
+	retry.resolveDirectories(home, home, config)
+	if retry.unitBase != config {
+		t.Fatal("fresh adapter did not start at the interrupted external config")
+	}
+	var opened, synced bool
+	retry.openDirForSync = func(path string) (*os.File, error) {
+		opened = true
+		return os.Open(path)
+	}
+	retry.syncDir = func(path string) error {
+		if path == parent {
+			if _, err := os.Lstat(filepath.Dir(retry.unitDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("retry did not flush the external base before making descendants")
+			}
+			synced = true
+		}
+		return syncDirectory(path)
+	}
+	if _, err := retry.Inspect(t.Context(), d); err != nil {
+		t.Fatal(err)
+	}
+	plan, err = retry.Plan(t.Context(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opened || synced {
+		t.Fatal("Inspect or Plan opened a directory for flush")
+	}
+	if err := retry.Apply(t.Context(), plan); err != nil {
+		t.Fatal(err)
+	}
+	if !synced {
+		t.Fatal("fresh adapter did not flush the external base's parent")
+	}
+}
+
+func TestServiceSystemdExternalDirectoryWalk(t *testing.T) {
+	for _, row := range []struct {
+		name            string
+		existing        bool
+		openErr         error
+		syncErr         error
+		closeBeforeSync bool
+		wantErr         string
+	}{
+		{name: "creation_denied", openErr: os.ErrPermission, wantErr: "unit_dir_walk:1:sync: cannot open local cell directory for sync"},
+		{name: "raced_creation", syncErr: os.ErrPermission, wantErr: "unit_dir_walk:1:sync: permission denied"},
+		{name: "existing_open_denied", existing: true, openErr: os.ErrPermission},
+		{name: "existing_other_open_error", existing: true, openErr: os.ErrNotExist, wantErr: "unit_dir_walk:0:sync: cannot open local cell directory for sync"},
+		{name: "existing_sync_denied", existing: true, syncErr: os.ErrPermission, wantErr: "unit_dir_walk:0:sync: permission denied"},
+		{name: "existing_handle_sync_error", existing: true, closeBeforeSync: true, wantErr: "unit_dir_walk:0:sync: cannot sync local cell directory"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			t.Setenv("WITSELF_HOME", t.TempDir())
+			parent, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := filepath.Join(parent, "config")
+			if row.existing {
+				if err := os.Mkdir(config, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			home := t.TempDir()
+			resolve := func() (string, error) { return home, nil }
+			a := &systemdUserAdapter{owned: func(string, os.FileInfo) bool { return true }}
+			a.resolveDirectories(resolve, resolve, config)
+			a.openDirForSync = func(path string) (*os.File, error) {
+				if filepath.Clean(path) == parent {
+					if !row.existing {
+						if _, err := os.Lstat(config); !errors.Is(err, os.ErrNotExist) {
+							t.Fatal("config existed before its parent was opened")
+						}
+					}
+					if row.openErr != nil {
+						return nil, row.openErr
+					}
+					dir, err := os.Open(path)
+					if err != nil {
+						return nil, err
+					}
+					if row.name == "raced_creation" {
+						// The first lstat missed config, but a second writer wins mkdir.
+						if err := os.Mkdir(config, 0o700); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if row.closeBeforeSync {
+						if err := dir.Close(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return dir, nil
+				}
+				return os.Open(path)
+			}
+			a.syncDir = func(path string) error {
+				if path == parent {
+					if row.openErr != nil {
+						t.Fatal("flushed a parent after its open failed")
+					}
+					return row.syncErr
+				}
+				return syncDirectory(path)
+			}
+			if row.closeBeforeSync {
+				a.syncDir = nil // Exercise the production sync on the opened handle.
+			}
+			err = a.inspectDirectories(true)
+			if row.wantErr == "" {
+				if err != nil {
+					t.Fatalf("an existing base requires only search access to its parent: %v", err)
+				}
+				return
+			}
+			if row.name == "creation_denied" {
+				if _, err := os.Lstat(config); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("created the external config despite the failed parent open")
+				}
+			}
+			if !errors.Is(err, ErrServiceRegistrationFailed) || !strings.Contains(err.Error(), row.wantErr) {
+				t.Fatalf("external walk returned %v, want %s", err, row.wantErr)
+			}
+		})
+	}
+}
+
 func TestServiceSystemdCapabilityCauseSurvivesPlan(t *testing.T) {
 	for _, failure := range []struct{ name, step string }{
 		{"runtime-mode", "runtime_dir_mode"},

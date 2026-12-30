@@ -58,33 +58,56 @@ func ensureAccountProvisionJournalDirectories(home, directory string) error {
 	return nil
 }
 
-// A pre-existing home needs no sync of its parent, which may be inaccessible.
-// Sync each missing ancestor as it is created, before creating its child.
-func ensureAccountProvisionHome(directory string) error {
+var openAccountProvisionHomeParent = func(path string) (*os.File, error) {
+	return os.Open(path + string(filepath.Separator) + ".")
+}
+var syncAccountProvisionHomeParent = (*os.File).Sync
+
+// Sync each parent before descending, including the parent of a directory
+// that a previous attempt may have created without syncing it.
+func ensureAccountProvisionHome(directory string) (err error) {
 	info, err := os.Stat(directory)
-	if err == nil && info.IsDir() {
-		return nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
+	exists := err == nil && info.IsDir()
+	if !exists && !errors.Is(err, os.ErrNotExist) {
 		return ErrAccountProvisionJournalStorage
 	}
 
-	// Retain the path as MkdirAll does, including any symlink/.. pairs.
+	// Slice the same parent as MkdirAll, preserving any symlink/.. pairs.
 	path := strings.TrimRight(directory, string(filepath.Separator))
+	if path == "" && exists {
+		return nil // the filesystem root has no containing directory entry
+	}
 	parent := "."
-	if separator := strings.LastIndexByte(path, filepath.Separator); separator >= 0 {
-		parent = path[:separator+1]
+	switch separator := strings.LastIndexByte(path, filepath.Separator); {
+	case separator == 0:
+		parent = string(filepath.Separator)
+	case separator > 0:
+		parent = path[:separator]
+		if !exists && ensureAccountProvisionHome(parent) != nil {
+			return ErrAccountProvisionJournalStorage
+		}
 	}
-	if err := ensureAccountProvisionHome(parent); err != nil {
-		return err
+	if base := filepath.Base(path); exists && (base == "." || base == "..") {
+		parent = directory + string(filepath.Separator) + ".."
 	}
-	if err := os.Mkdir(directory, 0o700); err != nil {
+	file, err := openAccountProvisionHomeParent(parent)
+	if err != nil {
+		if exists && errors.Is(err, os.ErrPermission) {
+			return nil
+		}
+		return ErrAccountProvisionJournalStorage
+	}
+	defer func() {
+		if closeErr := file.Close(); err == nil && closeErr != nil {
+			err = ErrAccountProvisionJournalStorage
+		}
+	}()
+	if !exists && os.Mkdir(directory, 0o700) != nil {
 		if info, err := os.Lstat(directory); err != nil || !info.IsDir() {
 			return ErrAccountProvisionJournalStorage
 		}
-		return nil
 	}
-	if syncAccountProvisionParentDirectory(parent) != nil {
+	if syncAccountProvisionHomeParent(file) != nil {
 		return ErrAccountProvisionJournalStorage
 	}
 	return nil

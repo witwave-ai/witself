@@ -685,6 +685,7 @@ service_systemd_adapter.go
 	(*systemdUserAdapter).capabilityForRoot (*systemdUserAdapter).inspectDirectories
 	(*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).removeCreatedUnit
 	(*systemdUserAdapter).inspectDirectories os.Mkdir
+	(*systemdUserAdapter).openSyncDirectory os.Open
 	(*systemdUserAdapter).ownedUnit (*systemdUserAdapter).inspectDirectories openPlainReader
 	(*systemdUserAdapter).removeCreatedUnit os.Remove
 	(*systemdUserAdapter).sync syncDirectory

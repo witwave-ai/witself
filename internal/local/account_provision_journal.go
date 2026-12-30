@@ -610,7 +610,7 @@ func SaveProvisionedAccountDurable(
 		if err := syncPrivateProvisionFile(configPath); err != nil {
 			return err
 		}
-		if err := syncAccountProvisionJournalDirectory(home); err != nil {
+		if err := syncProvisionConfigDirectory(filepath.Dir(configPath)); err != nil {
 			return ErrAccountProvisionJournalStorage
 		}
 		return nil
@@ -1191,6 +1191,8 @@ func publishPrivateProvisionFileNoReplace(path string, raw []byte, syncDirectory
 	return info, nil
 }
 
+var syncProvisionConfigDirectory = syncAccountProvisionJournalDirectory
+
 func replaceProvisionConfig(home string, config *Config) error {
 	raw, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
@@ -1198,7 +1200,9 @@ func replaceProvisionConfig(home string, config *Config) error {
 	}
 	raw = append(raw, '\n')
 	defer clear(raw)
-	file, err := createAccountProvisionPrivateTemp(home, ".config-*.tmp")
+	path := filepath.Join(home, "config.json")
+	directory := filepath.Dir(path)
+	file, err := createAccountProvisionPrivateTemp(directory, ".config-*.tmp")
 	if err != nil {
 		return ErrAccountProvisionJournalStorage
 	}
@@ -1228,7 +1232,6 @@ func replaceProvisionConfig(home string, config *Config) error {
 	if err := file.Close(); err != nil {
 		return ErrAccountProvisionJournalStorage
 	}
-	path := filepath.Join(home, "config.json")
 	if existing, err := os.Lstat(path); err == nil {
 		if !privateRegularAccountProvisionJournalFile(existing) {
 			return ErrAccountProvisionJournalUnsafe
@@ -1251,7 +1254,7 @@ func replaceProvisionConfig(home string, config *Config) error {
 	if err := validateAccountProvisionPrivatePath(path, info); err != nil {
 		return err
 	}
-	if err := syncAccountProvisionJournalDirectory(home); err != nil {
+	if err := syncProvisionConfigDirectory(directory); err != nil {
 		return ErrAccountProvisionJournalStorage
 	}
 	return nil

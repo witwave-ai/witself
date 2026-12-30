@@ -205,6 +205,56 @@ func TestPrepareBindingSyncsRoot(t *testing.T) {
 	}
 }
 
+func TestPrepareBindingSyncsRootBeforeReadingBinding(t *testing.T) {
+	failedSync := errors.New("fixture root sync failure")
+	for _, name := range []string{"matching", "invalid_record", "invalid_folder"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "service")
+			path := filepath.Join(dir, servicebinding.FileName)
+			requireFixtureOK(t, os.Mkdir(dir, 0700))
+			pair := localcell.ServiceBindingPair{Generation: otherBindingGeneration, ActivationRevision: 1}
+			want := servicebinding.Record{Generation: pair.Generation, ActivationRevision: pair.ActivationRevision, Revision: 7}
+			switch name {
+			case "matching":
+				writePreparationFixture(t, path, want)
+			case "invalid_record":
+				requireFixtureOK(t, os.WriteFile(path, []byte("{"), 0600))
+			case "invalid_folder":
+				requireFixtureOK(t, os.Mkdir(path, 0700))
+			}
+			before := startTree(t, root)
+			original := syncBindingRoot
+			t.Cleanup(func() { syncBindingRoot = original })
+			syncBindingRoot = func(p string) error {
+				if p != root {
+					t.Fatal("preparation synced a directory other than the root")
+				}
+				if name == "invalid_record" {
+					// A read before the flush would use the damaged record and lose revision 7.
+					writePreparationFixture(t, path, want)
+					return original(p)
+				}
+				return failedSync
+			}
+			err := prepareBinding(root, pair, nil)
+			if name == "invalid_record" {
+				requireFixtureOK(t, err)
+				if got := bindingAt(t, dir); got != want {
+					t.Fatalf("preparation read the binding before syncing the root: revision %d, want %d", got.Revision, want.Revision)
+				}
+				return
+			}
+			if !errors.Is(err, failedSync) {
+				t.Fatalf("preparation bypassed the root sync: got %v, want %v", err, failedSync)
+			}
+			if !maps.Equal(before, startTree(t, root)) {
+				t.Fatal("preparation changed the tree after the root sync failed")
+			}
+		})
+	}
+}
+
 func TestPrepareBindingForeign(t *testing.T) {
 	for _, name := range []string{"folder", "link", "dangling", "fifo", "mode", "public_dir", "service_file", "service_link"} {
 		t.Run(name, func(t *testing.T) {
