@@ -71,12 +71,8 @@ type updateProgressProof struct {
 func updateProgressDigest(raw []byte) string { return fmt.Sprintf("%x", sha256.Sum256(raw)) }
 
 func validUpdateProgressLine(event updateTxnEvent, line string) bool {
-	if line == "" || len(line) > 64*1024 || strings.IndexByte(line, '\n') != len(line)-1 {
-		return false
-	}
-	entry, _, wire := decodeJournalUpdate([]byte(line))
-	return wire && entry.Operation == "update" && !entry.At.IsZero() && entry.At.Location() == time.UTC &&
-		entry.Step == string(event.state) &&
+	entry, canonical := canonicalUpdateLogLine(line)
+	return canonical && event.state.valid() && entry.Step == string(event.state) &&
 		(event.kind == updateTxnStarted && entry.State == "started" || event.kind == updateTxnCompleted && entry.State == "done")
 }
 
@@ -103,15 +99,37 @@ type updateProgressObservation struct {
 	progress  updateTxnProgress
 	suffix    updateLogSuffix
 	proposed  updateTxnEvent
+	replay    updateProgressReplay
 	acked     bool
 	cache     string
 	completed updateState
+}
+
+// A proof without its event records only the bytes and identity available for replay.
+type updateProgressReplay struct {
+	number       int
+	event, proof string
 }
 
 func validateUpdateAcknowledgment(event updateTxnEvent, ack updateFenceAcknowledgment) bool {
 	return ack.InstallationID == event.subject.key.installation && ack.Fence == event.subject.owner.fence &&
 		ack.Previous == (updateProgressLink{event.previous.id, event.previous.revision}) &&
 		ack.JournalRevision != 0 && update.PreparationWitness(ack.Evaluator).Valid()
+}
+
+func validateUpdateProgressProof(proof updateProgressProof, event updateTxnEvent, number int) bool {
+	if proof.Version != updateTxnVersion || !updateTxnIDs(proof.Event, proof.Kind) {
+		return false
+	}
+	if number != 6 {
+		return true
+	}
+	var ack updateFenceAcknowledgment
+	if proof.Kind != updateAcknowledgmentProofKind || json.Unmarshal(proof.Body, &ack) != nil || !validateUpdateAcknowledgment(event, ack) {
+		return false
+	}
+	body, err := json.Marshal(ack)
+	return err == nil && bytes.Equal(body, proof.Body)
 }
 
 // The scan sees only complete lines. An admitted torn proposal is returned
@@ -144,32 +162,28 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 		}
 	}
 
-	seen.progress.tail, seen.progress.head.id = updateTxnCleanTail, subject.intent
+	seen.progress.tail, seen.progress.head.id = updateTxnTailObserved, subject.intent
 	for i := range next {
 		var record updateProgressRecord
 		_, err := readUpdateProgressRecord(ctx, filepath.Join(dir, updateProgressName("event", i+1)), &record)
+		var proof updateProgressProof
+		raw, proofErr := readUpdateProgressRecord(ctx, filepath.Join(dir, updateProgressName("proof", i+1)), &proof)
 		if i == len(log.lines) && errors.Is(err, os.ErrNotExist) {
+			if errors.Is(proofErr, os.ErrNotExist) {
+				break
+			}
+			if proofErr != nil || !validateUpdateProgressProof(proof, updateTxnEvent{subject: subject, previous: seen.progress.head}, i+1) {
+				return updateProgressObservation{}, errUpdateProgress
+			}
+			seen.replay = updateProgressReplay{number: i + 1, event: proof.Event, proof: string(raw)}
 			break
 		}
 		event := record.event(subject)
-		var proof updateProgressProof
-		raw, proofErr := readUpdateProgressRecord(ctx, filepath.Join(dir, updateProgressName("proof", i+1)), &proof)
 		if err != nil || newUpdateProgressRecord(event, record.Line) != record ||
-			proofErr != nil || proof.Version != updateTxnVersion || proof.Event != event.link.id ||
-			!validUpdateOperationID(proof.Kind) || updateProgressDigest(raw) != event.proof ||
+			proofErr != nil || !validateUpdateProgressProof(proof, event, i+1) ||
+			proof.Event != event.link.id || updateProgressDigest(raw) != event.proof ||
 			event.link.revision != uint64(i+1) || !validUpdateProgressLine(event, record.Line) {
 			return updateProgressObservation{}, errUpdateProgress
-		}
-		if i == 5 {
-			var ack updateFenceAcknowledgment
-			if proof.Kind != updateAcknowledgmentProofKind || json.Unmarshal(proof.Body, &ack) != nil ||
-				!validateUpdateAcknowledgment(event, ack) {
-				return updateProgressObservation{}, errUpdateProgress
-			}
-			body, err := json.Marshal(ack)
-			if err != nil || !bytes.Equal(body, proof.Body) {
-				return updateProgressObservation{}, errUpdateProgress
-			}
 		}
 
 		prefix := seen.progress
@@ -181,13 +195,13 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 			seen.acked = seen.acked || i == 5
 			continue
 		}
-		if _, ok := updateTxnScan(subject, seen.progress); !ok {
+		if _, ok := updateTxnScanPrefix(subject, seen.progress); !ok {
 			return updateProgressObservation{}, errUpdateProgress
 		}
 		seen.progress, seen.proposed = prefix, event
 		seen.suffix = updateLogSuffix{operationID: subject.key.operation, line: record.Line}
 	}
-	scanned, ok := updateTxnScan(subject, seen.progress)
+	scanned, ok := updateTxnScanPrefix(subject, seen.progress)
 	if !ok ||
 		log.tornTail && (seen.suffix.line == "" || !strings.HasPrefix(seen.suffix.line, log.tail)) {
 		return updateProgressObservation{}, errUpdateProgress
@@ -198,6 +212,31 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 	}
 	seen.cache = string(cache)
 	seen.completed = scanned.completed
+	return seen, nil
+}
+
+// Only the held flush and subsequent observation establish a settled prefix.
+func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log updateLog, subject updateTxnSubject, store *updateStore) (updateProgressObservation, error) {
+	var suffix updateLogSuffix
+	if log.tornTail {
+		observed, err := c.observeUpdateProgress(ctx, log, subject)
+		if err != nil {
+			return updateProgressObservation{}, err
+		}
+		suffix = observed.suffix
+	}
+	log, err := c.settleUpdateLog(ctx, hold, log, suffix, store)
+	if err != nil {
+		return updateProgressObservation{}, err
+	}
+	seen, err := c.observeUpdateProgress(ctx, log, subject)
+	if err != nil {
+		return updateProgressObservation{}, err
+	}
+	if store != nil && !store.checkUpdateStore(ctx) || store == nil && hold.RevalidatePair(ctx, c.cfg.Root) != nil {
+		return updateProgressObservation{}, errUpdatePartialState
+	}
+	seen.progress.tail = updateTxnCleanTail
 	return seen, nil
 }
 
@@ -253,11 +292,18 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 			return errUpdateProgress
 		}
 	case revision == head+1 && revision <= updateTxnEventLimit:
+		// A successor can reestablish exclusion but cannot replay the original acknowledgment.
+		if revision == 6 && (seen.proposed != (updateTxnEvent{}) || seen.replay.number != 0) {
+			return errUpdateProgress
+		}
+		if seen.replay.number != 0 && (seen.replay.event != event.link.id || seen.replay.proof != string(proof)) {
+			return errUpdateProgress
+		}
 		if seen.proposed != (updateTxnEvent{}) && (seen.proposed != event || seen.suffix.line != line) {
 			return errUpdateProgress
 		}
 		seen.progress.entries[head], seen.progress.head = event, event.link
-		if _, ok := updateTxnScan(subject, seen.progress); !ok {
+		if _, ok := updateTxnScanPrefix(subject, seen.progress); !ok {
 			return errUpdateProgress
 		}
 	default:
@@ -278,7 +324,7 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 		return err
 	}
 	if revision > head {
-		log, err = s.cell.changeUpdateLog(ctx, s.hold, log, "", line, &s)
+		log, err = s.cell.changeUpdateLog(ctx, s.hold, log, updateLogClosure{}, updateLogAppend{event, line}, &s)
 		if err != nil {
 			return errUpdatePartialState
 		}
@@ -333,11 +379,10 @@ func (s updateStore) writeUpdateDerived(ctx context.Context, subject updateTxnSu
 	if err != nil || log.pending == nil || log.pending.Operation != "update" || log.updateID != key.operation {
 		return errUpdateProgress
 	}
-	log, err = s.cell.settleUpdateLog(ctx, s.hold, log, updateLogSuffix{}, &s)
-	if err != nil {
-		return err
+	if log.tornTail {
+		return errUpdatePartialState
 	}
-	seen, err := s.cell.observeUpdateProgress(ctx, log, subject)
+	seen, err := s.cell.settleUpdateProgress(ctx, s.hold, log, subject, &s)
 	if err != nil || seen.completed == "" {
 		return err
 	}

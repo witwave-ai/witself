@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -62,7 +63,11 @@ func (c *Cell) readUpdateLog(ctx context.Context) (updateLog, error) {
 func (c *Cell) observeUpdateLog(ctx context.Context, f *os.File) (updateLog, error) {
 	var log updateLog
 	info, err := f.Stat()
-	if err != nil {
+	if err != nil || !privateUpdateLockFile(info) {
+		return log, errUpdatePartialState
+	}
+	named, err := updateLockNamedFile(f.Name())
+	if err != nil || !sameUpdateLogFile(info, named) {
 		return log, errUpdatePartialState
 	}
 	log.directory, err = os.Lstat(c.path("journal"))
@@ -97,7 +102,7 @@ func (c *Cell) observeUpdateLog(ctx context.Context, f *os.File) (updateLog, err
 	if err := c.observeUpdateLogCleanup(ctx, &log); err != nil {
 		return log, err
 	}
-	log.nameFile, err = os.Lstat(f.Name())
+	log.nameFile, err = updateLockNamedFile(f.Name())
 	if err != nil || !sameUpdateLogFile(info, log.nameFile) || !c.sameUpdateLogDirectory(log.directory) {
 		return log, errUpdatePartialState
 	}
@@ -257,6 +262,11 @@ type updateLogClosure struct {
 	line    string
 }
 
+type updateLogAppend struct {
+	event updateTxnEvent
+	line  string
+}
+
 const errUpdateLogTornOpener fixedCause = "torn local cell journal opener requires whole-cell repair"
 
 func (c *Cell) settleUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, suffix updateLogSuffix, store *updateStore) (updateLog, error) {
@@ -267,30 +277,33 @@ func (c *Cell) settleUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 		return updateLog{}, errUpdatePartialState
 	}
 	if seen.tornTail {
-		entry, id, updateWire := decodeJournalUpdate([]byte(suffix.line))
+		entry, canonical := canonicalUpdateLogLine(suffix.line)
 		if seen.pending == nil || seen.pending.Operation != "update" || seen.updateID != suffix.operationID ||
-			strings.IndexByte(suffix.line, '\n') != len(suffix.line)-1 || len(suffix.line) > 64*1024 ||
-			!strings.HasPrefix(suffix.line, seen.tail) || !updateWire || entry.Operation != "update" || id != "" ||
-			entry.At.IsZero() || !validUpdateJournalStep("update", entry.Step) ||
+			!canonical || !strings.HasPrefix(suffix.line, seen.tail) || !validUpdateJournalStep("update", entry.Step) ||
 			entry.State != "started" && entry.State != "done" && entry.State != "failed" {
 			return updateLog{}, errUpdatePartialState
 		}
 	}
-	return c.changeUpdateLog(ctx, hold, seen, "", "", store)
+	return c.changeUpdateLog(ctx, hold, seen, updateLogClosure{}, updateLogAppend{}, store)
 }
 
 func (c *Cell) closeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, proof updateLogClosure, store *updateStore) (updateLog, error) {
-	if proof.hold == nil || proof.hold != hold || proof.settled.operationID == "" || !validUpdateEndLine(proof.line) {
+	if proof == (updateLogClosure{}) {
 		return updateLog{}, errUpdatePartialState
 	}
-	return c.changeUpdateLog(ctx, hold, seen, proof.settled.operationID, proof.line, store)
+	return c.changeUpdateLog(ctx, hold, seen, proof, updateLogAppend{}, store)
 }
 
-func validUpdateEndLine(line string) bool {
-	entry, _, wire := decodeJournalUpdate([]byte(line))
-	return line != "" && len(line) <= 64*1024 && strings.IndexByte(line, '\n') == len(line)-1 &&
-		wire && entry.Operation == "update" && entry.Step == "operation" && entry.State == "done" &&
-		!entry.At.IsZero() && entry.At.Location() == time.UTC
+func canonicalUpdateLogLine(line string) (journalEntry, bool) {
+	if line == "" || len(line) > 64*1024 || strings.IndexByte(line, '\n') != len(line)-1 {
+		return journalEntry{}, false
+	}
+	entry, id, wire := decodeJournalUpdate([]byte(line))
+	if !wire || id != "" || entry.Operation != "update" || entry.At.IsZero() || entry.At.Location() != time.UTC {
+		return journalEntry{}, false
+	}
+	raw, err := json.Marshal(updateJournalEntry{Operation: entry.Operation, Step: entry.Step, State: entry.State, At: entry.At})
+	return entry, err == nil && line == string(raw)+"\n"
 }
 
 func (h *UpdateHold) failUpdatePublication(err error) {
@@ -307,9 +320,24 @@ func (h *UpdateHold) failUpdatePublication(err error) {
 // hold without keeping the pair's mutex across those checks.
 var activeUpdateLogWriters sync.Map
 
-func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, endID, appendLine string, store *updateStore) (_ updateLog, err error) {
+func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, closure updateLogClosure, progress updateLogAppend, store *updateStore) (_ updateLog, err error) {
 	if hold == nil || hold.root != c.cfg.Root || store != nil && (store.cell != c || store.hold != hold) {
 		return updateLog{}, errUpdatePartialState
+	}
+	var appendLine string
+	if closure != (updateLogClosure{}) {
+		entry, canonical := canonicalUpdateLogLine(closure.line)
+		if progress != (updateLogAppend{}) || closure.hold != hold || closure.settled.operationID == "" ||
+			!canonical || entry.Step != "operation" || entry.State != "done" {
+			return updateLog{}, errUpdatePartialState
+		}
+		appendLine = closure.line
+	} else if progress != (updateLogAppend{}) {
+		event := progress.event
+		if !updateTxnValidEvent(event.subject, event) || !validUpdateProgressLine(event, progress.line) {
+			return updateLog{}, errUpdatePartialState
+		}
+		appendLine = progress.line
 	}
 	if _, busy := activeUpdateLogWriters.LoadOrStore(hold, struct{}{}); busy {
 		return updateLog{}, errUpdatePartialState
@@ -337,17 +365,26 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 		seen.length != current.length || seen.digest != current.digest || seen.tail != current.tail {
 		return updateLog{}, errUpdatePartialState
 	}
-	if named, err := os.Lstat(f.Name()); err != nil ||
-		!sameUpdateLogFile(current.nameFile, named) || !c.sameUpdateLogDirectory(current.directory) {
+	opened, statErr := f.Stat()
+	named, nameErr := updateLockNamedFile(f.Name())
+	if statErr != nil || !privateUpdateLockFile(opened) || nameErr != nil ||
+		!sameUpdateLogFile(opened, named) || !sameUpdateLogFile(current.nameFile, named) || !c.sameUpdateLogDirectory(current.directory) {
 		return updateLog{}, errUpdatePartialState
 	}
-	if endID != "" && (current.updateID != endID || !c.updateFenceAbsent()) {
+	if closure != (updateLogClosure{}) && (current.updateID != closure.settled.operationID || !c.updateFenceAbsent()) {
 		return updateLog{}, errUpdatePartialState
 	}
 	defer func() { hold.failUpdatePublication(err) }()
 	if appendLine != "" {
 		if current.tornTail || current.pending == nil || current.pending.Operation != "update" {
 			return updateLog{}, errUpdatePartialState
+		}
+		if progress != (updateLogAppend{}) {
+			event, index := progress.event, len(current.lines)
+			if event.subject.key.operation != current.updateID || event.link.revision != uint64(index+1) ||
+				updateStateIndex(event.state) != index/2 || (event.kind == updateTxnStarted) != (index%2 == 0) {
+				return updateLog{}, errUpdatePartialState
+			}
 		}
 		if !check() {
 			return updateLog{}, errUpdatePartialState

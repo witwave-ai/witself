@@ -256,9 +256,10 @@ type updateTxnTail uint8
 const (
 	updateTxnCleanTail updateTxnTail = iota + 1
 	updateTxnTornTail
+	updateTxnTailObserved
 )
 
-const updateTxnEventLimit = 18
+const updateTxnEventLimit = journalUpdateProgressLimit
 
 type updateTxnProgress struct {
 	entries [updateTxnEventLimit]updateTxnEvent
@@ -280,6 +281,11 @@ type updateTxnScanResult struct {
 }
 
 func updateTxnScan(expected updateTxnSubject, progress updateTxnProgress) (updateTxnScanResult, bool) {
+	result, valid := updateTxnScanPrefix(expected, progress)
+	return result, valid && progress.tail == updateTxnCleanTail
+}
+
+func updateTxnScanPrefix(expected updateTxnSubject, progress updateTxnProgress) (updateTxnScanResult, bool) {
 	result := updateTxnScanResult{head: updateTxnLink{id: expected.intent}}
 	seen := map[string]bool{expected.intent: true}
 	proofs := make(map[string]bool)
@@ -316,20 +322,27 @@ func updateTxnScan(expected updateTxnSubject, progress updateTxnProgress) (updat
 		seen[event.link.id], proofs[event.proof] = true, true
 		result.head = event.link
 	}
-	return result, progress.tail == updateTxnCleanTail && progress.head == result.head
+	return result, progress.head == result.head
 }
 
 type updateTxnCache struct {
 	presence updateTxnPresence
+	base     updateTxnSubject // Prepared image from before the first event.
 	event    updateTxnEvent
 }
 
 func updateTxnCacheAgrees(expected updateTxnSubject, cache updateTxnCache, result updateTxnScanResult) bool {
 	if cache.presence == updateTxnAbsent {
-		return cache.event == (updateTxnEvent{})
+		return cache == (updateTxnCache{presence: updateTxnAbsent})
+	}
+	if cache.presence != updateTxnPresent {
+		return false
+	}
+	if cache.base != (updateTxnSubject{}) {
+		return cache.event == (updateTxnEvent{}) && updateTxnSameSubject(expected, cache.base)
 	}
 	index := updateStateIndex(cache.event.state)
-	return cache.presence == updateTxnPresent && index >= 0 && cache.event.kind == updateTxnCompleted &&
+	return index >= 0 && cache.event.kind == updateTxnCompleted &&
 		updateTxnValidEvent(expected, cache.event) &&
 		cache.event == result.completions[index]
 }

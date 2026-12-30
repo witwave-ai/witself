@@ -401,9 +401,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						ownerReader := path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner"
 						journalWriter := path == log && owner == "(*Cell).changeUpdateLog"
 						coldReader := path == cold && (owner == "updateColdPairHold" || owner == "(updateColdSource).checkUpdateColdHolds")
+						progressSettlement := path == "internal/localcell/update_progress.go" && owner == "(*Cell).settleUpdateProgress"
 						trustEntry := path == session && (owner == "revalidateUpdateOperationPair" || owner == "UpdateOperationPair")
 						processLauncher := path == process && owner == "updateProcessHolds"
-						referenced = !ownerReader && !journalWriter && !coldReader && !trustEntry && !processLauncher
+						referenced = !ownerReader && !journalWriter && !progressSettlement && !coldReader && !trustEntry && !processLauncher
 					case "MarkPublicationAttempted", "PublicationAttempted":
 						referenced = path != session || owner != "UpdateOperationPair" && owner != "(*updateSession).withUpdatePublication"
 					case "UpdateOperationPair":
@@ -823,6 +824,7 @@ func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 	case *ast.FuncDecl:
 		if path == "internal/localcell/update_store.go" && owner == "newUpdateStore" ||
 			path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner" ||
+			path == "internal/localcell/update_progress.go" && owner == "(*Cell).settleUpdateProgress" ||
 			path == "internal/localcell/update_log.go" && slices.Contains([]string{"(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog"}, owner) {
 			fields = declaration.Type.Params.List
 		}

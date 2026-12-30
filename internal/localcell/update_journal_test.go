@@ -116,13 +116,27 @@ func TestUpdateRecordAndJournal(t *testing.T) {
 			}
 
 		}
-		if err := c.appendUpdateJournalEntry(record, updateJournalEntry{Operation: "update", Step: "operation", State: "done"}); err != nil {
-			t.Fatal(err)
-		}
+		appendUpdateFixtureEntry(t, c, updateJournalEntry{Operation: "update", Step: "operation", State: "done"})
 		progress, err := c.readUpdateJournal()
 		if err != nil || progress.pending != nil || !progress.updateComplete {
 			t.Fatal("completed update was reopened")
 		}
+	})
+	t.Run("opener_without_fence_cannot_be_closed", func(t *testing.T) {
+		c, record := updateRecordFixture(t)
+		if err := beginUpdateRecordFixture(t, c, record); err != nil {
+			t.Fatal(err)
+		}
+		path := c.path("journal", "operations.jsonl")
+		before, err := os.ReadFile(path)
+		if err != nil || !c.updateFenceAbsent() {
+			t.Fatal("fixture must have its opener and no maintenance fence")
+		}
+		end := updateJournalEntry{Operation: "update", Step: "operation", State: "done"}
+		if err := c.appendUpdateJournalEntry(record, end); !errors.Is(err, errUpdatePartialState) {
+			t.Fatal("legacy writer closed a zero-event update without settlement")
+		}
+		assertFileBytes(t, path, before, "refused closure changed the journal")
 	})
 	for _, kind := range []string{"missing", "stale"} {
 		t.Run(kind+"_record_repaired_from_journal", func(t *testing.T) {
@@ -225,8 +239,8 @@ func TestUpdateRecordAndJournal(t *testing.T) {
 	})
 }
 
-// appendUpdateFixtureEntry deliberately bypasses the writer to construct invalid
-// durable input for parser tests; every path is confined to unitCell's TempDir.
+// appendUpdateFixtureEntry supplies durable parser fixtures without using the
+// writer. Every path is confined to unitCell's TempDir.
 func appendUpdateFixtureEntry(t *testing.T, c *Cell, entry updateJournalEntry) {
 	t.Helper()
 	entry.At = time.Now().UTC()

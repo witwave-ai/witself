@@ -438,3 +438,65 @@ func TestUpdateTxnJournal(t *testing.T) {
 		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateAcknowledged, updateTxnMissingExclusion)
 	})
 }
+
+func TestUpdateTxnPreparedCache(t *testing.T) {
+	for _, row := range []struct {
+		name     string
+		count    int
+		boundary updateState
+		outcome  updateTxnOutcome
+		reason   updateTxnReason
+	}{
+		{"zero_events", 0, "", updateTxnAbort, updateTxnSelectedSource},
+		{"lagging", 7, updateAcknowledged, updateTxnAbort, updateTxnSelectedSource},
+		{"commit_observed", 16, updateHealthVerified, updateTxnRollForward, updateTxnCommitObserved},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			input := updateTxnFixture(row.count)
+			if row.outcome == updateTxnRollForward {
+				updateTxnObserve(&input, updateTxnRowActivated)
+			}
+			input.cache = updateTxnCache{presence: updateTxnPresent, base: input.exclusion.subject}
+			for _, observer := range []updateTxnObserver{updateTxnFresh{}, input.continuity} {
+				updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, observer), row.outcome, row.boundary, row.reason)
+			}
+		})
+	}
+	for _, row := range []struct {
+		name   string
+		change func(*updateTxnTestInput)
+	}{
+		{"other_operation", func(input *updateTxnTestInput) {
+			input.cache.base.key.operation = "other-operation"
+			input.cache.base.owner.fence.OperationID = "other-operation"
+		}},
+		{"other_generation", func(input *updateTxnTestInput) {
+			input.cache.base.key.generation++
+			input.cache.base.owner.fence.Generation++
+		}},
+		{"other_subject", func(input *updateTxnTestInput) { input.cache.base.intent = "other-intent" }},
+		{"mixed_completion", func(input *updateTxnTestInput) { input.cache.event = input.progress.entries[1] }},
+		{"absent_with_base", func(input *updateTxnTestInput) { input.cache.presence = updateTxnAbsent }},
+		{"unknown_with_base", func(input *updateTxnTestInput) { input.cache.presence = updateTxnUnknown }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			input := updateTxnFixture(2)
+			input.cache = updateTxnCache{presence: updateTxnPresent, base: input.exclusion.subject}
+			row.change(&input)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updatePrepared, updateTxnInvalidCache)
+		})
+	}
+}
+
+func TestUpdateTxnRejectsObservedTail(t *testing.T) {
+	input := updateTxnFixture(16)
+	updateTxnObserve(&input, updateTxnRowActivated)
+	updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnRollForward, updateHealthVerified, updateTxnCommitObserved)
+	input.progress.tail = updateTxnTailObserved
+	if _, valid := updateTxnScan(input.exclusion.subject, input.progress); valid {
+		t.Fatal("observed prefix passed the settled scan")
+	}
+	for _, observer := range []updateTxnObserver{updateTxnFresh{}, input.continuity} {
+		updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, observer), updateTxnHold, updateHealthVerified, updateTxnInvalidProgress)
+	}
+}

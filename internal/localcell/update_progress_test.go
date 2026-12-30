@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -73,7 +74,11 @@ func (f updateProgressFixture) path(kind string, number int) string {
 
 func (f updateProgressFixture) observe(t *testing.T) (updateProgressObservation, error) {
 	t.Helper()
-	return f.cell.observeUpdateProgress(t.Context(), updateLogObserve(t, f.cell), f.events[0].subject)
+	log, err := f.cell.readUpdateLog(t.Context())
+	if err != nil {
+		return updateProgressObservation{}, err
+	}
+	return f.cell.observeUpdateProgress(t.Context(), log, f.events[0].subject)
 }
 
 func (f updateProgressFixture) seed(t *testing.T, event updateTxnEvent, line string, eventVisible bool) {
@@ -172,12 +177,12 @@ func TestUpdateProgressEighteenLines(t *testing.T) {
 	f := newUpdateProgressFixture(t)
 	expectedLog := f.open
 	for i, event := range f.events {
-		line := " " + progressTestLine(event)
+		line := progressTestLine(event)
 		updateHoldCheck(t, f.append(t, event, line))
 		expectedLog += line
 		seen, err := f.observe(t)
 		updateHoldCheck(t, err)
-		if seen.progress.head != event.link || seen.suffix != (updateLogSuffix{}) ||
+		if seen.progress.head != event.link || seen.progress.tail != updateTxnTailObserved || seen.suffix != (updateLogSuffix{}) ||
 			updateLogContents(t, f.cell.path(repairLog)) != expectedLog {
 			t.Fatalf("event %d did not settle its exact prefix", i+1)
 		}
@@ -188,7 +193,7 @@ func TestUpdateProgressEighteenLines(t *testing.T) {
 			t.Fatalf("event %d lost its subject, previous head, or proof", i+1)
 		}
 	}
-	seen, err := f.observe(t)
+	seen, err := f.cell.settleUpdateProgress(t.Context(), f.hold, updateLogObserve(t, f.cell), f.events[0].subject, nil)
 	updateHoldCheck(t, err)
 	scanned, ok := updateTxnScan(f.events[0].subject, seen.progress)
 	if !ok || scanned.completed != updateCommitted || scanned.health.link != f.events[15].link {
@@ -213,7 +218,7 @@ func TestUpdateProgressReplay(t *testing.T) {
 			updateHoldCheck(t, err)
 			switch cut {
 			case "proof_only":
-				if seen.progress.head.revision != 0 || seen.suffix != (updateLogSuffix{}) {
+				if seen.progress.head.revision != 0 || seen.suffix != (updateLogSuffix{}) || seen.replay.number != 1 || seen.replay.event != event.link.id {
 					t.Fatal("proof without an event became a proposal")
 				}
 			case "complete":
@@ -256,6 +261,169 @@ func TestUpdateProgressReplay(t *testing.T) {
 			}
 			if got := updateLogContents(t, f.cell.path(repairLog)); got != f.open+line {
 				t.Fatal("replay altered or duplicated the line")
+			}
+		})
+	}
+}
+
+func TestUpdateProgressEveryByteCut(t *testing.T) {
+	f := newUpdateProgressFixture(t)
+	const number = 17
+	for _, event := range f.events[:number] {
+		updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+	}
+	path := f.cell.path(repairLog)
+	complete := updateLogContents(t, path)
+	line := updateLogObserve(t, f.cell).lines[number-1]
+	prefix := strings.TrimSuffix(complete, line)
+	updateHoldCheck(t, f.hold.Close())
+	for cut := range len(line) + 1 {
+		t.Run(strconv.Itoa(cut), func(t *testing.T) {
+			repairSeed(t, f.cell, prefix+line[:cut])
+			fresh := openUpdateStoreFixture(t, f.cell)
+			subject := f.events[0].subject
+			log := updateLogObserve(t, f.cell)
+			observed, err := f.cell.observeUpdateProgress(t.Context(), log, subject)
+			updateHoldCheck(t, err)
+			if _, ok := updateTxnScan(subject, observed.progress); ok || observed.progress.tail != updateTxnTailObserved {
+				t.Fatal("plain observation passed the settled scan")
+			}
+			settled, err := f.cell.settleUpdateProgress(t.Context(), fresh.hold, log, subject, nil)
+			updateHoldCheck(t, err)
+			if scanned, ok := updateTxnScan(subject, settled.progress); !ok || scanned.head != observed.progress.head {
+				t.Fatal("held settlement did not verify the complete prefix")
+			}
+			event, replayLine := observed.proposed, observed.suffix.line
+			if cut == len(line) {
+				event, replayLine = observed.progress.entries[number-1], log.lines[number-1]
+			}
+			var proof updateProgressProof
+			_, err = readUpdateProgressRecord(t.Context(), f.path("proof", number), &proof)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, fresh.appendUpdateProgress(t.Context(), event, replayLine, proof.Kind, proof.Body, updateFenceAcknowledgment{}))
+			settled, err = f.cell.settleUpdateProgress(t.Context(), fresh.hold, updateLogObserve(t, f.cell), subject, nil)
+			updateHoldCheck(t, err)
+			if scanned, ok := updateTxnScan(subject, settled.progress); !ok || scanned.head.revision != number || updateLogContents(t, path) != complete {
+				t.Fatal("successor did not settle exactly one replayed progress line")
+			}
+		})
+	}
+}
+
+func TestUpdateProgressReplaysOnlyExactOrphanProof(t *testing.T) {
+	f := newUpdateProgressFixture(t)
+	const number = 17
+	for _, event := range f.events[:number-1] {
+		updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+	}
+	path := f.cell.path(repairLog)
+	prefix := updateLogContents(t, path)
+	proposed := f.events[number-1]
+	proposed.link.id = "surviving-link-seventeen"
+	updateHoldCheck(t, f.append(t, proposed, progressTestLine(proposed)))
+	updateHoldCheck(t, f.hold.Close())
+	repairSeed(t, f.cell, prefix)
+	updateHoldCheck(t, os.Remove(f.path("event", number)))
+	f.updateStore = openUpdateStoreFixture(t, f.cell)
+	seen, err := f.observe(t)
+	updateHoldCheck(t, err)
+	if seen.replay.number != number || seen.replay.event != "surviving-link-seventeen" ||
+		seen.progress.head.revision != number-1 || seen.suffix != (updateLogSuffix{}) || seen.proposed != (updateTxnEvent{}) {
+		t.Fatal("observer did not preserve the orphan proof separately from progress")
+	}
+	var proof updateProgressProof
+	updateHoldCheck(t, json.Unmarshal([]byte(seen.replay.proof), &proof))
+	replay := f.events[number-1]
+	replay.previous, replay.link.id = seen.progress.head, seen.replay.event
+	line := progressTestLine(replay)
+	for _, mismatch := range []string{"identifier", "proof_bytes"} {
+		t.Run(mismatch, func(t *testing.T) {
+			event, body := replay, proof.Body
+			if mismatch == "identifier" {
+				event.link.id = "another-link"
+			} else {
+				body = []byte("different proof")
+			}
+			original := syncFile
+			t.Cleanup(func() { syncFile = original })
+			syncFile = func(*os.File) error {
+				t.Error("mismatched replay reached publication")
+				return errUpdateProgress
+			}
+			if err := f.appendUpdateProgress(t.Context(), event, line, proof.Kind, body, updateFenceAcknowledgment{}); err != errUpdateProgress ||
+				updateLogContents(t, path) != prefix {
+				t.Fatal("orphan proof allowed different replay evidence")
+			}
+		})
+	}
+	before, err := os.Stat(f.path("proof", number))
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, f.appendUpdateProgress(t.Context(), replay, line, proof.Kind, proof.Body, updateFenceAcknowledgment{}))
+	after, err := os.Stat(f.path("proof", number))
+	updateHoldCheck(t, err)
+	if !os.SameFile(before, after) || updateLogContents(t, path) != prefix+line {
+		t.Fatal("replay did not preserve the proof and append exactly one event")
+	}
+}
+
+func TestUpdateProgressRefusesInvalidOrphanProof(t *testing.T) {
+	for _, field := range []string{"version", "kind", "event", "form", "number", "privacy"} {
+		t.Run(field, func(t *testing.T) {
+			f := newUpdateProgressFixture(t)
+			proof := updateProgressProof{Version: updateTxnVersion, Event: f.events[0].link.id, Kind: progressProofKind, Body: progressProofBody}
+			number := 1
+			switch field {
+			case "version":
+				proof.Version++
+			case "kind":
+				proof.Kind = "invalid kind"
+			case "event":
+				proof.Event = ""
+			case "number":
+				number++
+			}
+			raw, err := json.Marshal(proof)
+			updateHoldCheck(t, err)
+			if field == "form" {
+				raw = append(raw, '\n')
+			}
+			path := f.path("proof", number)
+			updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+			if field == "privacy" {
+				updateHoldCheck(t, os.Chmod(path, 0o644))
+			}
+			if seen, err := f.observe(t); err != errUpdateProgress || seen != (updateProgressObservation{}) {
+				t.Fatal("observer returned invalid replay evidence")
+			}
+		})
+	}
+}
+
+func TestUpdateProgressSuccessorCannotReplayAcknowledgment(t *testing.T) {
+	for _, cut := range []string{"proof_only", "proposed_event"} {
+		t.Run(cut, func(t *testing.T) {
+			f := newUpdateProgressFixture(t)
+			for _, event := range f.events[:5] {
+				updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+			}
+			path := f.cell.path(repairLog)
+			prefix := updateLogContents(t, path)
+			event := f.events[5]
+			line := progressTestLine(event)
+			updateHoldCheck(t, f.append(t, event, line))
+			updateHoldCheck(t, f.hold.Close())
+			repairSeed(t, f.cell, prefix)
+			if cut == "proof_only" {
+				updateHoldCheck(t, os.Remove(f.path("event", 6)))
+			}
+			f.updateStore = openUpdateStoreFixture(t, f.cell)
+			seen, err := f.observe(t)
+			updateHoldCheck(t, err)
+			if seen.acked || seen.progress.head.revision != 5 || cut == "proof_only" && seen.replay.number != 6 {
+				t.Fatal("incomplete acknowledgment counted as completed progress")
+			}
+			if err := f.append(t, event, line); err != errUpdateProgress || updateLogContents(t, path) != prefix {
+				t.Fatal("a successor replayed an incomplete acknowledgment from another hold")
 			}
 		})
 	}
@@ -315,7 +483,7 @@ func TestUpdateProgressRefuses(t *testing.T) {
 			}
 			repairSeed(t, f.cell, log)
 			got, err := f.observe(t)
-			if !errors.Is(err, errUpdateProgress) || got != (updateProgressObservation{}) {
+			if err == nil || name != "done_first" && !errors.Is(err, errUpdateProgress) || got != (updateProgressObservation{}) {
 				t.Fatal("corrupt or unproved observation became progress")
 			}
 		})
@@ -323,7 +491,7 @@ func TestUpdateProgressRefuses(t *testing.T) {
 }
 
 func TestUpdateProgressAppendRefuses(t *testing.T) {
-	for _, name := range []string{"proof_bound", "non_utc", "missing_lf", "wrong_kind", "done_first",
+	for _, name := range []string{"proof_bound", "leading_space", "non_utc", "missing_lf", "wrong_kind", "done_first",
 		"foreign_installation", "no_hold", "different_proposal", "stale_hold"} {
 		t.Run(name, func(t *testing.T) {
 			f := newUpdateProgressFixture(t)
@@ -334,6 +502,8 @@ func TestUpdateProgressAppendRefuses(t *testing.T) {
 			switch name {
 			case "proof_bound":
 				body = make([]byte, updateStoreMaxBytes*3/4)
+			case "leading_space":
+				line = " " + line
 			case "non_utc":
 				line = strings.Replace(line, "Z\"", "+01:00\"", 1)
 			case "missing_lf":
@@ -350,7 +520,7 @@ func TestUpdateProgressAppendRefuses(t *testing.T) {
 				want = errUpdateStoreScope
 			case "different_proposal":
 				f.seed(t, event, line, true)
-				line = " " + line
+				line = strings.Replace(line, "2026-", "2027-", 1)
 			case "stale_hold":
 				updateHoldCheck(t, f.hold.Close())
 				want = errUpdateStoreScope
@@ -362,8 +532,10 @@ func TestUpdateProgressAppendRefuses(t *testing.T) {
 				t.Fatal("unadmitted append changed the prefix")
 			}
 			if name != "different_proposal" {
-				if _, err := os.Lstat(f.path("proof", 1)); !errors.Is(err, os.ErrNotExist) {
-					t.Fatal("unadmitted append wrote a proof")
+				for _, record := range []string{"proof", "event"} {
+					if _, err := os.Lstat(f.path(record, 1)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatal("unadmitted append published progress evidence")
+					}
 				}
 			}
 		})

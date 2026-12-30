@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -302,6 +303,49 @@ func TestUpdateTerminalSuccessorReplaysFence(t *testing.T) {
 	f.step(t, updateTerminalFenceRemoved)
 	f.step(t, updateTerminalClosed)
 	f.assertEnd(t, record)
+}
+
+func TestUpdateTerminalClosingLineEveryByteCut(t *testing.T) {
+	f := newUpdateTerminalFixture(t, updateTerminalAborted, 0)
+	f.step(t, updateTerminalFenceReplayed)
+	f.step(t, updateTerminalWritten)
+	f.step(t, updateTerminalFenceRemoved)
+	f.step(t, updateTerminalClosed)
+	journal := f.cell.path(repairLog)
+	full := updateLogContents(t, journal)
+	line, found := strings.CutPrefix(full, f.prefix)
+	record, protected := f.terminal(t)
+	if !found || line != updateTerminalLine(record.At) {
+		t.Fatal("terminal did not publish the protected closing line")
+	}
+	updateHoldCheck(t, f.hold.Close())
+
+	for cut := 0; cut <= len(line); cut++ {
+		t.Run(fmt.Sprintf("byte_%03d", cut), func(t *testing.T) {
+			repairSeed(t, f.cell, f.prefix+line[:cut])
+			successor := openUpdateStoreFixture(t, f.cell)
+			raw, err := readUpdateStoreBytes(t.Context(), filepath.Join(f.dir, "preparation.json"))
+			updateHoldCheck(t, err)
+			prep, err := successor.decodeUpdatePreparation(raw)
+			updateHoldCheck(t, err)
+			steps := []updateTerminalStep{updateTerminalClosed}
+			if cut < len(line) {
+				steps = []updateTerminalStep{updateTerminalFenceReplayed, updateTerminalFenceRemoved, updateTerminalClosed}
+			}
+			// A new holder starts with no removal receipt and supplies no timestamp.
+			var removal updateTerminalRemoval
+			for _, want := range steps {
+				got, err := successor.advanceUpdateTerminal(t.Context(), prep, f.events[0].subject,
+					updateSettled{operationID: prep.OperationID}, updateTerminalAborted, &removal)
+				if got != want || err != nil {
+					t.Fatalf("successor terminal step = %d, %v; want %d", got, err, want)
+				}
+			}
+			f.assertFence(t, false)
+			assertFileBytes(t, journal, []byte(full), "successor did not recover the exact closing line")
+			assertFileBytes(t, f.path, protected, "successor rewrote the protected terminal record")
+		})
+	}
 }
 
 func TestUpdateTerminalCuts(t *testing.T) {

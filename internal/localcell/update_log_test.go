@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -324,6 +325,61 @@ func TestUpdateLogRefusesExchangedDirectory(t *testing.T) {
 	}
 }
 
+func TestUpdateLogRequiresPrivateFile(t *testing.T) {
+	open := journalUpdateTestOpen(journalUpdateTestID)
+	line := journalUpdateTestStep("prepared", "started")
+	for _, kind := range []string{"hard_link", "public_mode", "other_owner"} {
+		t.Run(kind, func(t *testing.T) {
+			c, _ := unitCell(t)
+			hold := updateLogHoldFixture(t, c)
+			path := c.path(repairLog)
+			repairSeed(t, c, open)
+			seen := updateLogObserve(t, c)
+			switch kind {
+			case "hard_link":
+				updateHoldCheck(t, os.Link(path, path+".linked"))
+			case "public_mode":
+				updateHoldCheck(t, os.Chmod(path, 0o644))
+			case "other_owner":
+				if err := os.Chown(path, os.Geteuid()+1, -1); errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EINVAL) {
+					t.Skip("host cannot assign this file to another user")
+				} else {
+					updateHoldCheck(t, err)
+				}
+			}
+			if _, err := c.readUpdateLog(t.Context()); err == nil {
+				t.Error("update reader accepted an unsafe log")
+			}
+			if _, err := c.changeUpdateLog(t.Context(), hold, seen, updateLogClosure{}, logTestAppend(line), nil); err != errUpdatePartialState {
+				t.Error("update writer accepted an unsafe log")
+			}
+			if kind == "other_owner" {
+				updateHoldCheck(t, os.Chown(path, os.Geteuid(), -1))
+			}
+			if updateLogContents(t, path) != open {
+				t.Error("update writer changed an unsafe log")
+			}
+			if released, err := c.readJournal(t.Context()); err != nil || released.pending == nil || released.pending.Operation != "update" {
+				t.Error("released reader refused a previously readable log")
+			}
+		})
+	}
+}
+
+func TestUpdateLogChecksNameBeforeReading(t *testing.T) {
+	c, _ := unitCell(t)
+	path := c.path(repairLog)
+	repairSeed(t, c, "invalid journal content\n")
+	file, err := os.Open(path)
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { _ = file.Close() })
+	updateHoldCheck(t, os.Rename(path, path+".displaced"))
+	repairSeed(t, c, journalUpdateTestOpen(journalUpdateTestID))
+	if _, err := c.observeUpdateLog(t.Context(), file); err != errUpdatePartialState {
+		t.Fatal("update reader parsed an open file before checking the named file")
+	}
+}
+
 func TestUpdateLogSettlementRequiresHeldMatchingTail(t *testing.T) {
 	open := journalUpdateTestOpen(journalUpdateTestID)
 	step := journalUpdateTestStep("prepared", "started")
@@ -583,11 +639,78 @@ func TestUpdateLogProgressAppendExactBytes(t *testing.T) {
 	c, _ := unitCell(t)
 	hold := updateLogHoldFixture(t, c)
 	open := journalUpdateTestOpen(journalUpdateTestID)
-	line := " {\"state\":\"started\", \"step\":\"prepared\", \"at\":\"2026-01-02T03:04:05.123Z\", \"operation\":\"update\"}\n"
+	line := journalUpdateTestStep("prepared", "started")
 	repairSeed(t, c, open)
-	after, err := c.changeUpdateLog(t.Context(), hold, updateLogObserve(t, c), "", line, nil)
+	after, err := c.changeUpdateLog(t.Context(), hold, updateLogObserve(t, c), updateLogClosure{}, logTestAppend(line), nil)
 	if err != nil || !slices.Equal(after.lines, []string{line}) || updateLogContents(t, c.path(repairLog)) != open+line {
 		t.Fatalf("writer did not append and reread the exact proposed line: %v", err)
+	}
+}
+
+func logTestAppend(line string) updateLogAppend {
+	event := updateTxnFixture(1).progress.entries[0]
+	event.subject.key.operation = journalUpdateTestID
+	event.subject.owner.fence.OperationID = journalUpdateTestID
+	return updateLogAppend{event, line}
+}
+
+func TestUpdateLogAppendRequiresProgressEvent(t *testing.T) {
+	open := journalUpdateTestOpen(journalUpdateTestID)
+	step := journalUpdateTestStep("prepared", "started")
+	for _, row := range []struct {
+		name   string
+		append updateLogAppend
+	}{
+		{"opener", logTestAppend(open)},
+		{"outer_done", logTestAppend(journalUpdateTestStep("operation", "done"))},
+		{"free_bytes", logTestAppend("anything\n")},
+		{"no_event", updateLogAppend{line: step}},
+		{"wrong_step", logTestAppend(journalUpdateTestStep("maintenance_requested", "started"))},
+		{"multiple_lines", logTestAppend(step + step)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, _ := unitCell(t)
+			hold := updateLogHoldFixture(t, c)
+			repairSeed(t, c, open)
+			if _, err := c.changeUpdateLog(t.Context(), hold, updateLogObserve(t, c), updateLogClosure{}, row.append, nil); err != errUpdatePartialState ||
+				updateLogContents(t, c.path(repairLog)) != open {
+				t.Fatal("the progress arm wrote a line without its matching event")
+			}
+		})
+	}
+}
+
+func TestUpdateLogRefusesNoncanonicalAppends(t *testing.T) {
+	open := journalUpdateTestOpen(journalUpdateTestID)
+	for _, row := range []struct {
+		name string
+		edit func(string) string
+	}{
+		{"leading_space", func(line string) string { return " " + line }},
+		{"reordered", func(line string) string {
+			return "{" + strings.TrimSuffix(strings.TrimPrefix(line, `{"operation":"update",`), "}\n") + `,"operation":"update"}` + "\n"
+		}},
+		{"duplicate", func(line string) string {
+			return strings.Replace(line, `"operation":"update",`, `"operation":"update","operation":"update",`, 1)
+		}},
+		{"longer_time", func(line string) string { return strings.Replace(line, ".123Z", ".123000Z", 1) }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, _ := unitCell(t)
+			hold := updateLogHoldFixture(t, c)
+			repairSeed(t, c, open)
+			seen := updateLogObserve(t, c)
+			progress := logTestAppend(row.edit(journalUpdateTestStep("prepared", "started")))
+			if _, err := c.changeUpdateLog(t.Context(), hold, seen, updateLogClosure{}, progress, nil); err != errUpdatePartialState ||
+				updateLogContents(t, c.path(repairLog)) != open {
+				t.Error("progress arm wrote a noncanonical line")
+			}
+			closure := updateLogClosure{hold: hold, settled: updateSettled{journalUpdateTestID}, line: row.edit(journalUpdateTestStep("operation", "done"))}
+			if _, err := c.closeUpdateLog(t.Context(), hold, seen, closure, nil); err != errUpdatePartialState ||
+				updateLogContents(t, c.path(repairLog)) != open {
+				t.Error("closure arm wrote a noncanonical line")
+			}
+		})
 	}
 }
 
@@ -602,7 +725,7 @@ func TestUpdateLogProgressAppendRequiresCleanOpenOperation(t *testing.T) {
 			c, _ := unitCell(t)
 			hold := updateLogHoldFixture(t, c)
 			repairSeed(t, c, row.contents)
-			if _, err := c.changeUpdateLog(t.Context(), hold, updateLogObserve(t, c), "", line, nil); err == nil ||
+			if _, err := c.changeUpdateLog(t.Context(), hold, updateLogObserve(t, c), updateLogClosure{}, logTestAppend(line), nil); err == nil ||
 				updateLogContents(t, c.path(repairLog)) != row.contents {
 				t.Fatal("writer appended to a journal without a settled open operation")
 			}
@@ -643,7 +766,7 @@ func TestUpdateLogProgressAppendSettlesVisibleCut(t *testing.T) {
 				}
 				return saveDirectory(path)
 			}
-			if _, err := c.changeUpdateLog(t.Context(), hold, seen, "", line, nil); err == nil {
+			if _, err := c.changeUpdateLog(t.Context(), hold, seen, updateLogClosure{}, logTestAppend(line), nil); err == nil {
 				t.Fatal("writer acknowledged a complete line before its durability barrier")
 			}
 			wantFlushes := []string{"file"}
@@ -667,7 +790,7 @@ func TestUpdateLogProgressAppendSettlesVisibleCut(t *testing.T) {
 				}
 			})
 			cut, flushed = false, nil
-			if _, err := c.changeUpdateLog(t.Context(), fresh, seen, "", line, nil); err == nil || len(flushed) != 0 {
+			if _, err := c.changeUpdateLog(t.Context(), fresh, seen, updateLogClosure{}, logTestAppend(line), nil); err == nil || len(flushed) != 0 {
 				t.Fatal("writer reused the pre-append observation after the interrupted flush")
 			}
 			if _, err := c.settleUpdateLog(t.Context(), fresh, visible, updateLogSuffix{}, nil); err != nil {
@@ -696,7 +819,7 @@ func TestUpdateLogProgressAppendRereadsSyncedBytes(t *testing.T) {
 		}
 		return testWriteFile(c.path(repairLog), []byte(changed), 0o600)
 	}
-	if _, err := c.changeUpdateLog(t.Context(), hold, seen, "", line, nil); err == nil {
+	if _, err := c.changeUpdateLog(t.Context(), hold, seen, updateLogClosure{}, logTestAppend(line), nil); err == nil {
 		t.Fatal("writer acknowledged different progress bytes on the synced file")
 	}
 	if updateLogContents(t, c.path(repairLog)) != changed {
@@ -819,7 +942,7 @@ func TestUpdateLogChecksHeldSourceAtEveryEffect(t *testing.T) {
 			t.Cleanup(func() { syncFile, syncUpdateJournalDirectory = fileSync, folderSync })
 			syncFile = func(file *os.File) error { files++; return fileSync(file) }
 			syncUpdateJournalDirectory = func(path string) error { folders++; return folderSync(path) }
-			after, err := c.changeUpdateLog(t.Context(), s.hold, updateLogObserve(t, c), "", line, &s)
+			after, err := c.changeUpdateLog(t.Context(), s.hold, updateLogObserve(t, c), updateLogClosure{}, logTestAppend(line), &s)
 			want := before
 			if row.appended {
 				want += line

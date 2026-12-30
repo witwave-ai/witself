@@ -145,7 +145,8 @@ func (c *Cell) writeUpdateRecord(record *updateRecord) error {
 // a foreign, unsafe, torn or nonsequential prefix is never modified.
 func (c *Cell) appendUpdateJournalEntry(record *updateRecord, entry updateJournalEntry) error {
 	if c.authenticateUpdateRecord(record) != nil || entry.Operation != "update" ||
-		!validUpdateJournalStep(entry.Operation, entry.Step) || entry.Cause != "" || entry.State != "started" && entry.State != "done" {
+		!validUpdateJournalStep(entry.Operation, entry.Step) || entry.Cause != "" || entry.State != "started" && entry.State != "done" ||
+		entry.Step == "operation" && entry.State == "done" {
 		return errUpdatePartialState
 	}
 	progress, err := c.readUpdateJournal()
@@ -181,27 +182,11 @@ func (c *Cell) appendUpdateJournalEntry(record *updateRecord, entry updateJourna
 		c.authenticateUpdateRecord(record) != nil {
 		return errUpdatePartialState
 	}
-	// The older private record helper runs under the root operation lock.
-	if entry.Step == "operation" && entry.State == "done" {
-		if !c.updateFenceAbsent() || syncUpdateJournalDirectory(c.path("journal")) != nil {
-			return errUpdatePartialState
-		}
-		_, err = c.writeUpdateJournalEnd(f, progress, record.OperationID)
-	} else {
-		_, err = writeUpdateJournalLine(f, entry)
-	}
+	_, err = writeUpdateJournalLine(f, entry)
 	if err != nil || syncFile(f) != nil || syncUpdateJournalDirectory(c.path("journal")) != nil {
 		return errUpdatePartialState
 	}
 	return nil
-}
-
-func (c *Cell) writeUpdateJournalEnd(f *os.File, progress journalProgress, id string) ([]byte, error) {
-	if progress.pending == nil || progress.pending.Operation != "update" || progress.updateID != id ||
-		progress.tornTail || !c.updateFenceAbsent() {
-		return nil, errUpdatePartialState
-	}
-	return writeUpdateJournalLine(f, updateJournalEntry{Operation: "update", Step: "operation", State: "done"})
 }
 
 func (c *Cell) updateFenceAbsent() bool {

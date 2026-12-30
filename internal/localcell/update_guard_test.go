@@ -575,8 +575,8 @@ func TestUpdateFoundationGuardReserveProof(t *testing.T) {
 var updateProgressWriteEffects = []string{
 	"appendUpdateProgress", "ensureUpdateStoreRecord", "settleUpdateStoreRecord", "writeUpdateStoreRecord", "writeUpdateDerived",
 	"reapUpdatePreparations", "publishUpdateMaintenance", "advanceUpdateTerminal", "removePrivateFile",
-	"settleUpdateLog", "closeUpdateLog", "changeUpdateLog", "appendUpdateJournalEntry",
-	"writeUpdateJournalEnd", "writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes", "writeAtomicBytesOnce", "writeAtomicRecord",
+	"settleUpdateLog", "settleUpdateProgress", "closeUpdateLog", "changeUpdateLog", "appendUpdateJournalEntry",
+	"writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes", "writeAtomicBytesOnce", "writeAtomicRecord",
 	"removeUpdateCounterPending", "syncUpdateReapDirectory",
 	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
 }
@@ -642,7 +642,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 	for _, ending := range []string{"\n", "\r\n"} {
 		ended := referencesEnding(sources, ending)
 		references, effects := updateProgressObservationReferences(t, ended)
-		for _, required := range []string{"checkUpdateDerived", "matchesUpdatePreparation", "readUpdateStoreBytes", "updateTxnScan"} {
+		for _, required := range []string{"checkUpdateDerived", "matchesUpdatePreparation", "readUpdateStoreBytes", "updateTxnScanPrefix"} {
 			if !references[required] {
 				t.Fatalf("progress observer does not reach %s", required)
 			}
@@ -656,6 +656,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"store_helper", "progressEffectProbe", "\nfunc progressEffectProbe() { _ = updateStore.ensureUpdateStoreRecord }\n", "ensureUpdateStoreRecord"},
 		{"reap_value", "updateStore.reapUpdatePreparations", "", "reapUpdatePreparations"},
 		{"reap_sync_value", "syncUpdateReap", "", "syncUpdateReap"},
+		{"settled_progress", "(*Cell).settleUpdateProgress", "", "settleUpdateProgress"},
 		{"derived_writer", "updateStore.writeUpdateDerived", "", "writeUpdateDerived"},
 		{"terminal_writer", "updateStore.advanceUpdateTerminal", "", "advanceUpdateTerminal"},
 	} {
@@ -674,6 +675,75 @@ func TestUpdateObservationReachability(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Clean progress originates only in the held settlement step. The scanner
+// compares that value so all other observations fail at its boundary.
+func updateCleanTailSourceViolations(t *testing.T, sources map[string]string) []string {
+	t.Helper()
+	var violations []string
+	var assignments int
+	for name, source := range sources {
+		file, err := admissionReadOnlyParse(name, source)
+		if err != nil {
+			t.Fatalf("cannot parse clean tail source %s: %v", name, err)
+		}
+		for _, declaration := range file.Decls {
+			fn, _ := declaration.(*ast.FuncDecl)
+			settlement := fn != nil && name == "update_progress.go" && updateReceiverName(fn) == "Cell" && fn.Name.Name == "settleUpdateProgress"
+			scan := fn != nil && name == "update_transaction.go" && fn.Recv == nil && fn.Name.Name == "updateTxnScan"
+			group, isGroup := declaration.(*ast.GenDecl)
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				switch expression := node.(type) {
+				case *ast.ValueSpec:
+					if name == "update_transaction.go" && isGroup && group.Tok == token.CONST &&
+						len(expression.Names) == 1 && expression.Names[0].Name == "updateTxnCleanTail" {
+						return false
+					}
+				case *ast.BinaryExpr:
+					if scan && admissionNodeText(expression) == "progress.tail == updateTxnCleanTail" {
+						return false
+					}
+				case *ast.AssignStmt:
+					if settlement && admissionNodeText(expression) == "seen.progress.tail = updateTxnCleanTail" &&
+						slices.Contains(fn.Body.List, ast.Stmt(expression)) {
+						assignments++
+						return false
+					}
+				case *ast.Ident:
+					if expression.Name == "updateTxnCleanTail" {
+						violations = append(violations, name+": clean tail used outside held settlement or scan")
+					}
+				}
+				return true
+			})
+		}
+	}
+	if assignments != 1 {
+		violations = append(violations, "expected one clean tail assignment in held settlement")
+	}
+	sort.Strings(violations)
+	return violations
+}
+
+func TestUpdateCleanTailSourceContract(t *testing.T) {
+	sources := admissionReadSources(t)
+	for _, ending := range []string{"\n", "\r\n"} {
+		ended := referencesEnding(sources, ending)
+		if violations := updateCleanTailSourceViolations(t, ended); len(violations) != 0 {
+			t.Fatalf("clean tail source violates its contract: %v", violations)
+		}
+
+		const file, boundary = "update_progress.go", "var seen updateProgressObservation"
+		if !strings.Contains(ended[file], boundary) {
+			t.Fatal("progress observer mutation boundary is missing")
+		}
+		ended[file] = strings.Replace(ended[file], boundary, boundary+ending+"\tseen.progress.tail = updateTxnCleanTail", 1)
+		want := []string{file + ": clean tail used outside held settlement or scan"}
+		if violations := updateCleanTailSourceViolations(t, ended); !slices.Equal(violations, want) {
+			t.Fatalf("observer assignment reversal reported %v, want %v", violations, want)
+		}
 	}
 }
 

@@ -600,6 +600,8 @@ type journalUpdateEvidence struct {
 	compat  bool // historical private record helpers only
 }
 
+const journalUpdateProgressLimit = 18
+
 // parseJournalFile validates committed records and classifies repair eligibility
 // from the same bytes. Incompatible content need not be a parse error.
 func parseJournalFile(r io.Reader, evidence ...*journalUpdateEvidence) (journalProgress, error) {
@@ -715,6 +717,16 @@ func parseJournalFile(r io.Reader, evidence ...*journalUpdateEvidence) (journalP
 			if entry.Operation != progress.pending.Operation {
 				return progress, errors.New("mismatched local cell journal operation")
 			}
+			end := entry.Step == "operation" && entry.State == "done"
+			if detail != nil && update && !compat && !end {
+				number := len(detail.lines)
+				if number >= journalUpdateProgressLimit {
+					return progress, errors.New("too many local cell update progress lines")
+				}
+				if stage != number/2 || entry.State != [...]string{"started", "done"}[number%2] {
+					return progress, errors.New("invalid local cell update progress pair")
+				}
+			}
 			if update && stage >= 0 {
 				prior := journalUpdateStage(lastUpdateStep)
 				if stage != prior && stage != prior+1 &&
@@ -733,7 +745,7 @@ func parseJournalFile(r io.Reader, evidence ...*journalUpdateEvidence) (journalP
 				}
 			}
 			if detail != nil && update {
-				if entry.Step == "operation" && entry.State == "done" {
+				if end {
 					progress.updateComplete = true
 					if !compat {
 						detail.history[progress.updateID] = true
@@ -744,7 +756,7 @@ func parseJournalFile(r io.Reader, evidence ...*journalUpdateEvidence) (journalP
 			}
 			progress.pending.Step = entry.Step
 			progress.done[entry.Step] = entry.State == "done"
-			if entry.Step == "operation" && entry.State == "done" {
+			if end {
 				progress.pending = nil
 				progress.done = nil
 			}

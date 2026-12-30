@@ -114,12 +114,12 @@ newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes readUpdateSto
 (updateStore).writeUpdateStoreRecord (updateStore).observeUpdatePreparation (*updateStore).publishUpdatePreparation
 (*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).settleUpdateLog (*Cell).closeUpdateLog (*Cell).changeUpdateLog
 (*Cell).sameUpdateLogDirectory
-(*Cell).observeUpdateProgress (updateStore).appendUpdateProgress (updateStore).ensureUpdateStoreRecord readUpdateProgressRecord
+(*Cell).observeUpdateProgress (*Cell).settleUpdateProgress (updateStore).appendUpdateProgress (updateStore).ensureUpdateStoreRecord readUpdateProgressRecord
 (updateColdSource).checkUpdateColdHolds (*Cell).observeUpdateStopped
 (updateStore).publishUpdateMaintenance (updateStore).acknowledgeUpdateMaintenance (updateStore).checkUpdateMaintenancePreparation (updateStore).settleUpdateStoreRecord
 (*Cell).checkUpdateDerived (*Cell).readUpdateDerivedIntent (updateStore).writeUpdateDerived (updateStore).advanceUpdateTerminal
 observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).writeUpdatePermit
-(*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent (*Cell).writeUpdateJournalEnd writeUpdateJournalLine writeUpdateJournalBytes
+(*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent writeUpdateJournalLine writeUpdateJournalBytes
 (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory
 (updateStore).canInitializeUpdateJournalNames (*Cell).matchesUpdatePreparation decodeUpdateLocalRecord
 (updateStore).createUpdateReserve (updateStore).readUpdateReserve (updateStore).shrinkUpdateReserve (updateStore).releaseUpdateReserve (updateStore).disposeUpdateReserve
@@ -807,7 +807,7 @@ update_hold_linux.go
 	(*Cell).holdUpdate (*UpdateHold).check acquireLock os.OpenFile
 	(*UpdateHold).RevalidatePair (*UpdateHold).check
 update_log.go
-	import bytes context crypto/sha256 errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath strings sync time
+	import bytes context crypto/sha256 encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath strings sync time
 	(*Cell).changeUpdateLog (*Cell).observeUpdateLog x2 (*Cell).sameUpdateLogDirectory (*Cell).updateFenceAbsent (*UpdateHold).RevalidatePair (*os.File).Truncate (*os.File).Write (updateStore).checkUpdateStore openRegularWriter syncDirectory writeUpdateJournalBytes
 	(*Cell).closeUpdateLog (*Cell).changeUpdateLog
 	(*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).sameUpdateLogDirectory
@@ -838,8 +838,9 @@ update_progress.go
 	(*Cell).checkUpdateDerived (*Cell).readUpdateDerivedIntent readUpdateStoreBytes
 	(*Cell).observeUpdateProgress (*Cell).checkUpdateDerived (*Cell).matchesUpdatePreparation os.ReadDir privateDir x3 readUpdateProgressRecord x2
 	(*Cell).readUpdateDerivedIntent readUpdateStoreBytes
+	(*Cell).settleUpdateProgress (*Cell).observeUpdateProgress x2 (*Cell).settleUpdateLog (*UpdateHold).RevalidatePair (updateStore).checkUpdateStore
 	(updateStore).appendUpdateProgress (*Cell).changeUpdateLog (*Cell).observeUpdateProgress x2 (*Cell).readUpdateLog (*Cell).settleUpdateLog (updateStore).checkUpdateStore x2 (updateStore).ensureUpdateStoreRecord x2
-	(updateStore).writeUpdateDerived (*Cell).observeUpdateProgress (*Cell).readUpdateDerivedIntent (*Cell).readUpdateLog (*Cell).settleUpdateLog (updateStore).checkUpdateStore (updateStore).writeUpdateStoreRecord
+	(updateStore).writeUpdateDerived (*Cell).readUpdateDerivedIntent (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).checkUpdateStore (updateStore).writeUpdateStoreRecord
 	readUpdateProgressRecord readUpdateStoreBytes
 update_reap.go
 	import bytes context encoding/json errors os path/filepath strconv strings
@@ -860,13 +861,12 @@ update_process_linux.go
 	updateProcessHolds (*UpdateHold).RevalidatePair (updateStore).checkUpdateStore
 update_record.go
 	import bytes context encoding/hex encoding/json errors io os strings time
-	(*Cell).appendUpdateJournalEntry (*Cell).updateFenceAbsent (*Cell).writeUpdateJournalEnd openPrivateFile syncDirectory x2 writeUpdateJournalLine
+	(*Cell).appendUpdateJournalEntry openPrivateFile syncDirectory writeUpdateJournalLine
 	(*Cell).authenticateUpdateInstallation privateDir
 	(*Cell).readDerivedUpdateRecord openServiceRecord
 	(*Cell).readUpdateIntent readJSON
 	(*Cell).reconcileUpdateRecord (*Cell).writeUpdateRecord
 	(*Cell).updateStep (*Cell).appendUpdateJournalEntry x2 (*Cell).writeUpdateRecord
-	(*Cell).writeUpdateJournalEnd (*Cell).updateFenceAbsent writeUpdateJournalLine
 	(*Cell).writeUpdateRecord writeAtomic
 	openUpdateJournalFile openPrivateFile
 	syncUpdateJournalDirectory syncDirectory
