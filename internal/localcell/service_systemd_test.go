@@ -627,6 +627,20 @@ func TestServiceSystemdDirectoryWalkRefusalsAgree(t *testing.T) {
 	}
 }
 
+// A login with a group-writable default gives test folders that the directory
+// walk rightly refuses, so its fixtures state their own mode.
+func systemdTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func TestServiceSystemdDirectoryWalkSyncsParents(t *testing.T) {
 	for _, row := range []struct {
 		name     string
@@ -640,7 +654,7 @@ func TestServiceSystemdDirectoryWalkSyncsParents(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			t.Setenv("WITSELF_HOME", t.TempDir())
-			base := t.TempDir()
+			base := systemdTempDir(t)
 			unitDir := filepath.Join(base, ".config", "systemd", "user")
 			if row.existing {
 				if err := os.MkdirAll(unitDir, 0o700); err != nil {
@@ -689,7 +703,7 @@ func TestServiceSystemdDirectoryWalkSyncsParents(t *testing.T) {
 
 func TestServiceSystemdDirectoryWalkSyncFailure(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
-	base := t.TempDir()
+	base := systemdTempDir(t)
 	configDir := filepath.Join(base, ".config")
 	a := &systemdUserAdapter{
 		home: base, unitDir: filepath.Join(configDir, "systemd", "user"),
@@ -712,10 +726,7 @@ func TestServiceSystemdDirectoryWalkSyncFailure(t *testing.T) {
 
 func TestServiceSystemdExternalBaseRetry(t *testing.T) {
 	a, d, manager := systemdEnablementFixture(t)
-	parent, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	parent := systemdTempDir(t)
 	config := filepath.Join(parent, "config")
 	home := func() (string, error) { return a.home, nil }
 	a.resolveDirectories(home, home, config)
@@ -762,7 +773,7 @@ func TestServiceSystemdExternalBaseRetry(t *testing.T) {
 	if _, err := retry.Inspect(t.Context(), d); err != nil {
 		t.Fatal(err)
 	}
-	plan, err = retry.Plan(t.Context(), d)
+	plan, err := retry.Plan(t.Context(), d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -794,10 +805,7 @@ func TestServiceSystemdExternalBaseMount(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			a, d, _ := systemdEnablementFixture(t)
-			parent, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
+			parent := systemdTempDir(t)
 			config := filepath.Join(parent, "config")
 			if err := os.Mkdir(config, 0o700); err != nil {
 				t.Fatal(err)
@@ -828,7 +836,7 @@ func TestServiceSystemdExternalBaseMount(t *testing.T) {
 				}
 				return syncDirectory(path)
 			}
-			err = a.Apply(t.Context(), ServicePlan{Spec: d, RequiredPrivilege: "user"})
+			err := a.Apply(t.Context(), ServicePlan{Spec: d, RequiredPrivilege: "user"})
 			if row.different {
 				if parentFlushes != 0 {
 					t.Fatal("registration flushed the external base's parent across a device boundary")
@@ -856,10 +864,7 @@ func TestServiceSystemdExternalBaseMount(t *testing.T) {
 
 func TestServiceSystemdExternalDescendantRetry(t *testing.T) {
 	a, d, manager := systemdEnablementFixture(t)
-	config, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
+	config := systemdTempDir(t)
 	home := func() (string, error) { return a.home, nil }
 	a.resolveDirectories(home, home, config)
 	if a.unitBase != config {
@@ -898,7 +903,7 @@ func TestServiceSystemdExternalDescendantRetry(t *testing.T) {
 		}
 		return syncDirectory(path)
 	}
-	plan, err = retry.Plan(t.Context(), d)
+	plan, err := retry.Plan(t.Context(), d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -931,15 +936,12 @@ func TestServiceSystemdExternalDirectoryWalk(t *testing.T) {
 		{name: "existing_handle_stat_error", existing: true, closeBeforeSync: true, wantErr: "unit_dir_walk:0:sync: cannot sync local cell directory"},
 		{name: "existing_handle_sync_error", existing: true, pathOnly: true, wantErr: "unit_dir_walk:0:sync: cannot sync local cell directory"},
 	} {
+		if row.pathOnly && runtime.GOOS != "linux" {
+			continue // Only Linux opens a directory by its path alone.
+		}
 		t.Run(row.name, func(t *testing.T) {
-			if row.pathOnly && runtime.GOOS != "linux" {
-				t.Skip("NOT RUN: only Linux opens a directory by its path alone")
-			}
 			t.Setenv("WITSELF_HOME", t.TempDir())
-			parent, err := filepath.EvalSymlinks(t.TempDir())
-			if err != nil {
-				t.Fatal(err)
-			}
+			parent := systemdTempDir(t)
 			config := filepath.Join(parent, "config")
 			if row.existing {
 				if err := os.Mkdir(config, 0o700); err != nil {
@@ -995,7 +997,7 @@ func TestServiceSystemdExternalDirectoryWalk(t *testing.T) {
 			if row.closeBeforeSync || row.pathOnly {
 				a.syncDir = nil // Use the native path for the invalid parent handle.
 			}
-			err = a.inspectDirectories(true)
+			err := a.inspectDirectories(true)
 			if row.wantErr == "" {
 				if err != nil {
 					t.Fatalf("an existing base requires only search access to its parent: %v", err)
