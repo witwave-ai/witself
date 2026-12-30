@@ -13,6 +13,22 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func TestUpdateSQLTargetProofResidueText(t *testing.T) {
+	for _, row := range []struct{ name, condition string }{
+		{"proof_oid", "refclassid='pg_authid'::regclass AND refobjid=(SELECT oid FROM proof)"},
+		{"ownership", "deptype='o'"},
+		{"default_acl", "classid='pg_default_acl'::regclass"},
+		{"setting", "FROM pg_db_role_setting WHERE setrole=(SELECT oid FROM proof)"},
+		{"membership", "(SELECT oid FROM proof) IN (roleid,member,grantor)"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if !strings.Contains(updateSQLRead, row.condition) {
+				t.Fatal("target evidence omitted the catalogue refusal")
+			}
+		})
+	}
+}
+
 func TestUpdateSQLSnapshotWire(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()

@@ -917,7 +917,7 @@ update_permit.go
 	updatePermitDir privateDir
 	updatePermitNames os.Open
 update_pgconfig.go
-	import fmt path/filepath
+	import fmt path/filepath slices
 update_plan.go
 	import bytes encoding/json github.com/witwave-ai/witself/internal/localcell/update math strconv strings
 	(updatePlan).matchesUpdatePreparation github.com/witwave-ai/witself/internal/localcell/update.ValidSet
@@ -943,6 +943,9 @@ update_progress.go
 	(updateStore).appendUpdateProgress (*Cell).changeUpdateLog (*Cell).observeUpdateProgress x2 (*Cell).readUpdateLog (*Cell).settleUpdateLog (updateStore).checkUpdateStore x2 (updateStore).ensureUpdateStoreRecord x2
 	(updateStore).writeUpdateDerived (*Cell).readUpdateDerivedIntent (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).checkUpdateStore (updateStore).writeUpdateStoreRecord
 	readUpdateProgressRecord readUpdateStoreBytes
+update_prole_linux.go
+	import context crypto/rand encoding/base64 github.com/jackc/pgx/v5/pgconn github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath strconv time
+	(updateStore).withUpdateProofAdmin openUpdatePGDir readUpdatePermit
 update_reap.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath slices strconv strings
 	(updateStore).readUpdateReapFolder os.ReadDir readUpdateStoreFile readUpdateStoreFileLimited

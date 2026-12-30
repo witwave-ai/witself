@@ -147,6 +147,27 @@ func TestUpdatePGUnmeasuredSettings(t *testing.T) {
 	}
 }
 
+func TestUpdatePGStartRoles(t *testing.T) {
+	for _, row := range []struct {
+		name       string
+		roles      []updatePGRole
+		recovering bool
+		want       bool
+	}{
+		{"initial", []updatePGRole{updatePGBootstrap, updatePGProof}, false, true},
+		{"initial_without_bootstrap", []updatePGRole{updatePGProof}, false, false},
+		{"recovery", []updatePGRole{updatePGBootstrap}, true, true},
+		{"recovery_with_proof", []updatePGRole{updatePGBootstrap, updatePGProof}, true, false},
+		{"recovery_without_bootstrap", []updatePGRole{updatePGProof}, true, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if updatePGStartRoles(row.roles, row.recovering) != row.want {
+				t.Fatal("private start admitted a different role set")
+			}
+		})
+	}
+}
+
 func TestUpdatePGPrivatePaths(t *testing.T) {
 	// The Linux installation reserves this many root bytes for its control socket.
 	const limit = 107
@@ -163,13 +184,21 @@ func TestUpdatePGPrivatePaths(t *testing.T) {
 			t.Fatal("relative socket does not fit or escapes its intended folder")
 		}
 	})
-	t.Run("arguments", func(t *testing.T) {
-		want := []string{"-D", pg, "-c", "data_directory=" + pg,
-			"-c", "config_file=" + filepath.Join(config, "postgresql.conf"),
-			"-c", "hba_file=" + filepath.Join(config, "pg_hba.conf"),
-			"-c", "ident_file=" + filepath.Join(config, "pg_ident.conf")}
-		if !slices.Equal(updatePGArgs(pg, config), want) {
-			t.Fatal("PostgreSQL arguments do not select all three private files")
-		}
-	})
+	for _, row := range []struct {
+		name, hba  string
+		recovering bool
+	}{
+		{"arguments", "pg_hba.conf", false},
+		{"recovery_arguments", "pg_hba.recovery.conf", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			want := []string{"-D", pg, "-c", "data_directory=" + pg,
+				"-c", "config_file=" + filepath.Join(config, "postgresql.conf"),
+				"-c", "hba_file=" + filepath.Join(config, row.hba),
+				"-c", "ident_file=" + filepath.Join(config, "pg_ident.conf")}
+			if !slices.Equal(updatePGArgs(pg, config, row.recovering), want) {
+				t.Fatal("PostgreSQL arguments do not select all three private files")
+			}
+		})
+	}
 }

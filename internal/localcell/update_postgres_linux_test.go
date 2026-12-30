@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
 )
 
@@ -224,7 +225,7 @@ func TestUpdatePGReadinessEnvelope(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		if got, err := f.store.waitUpdatePG(ctx, updateLaunchedProcess{PID: os.Getpid()}, dir, nil, nil, "12345"); got != (updatePGIncarnation{}) || err != errUpdatePGReady {
+		if got, err := f.store.waitUpdatePG(ctx, updateLaunchedProcess{PID: os.Getpid()}, dir, nil, nil, "12345", false); got != (updatePGIncarnation{}) || err != errUpdatePGReady {
 			t.Fatalf("missing PID file returned %v", err)
 		}
 		if elapsed := time.Since(start); elapsed < 120*time.Millisecond || elapsed > 2*time.Second {
@@ -287,7 +288,7 @@ func TestUpdatePGProfileLostHold(t *testing.T) {
 				return syncDir(name)
 			}
 			profile := updatePGConfig{main: []byte("main"), hba: []byte("access")}
-			if err := store.prepareUpdatePGProfile(t.Context(), config, endpoint, profile); err == nil {
+			if err := store.prepareUpdatePGProfile(t.Context(), config, endpoint, profile, false); err == nil {
 				t.Fatal("profile was published after the host hold failed")
 			}
 			if want := i / 2; syncs != want {
@@ -308,6 +309,71 @@ func TestUpdatePGProfileLostHold(t *testing.T) {
 		})
 	}
 }
+func TestUpdatePGRecoveryProfile(t *testing.T) {
+	f := newUpdateProcessFixture(t)
+	store, err := f.store.underUpdateColdSource(updateColdSource{f.store.cell, f.store.hold, f.store.scope.InstallationID,
+		updateColdTestHost(func(context.Context, string) error { return nil })})
+	updateHoldCheck(t, err)
+	config := store.cell.path("journal", "updates", f.intent.Scope.Operation, updatePGConfigDir)
+	endpoint := filepath.Join(config, updatePGSocketDir)
+	first, err := renderUpdatePGConfig(updatePGConfigFixture, []updatePGRole{updatePGBootstrap, updatePGProof})
+	updateHoldCheck(t, err)
+	recovery, err := renderUpdatePGConfig(updatePGConfigFixture, []updatePGRole{updatePGBootstrap})
+	updateHoldCheck(t, err)
+	ctx := t.Context()
+	updateHoldCheck(t, store.prepareUpdatePGProfile(ctx, config, endpoint, first, false))
+	initialPath := filepath.Join(config, "pg_hba.conf")
+	firstInfo, err := os.Stat(initialPath)
+	updateHoldCheck(t, err)
+	if err := store.prepareUpdatePGProfile(ctx, config, endpoint, recovery, true); err != nil {
+		t.Fatal("recovery failed to publish its own access file")
+	}
+	for _, row := range []struct {
+		file string
+		want []byte
+	}{
+		{"pg_hba.conf", first.hba},
+		{"pg_hba.recovery.conf", recovery.hba},
+	} {
+		actual, err := os.ReadFile(filepath.Join(config, row.file))
+		if err != nil || string(actual) != string(row.want) {
+			t.Fatal("private access profiles were not published independently")
+		}
+	}
+	updateHoldCheck(t, store.prepareUpdatePGProfile(ctx, config, endpoint, recovery, true))
+	current, err := os.Stat(initialPath)
+	updateHoldCheck(t, err)
+	if !os.SameFile(firstInfo, current) {
+		t.Fatal("recovery replaced the initial access file")
+	}
+	if err := store.prepareUpdatePGProfile(ctx, config, endpoint, first, true); err == nil {
+		t.Fatal("recovery replaced a different published access file")
+	}
+}
+
+func TestUpdatePGStartupAccessFile(t *testing.T) {
+	profile := t.TempDir()
+	for _, row := range []struct {
+		name, hba  string
+		recovering bool
+		want       error
+	}{
+		{"initial", "pg_hba.conf", false, nil},
+		{"recovery", "pg_hba.recovery.conf", true, nil},
+		{"initial_using_recovery", "pg_hba.recovery.conf", false, errUpdatePGConfig},
+		{"recovery_using_initial", "pg_hba.conf", true, errUpdatePGConfig},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			observed := [][]byte{[]byte("12345"), []byte(filepath.Join(profile, "postgresql.conf")),
+				[]byte(filepath.Join(profile, row.hba)), []byte(filepath.Join(profile, "pg_ident.conf")), []byte("true"), []byte("123456789")}
+			started, err := checkUpdatePGStartup(observed, profile, "12345", row.recovering)
+			if err != row.want || (err == nil && started != 123456789) {
+				t.Fatal("startup observation accepted a different access profile or rejected the expected one")
+			}
+		})
+	}
+}
+
 func TestUpdatePGDescriptorPath(t *testing.T) {
 	dir, err := os.Open(t.TempDir())
 	if err != nil {
@@ -320,7 +386,20 @@ func TestUpdatePGDescriptorPath(t *testing.T) {
 	}
 }
 
-func TestUpdatePostgresNativeLifecycle(t *testing.T) {
+type updatePGNativeFixture struct {
+	ctx                            context.Context
+	store                          updateStore
+	start                          updatePGStart
+	process                        updateLaunchedProcess
+	inc                            updatePGIncarnation
+	copyDir, profileDir, socketDir string
+	prove                          func() *updateAllGone
+	register                       func(updateLaunchedProcess)
+	poison                         map[string]string
+}
+
+func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...update.Schemas) updatePGNativeFixture {
+	t.Helper()
 	bin := updateColdNativeBin(t, os.Getenv("WITSELF_LOCALCELL_PGBIN"), "initdb", "postgres", "pg_controldata")
 	if os.Geteuid() == 0 {
 		t.Skip("the native PostgreSQL lifecycle requires an ordinary user")
@@ -362,6 +441,9 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 		t.Fatal("could not measure the PostgreSQL fixture version")
 	}
 	prep.plan.SourcePostgreSQL, prep.plan.TargetPostgreSQL = fields[2], fields[2]
+	if len(schemas) != 0 {
+		prep.plan.SchemaFrom, prep.plan.SchemaTo = schemas[0], schemas[0]
+	}
 	bindUpdatePlanFixture(t, &prep.updatePreparation, prep.plan, prep.journal)
 	updateHoldCheck(t, store.publishUpdatePreparation(t.Context(), prep))
 	scope := updatePermitScope{store.scope.InstallationID, prep.OperationID, prep.Initial.Counter, prep.Data}
@@ -373,7 +455,7 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 		t.Fatal("native fixture must require the short socket name at the Linux installation limit")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
-	defer cancel()
+	t.Cleanup(cancel)
 	const fixturePassword = "native-pg-only-fixture-password"
 	source := filepath.Join(base, "source")
 	run := func(tool, input string, args ...string) {
@@ -431,7 +513,7 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 	updateHoldCheck(t, err)
 	start := updatePGStart{intent: updatePermitIntent{Scope: scope, Program: "postgres", ProgramDigest: hex.EncodeToString(digest[:]),
 		Attempt: "attempt_aaaaaaaaaaaaaaaa", Boot: boot}, inventory: updatePGInventory{control.SystemIdentifier, settings},
-		roles: []updatePGRole{updatePGBootstrap}, password: fixturePassword}
+		roles: roles, password: fixturePassword}
 	prove := func() *updateAllGone {
 		t.Helper()
 		for {
@@ -472,55 +554,71 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 	first, firstID, err := store.startUpdatePostgres(ctx, start)
 	register(first)
 	updateHoldCheck(t, err)
-	assertUpdatePGNativeSession(ctx, t, first, firstID, socketDir, profileDir, start)
+	return updatePGNativeFixture{
+		ctx: ctx, store: store, start: start, process: first, inc: firstID,
+		copyDir: copyDir, profileDir: profileDir, socketDir: socketDir, prove: prove, register: register, poison: poison,
+	}
+}
+
+func TestUpdatePostgresNativeLifecycle(t *testing.T) {
+	f := newUpdatePGNativeFixture(t, []updatePGRole{updatePGBootstrap, updatePGProof})
+	ctx, store, start := f.ctx, f.store, f.start
+	first, firstID := f.process, f.inc
+	assertUpdatePGNativeSession(ctx, t, first, firstID, f.socketDir, f.profileDir, start, false)
 	assertUpdatePGNativeNoTCP(t, first.PID)
-	final := testUpdateSQLNative(ctx, t, store, start, first, firstID, socketDir)
+	final := testUpdateSQLNative(ctx, t, store, start, first, firstID, f.socketDir)
 
 	second := start
 	second.intent.Attempt = "attempt_bbbbbbbbbbbbbbbb"
 	unexpected, _, err := store.startUpdatePostgres(ctx, second)
-	register(unexpected)
+	f.register(unexpected)
 	if err != errUpdatePGSecond {
 		t.Fatal("a second postmaster was not refused")
 	}
 	// This is the deliberate power-loss fault. Both normal cleanup and proof
 	// of the dirty postmaster's departure use the production exit protocol.
 	updateHoldCheck(t, unix.PidfdSendSignal(int(first.Handle.Fd()), unix.SIGKILL, nil, 0))
-	departed := prove()
+	departed := f.prove()
 	unexpected, _, err = store.startUpdatePostgres(ctx, second)
-	register(unexpected)
+	f.register(unexpected)
 	if err != errUpdatePGDirty {
 		t.Fatal("a killed PostgreSQL was not classified as dirty")
 	}
+	unexpected, _, err = store.recoverUpdatePostgres(ctx, second, departed)
+	f.register(unexpected)
+	if err != errUpdatePGProfile {
+		t.Fatal("recovery admitted an access list containing the proof login")
+	}
+	second.roles = []updatePGRole{updatePGBootstrap}
 	recovery, recoveredID, err := store.recoverUpdatePostgres(ctx, second, departed)
-	register(recovery)
+	f.register(recovery)
 	updateHoldCheck(t, err)
 	if firstID == recoveredID {
 		t.Fatal("recovery reused the previous startup incarnation")
 	}
-	assertUpdatePGNativeSession(ctx, t, recovery, recoveredID, socketDir, profileDir, start)
+	assertUpdatePGNativeSession(ctx, t, recovery, recoveredID, f.socketDir, f.profileDir, second, true)
 	assertUpdatePGNativeNoTCP(t, recovery.PID)
 	testUpdateSQLNativeRecovery(ctx, t, store, second, recovery, recoveredID, final)
-	departed = prove()
-	clean, after, err := cell.readUpdatePGControl(ctx, copyDir)
-	if err != nil || clean.State != "shut down" || clean.SystemIdentifier != control.SystemIdentifier || after != settings {
+	departed = f.prove()
+	clean, after, err := store.cell.readUpdatePGControl(ctx, f.copyDir)
+	if err != nil || clean.State != "shut down" || clean.SystemIdentifier != start.inventory.system || after != start.inventory.settings {
 		t.Fatal("native recovery did not leave the original clean control identity")
 	}
 	second.intent.Attempt = "attempt_cccccccccccccccc"
 	unexpected, _, err = store.recoverUpdatePostgres(ctx, second, departed)
-	register(unexpected)
+	f.register(unexpected)
 	if err != errUpdatePGClean {
 		t.Fatal("recovery accepted a clean PostgreSQL copy")
 	}
-	for name, data := range poison {
-		actual, err := os.ReadFile(filepath.Join(copyDir, name))
+	for name, data := range f.poison {
+		actual, err := os.ReadFile(filepath.Join(f.copyDir, name))
 		if err != nil || string(actual) != data {
 			t.Fatal("copied PostgreSQL configuration changed")
 		}
 	}
 }
 
-func assertUpdatePGNativeSession(ctx context.Context, t *testing.T, process updateLaunchedProcess, incarnation updatePGIncarnation, socketDir, profileDir string, start updatePGStart) {
+func assertUpdatePGNativeSession(ctx context.Context, t *testing.T, process updateLaunchedProcess, incarnation updatePGIncarnation, socketDir, profileDir string, start updatePGStart, recovering bool) {
 	t.Helper()
 	held, err := openUpdatePGDir(unix.AT_FDCWD, socketDir)
 	updateHoldCheck(t, err)
@@ -554,7 +652,11 @@ func assertUpdatePGNativeSession(ctx context.Context, t *testing.T, process upda
 			rendered[name] = strings.Trim(value, "'")
 		}
 	}
-	selectors := map[string]string{"config_file": updatePGMain, "hba_file": updatePGHBA, "ident_file": updatePGIdent}
+	hba := "pg_hba.conf"
+	if recovering {
+		hba = "pg_hba.recovery.conf"
+	}
+	selectors := map[string]string{"config_file": updatePGMain, "hba_file": hba, "ident_file": updatePGIdent}
 	for _, row := range result[0].Rows {
 		name, value, source, file := string(row[0]), string(row[1]), string(row[2]), string(row[3])
 		if file != "" && file != filepath.Join(profileDir, updatePGMain) {

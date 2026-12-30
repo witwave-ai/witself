@@ -68,7 +68,8 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 	startCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)
 	defer cancel()
 	intent := start.intent
-	intent.Role = updatePGPermitRole(gone != nil)
+	recovering := gone != nil
+	intent.Role = updatePGPermitRole(recovering)
 	var departed []string
 	if gone != nil {
 		departed = gone.attempts
@@ -109,10 +110,10 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 	if err != nil {
 		return p, ready, err
 	}
-	if !slices.Contains(start.roles, updatePGBootstrap) {
+	if !updatePGStartRoles(start.roles, recovering) {
 		return p, ready, errUpdatePGProfile
 	}
-	if err := s.prepareUpdatePGProfile(startCtx, config, endpoint, profile); err != nil {
+	if err := s.prepareUpdatePGProfile(startCtx, config, endpoint, profile, recovering); err != nil {
 		return p, ready, err
 	}
 	socketDir, err := openUpdatePGDir(int(opDir.Fd()), updatePGConfigDir+"/"+updatePGSocketDir)
@@ -126,13 +127,13 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 	if !sameUpdatePGDir(opDir, op) || !sameUpdatePGDir(copyDir, dir) || !sameUpdatePGDir(socketDir, endpoint) {
 		return p, ready, errUpdatePGLayout
 	}
-	args := append([]string{s.cell.path(intent.Program)}, updatePGArgs(dir, config)...)
+	args := append([]string{s.cell.path(intent.Program)}, updatePGArgs(dir, config, recovering)...)
 	args = append(args, "-c", "cluster_name="+updateSQLMarker(intent.Scope))
 	p, err = launchUpdateProcess(startCtx, s, intent, args, []string{"LC_ALL=C", "LANG=C"}, nil, nil)
 	if err != nil {
 		return p, ready, err
 	}
-	ready, err = s.waitUpdatePG(startCtx, p, dir, socketDir, cfg, start.inventory.system)
+	ready, err = s.waitUpdatePG(startCtx, p, dir, socketDir, cfg, start.inventory.system, recovering)
 	if err == nil {
 		working, workErr := processWorksIn(p.PID, dir)
 		if workErr != nil || !working || !sameUpdatePGDir(copyDir, dir) || !sameUpdatePGDir(socketDir, endpoint) {
@@ -142,7 +143,7 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 	return p, ready, err
 }
 
-func (s updateStore) prepareUpdatePGProfile(ctx context.Context, config, endpoint string, profile updatePGConfig) error {
+func (s updateStore) prepareUpdatePGProfile(ctx context.Context, config, endpoint string, profile updatePGConfig, recovering bool) error {
 	for _, name := range []string{config, endpoint} {
 		if !updateProcessHolds(ctx, s) {
 			return errUpdateStoreScope
@@ -164,7 +165,7 @@ func (s updateStore) prepareUpdatePGProfile(ctx context.Context, config, endpoin
 		name string
 		data []byte
 	}{
-		{updatePGMain, profile.main}, {updatePGHBA, profile.hba}, {updatePGIdent, profile.ident},
+		{updatePGMain, profile.main}, {updatePGHBAName(recovering), profile.hba}, {updatePGIdent, profile.ident},
 	} {
 		if err := s.ensureUpdateStoreRecord(ctx, filepath.Join(config, file.name), file.data); err != nil {
 			return err
@@ -322,7 +323,7 @@ func updatePGReadPID(raw []byte, dir string, pid int) (int64, error) {
 	return epoch, nil
 }
 
-func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedProcess, dir string, socket *os.File, config *pgconn.Config, system string) (updatePGIncarnation, error) {
+func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedProcess, dir string, socket *os.File, config *pgconn.Config, system string, recovering bool) (updatePGIncarnation, error) {
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for ctx.Err() == nil {
@@ -345,7 +346,7 @@ func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedPro
 			return updatePGIncarnation{}, err
 		}
 		if started != 0 {
-			id, sqlStart, err := connectUpdatePG(ctx, socket, config, process, filepath.Join(filepath.Dir(filepath.Dir(dir)), updatePGConfigDir), system)
+			id, sqlStart, err := connectUpdatePG(ctx, socket, config, process, filepath.Join(filepath.Dir(filepath.Dir(dir)), updatePGConfigDir), system, recovering)
 			if err == nil {
 				next, nextErr := readUpdateStoreBytes(ctx, name)
 				epoch, pidErr := updatePGReadPID(next, dir, process.PID)
@@ -444,7 +445,7 @@ func checkUpdatePGBackend(pid, postmaster int) bool {
 		len(uids) == 4 && uids[0] == uid && uids[1] == uid && len(parent) == 1 && parent[0] == strconv.Itoa(postmaster)
 }
 
-func connectUpdatePG(ctx context.Context, dir *os.File, config *pgconn.Config, process updateLaunchedProcess, profile, system string) (updatePGSocketID, int64, error) {
+func connectUpdatePG(ctx context.Context, dir *os.File, config *pgconn.Config, process updateLaunchedProcess, profile, system string, recovering bool) (updatePGSocketID, int64, error) {
 	var started int64
 	id, err := withUpdatePGSession(ctx, dir, config, process, func(session *pgconn.PgConn) error {
 		results, err := session.Exec(ctx, `SELECT system_identifier::pg_catalog.text, pg_catalog.current_setting('config_file'),
@@ -455,21 +456,25 @@ func connectUpdatePG(ctx context.Context, dir *os.File, config *pgconn.Config, p
 		if err != nil || len(results) != 1 || len(results[0].Rows) != 1 {
 			return errUpdatePGSystem
 		}
-		row := results[0].Rows[0]
-		if len(row) != 6 || string(row[0]) != system {
-			return errUpdatePGSystem
-		}
-		if string(row[1]) != filepath.Join(profile, updatePGMain) || string(row[2]) != filepath.Join(profile, updatePGHBA) ||
-			string(row[3]) != filepath.Join(profile, updatePGIdent) || string(row[4]) != "true" {
-			return errUpdatePGConfig
-		}
-		started, err = strconv.ParseInt(string(row[5]), 10, 64)
-		if err != nil || started <= 0 {
-			return errUpdatePGReadyPID
-		}
-		return nil
+		started, err = checkUpdatePGStartup(results[0].Rows[0], profile, system, recovering)
+		return err
 	})
 	return id, started, err
+}
+
+func checkUpdatePGStartup(row [][]byte, profile, system string, recovering bool) (int64, error) {
+	if len(row) != 6 || string(row[0]) != system {
+		return 0, errUpdatePGSystem
+	}
+	if string(row[1]) != filepath.Join(profile, updatePGMain) || string(row[2]) != filepath.Join(profile, updatePGHBAName(recovering)) ||
+		string(row[3]) != filepath.Join(profile, updatePGIdent) || string(row[4]) != "true" {
+		return 0, errUpdatePGConfig
+	}
+	started, err := strconv.ParseInt(string(row[5]), 10, 64)
+	if err != nil || started <= 0 {
+		return 0, errUpdatePGReadyPID
+	}
+	return started, nil
 }
 
 func withUpdatePGSession(ctx context.Context, dir *os.File, config *pgconn.Config, process updateLaunchedProcess, use func(*pgconn.PgConn) error) (updatePGSocketID, error) {

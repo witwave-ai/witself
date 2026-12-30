@@ -51,6 +51,8 @@ FROM pg_control_system(), principals WHERE current_user='localcell' AND session_
    OR $1::oid<>0 AND (setrole=$1::oid OR strpos(array_to_string(setconfig,','),'witself_update_proof')>0))
  AND NOT EXISTS (SELECT FROM pg_auth_members WHERE $1::oid IN (roleid,member,grantor)
    OR (SELECT oid FROM proof) IN (roleid,member,grantor))
+ AND NOT EXISTS (SELECT FROM pg_shdepend WHERE refclassid='pg_authid'::regclass AND refobjid=(SELECT oid FROM proof)
+   AND (deptype='o' OR classid='pg_default_acl'::regclass))
  AND NOT EXISTS (SELECT FROM pg_shdepend WHERE $1::oid<>0 AND refclassid='pg_authid'::regclass AND refobjid=$1::oid)`
 
 func observeUpdateSQL(ctx context.Context, session *pgconn.PgConn, oldProof uint32) (update.SQLReading, int64, error) {

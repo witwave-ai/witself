@@ -3,6 +3,7 @@ package localcell
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 )
 
 const (
@@ -11,9 +12,11 @@ const (
 	updatePGSocketRelative            = "../../" + updatePGConfigDir + "/" + updatePGSocketDir
 	updatePGMain                      = "postgresql.conf"
 	updatePGHBA                       = "pg_hba.conf"
+	updatePGRecoveryHBA               = "pg_hba.recovery.conf"
 	updatePGIdent                     = "pg_ident.conf"
 	updatePGPort                      = 5432
 	updatePGSocketName                = ".s.PGSQL.5432"
+	updateProofRole                   = "witself_update_proof"
 	errUpdatePGProfile     fixedCause = "localcell: update PostgreSQL profile is invalid"
 )
 
@@ -39,13 +42,20 @@ func updatePGRoleName(role updatePGRole) (string, bool) {
 	case updatePGMigrator:
 		return installerMigratorRole, true
 	case updatePGProof:
-		return "witself_update_proof", true
+		return updateProofRole, true
 	default:
 		return "", false
 	}
 }
 
 type updatePGConfig struct{ main, hba, ident []byte }
+
+func updatePGStartRoles(roles []updatePGRole, recovering bool) bool {
+	if recovering {
+		return slices.Equal(roles, []updatePGRole{updatePGBootstrap})
+	}
+	return slices.Contains(roles, updatePGBootstrap)
+}
 
 func renderUpdatePGConfig(settings updatePGSettings, roles []updatePGRole) (updatePGConfig, error) {
 	if settings.connections < 1 || settings.workers < 0 || settings.walSenders < 0 || settings.prepared < 0 || settings.locks < 10 || len(roles) == 0 {
@@ -86,12 +96,19 @@ max_locks_per_transaction=%d
 // elsewhere. Allow only a file that cannot contribute any setting.
 func updatePGAutomaticAllowed(data []byte) bool { return drillOldConfig(data, true) == "" }
 
-func updatePGArgs(pgDir, configDir string) []string {
+func updatePGHBAName(recovering bool) string {
+	if recovering {
+		return updatePGRecoveryHBA
+	}
+	return updatePGHBA
+}
+
+func updatePGArgs(pgDir, configDir string, recovering bool) []string {
 	return []string{
 		"-D", pgDir,
 		"-c", "data_directory=" + pgDir,
 		"-c", "config_file=" + filepath.Join(configDir, updatePGMain),
-		"-c", "hba_file=" + filepath.Join(configDir, updatePGHBA),
+		"-c", "hba_file=" + filepath.Join(configDir, updatePGHBAName(recovering)),
 		"-c", "ident_file=" + filepath.Join(configDir, updatePGIdent),
 	}
 }
