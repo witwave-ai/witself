@@ -1,0 +1,414 @@
+package update
+
+import (
+	"go/parser"
+	"go/token"
+	"math"
+	"os"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func pairFixture() Pair {
+	return Pair{
+		Source:                 Set{ManifestDigest: strings.Repeat("a", 64), Channel: "stable", Sequence: 4, Tag: "v1.2.3"},
+		Target:                 Set{ManifestDigest: strings.Repeat("b", 64), Channel: "stable", Sequence: 6, Tag: "v1.2.5"},
+		Platform:               Platform{OS: "linux", Arch: "amd64"},
+		EligibleSourceSchemas:  []Schemas{{Core: 21, Sync: 31}, {Core: 23, Sync: 33}},
+		TargetSchemas:          Schemas{Core: 24, Sync: 34},
+		PostgreSQLMajor:        16,
+		SourceMinMinor:         9,
+		TargetMinMinor:         10,
+		LayoutVersion:          2,
+		PrincipalLayoutVersion: 1,
+		MigrationDigest:        strings.Repeat("c", 64),
+	}
+}
+
+func observePair(p Pair) Observed {
+	major := strconv.FormatUint(p.PostgreSQLMajor, 10)
+	o := Observed{
+		Source:                 p.Source,
+		Target:                 p.Target,
+		Platform:               p.Platform,
+		SourcePostgreSQL:       major + "." + strconv.FormatUint(p.SourceMinMinor, 10),
+		TargetPostgreSQL:       major + "." + strconv.FormatUint(p.TargetMinMinor, 10),
+		LayoutVersion:          p.LayoutVersion,
+		PrincipalLayoutVersion: p.PrincipalLayoutVersion,
+		RunningRelease:         strings.TrimPrefix(p.Target.Tag, "v"),
+	}
+	if len(p.EligibleSourceSchemas) > 0 {
+		o.InstalledSchemas = p.EligibleSourceSchemas[0]
+	}
+	return o
+}
+
+func checkResult(t *testing.T, got Pair, reason Reason, want Pair, wantReason Reason) {
+	t.Helper()
+	if reason != wantReason {
+		t.Fatalf("reason = %q, want %q", reason, wantReason)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("returned pair differs from expected pair")
+	}
+}
+
+func TestAdmitPairAllowed(t *testing.T) {
+	tests := []struct {
+		name  string
+		entry func(*Pair)
+		seen  func(*Observed)
+	}{
+		{name: "exact"},
+		{name: "digits_in_digest", entry: func(p *Pair) { p.Source.ManifestDigest = strings.Repeat("09af", 16) }},
+		{name: "second_eligible_schema_pair", seen: func(o *Observed) { o.InstalledSchemas = Schemas{Core: 23, Sync: 33} }},
+		{name: "dev_program", seen: func(o *Observed) { o.RunningRelease = "dev" }},
+		{name: "no_migration_equal_schemas", entry: func(p *Pair) {
+			p.MigrationDigest = ""
+			p.EligibleSourceSchemas = []Schemas{p.TargetSchemas}
+		}},
+		{name: "equal_schema_versions_with_migration", entry: func(p *Pair) {
+			p.TargetSchemas = p.EligibleSourceSchemas[1]
+		}},
+		{name: "largest_target_sequence", entry: func(p *Pair) { p.Target.Sequence = math.MaxUint64 }},
+		{name: "largest_consecutive_sequences", entry: func(p *Pair) {
+			p.Source.Sequence, p.Target.Sequence = math.MaxUint64-1, math.MaxUint64
+		}},
+		{name: "zero_minor", entry: func(p *Pair) { p.SourceMinMinor, p.TargetMinMinor = 0, 0 }},
+		{name: "largest_minor", entry: func(p *Pair) { p.SourceMinMinor, p.TargetMinMinor = math.MaxUint64, math.MaxUint64 }},
+		{name: "source_above_floor", seen: func(o *Observed) { o.SourcePostgreSQL = "16.10" }},
+		{name: "target_above_floor", seen: func(o *Observed) { o.TargetPostgreSQL = "16.100" }},
+		{name: "zero_principal_layout", entry: func(p *Pair) { p.PrincipalLayoutVersion = 0 }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pairFixture()
+			if tc.entry != nil {
+				tc.entry(&p)
+			}
+			o := observePair(p)
+			if tc.seen != nil {
+				tc.seen(&o)
+			}
+			got, reason := AdmitPair([]Pair{p}, o)
+			checkResult(t, got, reason, p, ReasonAllowed)
+		})
+	}
+}
+
+func TestAdmitPairObservation(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*Observed)
+		want   Reason
+	}{
+		{"platform_os", func(o *Observed) { o.Platform.OS = "darwin" }, ReasonPlatform},
+		{"platform_arch", func(o *Observed) { o.Platform.Arch = "arm64" }, ReasonPlatform},
+		{"source_digest", func(o *Observed) { o.Source.ManifestDigest = strings.Repeat("d", 64) }, ReasonSource},
+		{"source_channel", func(o *Observed) { o.Source.Channel = "other" }, ReasonSource},
+		{"source_sequence_lower", func(o *Observed) { o.Source.Sequence-- }, ReasonSource},
+		{"source_sequence_higher", func(o *Observed) { o.Source.Sequence++ }, ReasonSource},
+		{"source_tag_earlier", func(o *Observed) { o.Source.Tag = "v1.2.2" }, ReasonSource},
+		{"source_tag_later", func(o *Observed) { o.Source.Tag = "v1.2.4" }, ReasonSource},
+		{"target_digest", func(o *Observed) { o.Target.ManifestDigest = strings.Repeat("d", 64) }, ReasonTarget},
+		{"target_channel", func(o *Observed) { o.Target.Channel = "other" }, ReasonTarget},
+		{"target_sequence_lower", func(o *Observed) { o.Target.Sequence-- }, ReasonTarget},
+		{"target_sequence_higher", func(o *Observed) { o.Target.Sequence++ }, ReasonTarget},
+		{"target_tag_earlier", func(o *Observed) { o.Target.Tag = "v1.2.4" }, ReasonTarget},
+		{"target_tag_later", func(o *Observed) { o.Target.Tag = "v1.2.6" }, ReasonTarget},
+		{"running_release_earlier", func(o *Observed) { o.RunningRelease = "1.2.4" }, ReasonRelease},
+		{"running_release_later", func(o *Observed) { o.RunningRelease = "1.2.6" }, ReasonRelease},
+		{"running_release_empty", func(o *Observed) { o.RunningRelease = "" }, ReasonRelease},
+		{"running_release_snapshot", func(o *Observed) { o.RunningRelease = "1.2.5-SNAPSHOT" }, ReasonRelease},
+		{"installed_core_lower", func(o *Observed) { o.InstalledSchemas.Core-- }, ReasonSchemas},
+		{"installed_core_between", func(o *Observed) { o.InstalledSchemas.Core++ }, ReasonSchemas},
+		{"installed_sync_lower", func(o *Observed) { o.InstalledSchemas.Sync-- }, ReasonSchemas},
+		{"installed_sync_between", func(o *Observed) { o.InstalledSchemas.Sync++ }, ReasonSchemas},
+		{"schemas_mixed_core", func(o *Observed) { o.InstalledSchemas.Core = 23 }, ReasonSchemas},
+		{"schemas_mixed_sync", func(o *Observed) { o.InstalledSchemas.Sync = 33 }, ReasonSchemas},
+		{"source_postgres_below_floor", func(o *Observed) { o.SourcePostgreSQL = "16.8" }, ReasonSourcePostgreSQL},
+		{"source_postgres_lower_major", func(o *Observed) { o.SourcePostgreSQL = "15.9" }, ReasonSourcePostgreSQL},
+		{"source_postgres_higher_major", func(o *Observed) { o.SourcePostgreSQL = "17.9" }, ReasonSourcePostgreSQL},
+		{"source_postgres_empty", func(o *Observed) { o.SourcePostgreSQL = "" }, ReasonSourcePostgreSQL},
+		{"source_postgres_unknown", func(o *Observed) { o.SourcePostgreSQL = "unknown" }, ReasonSourcePostgreSQL},
+		{"source_postgres_minor_only", func(o *Observed) { o.SourcePostgreSQL = "9" }, ReasonSourcePostgreSQL},
+		{"source_postgres_major_only", func(o *Observed) { o.SourcePostgreSQL = "16" }, ReasonSourcePostgreSQL},
+		{"source_postgres_missing_minor", func(o *Observed) { o.SourcePostgreSQL = "16." }, ReasonSourcePostgreSQL},
+		{"source_postgres_major_leading_zero", func(o *Observed) { o.SourcePostgreSQL = "016.9" }, ReasonSourcePostgreSQL},
+		{"source_postgres_minor_leading_zero", func(o *Observed) { o.SourcePostgreSQL = "16.09" }, ReasonSourcePostgreSQL},
+		{"source_postgres_suffix", func(o *Observed) { o.SourcePostgreSQL = "16.9beta" }, ReasonSourcePostgreSQL},
+		{"source_postgres_third_component", func(o *Observed) { o.SourcePostgreSQL = "16.9.1" }, ReasonSourcePostgreSQL},
+		{"source_postgres_signed_minor", func(o *Observed) { o.SourcePostgreSQL = "16.+9" }, ReasonSourcePostgreSQL},
+		{"source_postgres_whitespace", func(o *Observed) { o.SourcePostgreSQL = "16.9 " }, ReasonSourcePostgreSQL},
+		{"target_postgres_below_floor", func(o *Observed) { o.TargetPostgreSQL = "16.9" }, ReasonTargetPostgreSQL},
+		{"target_postgres_lower_major", func(o *Observed) { o.TargetPostgreSQL = "15.10" }, ReasonTargetPostgreSQL},
+		{"target_postgres_higher_major", func(o *Observed) { o.TargetPostgreSQL = "17.10" }, ReasonTargetPostgreSQL},
+		{"target_postgres_empty", func(o *Observed) { o.TargetPostgreSQL = "" }, ReasonTargetPostgreSQL},
+		{"target_postgres_unknown", func(o *Observed) { o.TargetPostgreSQL = "unknown" }, ReasonTargetPostgreSQL},
+		{"target_postgres_leading_zero", func(o *Observed) { o.TargetPostgreSQL = "16.010" }, ReasonTargetPostgreSQL},
+		{"target_postgres_suffix", func(o *Observed) { o.TargetPostgreSQL = "16.10beta" }, ReasonTargetPostgreSQL},
+		{"target_postgres_minor_overflow", func(o *Observed) { o.TargetPostgreSQL = "16.18446744073709551616" }, ReasonTargetPostgreSQL},
+		{"postgres_downgrade_above_floors", func(o *Observed) { o.SourcePostgreSQL = "16.11" }, ReasonPostgreSQLDowngrade},
+		{"layout_lower", func(o *Observed) { o.LayoutVersion-- }, ReasonLayout},
+		{"layout_higher", func(o *Observed) { o.LayoutVersion++ }, ReasonLayout},
+		{"principal_layout_lower", func(o *Observed) { o.PrincipalLayoutVersion-- }, ReasonPrincipalLayout},
+		{"principal_layout_higher", func(o *Observed) { o.PrincipalLayoutVersion++ }, ReasonPrincipalLayout},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pairFixture()
+			o := observePair(p)
+			tc.change(&o)
+			got, reason := AdmitPair([]Pair{p}, o)
+			checkResult(t, got, reason, Pair{}, tc.want)
+		})
+	}
+}
+
+func TestAdmitPairInvalidEntry(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*Pair)
+	}{
+		{"source_digest_missing", func(p *Pair) { p.Source.ManifestDigest = "" }},
+		{"target_digest_wrong_length", func(p *Pair) { p.Target.ManifestDigest = strings.Repeat("b", 63) }},
+		{"target_digest_nonhex", func(p *Pair) { p.Target.ManifestDigest = strings.Repeat("g", 64) }},
+		{"target_digest_uppercase", func(p *Pair) { p.Target.ManifestDigest = strings.Repeat("B", 64) }},
+		{"digest_unchanged", func(p *Pair) { p.Target.ManifestDigest = p.Source.ManifestDigest }},
+		{"channel_changed", func(p *Pair) { p.Target.Channel = "other" }},
+		{"source_channel_missing", func(p *Pair) { p.Source.Channel = "" }},
+		{"target_channel_missing", func(p *Pair) { p.Target.Channel = "" }},
+		{"both_channels_missing", func(p *Pair) { p.Source.Channel, p.Target.Channel = "", "" }},
+		{"source_sequence_zero", func(p *Pair) { p.Source.Sequence = 0 }},
+		{"target_sequence_zero", func(p *Pair) { p.Target.Sequence = 0 }},
+		{"target_sequence_equal", func(p *Pair) { p.Target.Sequence = p.Source.Sequence }},
+		{"target_sequence_earlier", func(p *Pair) { p.Target.Sequence = p.Source.Sequence - 1 }},
+		{"source_tag_missing", func(p *Pair) { p.Source.Tag = "" }},
+		{"target_tag_missing", func(p *Pair) { p.Target.Tag = "" }},
+		{"platform_os", func(p *Pair) { p.Platform.OS = "darwin" }},
+		{"platform_arch", func(p *Pair) { p.Platform.Arch = "arm64" }},
+		{"postgres_major_lower", func(p *Pair) { p.PostgreSQLMajor = 15 }},
+		{"postgres_major_higher", func(p *Pair) { p.PostgreSQLMajor = 17 }},
+		{"target_minor_floor_earlier", func(p *Pair) { p.TargetMinMinor = p.SourceMinMinor - 1 }},
+		{"layout_zero", func(p *Pair) { p.LayoutVersion = 0 }},
+		{"principal_layout_negative", func(p *Pair) { p.PrincipalLayoutVersion = -1 }},
+		{"no_eligible_schemas", func(p *Pair) { p.EligibleSourceSchemas = nil }},
+		{"source_core_negative", func(p *Pair) { p.EligibleSourceSchemas[1].Core = -1 }},
+		{"source_sync_negative", func(p *Pair) { p.EligibleSourceSchemas[1].Sync = -1 }},
+		{"target_core_before_second_source", func(p *Pair) { p.TargetSchemas.Core = 22 }},
+		{"target_sync_before_second_source", func(p *Pair) { p.TargetSchemas.Sync = 32 }},
+		{"migration_digest_invalid", func(p *Pair) { p.MigrationDigest = "unknown" }},
+		{"migration_digest_missing", func(p *Pair) { p.MigrationDigest = "" }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pairFixture()
+			tc.change(&p)
+			got, reason := AdmitPair([]Pair{p}, observePair(p))
+			checkResult(t, got, reason, Pair{}, ReasonInvalidEntry)
+		})
+	}
+}
+
+func TestAdmitPairNoMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Schemas)
+	}{
+		{"core_changes", func(s *Schemas) { s.Core++ }},
+		{"sync_changes", func(s *Schemas) { s.Sync++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pairFixture()
+			p.MigrationDigest = ""
+			p.EligibleSourceSchemas = []Schemas{p.TargetSchemas}
+			tc.change(&p.TargetSchemas)
+			got, reason := AdmitPair([]Pair{p}, observePair(p))
+			checkResult(t, got, reason, Pair{}, ReasonInvalidEntry)
+		})
+	}
+}
+
+func TestAdmitPairExactVersionWithoutFloor(t *testing.T) {
+	p := pairFixture()
+	p.SourceMinMinor, p.TargetMinMinor = 0, 0
+	for _, tc := range []struct {
+		name   string
+		change func(*Observed)
+		want   Reason
+	}{
+		{"source", func(o *Observed) { o.SourcePostgreSQL = "" }, ReasonSourcePostgreSQL},
+		{"target", func(o *Observed) { o.TargetPostgreSQL = "" }, ReasonTargetPostgreSQL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := observePair(p)
+			tc.change(&o)
+			got, reason := AdmitPair([]Pair{p}, o)
+			checkResult(t, got, reason, Pair{}, tc.want)
+		})
+	}
+}
+
+func TestAdmitPairReasonOrder(t *testing.T) {
+	t.Run("invalid_entry_before_platform", func(t *testing.T) {
+		p := pairFixture()
+		o := observePair(p)
+		p.MigrationDigest = ""
+		o.Platform.OS = "darwin"
+		got, reason := AdmitPair([]Pair{p}, o)
+		checkResult(t, got, reason, Pair{}, ReasonInvalidEntry)
+	})
+
+	// Each adjacent pair isolates one priority relationship.
+	faults := []struct {
+		name   string
+		change func(*Observed)
+		want   Reason
+	}{
+		{"platform", func(o *Observed) { o.Platform.OS = "darwin" }, ReasonPlatform},
+		{"source", func(o *Observed) { o.Source.Sequence-- }, ReasonSource},
+		{"target", func(o *Observed) { o.Target.Sequence++ }, ReasonTarget},
+		{"release", func(o *Observed) { o.RunningRelease = "other" }, ReasonRelease},
+		{"schemas", func(o *Observed) { o.InstalledSchemas.Core-- }, ReasonSchemas},
+		{"source_postgres", func(o *Observed) { o.SourcePostgreSQL = "" }, ReasonSourcePostgreSQL},
+		{"target_postgres", func(o *Observed) { o.TargetPostgreSQL = "16.9" }, ReasonTargetPostgreSQL},
+		{"postgres_downgrade", func(o *Observed) { o.SourcePostgreSQL = "16.11" }, ReasonPostgreSQLDowngrade},
+		{"layout", func(o *Observed) { o.LayoutVersion++ }, ReasonLayout},
+		{"principal_layout", func(o *Observed) { o.PrincipalLayoutVersion++ }, ReasonPrincipalLayout},
+	}
+	for i := 0; i < len(faults)-1; i++ {
+		early, late := faults[i], faults[i+1]
+		t.Run(early.name+"_before_"+late.name, func(t *testing.T) {
+			p := pairFixture()
+			o := observePair(p)
+			late.change(&o)
+			early.change(&o)
+			got, reason := AdmitPair([]Pair{p}, o)
+			checkResult(t, got, reason, Pair{}, early.want)
+		})
+	}
+}
+
+func TestAdmitPairList(t *testing.T) {
+	p := pairFixture()
+	o := observePair(p)
+	clashing := pairFixture()
+	clashing.MigrationDigest = strings.Repeat("d", 64)
+	bad := pairFixture()
+	bad.MigrationDigest = ""
+	unrelated := pairFixture()
+	unrelated.Source.ManifestDigest = strings.Repeat("e", 64)
+	nearby := pairFixture()
+	nearby.LayoutVersion++
+	tests := []struct {
+		name    string
+		entries []Pair
+		want    Pair
+		reason  Reason
+	}{
+		{"empty", nil, Pair{}, ReasonEmpty},
+		{"same_entry_twice", []Pair{p, p}, Pair{}, ReasonAmbiguous},
+		{"two_different_matches", []Pair{p, clashing}, Pair{}, ReasonAmbiguous},
+		{"invalid_entry_does_not_hide_match", []Pair{bad, p}, p, ReasonAllowed},
+		{"unrelated_entry_does_not_hide_match", []Pair{unrelated, p}, p, ReasonAllowed},
+		{"invalid_entry_does_not_hide_refusal", []Pair{bad, nearby}, Pair{}, ReasonLayout},
+		{"closest_refusal_after_unrelated_entry", []Pair{unrelated, nearby}, Pair{}, ReasonLayout},
+		{"closest_refusal_before_unrelated_entry", []Pair{nearby, unrelated}, Pair{}, ReasonLayout},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reason := AdmitPair(tc.entries, o)
+			checkResult(t, got, reason, tc.want, tc.reason)
+		})
+	}
+}
+
+func TestAdmitPairResultDoesNotShareSchemas(t *testing.T) {
+	p := pairFixture()
+	got, reason := AdmitPair([]Pair{p}, observePair(p))
+	checkResult(t, got, reason, p, ReasonAllowed)
+	want := p.EligibleSourceSchemas[0]
+	got.EligibleSourceSchemas[0].Core++
+	if p.EligibleSourceSchemas[0] != want {
+		t.Fatal("editing the returned schemas changed the input pair")
+	}
+}
+
+func TestAdmitProductionPairEmpty(t *testing.T) {
+	if len(production) != 0 {
+		t.Fatal("production contains an update pair")
+	}
+	for _, o := range []Observed{observePair(pairFixture()), {}} {
+		got, reason := AdmitProductionPair(o)
+		checkResult(t, got, reason, Pair{}, ReasonEmpty)
+	}
+}
+
+func TestPairReasonTokens(t *testing.T) {
+	reasons := [...]struct {
+		reason Reason
+		token  string
+	}{
+		{ReasonEmpty, "empty"},
+		{ReasonInvalidEntry, "invalid_entry"},
+		{ReasonPlatform, "platform"},
+		{ReasonSource, "source_set"},
+		{ReasonTarget, "target_set"},
+		{ReasonRelease, "running_release"},
+		{ReasonSchemas, "source_schemas"},
+		{ReasonSourcePostgreSQL, "source_postgresql"},
+		{ReasonTargetPostgreSQL, "target_postgresql"},
+		{ReasonPostgreSQLDowngrade, "postgresql_downgrade"},
+		{ReasonLayout, "layout"},
+		{ReasonPrincipalLayout, "principal_layout"},
+		{ReasonAmbiguous, "ambiguous"},
+		{ReasonAllowed, "allowed"},
+	}
+	for i, tc := range reasons {
+		t.Run(tc.token, func(t *testing.T) {
+			if got := tc.reason.String(); got != tc.token {
+				t.Fatalf("token = %q, want %q", got, tc.token)
+			}
+			if want := Reason(i + 1); tc.reason != want {
+				t.Fatalf("reason rank = %d, want %d", tc.reason, want)
+			}
+		})
+	}
+	for _, invalid := range []Reason{0, Reason(len(reasons) + 1), math.MaxUint8} {
+		if got := invalid.String(); got != "" {
+			t.Fatalf("unknown reason %d has token %q", invalid, got)
+		}
+	}
+}
+
+func TestPairImports(t *testing.T) {
+	files, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var imports []string
+	for _, file := range files {
+		name := file.Name()
+		if file.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		parsed, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range parsed.Imports {
+			path, err := strconv.Unquote(item.Path.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			imports = append(imports, path)
+		}
+	}
+	slices.Sort(imports)
+	if want := []string{"slices", "strconv", "strings"}; !slices.Equal(slices.Compact(imports), want) {
+		t.Fatalf("production imports = %q, want %q", imports, want)
+	}
+}

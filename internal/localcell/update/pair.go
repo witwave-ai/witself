@@ -1,0 +1,198 @@
+// Package update defines the admission rules for tested Local Cell release pairs.
+package update
+
+import (
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// Set identifies a verified component set.
+type Set struct {
+	ManifestDigest string
+	Channel        string
+	Sequence       uint64
+	Tag            string
+}
+
+// Platform identifies the operating system and architecture of both sets.
+type Platform struct{ OS, Arch string }
+
+// Schemas holds the core and sync schema versions together.
+type Schemas struct{ Core, Sync int }
+
+// Pair describes a tested update. An empty MigrationDigest means no migrations.
+type Pair struct {
+	Source, Target         Set
+	Platform               Platform
+	EligibleSourceSchemas  []Schemas
+	TargetSchemas          Schemas
+	PostgreSQLMajor        uint64
+	SourceMinMinor         uint64
+	TargetMinMinor         uint64
+	LayoutVersion          int
+	PrincipalLayoutVersion int
+	MigrationDigest        string
+}
+
+// Observed contains facts supplied by the caller. PostgreSQL measurements must
+// be exact major.minor strings, and RunningRelease is the program's raw version.
+type Observed struct {
+	Source, Target                     Set
+	Platform                           Platform
+	InstalledSchemas                   Schemas
+	SourcePostgreSQL, TargetPostgreSQL string
+	LayoutVersion                      int
+	PrincipalLayoutVersion             int
+	RunningRelease                     string
+}
+
+// Reason identifies a single admission outcome. Its order also ranks the
+// checks an entry reaches when comparing it with the observations.
+type Reason uint8
+
+// Admission reasons are ordered by how far an entry gets through the checks.
+const (
+	ReasonEmpty Reason = iota + 1
+	ReasonInvalidEntry
+	ReasonPlatform
+	ReasonSource
+	ReasonTarget
+	ReasonRelease
+	ReasonSchemas
+	ReasonSourcePostgreSQL
+	ReasonTargetPostgreSQL
+	ReasonPostgreSQLDowngrade
+	ReasonLayout
+	ReasonPrincipalLayout
+	ReasonAmbiguous
+	ReasonAllowed
+)
+
+// String returns the value-free outcome token.
+func (r Reason) String() string {
+	if r < ReasonEmpty || r > ReasonAllowed {
+		return ""
+	}
+	return [...]string{
+		ReasonEmpty:               "empty",
+		ReasonInvalidEntry:        "invalid_entry",
+		ReasonPlatform:            "platform",
+		ReasonSource:              "source_set",
+		ReasonTarget:              "target_set",
+		ReasonRelease:             "running_release",
+		ReasonSchemas:             "source_schemas",
+		ReasonSourcePostgreSQL:    "source_postgresql",
+		ReasonTargetPostgreSQL:    "target_postgresql",
+		ReasonPostgreSQLDowngrade: "postgresql_downgrade",
+		ReasonLayout:              "layout",
+		ReasonPrincipalLayout:     "principal_layout",
+		ReasonAmbiguous:           "ambiguous",
+		ReasonAllowed:             "allowed",
+	}[r]
+}
+
+var production = []Pair{}
+
+// AdmitProductionPair applies the shipped allowlist.
+func AdmitProductionPair(observed Observed) (Pair, Reason) {
+	return AdmitPair(production, observed)
+}
+
+// AdmitPair returns the sole sound matching entry, or a zero Pair on refusal.
+// When no entry matches, the first failure of the entry that passed the most
+// checks determines the reason, regardless of list order.
+func AdmitPair(entries []Pair, observed Observed) (Pair, Reason) {
+	var match Pair
+	best := ReasonEmpty
+	for _, entry := range entries {
+		reason := compare(entry, observed)
+		if reason == ReasonAllowed {
+			if best == ReasonAllowed {
+				return Pair{}, ReasonAmbiguous
+			}
+			match = entry
+		}
+		best = max(best, reason)
+	}
+	match.EligibleSourceSchemas = slices.Clone(match.EligibleSourceSchemas)
+	return match, best
+}
+
+func compare(entry Pair, observed Observed) Reason {
+	sourceMinor, sourceExact := postgresMinor(observed.SourcePostgreSQL)
+	targetMinor, targetExact := postgresMinor(observed.TargetPostgreSQL)
+	switch {
+	case !sound(entry):
+		return ReasonInvalidEntry
+	case observed.Platform != entry.Platform:
+		return ReasonPlatform
+	case observed.Source != entry.Source:
+		return ReasonSource
+	case observed.Target != entry.Target:
+		return ReasonTarget
+	// Match the installer: dev accepts any release, and other builds require
+	// their own tag, formed by prefixing their program version with v.
+	case observed.RunningRelease != "dev" && (observed.RunningRelease == "" || "v"+observed.RunningRelease != entry.Target.Tag):
+		return ReasonRelease
+	case !slices.Contains(entry.EligibleSourceSchemas, observed.InstalledSchemas):
+		return ReasonSchemas
+	case !sourceExact || sourceMinor < entry.SourceMinMinor:
+		return ReasonSourcePostgreSQL
+	case !targetExact || targetMinor < entry.TargetMinMinor:
+		return ReasonTargetPostgreSQL
+	case targetMinor < sourceMinor:
+		return ReasonPostgreSQLDowngrade
+	case observed.LayoutVersion != entry.LayoutVersion:
+		return ReasonLayout
+	case observed.PrincipalLayoutVersion != entry.PrincipalLayoutVersion:
+		return ReasonPrincipalLayout
+	default:
+		return ReasonAllowed
+	}
+}
+
+func sound(entry Pair) bool {
+	if !validSet(entry.Source) || !validSet(entry.Target) ||
+		entry.Source.Channel != entry.Target.Channel || entry.Source.Sequence >= entry.Target.Sequence ||
+		entry.Source.ManifestDigest == entry.Target.ManifestDigest ||
+		entry.Platform.OS != "linux" || entry.Platform.Arch != "amd64" ||
+		entry.PostgreSQLMajor != 16 || entry.TargetMinMinor < entry.SourceMinMinor ||
+		entry.LayoutVersion <= 0 || entry.PrincipalLayoutVersion < 0 ||
+		len(entry.EligibleSourceSchemas) == 0 || (entry.MigrationDigest != "" && !validDigest(entry.MigrationDigest)) {
+		return false
+	}
+	for _, source := range entry.EligibleSourceSchemas {
+		if source.Core < 0 || source.Sync < 0 ||
+			entry.TargetSchemas.Core < source.Core || entry.TargetSchemas.Sync < source.Sync ||
+			(entry.MigrationDigest == "" && entry.TargetSchemas != source) {
+			return false
+		}
+	}
+	return true
+}
+
+func validSet(set Set) bool {
+	return validDigest(set.ManifestDigest) && set.Channel != "" && set.Sequence != 0 && set.Tag != ""
+}
+
+func validDigest(digest string) bool {
+	if len(digest) != 64 {
+		return false
+	}
+	for _, c := range digest {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
+}
+
+func postgresMinor(version string) (uint64, bool) {
+	minor, ok := strings.CutPrefix(version, "16.")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(minor, 10, 64)
+	return n, err == nil && strconv.FormatUint(n, 10) == minor
+}
