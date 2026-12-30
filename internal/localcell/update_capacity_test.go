@@ -102,7 +102,7 @@ func TestUpdateCapacityTree(t *testing.T) {
 			}
 		}
 		for name, want := range map[string]uint64{"tree": 2, "staging": 3} {
-			got, err := measureUpdateCapacityTree(t.Context(), root, name, updateCapacityTestBlock)
+			got, err := measureUpdateCapacityTree(t.Context(), root, name, updateCapacityTestBlock, updateCapacityPrivate)
 			if err != nil || got.inodes != want {
 				t.Fatalf("each named tree has its own footprint: want %d inodes, got %+v, %v", want, got, err)
 			}
@@ -113,7 +113,7 @@ func TestUpdateCapacityTree(t *testing.T) {
 		if err := os.WriteFile(member, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		usage, err := measureUpdateCapacityTree(t.Context(), root, "tree/member", updateCapacityTestBlock)
+		usage, err := measureUpdateCapacityTree(t.Context(), root, "tree/member", updateCapacityTestBlock, updateCapacityPrivate)
 		if usage != (updateCapacityUsage{}) || !errors.Is(err, errUpdateCapacityUnknown) {
 			t.Fatalf("top entry must be a directory: %+v, %v", usage, err)
 		}
@@ -122,7 +122,7 @@ func TestUpdateCapacityTree(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = dir.Close() }()
-		usage, err = measureUpdateCapacityTree(t.Context(), dir, ".", updateCapacityTestBlock)
+		usage, err = measureUpdateCapacityTree(t.Context(), dir, ".", updateCapacityTestBlock, updateCapacityPrivate)
 		if err != nil || usage.inodes != 2 {
 			t.Fatalf("held directory itself can be measured: %+v, %v", usage, err)
 		}
@@ -136,7 +136,7 @@ func TestUpdateCapacityTree(t *testing.T) {
 		if err := os.Truncate(member, size); err != nil {
 			t.Fatal(err)
 		}
-		got, err := measureUpdateCapacityTree(t.Context(), root, "tree", updateCapacityTestBlock)
+		got, err := measureUpdateCapacityTree(t.Context(), root, "tree", updateCapacityTestBlock, updateCapacityPrivate)
 		if err != nil || got.copyBytes < size-1+2*updateCapacityTestBlock || got.copyBytes%updateCapacityTestBlock != 0 ||
 			got.occupiedBytes >= size || got.inodes != 2 {
 			t.Fatalf("sparse member must charge its rounded dense copy and both inodes: %+v, %v", got, err)
@@ -161,7 +161,7 @@ func TestUpdateCapacityTree(t *testing.T) {
 			if err := row.plant(member); err != nil {
 				t.Fatal(err)
 			}
-			got, err := measureUpdateCapacityTree(t.Context(), root, "tree", updateCapacityTestBlock)
+			got, err := measureUpdateCapacityTree(t.Context(), root, "tree", updateCapacityTestBlock, updateCapacityPrivate)
 			if got != (updateCapacityUsage{}) || !errors.Is(err, errUpdateCapacityUnknown) {
 				t.Fatalf("unsupported member must give an unknown tree: %+v, %v", got, err)
 			}
@@ -178,7 +178,7 @@ func TestUpdateCapacityTree(t *testing.T) {
 				t.Fatal(err)
 			}
 		}}
-		got, err := measureUpdateCapacityTree(ctx, root, "tree", updateCapacityTestBlock)
+		got, err := measureUpdateCapacityTree(ctx, root, "tree", updateCapacityTestBlock, updateCapacityPrivate)
 		if got != (updateCapacityUsage{}) || !errors.Is(err, errUpdateCapacityChanged) {
 			t.Fatalf("growth during measurement must refuse: %+v, %v", got, err)
 		}
@@ -198,9 +198,88 @@ func TestUpdateCapacityTree(t *testing.T) {
 				t.Fatal(err)
 			}
 		}}
-		got, err := measureUpdateCapacityTree(ctx, root, "tree", updateCapacityTestBlock)
+		got, err := measureUpdateCapacityTree(ctx, root, "tree", updateCapacityTestBlock, updateCapacityPrivate)
 		if got != (updateCapacityUsage{}) || !errors.Is(err, errUpdateCapacityChanged) {
 			t.Fatalf("post-listing change must refuse: %+v, %v", got, err)
+		}
+	})
+}
+
+func TestUpdateCapacityStagedProgram(t *testing.T) {
+	t.Run("sealed_generation", func(t *testing.T) {
+		root, member := updateCapacityFixture(t)
+		generation := filepath.Dir(member)
+		component := filepath.Join(generation, "component")
+		updateHoldCheck(t, os.Mkdir(component, 0o700))
+		for filename, mode := range map[string]os.FileMode{
+			filepath.Join(component, "data"):             0o644,
+			filepath.Join(component, "program"):          0o755,
+			filepath.Join(generation, "generation.json"): 0o600,
+		} {
+			updateHoldCheck(t, os.WriteFile(filename, []byte("staged entry"), 0o600))
+			updateHoldCheck(t, os.Chmod(filename, mode))
+		}
+		updateHoldCheck(t, os.Chmod(generation, 0o500))
+		t.Cleanup(func() { updateHoldCheck(t, os.Chmod(generation, 0o700)) })
+		got, err := measureUpdateCapacityTree(t.Context(), root, "tree", updateCapacityTestBlock, updateCapacityStagedProgram)
+		if err != nil || got.inodes != 5 || got.copyBytes < 5*updateCapacityTestBlock {
+			t.Fatalf("sealed generation and inventory footprint must be measured: %+v, %v", got, err)
+		}
+	})
+	t.Run("private_refuses_sealed_container", func(t *testing.T) {
+		root, member := updateCapacityFixture(t)
+		updateHoldCheck(t, os.Chmod(filepath.Dir(member), 0o500))
+		got, err := measureUpdateCapacityTree(t.Context(), root, "tree", updateCapacityTestBlock, updateCapacityPrivate)
+		if got != (updateCapacityUsage{}) || !errors.Is(err, errUpdateCapacityUnknown) {
+			t.Fatalf("the private policy must refuse a sealed container: %+v, %v", got, err)
+		}
+	})
+	for _, row := range []struct {
+		name   string
+		member string
+		mode   os.FileMode
+		dir    bool
+		inodes uint64
+	}{
+		{"inventory_data", "component/data", 0o644, false, 3},
+		{"inventory_program", "component/program", 0o755, false, 3},
+		{"generation_record", "generation.json", 0o600, false, 2},
+		{"nested_seal", "component", 0o500, true, 0},
+		{"public_directory", "component", 0o755, true, 0},
+		{"private_inventory_mode", "component/data", 0o600, false, 0},
+		{"nested_generation_record", "component/generation.json", 0o600, false, 0},
+		{"unsupported_inventory_mode", "component/program", 0o700, false, 0},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, member := updateCapacityFixture(t)
+			target := filepath.Join(filepath.Dir(member), row.member)
+			if row.dir {
+				updateHoldCheck(t, os.Mkdir(target, 0o700))
+			} else {
+				updateHoldCheck(t, os.MkdirAll(filepath.Dir(target), 0o700))
+				updateHoldCheck(t, os.WriteFile(target, nil, 0o600))
+			}
+			updateHoldCheck(t, os.Chmod(target, row.mode))
+			got, err := measureUpdateCapacityTree(t.Context(), root, "tree", updateCapacityTestBlock, updateCapacityStagedProgram)
+			if row.inodes != 0 {
+				if err != nil || got.inodes != row.inodes {
+					t.Fatalf("supported staged member must be measured: %+v, %v", got, err)
+				}
+				return
+			}
+			if got != (updateCapacityUsage{}) || !errors.Is(err, errUpdateCapacityUnknown) {
+				t.Fatalf("mode outside its staging position must be refused: %+v, %v", got, err)
+			}
+		})
+	}
+	t.Run("hard_link", func(t *testing.T) {
+		root, member := updateCapacityFixture(t)
+		updateHoldCheck(t, os.WriteFile(member, nil, 0o600))
+		updateHoldCheck(t, os.Chmod(member, 0o644))
+		updateHoldCheck(t, os.Link(member, member+"-link"))
+		got, err := measureUpdateCapacityTree(t.Context(), root, "tree", updateCapacityTestBlock, updateCapacityStagedProgram)
+		if got != (updateCapacityUsage{}) || !errors.Is(err, errUpdateCapacityUnknown) {
+			t.Fatalf("hard-linked staged inventory file must be refused: %+v, %v", got, err)
 		}
 	})
 }
@@ -239,7 +318,7 @@ func TestUpdateCapacityMount(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	got, err := measureUpdateCapacityTree(t.Context(), root, "tree", updateCapacityTestBlock)
+	got, err := measureUpdateCapacityTree(t.Context(), root, "tree", updateCapacityTestBlock, updateCapacityPrivate)
 	if got != (updateCapacityUsage{}) || !errors.Is(err, errUpdateCapacityUnknown) {
 		t.Fatalf("same-device second mount must be refused: %+v, %v", got, err)
 	}

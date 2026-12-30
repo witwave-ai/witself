@@ -16,10 +16,10 @@ func budgetFixture() (BudgetObservation, BudgetLimits) {
 		TrustBytes:    budgetValue(67), GenerationFolders: budgetValue(3),
 		GenerationBytes: budgetValue(49), TargetBytes: budgetValue(11), TargetExists: &targetPresent,
 		RecordBytes: []*uint64{budgetValue(23), budgetValue(39)}, BindingRevision: budgetValue(13),
-		BindingMoves: budgetValue(2), FreeBlocks: budgetValue(CheckpointReserve/block + 12),
-		BlockSize: budgetValue(block), OtherBlocks: budgetValue(8), FreeInodes: budgetValue(15),
+		BindingMoves: budgetValue(2), FreeBlocks: budgetValue(CheckpointReserve/block + 8 + 2 + 32 + 2),
+		BlockSize: budgetValue(block), OtherBlocks: budgetValue(8), FreeInodes: budgetValue(15 + 35),
 		NeededInodes: budgetValue(15), SourceBytes: budgetValue(block), MeasuredPeakBytes: budgetValue(0),
-		SettlementBytes: budgetValue(2 * block),
+		SettlementBytes: budgetValue(32 * block),
 	}, BudgetLimits{
 		Counter: 8, JournalRevision: 20, JournalRows: 24, JournalImageBytes: 92, TrustBytes: 67,
 		GenerationFolders: 4, GenerationBytes: 60, RecordBytes: []uint64{23, 39}, BindingRevision: 15,
@@ -62,9 +62,10 @@ func TestBudgetLimits(t *testing.T) {
 		{
 			reason: BudgetPrivateCopy, used: func(o *BudgetObservation) *uint64 { return o.SourceBytes },
 			at: func(o *BudgetObservation) {
-				*o.FreeBlocks -= 2
-				*o.SettlementBytes = 0
+				*o.FreeBlocks -= 32 + 2
 			},
+			// The working file fits exactly, leaving no room for settlement.
+			atWant: BudgetSettlement,
 		},
 		{reason: BudgetSettlement, used: func(o *BudgetObservation) *uint64 { return o.SettlementBytes }},
 	} {
@@ -148,6 +149,9 @@ func TestBudgetOverflow(t *testing.T) {
 		{BudgetBinding, func(o *BudgetObservation, lim *BudgetLimits) {
 			*o.BindingRevision, lim.BindingRevision = math.MaxUint64-1, math.MaxUint64
 		}},
+		{BudgetInodes, func(o *BudgetObservation, _ *BudgetLimits) {
+			*o.FreeInodes, *o.NeededInodes = math.MaxUint64, math.MaxUint64
+		}},
 		{BudgetPrivateCopy, func(o *BudgetObservation, _ *BudgetLimits) { *o.SourceBytes = math.MaxUint64 }},
 		{BudgetSettlement, func(o *BudgetObservation, _ *BudgetLimits) {
 			*o.FreeBlocks, *o.BlockSize, *o.SettlementBytes = math.MaxUint64, 1, math.MaxUint64
@@ -205,12 +209,30 @@ func TestBudgetAccounting(t *testing.T) {
 	})
 	t.Run("maximum_rounded_allocation", func(t *testing.T) {
 		o, lim := budgetFixture()
-		*o.MeasuredPeakBytes = math.MaxUint64
-		*o.FreeBlocks = *o.OtherBlocks + (1 << 52)
-		*o.SettlementBytes = 0
+		const workingBlocks = math.MaxInt64 / 4096
+		*o.MeasuredPeakBytes = workingBlocks * 4096
+		*o.FreeBlocks = *o.OtherBlocks + workingBlocks + 32 + 2
+		requireBudget(t, o, lim, BudgetFits)
+		*o.MeasuredPeakBytes++
+		requireBudget(t, o, lim, BudgetPrivateCopy)
+	})
+	t.Run("one_block_short", func(t *testing.T) {
+		o, lim := budgetFixture()
 		requireBudget(t, o, lim, BudgetFits)
 		*o.FreeBlocks--
-		requireBudget(t, o, lim, BudgetPrivateCopy)
+		requireBudget(t, o, lim, BudgetSettlement)
+	})
+	t.Run("one_name_short", func(t *testing.T) {
+		o, lim := budgetFixture()
+		*o.NeededInodes, *o.FreeInodes = 0, 35
+		requireBudget(t, o, lim, BudgetFits)
+		*o.FreeInodes--
+		requireBudget(t, o, lim, BudgetInodes)
+	})
+	t.Run("zero_settlement", func(t *testing.T) {
+		o, lim := budgetFixture()
+		*o.SettlementBytes = 0
+		requireBudget(t, o, lim, BudgetSettlement)
 	})
 	t.Run("known_empty_records", func(t *testing.T) {
 		o, lim := budgetFixture()
@@ -219,6 +241,38 @@ func TestBudgetAccounting(t *testing.T) {
 		o.RecordBytes = nil
 		requireBudget(t, o, lim, BudgetUnknown)
 	})
+}
+
+func TestReserveAllocation(t *testing.T) {
+	const block = 4096
+	for _, row := range []struct {
+		name                              string
+		working, settlement, blockSize    uint64
+		piece, wantWorking, total, blocks uint64
+		reason                            BudgetReason
+	}{
+		{"zero_block", 1, 1, 0, 0, 0, 0, 0, BudgetUnknown},
+		{"zero_working", 0, 1, block, 0, 0, 0, 0, BudgetPrivateCopy},
+		{"zero_settlement", 1, 0, block, 0, block, 0, 0, BudgetSettlement},
+		{"one_block_per_piece", block, 1, block, block, block, 32 * block, 35, BudgetFits},
+		{"round_working", block + 1, 32 * block, block, block, 2 * block, 32 * block, 36, BudgetFits},
+		{"round_each_piece", block, 32*block + 1, block, 2 * block, block, 64 * block, 67, BudgetFits},
+		{"working_offset", math.MaxInt64, 1, block, 0, 0, 0, 0, BudgetPrivateCopy},
+		{"settlement_overflow", 1, math.MaxUint64, 1, 0, 1, 0, 0, BudgetSettlement},
+		{"block_total_overflow", 31, math.MaxUint64 - 31, 1, 0, 31, 0, 0, BudgetSettlement},
+		{"aggregate_exceeds_one_file", 1, math.MaxInt64 + 1, 1, 1 << 58, 1, 1 << 63, 1<<63 + 3, BudgetFits},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var names uint64
+			if row.reason == BudgetFits {
+				names = 35
+			}
+			want := ReserveLayout{WorkingBytes: row.wantWorking, PieceBytes: row.piece, SettlementBytes: row.total, Blocks: row.blocks, Names: names}
+			if got, reason := ReserveAllocation(row.working, row.settlement, row.blockSize); got != want || reason != row.reason {
+				t.Fatalf("reserve layout = (%+v, %q), want (%+v, %q)", got, reason, want, row.reason)
+			}
+		})
+	}
 }
 
 func TestBudgetFirstRefusal(t *testing.T) {

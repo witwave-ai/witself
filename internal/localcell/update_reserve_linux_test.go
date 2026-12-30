@@ -17,6 +17,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 // The native exhaustion proof uses a bounded, disposable ext4 volume. The test
@@ -79,6 +81,11 @@ func updateReserveTestStoreOnVolume(t *testing.T, point string) updateStore {
 
 func updateReserveTestFill(t *testing.T, point string) {
 	t.Helper()
+	updateReserveTestFillTo(t, point, 0, 0)
+}
+
+func updateReserveTestFillTo(t *testing.T, point string, blocks, names uint64) {
+	t.Helper()
 	fill := filepath.Join(point, "fill")
 	updateHoldCheck(t, os.Mkdir(fill, 0o700))
 	f, err := os.OpenFile(filepath.Join(fill, "blocks"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
@@ -86,30 +93,30 @@ func updateReserveTestFill(t *testing.T, point string) {
 	defer func() { updateHoldCheck(t, f.Close()) }()
 	// Spend the inodes first so putting names in this directory can use any
 	// metadata blocks it needs before the block fill spends the remainder.
-	for i := range 256 {
-		name := filepath.Join(fill, strconv.Itoa(i))
-		err := os.WriteFile(name, nil, 0o600)
-		if errors.Is(err, unix.ENOSPC) {
-			break
-		}
-		updateHoldCheck(t, err)
-	}
 	var volume unix.Statfs_t
 	updateHoldCheck(t, unix.Statfs(point, &volume))
-	if volume.Blocks > 2048 || volume.Ffree != 0 {
-		t.Fatalf("bounded fill did not exhaust the inodes (free = %d)", volume.Ffree)
+	if volume.Blocks > 2048 || volume.Bavail < blocks || volume.Ffree < names {
+		t.Fatal("bounded fill did not begin on the small test volume with enough space")
 	}
-	for offset := int64(0); offset <= 8<<20; offset += volume.Frsize {
-		err := unix.Fallocate(int(f.Fd()), 0, offset, volume.Frsize)
-		if errors.Is(err, unix.ENOSPC) {
-			break
-		}
-		updateHoldCheck(t, err)
+	for i := 0; i < 256 && volume.Ffree > names; i++ {
+		name := filepath.Join(fill, strconv.Itoa(i))
+		updateHoldCheck(t, os.WriteFile(name, nil, 0o600))
+		updateHoldCheck(t, unix.Statfs(point, &volume))
+	}
+	for offset := int64(0); offset < 8<<20 && volume.Bavail > blocks; offset += volume.Frsize {
+		updateHoldCheck(t, unix.Fallocate(int(f.Fd()), 0, offset, volume.Frsize))
+		updateHoldCheck(t, unix.Statfs(point, &volume))
 	}
 	updateHoldCheck(t, f.Sync())
+	updateReserveTestFree(t, point, blocks, names)
+}
+
+func updateReserveTestFree(t *testing.T, point string, blocks, names uint64) {
+	t.Helper()
+	var volume unix.Statfs_t
 	updateHoldCheck(t, unix.Statfs(point, &volume))
-	if volume.Bavail != 0 || volume.Ffree != 0 {
-		t.Fatalf("bounded fill left %d blocks and %d inodes available", volume.Bavail, volume.Ffree)
+	if volume.Bavail != blocks || volume.Ffree != names {
+		t.Fatalf("test volume has %d blocks and %d inodes available, want %d blocks and %d inodes", volume.Bavail, volume.Ffree, blocks, names)
 	}
 }
 
@@ -120,7 +127,16 @@ type updateReserveTestFixture struct {
 	block uint64
 }
 
-var updateReserveTestNames = [...]string{"settlement-1", "settlement-2", "settlement-3", "settlement-4", "working"}
+const updateReserveTestPieces = 32
+
+var updateReserveTestNames = func() [updateReserveTestPieces + 1]string {
+	var names [updateReserveTestPieces + 1]string
+	for i := range updateReserveTestPieces {
+		names[i] = fmt.Sprintf("settlement-%d", i+1)
+	}
+	names[updateReserveTestPieces] = "working"
+	return names
+}()
 
 func newUpdateReserveTestFixture(t *testing.T, s updateStore) updateReserveTestFixture {
 	t.Helper()
@@ -143,7 +159,7 @@ func (f *updateReserveTestFixture) fresh(t *testing.T) {
 }
 
 func (f updateReserveTestFixture) create(ctx context.Context) error {
-	return f.store.createUpdateReserve(ctx, f.key, f.block, 3*f.block, 8*f.block)
+	return f.store.createUpdateReserve(ctx, f.key, f.block, 3*f.block, 2*updateReserveTestPieces*f.block)
 }
 
 func (f updateReserveTestFixture) read(t *testing.T) updateReserveState {
@@ -200,7 +216,7 @@ func (f updateReserveTestFixture) checkDiskState(t *testing.T) updateReserveStat
 
 func (f updateReserveTestFixture) hasReleased(got updateReserveState, removed int, working uint64) bool {
 	want := map[string]uint64{"working": working}
-	for _, name := range updateReserveTestNames[removed:4] {
+	for _, name := range updateReserveTestNames[removed:updateReserveTestPieces] {
 		want[name] = 2 * f.block
 	}
 	return maps.Equal(got.files, want)
@@ -211,6 +227,39 @@ func updateReserveTestHook(t *testing.T, hook func(string) error) {
 	previous := beforeUpdateReserveEffect
 	beforeUpdateReserveEffect = hook
 	t.Cleanup(func() { beforeUpdateReserveEffect = previous })
+}
+
+func (f updateReserveTestFixture) checkClosed(t *testing.T) {
+	t.Helper()
+	previous := beforeUpdateReserveEffect
+	defer func() { beforeUpdateReserveEffect = previous }()
+	var readEffects []string
+	beforeUpdateReserveEffect = func(stage string) error {
+		readEffects = append(readEffects, stage)
+		return nil
+	}
+	ctx := t.Context()
+	got, err := f.store.readUpdateReserve(ctx, f.key)
+	if err == nil || got.phase != updateReserveInvalid {
+		t.Fatalf("closed hold classified the reserve: phase=%v err=%v", got.phase, err)
+	}
+	if len(readEffects) != 0 {
+		t.Fatalf("closed hold read entered reserve effects %v", readEffects)
+	}
+	beforeUpdateReserveEffect = func(stage string) error {
+		t.Fatalf("closed hold reached reserve effect %s", stage)
+		return unix.EIO
+	}
+	for _, run := range []func() error{
+		func() error { return f.create(ctx) },
+		func() error { return f.store.shrinkUpdateReserve(ctx, f.key, 3*f.block) },
+		func() error { return f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, f.block, 1) },
+		func() error { return f.store.disposeUpdateReserve(ctx, f.key) },
+	} {
+		if err := run(); err == nil {
+			t.Fatal("closed hold admitted a reserve writer")
+		}
+	}
 }
 
 func TestUpdateReserveCuts(t *testing.T) {
@@ -254,6 +303,7 @@ func TestUpdateReserveCuts(t *testing.T) {
 					return nil
 				})
 				updateHoldCheck(t, run())
+				beforeUpdateReserveEffect = nil
 				f.checkDiskState(t)
 				updateReserveTestEffectOrder(t, stage, effects)
 			})
@@ -278,6 +328,7 @@ func TestUpdateReserveCuts(t *testing.T) {
 					if err := run(); err == nil || touched != cut+1 {
 						t.Fatalf("interrupted operation returned %v after %d effects", err, touched)
 					}
+					f.checkClosed(t)
 					beforeUpdateReserveEffect = nil
 					f.fresh(t)
 					seen := f.checkDiskState(t)
@@ -294,13 +345,13 @@ func updateReserveTestEffectOrder(t *testing.T, stage string, got []string) {
 	switch stage {
 	case "creation":
 		want = []string{"mkdir", "parent-sync", "record-create", "record-write", "record-sync", "record-rename", "directory-sync"}
-		for range 5 {
+		for range len(updateReserveTestNames) {
 			want = append(want, "create", "allocate", "file-sync", "directory-sync")
 		}
 	case "working":
 		want = []string{"truncate", "file-sync"}
 	case "settlement":
-		want = []string{"directory-sync", "file-sync", "unlink", "directory-sync", "unlink", "directory-sync"}
+		want = []string{"directory-sync", "file-sync", "unlink", "unlink-checked", "directory-sync", "unlink", "unlink-checked", "directory-sync"}
 	default:
 		return
 	}
@@ -353,7 +404,7 @@ func updateReserveResumeTestStage(t *testing.T, f updateReserveTestFixture, stag
 		}
 	case "settlement":
 		removed := uint64(0)
-		for _, name := range updateReserveTestNames[:4] {
+		for _, name := range updateReserveTestNames[:updateReserveTestPieces] {
 			if _, present := seen.files[name]; !present {
 				removed++
 			}
@@ -384,6 +435,14 @@ func TestUpdateReserveInvalidEntries(t *testing.T) {
 		}},
 		{"hard_link", func(t *testing.T, f updateReserveTestFixture) {
 			updateHoldCheck(t, os.Link(working(f), filepath.Join(filepath.Dir(f.dir), "shared")))
+		}},
+		{"settlement_shared_before_observation", func(t *testing.T, f updateReserveTestFixture) {
+			name := filepath.Join(f.dir, "settlement-1")
+			saved := filepath.Join(filepath.Dir(f.dir), "original")
+			shared := filepath.Join(filepath.Dir(f.dir), "shared")
+			updateHoldCheck(t, os.Rename(name, saved))
+			updateHoldCheck(t, os.WriteFile(shared, nil, 0o600))
+			updateHoldCheck(t, os.Link(shared, name))
 		}},
 		{"working_mode", func(t *testing.T, f updateReserveTestFixture) {
 			updateHoldCheck(t, os.Chmod(working(f), 0o644))
@@ -426,21 +485,31 @@ func TestUpdateReserveInvalidEntries(t *testing.T) {
 			}
 		})
 	}
-	t.Run("foreign_generation", func(t *testing.T) {
-		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
-		updateHoldCheck(t, f.create(t.Context()))
-		path := filepath.Join(f.dir, "reserve.json")
-		var record updateReserveRecord
-		_, err := readUpdateProgressRecord(t.Context(), path, &record)
-		updateHoldCheck(t, err)
-		record.Generation++
-		body, err := json.Marshal(record)
-		updateHoldCheck(t, err)
-		updateHoldCheck(t, os.WriteFile(path, body, 0o600))
-		if got, err := f.store.readUpdateReserve(t.Context(), f.key); got.phase != updateReserveInvalid || err == nil {
-			t.Fatal("reader accepted a record from another generation")
-		}
-	})
+	for _, row := range []struct {
+		name    string
+		corrupt func(*updateReserveRecord)
+	}{
+		{"foreign_generation", func(r *updateReserveRecord) { r.Generation++ }},
+		{"wrong_piece_count", func(r *updateReserveRecord) { r.Pieces-- }},
+		{"unrounded_working_extent", func(r *updateReserveRecord) { r.WorkingBytes++ }},
+		{"unrounded_settlement_extent", func(r *updateReserveRecord) { r.SettlementBytes++ }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+			updateHoldCheck(t, f.create(t.Context()))
+			path := filepath.Join(f.dir, "reserve.json")
+			var record updateReserveRecord
+			_, err := readUpdateProgressRecord(t.Context(), path, &record)
+			updateHoldCheck(t, err)
+			row.corrupt(&record)
+			body, err := json.Marshal(record)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, os.WriteFile(path, body, 0o600))
+			if got, err := f.store.readUpdateReserve(t.Context(), f.key); got.phase != updateReserveInvalid || err == nil {
+				t.Fatal("reader accepted the corrupted reserve record")
+			}
+		})
+	}
 	t.Run("missing_preparation", func(t *testing.T) {
 		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
 		updateHoldCheck(t, os.Remove(filepath.Join(filepath.Dir(f.dir), "preparation.json")))
@@ -499,6 +568,7 @@ func TestUpdateReservePartialRecordAndAllocation(t *testing.T) {
 			if err := f.create(t.Context()); err == nil {
 				t.Fatal("partial allocation reported success")
 			}
+			f.checkClosed(t)
 			beforeUpdateReserveEffect = nil
 			f.fresh(t)
 			got := f.read(t)
@@ -525,6 +595,7 @@ func TestUpdateReserveExclusiveNames(t *testing.T) {
 			if err := f.create(t.Context()); err == nil {
 				t.Fatal("reserve creation accepted an existing name")
 			}
+			f.checkClosed(t)
 			data, err := os.ReadFile(path)
 			if err != nil || string(data) != "exclusive" {
 				t.Fatal("reserve creation changed the preexisting object")
@@ -606,22 +677,40 @@ func TestUpdateReserveReleaseRules(t *testing.T) {
 		if err := f.store.releaseUpdateReserve(t.Context(), f.key, updateReserveAbort, 1, 1); err == nil {
 			t.Fatal("settlement space was released with working bytes still present")
 		}
+		beforeUpdateReserveEffect = nil
 		if got := f.checkDiskState(t); got.phase != updateReserveComplete {
 			t.Fatal("refused settlement release changed the reserve")
 		}
 	})
 	t.Run("working_absent", func(t *testing.T) {
 		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
-		updateReserveInterrupt(t, "create", 5, func() error { return f.create(t.Context()) })
+		updateReserveInterrupt(t, "create", updateReserveTestPieces+1, func() error { return f.create(t.Context()) })
 		f.fresh(t)
-		if got := f.checkDiskState(t); got.phase != updateReserveStarted || len(got.files) != 4 {
-			t.Fatal("allocation cut did not leave only the four settlement files")
+		if got := f.checkDiskState(t); got.phase != updateReserveStarted || len(got.files) != updateReserveTestPieces {
+			t.Fatal("allocation cut did not leave only the settlement files")
 		}
 		updateHoldCheck(t, f.store.releaseUpdateReserve(t.Context(), f.key, updateReserveAbort, f.block, 1))
-		if got := f.checkDiskState(t); !maps.Equal(got.files, map[string]uint64{
-			"settlement-2": 2 * f.block, "settlement-3": 2 * f.block, "settlement-4": 2 * f.block,
-		}) {
+		got := f.checkDiskState(t)
+		if _, present := got.files["working"]; present {
+			t.Fatal("settlement release created a missing working file")
+		}
+		got.files["working"] = 0
+		if !f.hasReleased(got, 1, 0) {
 			t.Fatal("interrupted allocation with no working file did not release the first settlement file")
+		}
+	})
+	t.Run("partly_allocated_pieces", func(t *testing.T) {
+		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+		ctx := t.Context()
+		updateHoldCheck(t, f.create(ctx))
+		updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, 3*f.block))
+		updateHoldCheck(t, os.Truncate(filepath.Join(f.dir, "settlement-1"), 0))
+		updateHoldCheck(t, f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, f.block, 1))
+		got := f.checkDiskState(t)
+		first, firstPresent := got.files["settlement-1"]
+		_, secondPresent := got.files["settlement-2"]
+		if len(got.files) != updateReserveTestPieces || !firstPresent || first != 0 || secondPresent {
+			t.Fatal("release spent a zero-byte piece when one full piece could meet the request")
 		}
 	})
 	for _, row := range []struct {
@@ -635,7 +724,7 @@ func TestUpdateReserveReleaseRules(t *testing.T) {
 		{"zero_need", updateReserveAbort, 0, 0, 0, false},
 		{"bytes_control", updateReserveForward, 3, 1, 2, false},
 		{"inodes_control", updateReserveDisposal, 1, 3, 3, false},
-		{"all_available", updateReserveAbort, 20, 10, 4, true},
+		{"all_available", updateReserveAbort, 2 * updateReserveTestPieces, updateReserveTestPieces, updateReserveTestPieces, false},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
@@ -647,6 +736,37 @@ func TestUpdateReserveReleaseRules(t *testing.T) {
 			}
 			if got := f.checkDiskState(t); !f.hasReleased(got, row.removed, 0) {
 				t.Fatal("release did not return the requested reserve prefix")
+			}
+		})
+	}
+}
+
+func TestUpdateReserveInsufficientLeavesRemainder(t *testing.T) {
+	for _, row := range []struct {
+		name           string
+		blocks, inodes uint64
+	}{
+		{"one_block_over_remaining", 2*(updateReserveTestPieces-1) + 1, 1},
+		{"one_name_over_remaining", 1, updateReserveTestPieces},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+			ctx := t.Context()
+			updateHoldCheck(t, f.create(ctx))
+			updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, 3*f.block))
+			updateHoldCheck(t, f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, f.block, 1))
+			var effects []string
+			updateReserveTestHook(t, func(effect string) error {
+				effects = append(effects, effect)
+				return nil
+			})
+			err := f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, row.blocks*f.block, row.inodes)
+			if !errors.Is(err, errUpdateReserveInsufficient) || len(effects) != 0 {
+				t.Fatalf("insufficient release entered effects %v and returned %v", effects, err)
+			}
+			beforeUpdateReserveEffect = nil
+			if got := f.checkDiskState(t); !f.hasReleased(got, 1, 0) {
+				t.Fatal("insufficient release changed the remaining pieces")
 			}
 		})
 	}
@@ -675,6 +795,7 @@ func TestUpdateReserveStopsBetweenEffects(t *testing.T) {
 		}
 		beforeUpdateReserveEffect = nil
 		updateHoldCheck(t, os.Rename(moved, lock))
+		f.checkClosed(t)
 		f.fresh(t)
 		if got := f.checkDiskState(t); !f.hasReleased(got, 1, 0) {
 			t.Fatal("settlement changed after loss of the pair")
@@ -698,6 +819,7 @@ func TestUpdateReserveStopsBetweenEffects(t *testing.T) {
 		if err := f.store.shrinkUpdateReserve(ctx, f.key, f.block); !errors.Is(err, context.Canceled) {
 			t.Fatalf("shrinking over context end returned %v", err)
 		}
+		f.checkClosed(t)
 		beforeUpdateReserveEffect = nil
 		f.fresh(t)
 		if got := f.checkDiskState(t); !f.hasReleased(got, 0, 2*f.block) {
@@ -706,6 +828,181 @@ func TestUpdateReserveStopsBetweenEffects(t *testing.T) {
 		updateHoldCheck(t, f.store.shrinkUpdateReserve(t.Context(), f.key, f.block))
 		if got := f.checkDiskState(t); !f.hasReleased(got, 0, 2*f.block) {
 			t.Fatal("recovery shortened the working file twice")
+		}
+	})
+}
+
+func TestUpdateReserveObserverSettles(t *testing.T) {
+	f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+	updateHoldCheck(t, f.create(t.Context()))
+	f.fresh(t)
+	updateReserveInterrupt(t, "observe-sync", 2, func() error {
+		got, err := f.store.readUpdateReserve(t.Context(), f.key)
+		if got.phase == updateReserveComplete {
+			t.Fatal("observer classified a complete reserve after sync failed")
+		}
+		return err
+	})
+	f.checkClosed(t)
+	f.fresh(t)
+	if got := f.checkDiskState(t); got.phase != updateReserveComplete {
+		t.Fatal("independent observer did not settle and reread the complete reserve")
+	}
+}
+
+func TestUpdateReservePinnedMembers(t *testing.T) {
+	for _, row := range []struct {
+		name, member, stage string
+		occurrence          int
+		wantOld             int64
+	}{
+		{"settlement_swap_before_unlink", "settlement-1", "unlink", 1, 2},
+		{"settlement_name_reused_after_unlink", "settlement-1", "directory-sync", 2, -1},
+		{"working_swap_before_truncate", "working", "truncate", 1, 3},
+		{"working_swap_after_truncate", "working", "file-sync", 1, 2},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+			updateHoldCheck(t, f.create(ctx))
+			size := uint64(2)
+			var change func() error
+			if row.member == "working" {
+				size = uint64(row.wantOld)
+				// For the post-truncate swap, give the replacement
+				// the wanted size so the size check alone cannot detect it.
+				change = func() error { return f.store.shrinkUpdateReserve(ctx, f.key, f.block) }
+			} else {
+				updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, 3*f.block))
+				change = func() error { return f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, f.block, 1) }
+			}
+			member := filepath.Join(f.dir, row.member)
+			old, err := os.Open(member)
+			updateHoldCheck(t, err)
+			defer func() { updateHoldCheck(t, old.Close()) }()
+			replacement := filepath.Join(filepath.Dir(f.dir), "replacement")
+			replaced, err := os.OpenFile(replacement, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, errors.Join(unix.Fallocate(int(replaced.Fd()), 0, 0, int64(size*f.block)), replaced.Close()))
+			saved := filepath.Join(filepath.Dir(f.dir), "saved")
+			var occurs int
+			updateReserveTestHook(t, func(stage string) error {
+				if stage != row.stage {
+					return nil
+				}
+				occurs++
+				if occurs == row.occurrence {
+					if row.wantOld >= 0 {
+						updateHoldCheck(t, os.Rename(member, saved))
+					}
+					updateHoldCheck(t, os.Rename(replacement, member))
+				}
+				return nil
+			})
+			changeErr := change()
+			info, err := old.Stat()
+			updateHoldCheck(t, err)
+			if row.wantOld >= 0 && info.Size() != row.wantOld*int64(f.block) {
+				t.Fatalf("effect changed the displaced member to %d bytes", info.Size())
+			}
+			got, err := os.Lstat(member)
+			if err != nil || uint64(got.Size()) != size*f.block || os.SameFile(info, got) {
+				t.Fatalf("effect changed or removed the replacement: %v", err)
+			}
+			if changeErr == nil || occurs != row.occurrence {
+				t.Fatalf("effect credited a swapped member, err=%v, hook calls=%d", changeErr, occurs)
+			}
+			f.checkClosed(t)
+			beforeUpdateReserveEffect = nil
+			updateHoldCheck(t, os.Remove(member))
+			if row.wantOld >= 0 {
+				updateHoldCheck(t, os.Rename(saved, member))
+			}
+			f.fresh(t)
+			if row.wantOld < 0 {
+				if !f.hasReleased(f.checkDiskState(t), 1, 0) {
+					t.Fatal("fresh holder did not observe the earlier unlink")
+				}
+				return
+			}
+			updateHoldCheck(t, change())
+			f.checkDiskState(t)
+		})
+	}
+	t.Run("settlement_link_survives_unlink", func(t *testing.T) {
+		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+		ctx := t.Context()
+		updateHoldCheck(t, f.create(ctx))
+		updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, 3*f.block))
+		member := filepath.Join(f.dir, "settlement-1")
+		alias := filepath.Join(filepath.Dir(f.dir), "retained")
+		updateReserveTestHook(t, func(stage string) error {
+			if stage == "unlink-checked" {
+				updateHoldCheck(t, os.Link(member, alias))
+			}
+			return nil
+		})
+		err := f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, f.block, 1)
+		if _, nameErr := os.Lstat(member); !errors.Is(nameErr, os.ErrNotExist) {
+			t.Fatalf("fixture did not unlink the settlement name: %v", nameErr)
+		}
+		if info, linkErr := os.Stat(alias); linkErr != nil || uint64(info.Size()) != 2*f.block {
+			t.Fatalf("fixture did not retain the still-allocated settlement inode: %v", linkErr)
+		}
+		if err == nil {
+			t.Fatal("effect credited space while another name kept the allocation")
+		}
+		f.checkClosed(t)
+		beforeUpdateReserveEffect = nil
+		updateHoldCheck(t, os.Rename(alias, member))
+		f.fresh(t)
+		updateHoldCheck(t, f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, f.block, 1))
+		if !f.hasReleased(f.checkDiskState(t), 1, 0) {
+			t.Fatal("fresh holder did not release the now unshared piece")
+		}
+	})
+	t.Run("settlement_allocation_changed_before_unlink", func(t *testing.T) {
+		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+		ctx := t.Context()
+		updateHoldCheck(t, f.create(ctx))
+		updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, 3*f.block))
+		member := filepath.Join(f.dir, "settlement-1")
+		updateReserveTestHook(t, func(stage string) error {
+			if stage == "unlink" {
+				updateHoldCheck(t, os.Truncate(member, int64(f.block)))
+			}
+			return nil
+		})
+		err := f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, 2*f.block, 1)
+		if info, statErr := os.Stat(member); err == nil || statErr != nil || uint64(info.Size()) != f.block {
+			t.Fatalf("effect spent a settlement piece whose allocation changed: %v", err)
+		}
+		f.checkClosed(t)
+		beforeUpdateReserveEffect = nil
+		f.fresh(t)
+		if got := f.read(t); got.files["settlement-1"] != f.block {
+			t.Fatal("fresh holder did not measure the smaller allocation")
+		}
+		updateHoldCheck(t, f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, f.block, 1))
+	})
+	t.Run("working_size_changed_after_truncate", func(t *testing.T) {
+		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+		ctx := t.Context()
+		updateHoldCheck(t, f.create(ctx))
+		updateReserveTestHook(t, func(stage string) error {
+			if stage == "file-sync" {
+				updateHoldCheck(t, os.Truncate(filepath.Join(f.dir, "working"), 0))
+			}
+			return nil
+		})
+		if err := f.store.shrinkUpdateReserve(ctx, f.key, f.block); err == nil {
+			t.Fatal("effect credited a working file with the wrong final length")
+		}
+		f.checkClosed(t)
+		beforeUpdateReserveEffect = nil
+		f.fresh(t)
+		if !f.hasReleased(f.checkDiskState(t), 0, 0) {
+			t.Fatal("fresh holder did not observe the changed working size")
 		}
 	})
 }
@@ -759,12 +1056,12 @@ func testUpdateReserveTmpfs(t *testing.T) {
 func TestUpdateReserveExhaustion(t *testing.T) {
 	t.Run("injected", func(t *testing.T) {
 		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
-		updateHoldCheck(t, f.create(t.Context()))
+		updateHoldCheck(t, f.store.createUpdateReserve(t.Context(), f.key, f.block, 3*f.block, f.block))
 		updateHoldCheck(t, f.store.shrinkUpdateReserve(t.Context(), f.key, 3*f.block))
 		previousSync := syncFile
 		t.Cleanup(func() { syncFile = previousSync })
 		writes, synced := 0, 0
-		settlement := filepath.Join(f.dir, "settlement-1")
+		var settlement string
 		syncFile = func(file *os.File) error {
 			writes++
 			if _, err := os.Lstat(settlement); !errors.Is(err, os.ErrNotExist) {
@@ -776,9 +1073,11 @@ func TestUpdateReserveExhaustion(t *testing.T) {
 			synced++
 			return nil
 		}
-		updateReservePublishAfterRelease(t, f)
-		if writes != 2 || synced != 1 {
-			t.Fatalf("store record write attempts = %d, synced = %d: want 2, 1", writes, synced)
+		updateReservePublishAfterRelease(t, f, "", func(name string) {
+			settlement = filepath.Join(f.dir, name)
+		})
+		if writes != 2*updateReserveTestPieces || synced != updateReserveTestPieces {
+			t.Fatalf("store record write attempts = %d, synced = %d: want %d, %d", writes, synced, 2*updateReserveTestPieces, updateReserveTestPieces)
 		}
 	})
 	t.Run("native", func(t *testing.T) {
@@ -787,28 +1086,105 @@ func TestUpdateReserveExhaustion(t *testing.T) {
 		}
 		point := updateReserveTestVolume(t)
 		f := newUpdateReserveTestFixture(t, updateReserveTestStoreOnVolume(t, point))
-		updateHoldCheck(t, f.create(t.Context()))
+		updateHoldCheck(t, f.store.createUpdateReserve(t.Context(), f.key, f.block, 3*f.block, f.block))
 		updateHoldCheck(t, f.store.shrinkUpdateReserve(t.Context(), f.key, 3*f.block))
 		updateReserveTestFill(t, point)
-		updateReservePublishAfterRelease(t, f)
+		updateReservePublishAfterRelease(t, f, point, func(string) {})
 	})
 }
 
-func updateReservePublishAfterRelease(t *testing.T, f updateReserveTestFixture) {
+func updateReservePublishAfterRelease(t *testing.T, f updateReserveTestFixture, point string, before func(string)) {
 	t.Helper()
 	ctx := t.Context()
-	path := filepath.Join(filepath.Dir(f.dir), "settlement-proof.json")
 	data := []byte(`{"settled":true}`)
-	if err := f.store.writeUpdateStoreRecord(ctx, path, nil, data); err == nil {
-		t.Fatal("test volume admitted a durable store record before release")
+	for i, name := range updateReserveTestNames[:updateReserveTestPieces] {
+		before(name)
+		path := filepath.Join(filepath.Dir(f.dir), fmt.Sprintf("settlement-proof-%d.json", i+1))
+		if point != "" {
+			updateReserveTestFree(t, point, 0, 0)
+		}
+		if err := f.store.writeUpdateStoreRecord(ctx, path, nil, data); err == nil {
+			t.Fatalf("test volume admitted durable store record %d before release", i+1)
+		}
+		updateHoldCheck(t, f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, f.block, 1))
+		if point != "" {
+			updateReserveTestFree(t, point, 1, 1)
+		}
+		updateHoldCheck(t, f.store.writeUpdateStoreRecord(ctx, path, nil, data))
+		got, err := readUpdateStoreBytes(ctx, path)
+		if err != nil || string(got) != string(data) {
+			t.Fatalf("after releasing piece %d, durable store record did not read back", i+1)
+		}
+		seen := f.checkDiskState(t)
+		if len(seen.files) != updateReserveTestPieces-i || seen.files["working"] != 0 {
+			t.Fatalf("durable write %d used more than one settlement piece", i+1)
+		}
+		if _, exists := seen.files[name]; exists {
+			t.Fatalf("release %d did not remove its settlement piece", i+1)
+		}
 	}
-	updateHoldCheck(t, f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, f.block, 1))
-	updateHoldCheck(t, f.store.writeUpdateStoreRecord(ctx, path, nil, data))
-	got, err := readUpdateStoreBytes(ctx, path)
-	if err != nil || string(got) != string(data) {
-		t.Fatal("after reserve release, durable store record did not read back")
+	if point != "" {
+		updateReserveTestFree(t, point, 0, 0)
 	}
-	if got := f.checkDiskState(t); !f.hasReleased(got, 1, 0) {
-		t.Fatal("durable write required more settlement files than requested")
+}
+
+func TestUpdateReserveExactFit(t *testing.T) {
+	t.Run("accounted", func(t *testing.T) {
+		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+		updateReserveAssertExactFit(t, f, "")
+	})
+	t.Run("native", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("native reserve exhaustion requires a nonroot update store owner")
+		}
+		point := updateReserveTestVolume(t)
+		f := newUpdateReserveTestFixture(t, updateReserveTestStoreOnVolume(t, point))
+		updateReserveAssertExactFit(t, f, point)
+	})
+}
+
+func updateReserveAssertExactFit(t *testing.T, f updateReserveTestFixture, point string) {
+	t.Helper()
+	working := 3 * f.block
+	settlement := updateReserveTestPieces*f.block - 1
+	layout, reason := update.ReserveAllocation(working, settlement, f.block)
+	if reason != update.BudgetFits || layout.Blocks != updateReserveTestPieces+5 || layout.Names != updateReserveTestPieces+3 {
+		t.Fatalf("round-up must include the working file, one block per piece, the record and the directory: allocation=%+v, reason=%v", layout, reason)
+	}
+	if point != "" {
+		updateReserveTestFillTo(t, point, layout.Blocks, layout.Names)
+	}
+	if err := f.store.createUpdateReserve(t.Context(), f.key, f.block, working, settlement); err != nil {
+		t.Fatalf("creation refused the exact-fit layout: %v", err)
+	}
+	got := f.read(t)
+	if got.phase != updateReserveComplete || got.record.Pieces != updateReserveTestPieces || len(got.files) != updateReserveTestPieces+1 {
+		t.Fatalf("exact-fit reserve is incomplete: phase=%v pieces=%d names=%d", got.phase, got.record.Pieces, len(got.files))
+	}
+	for _, name := range updateReserveTestNames[:updateReserveTestPieces] {
+		if got.files[name] != f.block {
+			t.Fatalf("exact-fit settlement piece must occupy one block, got %d bytes", got.files[name])
+		}
+	}
+	if got.files["working"] != working {
+		t.Fatal("exact-fit reserve has the wrong working size")
+	}
+	entries, err := os.ReadDir(f.dir)
+	updateHoldCheck(t, err)
+	names := []string{f.dir}
+	for _, entry := range entries {
+		names = append(names, filepath.Join(f.dir, entry.Name()))
+	}
+	var usedBytes uint64
+	for _, name := range names {
+		var st unix.Stat_t
+		updateHoldCheck(t, unix.Lstat(name, &st))
+		usedBytes += uint64(st.Blocks) * 512
+	}
+	if uint64(len(names)) != layout.Names || usedBytes != layout.Blocks*f.block {
+		t.Fatalf("creation consumed %d bytes and %d names, budget allowed %d bytes and %d names", usedBytes, len(names), layout.Blocks*f.block, layout.Names)
+	}
+	if point != "" {
+		updateReserveTestFree(t, point, 0, 0)
 	}
 }

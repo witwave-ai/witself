@@ -119,6 +119,10 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:reserveProbe:(updateStore).createUpdateReserve"}},
 	{"update_preparation_reader_alias", [][4]string{{"process_linux.go", "append", "", "\nvar preparationProbe = readUpdateStoreFileLimited\n"}},
 		[]string{"ref:process_linux.go:preparationProbe:readUpdateStoreFileLimited"}},
+	{"update_reserve_layout_alias", [][4]string{{"update_reserve_linux.go", "append", "", "\nvar reserveLayoutProbe = update.ReserveAllocation\n"}},
+		[]string{"ref:update_reserve_linux.go:reserveLayoutProbe:github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation"}},
+	{"update_reserve_pin_alias", [][4]string{{"process_linux.go", "append", "", "\nvar reservePinProbe = (*updateReserveSession).pinReserveFile\n"}},
+		[]string{"ref:process_linux.go:reservePinProbe:(*updateReserveSession).pinReserveFile"}},
 	{"update_stage_ticket_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar stageTicketProbe = (updateStore).advanceUpdateStageTicket\n"}},
 		[]string{"ref:process_linux.go:stageTicketProbe:(updateStore).advanceUpdateStageTicket"}},
 	{"update_copy_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar copyProbe = (updateStore).copyUpdateCold\n"}},
@@ -348,6 +352,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const publicationEvidence = "internal/localcell/trust/update_publication.go"
 	const trustBudget = "internal/localcell/trust/update_budget.go"
 	const pairBudget = "internal/localcell/update/budget.go"
+	const reserve = "internal/localcell/update_reserve_linux.go"
 	const identifier = "internal/localcell/update/identifier.go"
 	const discard = "internal/localcell/update/discard.go"
 	const permit = "internal/localcell/update_permit.go"
@@ -463,6 +468,14 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != trustBudget
 					case "CheckBudget":
 						referenced = path != pairBudget || !isFunction || function.Recv != nil || id != function.Name
+					case "ReserveAllocation":
+						inBudget := path == pairBudget && (owner == "CheckBudget" || isFunction && function.Recv == nil && id == function.Name)
+						inReserve := path == reserve && (owner == "(updateReserveRecord).valid" || owner == "(updateStore).createUpdateReserve")
+						referenced = !inBudget && !inReserve
+					case "ReserveLayout":
+						referenced = path != pairBudget
+					case "ReservePieces":
+						referenced = path != pairBudget && path != reserve
 					case "ValidOperationIdentifier", "ValidAttemptIdentifier", "ValidProcessNumber":
 						if path == identifier && isFunction && function.Recv == nil && id == function.Name {
 							return true

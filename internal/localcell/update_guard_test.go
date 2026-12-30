@@ -107,6 +107,9 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["BindingCommitment"] = true
 	helpers["ClassifyStageClaim"] = true
 	helpers["SweepPlace"] = true
+	helpers["ReserveAllocation"] = true
+	helpers["ReserveLayout"] = true
+	helpers["ReservePieces"] = true
 	// The source's host session is a private interface, with no shipped selector.
 	helpers["RevalidateHostSession"] = true
 	helpers["RevalidateInstallation"] = true
@@ -615,6 +618,30 @@ func TestUpdateFoundationGuardReserveProof(t *testing.T) {
 				violations := updateFoundationViolations(sources)
 				if !slices.Equal(violations, []string{"shipped.go: shipped references update helper " + helper}) {
 					t.Fatalf("want only the shipped proof call refused, got %v", violations)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateFoundationGuardReserveLayout(t *testing.T) {
+	for _, row := range []struct{ name, expression string }{
+		{"ReserveAllocation", "update.ReserveAllocation"},
+		{"ReserveLayout", "update.ReserveLayout{}"},
+		{"ReservePieces", "update.ReservePieces"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				sources := referencesEnding(map[string]string{
+					"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+					"shipped.go":      "package localcell\nfunc shipped() { _ = " + row.expression + " }\n",
+				}, ending)
+				want := []string{
+					"shipped.go: shipped references update helper " + row.name,
+					"shipped.go: shipped selects update helper " + row.name,
+				}
+				if got := updateFoundationViolations(sources); !slices.Equal(got, want) {
+					t.Fatalf("want only the shipped reserve reference refused, got %v", got)
 				}
 			}
 		})

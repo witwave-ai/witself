@@ -509,7 +509,7 @@ func TestUpdateCopyContentAndReserve(t *testing.T) {
 	if after.files["working"] >= before.files["working"] {
 		t.Fatal("copy did not return any working reservation")
 	}
-	for _, name := range updateReserveTestNames[:4] {
+	for _, name := range updateReserveTestNames[:updateReserveTestPieces] {
 		if after.files[name] != before.files[name] {
 			t.Fatal("copy changed the settlement reservation")
 		}

@@ -40,17 +40,21 @@ func updateCapacityVolumeFromStat(volume unix.Statfs_t) (updateCapacityVolume, e
 
 type updateCapacityUsage struct{ copyBytes, occupiedBytes, inodes uint64 }
 
+type updateCapacityPolicy bool
+
+const updateCapacityPrivate, updateCapacityStagedProgram updateCapacityPolicy = false, true
+
 // The second walk detects changes to entries closed during the first walk.
-func measureUpdateCapacityTree(ctx context.Context, root *os.File, name string, blockSize uint64) (updateCapacityUsage, error) {
+func measureUpdateCapacityTree(ctx context.Context, root *os.File, name string, blockSize uint64, policy updateCapacityPolicy) (updateCapacityUsage, error) {
 	if root == nil || !fs.ValidPath(name) || blockSize == 0 {
 		return updateCapacityUsage{}, errUpdateCapacityUnknown
 	}
 	before, after := make(map[string]unix.Stat_t), make(map[string]unix.Stat_t)
-	if err := walkUpdateCapacityTree(ctx, root, name, name, blockSize, before, &updateCapacityUsage{}); err != nil {
+	if err := walkUpdateCapacityTree(ctx, root, name, name, blockSize, policy, 0, before, &updateCapacityUsage{}); err != nil {
 		return updateCapacityUsage{}, err
 	}
 	var usage updateCapacityUsage
-	if err := walkUpdateCapacityTree(ctx, root, name, name, blockSize, after, &usage); err != nil {
+	if err := walkUpdateCapacityTree(ctx, root, name, name, blockSize, policy, 0, after, &usage); err != nil {
 		return updateCapacityUsage{}, err
 	}
 	if !maps.Equal(before, after) {
@@ -59,7 +63,7 @@ func measureUpdateCapacityTree(ctx context.Context, root *os.File, name string, 
 	return usage, nil
 }
 
-func walkUpdateCapacityTree(ctx context.Context, parent *os.File, leaf, name string, blockSize uint64, entries map[string]unix.Stat_t, usage *updateCapacityUsage) error {
+func walkUpdateCapacityTree(ctx context.Context, parent *os.File, leaf, name string, blockSize uint64, policy updateCapacityPolicy, depth int, entries map[string]unix.Stat_t, usage *updateCapacityUsage) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -71,7 +75,7 @@ func walkUpdateCapacityTree(ctx context.Context, parent *os.File, leaf, name str
 	var stat unix.Stat_t
 	if unix.Fstat(int(entry.Fd()), &stat) != nil || stat.Uid != uint32(os.Geteuid()) || !checkpointNameSupported(name) ||
 		(len(entries) == 0 && stat.Mode&unix.S_IFMT != unix.S_IFDIR) ||
-		(stat.Mode != unix.S_IFDIR|0o700 && (stat.Mode != unix.S_IFREG|0o600 || stat.Nlink != 1)) || !usage.addUpdateCapacityStat(stat, blockSize) {
+		!allowsUpdateCapacityMode(stat, policy, depth, leaf) || !usage.addUpdateCapacityStat(stat, blockSize) {
 		return errUpdateCapacityUnknown
 	}
 	entries[name] = stat
@@ -86,7 +90,7 @@ func walkUpdateCapacityTree(ctx context.Context, parent *os.File, leaf, name str
 			return errUpdateCapacityUnknown
 		}
 		for _, child := range names {
-			if err := walkUpdateCapacityTree(ctx, dir, child, path.Join(name, child), blockSize, entries, usage); err != nil {
+			if err := walkUpdateCapacityTree(ctx, dir, child, path.Join(name, child), blockSize, policy, depth+1, entries, usage); err != nil {
 				return err
 			}
 		}
@@ -96,6 +100,20 @@ func walkUpdateCapacityTree(ctx context.Context, parent *os.File, leaf, name str
 		return errUpdateCapacityChanged
 	}
 	return nil
+}
+
+func allowsUpdateCapacityMode(stat unix.Stat_t, policy updateCapacityPolicy, depth int, leaf string) bool {
+	switch stat.Mode {
+	case unix.S_IFDIR | 0o700:
+		return true
+	case unix.S_IFDIR | 0o500:
+		return policy == updateCapacityStagedProgram && depth == 0
+	case unix.S_IFREG | 0o600:
+		return stat.Nlink == 1 && (policy == updateCapacityPrivate || (depth == 1 && leaf == "generation.json"))
+	case unix.S_IFREG | 0o644, unix.S_IFREG | 0o755:
+		return stat.Nlink == 1 && policy == updateCapacityStagedProgram
+	}
+	return false
 }
 
 // O_PATH inspects a named member without opening a device or waiting on a

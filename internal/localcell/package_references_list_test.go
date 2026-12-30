@@ -138,9 +138,9 @@ openUpdateProcessLog openUpdatePGDir (*Cell).readUpdatePGControl
 (updateStore).canInitializeUpdateJournalNames (*Cell).matchesUpdatePreparation decodeUpdateLocalRecord
 (updateStore).createUpdateReserve (updateStore).readUpdateReserve (updateStore).shrinkUpdateReserve (updateStore).releaseUpdateReserve (updateStore).disposeUpdateReserve
 (updateStore).withUpdateOperation (updateStore).withUpdateReserve (updateStore).useUpdateReserve (updateStore).clearUpdateReserve (*updateReserveSession).reserveEffect (*updateReserveSession).observeReserve
-(*updateReserveSession).allocateReserveFile (*updateReserveSession).removeReserveFile (*updateReserveSession).reserveFileBytes (*updateReserveSession).syncReserveWorking
+(*updateReserveSession).allocateReserveFile (*updateReserveSession).pinReserveFile (*updateReserveSession).removeReserveFile (*updateReserveSession).reserveFileBytes (*updateReserveSession).syncReserveWorking
 openUpdateCapacityEntry publishUpdateReserveRecord publishUpdatePrivateRecord
-github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
+github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation
 (updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).removeUpdateCopy (updateStore).withUpdateCopy (*updateCopySession).admitCopyEffects
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
 `)
@@ -946,21 +946,22 @@ update_record.go
 	writeUpdateJournalBytes (*os.File).Write
 	writeUpdateJournalLine writeUpdateJournalBytes
 update_reserve_linux.go
-	import bytes context encoding/json errors golang.org/x/sys/unix io math os path/filepath slices
+	import bytes cmp context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath slices strconv
 	(*updateReserveSession).allocateReserveFile (*updateReserveSession).reserveFileBytes golang.org/x/sys/unix.Openat os.NewFile
-	(*updateReserveSession).observeReserve (*updateReserveSession).reserveFileBytes readUpdateProgressRecord readUpdateStoreBytes
-	(*updateReserveSession).removeReserveFile (*updateReserveSession).reserveEffect x2 golang.org/x/sys/unix.Unlinkat
+	(*updateReserveSession).observeReserve (*updateReserveSession).pinReserveFile x2 (*updateReserveSession).reserveFileBytes
+	(*updateReserveSession).pinReserveFile (*updateReserveSession).reserveEffect openUpdateCapacityEntry
+	(*updateReserveSession).removeReserveFile (*updateReserveSession).reserveEffect x2 (*updateReserveSession).reserveFileBytes golang.org/x/sys/unix.Unlinkat
 	(*updateReserveSession).reserveEffect (updateStore).checkUpdateStore
-	(*updateReserveSession).reserveFileBytes openUpdateCapacityEntry
-	(*updateReserveSession).syncReserveWorking (*os.File).Truncate (*updateReserveSession).reserveEffect x2 openUpdateCapacityEntry
+	(*updateReserveSession).syncReserveWorking (*os.File).Truncate (*updateReserveSession).reserveEffect x2
+	(updateReserveRecord).valid github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation
 	(updateStore).clearUpdateReserve (*updateReserveSession).removeReserveFile x3 (*updateReserveSession).reserveEffect x3 (*updateReserveSession).syncReserveWorking (updateStore).withUpdateReserve golang.org/x/sys/unix.Unlinkat
-	(updateStore).createUpdateReserve (*updateReserveSession).allocateReserveFile (*updateReserveSession).reserveEffect (updateStore).withUpdateReserve golang.org/x/sys/unix.Mkdirat openUpdateCapacityEntry publishUpdateReserveRecord readUpdateStoreBytes
+	(updateStore).createUpdateReserve (*updateReserveSession).allocateReserveFile (*updateReserveSession).reserveEffect (updateStore).withUpdateReserve github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation golang.org/x/sys/unix.Mkdirat openUpdateCapacityEntry publishUpdateReserveRecord readUpdateStoreBytes
 	(updateStore).disposeUpdateReserve (updateStore).clearUpdateReserve
 	(updateStore).readUpdateReserve (updateStore).withUpdateReserve
 	(updateStore).releaseUpdateReserve (updateStore).clearUpdateReserve
 	(updateStore).shrinkUpdateReserve (*updateReserveSession).syncReserveWorking (updateStore).withUpdateReserve
 	(updateStore).withUpdateReserve (updateStore).useUpdateReserve (updateStore).withUpdateOperation
-	(updateStore).useUpdateReserve (*updateReserveSession).observeReserve openUpdateCapacityEntry
+	(updateStore).useUpdateReserve (*updateReserveSession).observeReserve (*updateReserveSession).reserveEffect x2 openUpdateCapacityEntry
 update_selector.go
 	import github.com/witwave-ai/witself/internal/localcell/update math
 	updateTxnSelectObserved github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment

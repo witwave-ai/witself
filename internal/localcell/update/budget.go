@@ -5,7 +5,7 @@ import "math"
 // BudgetObservation holds measured values. Nil means unknown. Zero measured
 // peak means no additional peak applies. Generation totals include any
 // existing target. TargetBytes is required for a new target. OtherBlocks
-// excludes the copy and reserve. NeededInodes counts all prospective inodes.
+// excludes the copy and reserve. NeededInodes excludes the reserve's inodes.
 type BudgetObservation struct {
 	Counter, JournalRevision, JournalRows, TrustBytes            *uint64
 	JournalImages                                                [4]*uint64 // S, I, C, X in order
@@ -50,7 +50,44 @@ const (
 
 	// CheckpointReserve is the free space required beyond twice the source size.
 	CheckpointReserve = 1 << 30
+
+	// ReservePieces is the number of independently releasable files.
+	ReservePieces   = 32
+	reserveMetadata = 2 // record and directory, one block and inode each
+	reserveNames    = ReservePieces + 1 + reserveMetadata
 )
+
+// ReserveLayout holds block-aligned extents and the reserve's total volume use.
+type ReserveLayout struct {
+	WorkingBytes, PieceBytes, SettlementBytes, Blocks, Names uint64
+}
+
+// ReserveAllocation rounds each extent separately. On a settlement refusal,
+// WorkingBytes still reports the valid working extent for budget ordering.
+func ReserveAllocation(working, settlement, blockSize uint64) (ReserveLayout, BudgetReason) {
+	if blockSize == 0 {
+		return ReserveLayout{}, BudgetUnknown
+	}
+	workingBlocks := budgetBlocks(working, blockSize)
+	if workingBlocks == 0 || workingBlocks > math.MaxInt64/blockSize {
+		return ReserveLayout{}, BudgetPrivateCopy
+	}
+	layout := ReserveLayout{WorkingBytes: workingBlocks * blockSize}
+	pieceBlocks := budgetBlocks(budgetBlocks(settlement, ReservePieces), blockSize)
+	// The total's bound also keeps each of the equal files within MaxInt64.
+	if pieceBlocks == 0 || pieceBlocks > math.MaxUint64/ReservePieces/blockSize {
+		return layout, BudgetSettlement
+	}
+	settlementBlocks := pieceBlocks * ReservePieces
+	if !budgetSumFits(workingBlocks+reserveMetadata, settlementBlocks, math.MaxUint64) {
+		return layout, BudgetSettlement
+	}
+	layout.PieceBytes = pieceBlocks * blockSize
+	layout.SettlementBytes = settlementBlocks * blockSize
+	layout.Blocks = workingBlocks + settlementBlocks + reserveMetadata
+	layout.Names = reserveNames
+	return layout, BudgetFits
+}
 
 // CheckBudget returns the first refusal in budget order, or BudgetFits.
 func CheckBudget(o BudgetObservation, lim BudgetLimits) BudgetReason {
@@ -110,20 +147,27 @@ func CheckBudget(o BudgetObservation, lim BudgetLimits) BudgetReason {
 		return BudgetBlocks
 	case o.FreeInodes == nil || o.NeededInodes == nil:
 		return BudgetUnknown
-	case *o.NeededInodes > *o.FreeInodes:
+	case !budgetSumFits(*o.NeededInodes, reserveNames, *o.FreeInodes):
 		return BudgetInodes
 	case o.SourceBytes == nil || o.MeasuredPeakBytes == nil:
 		return BudgetUnknown
 	}
 	copyBytes, ok := CheckpointSpace(*o.SourceBytes)
-	copyBlocks := budgetBlocks(max(copyBytes, *o.MeasuredPeakBytes), *o.BlockSize)
+	if !ok {
+		return BudgetPrivateCopy
+	}
+	settlement := uint64(0)
+	if o.SettlementBytes != nil {
+		settlement = *o.SettlementBytes
+	}
+	layout, reason := ReserveAllocation(max(copyBytes, *o.MeasuredPeakBytes), settlement, *o.BlockSize)
 	freeBlocks := *o.FreeBlocks - *o.OtherBlocks
 	switch {
-	case !ok || copyBlocks > freeBlocks:
+	case reason == BudgetPrivateCopy || layout.WorkingBytes / *o.BlockSize > freeBlocks:
 		return BudgetPrivateCopy
 	case o.SettlementBytes == nil:
 		return BudgetUnknown
-	case budgetBlocks(*o.SettlementBytes, *o.BlockSize) > freeBlocks-copyBlocks:
+	case reason != BudgetFits || layout.Blocks > freeBlocks:
 		return BudgetSettlement
 	}
 	return BudgetFits
