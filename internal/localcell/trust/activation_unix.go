@@ -29,7 +29,7 @@ func hostFileIdentity(_ *os.File, info os.FileInfo) (HostIdentity, error) {
 	return HostIdentity{Device: uint64(s.Dev), Inode: uint64(s.Ino)}, nil
 }
 
-func generationProcessReferenced(ctx context.Context, host string) (bool, error) {
+func generationProcessReferenced(ctx context.Context, host string, recorded HostIdentity) (bool, error) {
 	// Darwin has no standard-library process executable identity enumeration.
 	// Never shell out to ps or infer that unsupported visibility means no users.
 	if runtime.GOOS != "linux" {
@@ -70,6 +70,15 @@ func generationProcessReferenced(ctx context.Context, host string) (bool, error)
 			continue
 		}
 		if os.SameFile(want, info) {
+			return true, nil
+		}
+		// A process can still hold the executable that was replaced at host.
+		identity, err := hostFileIdentity(nil, info)
+		if err != nil {
+			uncertain = true
+			continue
+		}
+		if identity.Device == recorded.Device && identity.Inode == recorded.Inode {
 			return true, nil
 		}
 	}

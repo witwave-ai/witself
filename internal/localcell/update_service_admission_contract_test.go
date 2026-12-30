@@ -455,9 +455,9 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			expectedReferences = 4
 		case "service_descriptor.go":
 			expectedReferences = 3
-		case "service_windows_task.go":
+		case "service_windows_task.go", "service_systemd_adapter.go":
 			expectedReferences = 3
-		case "service_systemd_adapter.go", "service_launchd.go":
+		case "service_launchd.go":
 			expectedReferences = 2
 		case "service_binding.go", "service_boot.go", "service_health.go", "service_maintenance.go", "reinstall.go":
 			expectedReferences = 1
@@ -526,7 +526,7 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			}
 		}
 	}
-	if totalReferences != 23 {
+	if totalReferences != 24 {
 		failures = append(failures, "global_count")
 	}
 	if drillOwners != 1 {

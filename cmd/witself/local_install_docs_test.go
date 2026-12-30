@@ -172,6 +172,7 @@ func TestLocalInstallGuide(t *testing.T) {
 		}},
 		{"### `witself local start`", "### `witself local register`", []string{
 			"Run `witself local start --root PATH` on Linux amd64 to launch the installed generation in this terminal. The command verifies the program of the activated generation, checks that `binding.json` names that generation and its activation, and replaces itself with what the installation's entry names.",
+			"A healthy repeat adds the record if it is missing, after checking again that the installation and its descriptor are the ones it confirmed. It also restores automatic startup if it was lost, without restarting the cell.",
 			"After a forced kill, `state` stays `running` while the children survive, but `ready` is false until a host runs again. Then `ready` can briefly be true for the previous server until the new host stops it.",
 			"Before restarting, note the `pid` in `ROOT/run/server.json`; then wait until `status` shows `running`, after any `busy` period, with a different `pid`.",
 			"no `service/registered` record or both recorded entries are gone",

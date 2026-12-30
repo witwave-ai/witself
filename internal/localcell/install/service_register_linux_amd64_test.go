@@ -371,22 +371,25 @@ func (m testEnablementManager) RepairEnablement(ctx context.Context, d localcell
 
 func TestServiceRegisterEnablement(t *testing.T) {
 	for _, row := range []struct {
-		name           string
-		publish, retry bool
-		changed        bool
-		repairErr      error
-		wantErr        error
+		name                    string
+		publish, changed        bool
+		wantPauses, wantRepairs int
+		repairErr, wantErr      error
 	}{
-		{name: "existing"},
-		{name: "repaired", changed: true},
-		{name: "published", publish: true},
-		{name: "wait", retry: true, changed: true},
-		{name: "failed", changed: true, repairErr: localcell.ErrServiceRegistrationFailed, wantErr: ServiceRegistrationFailed},
-		{name: "refused", repairErr: localcell.ErrServiceOwnershipConflict, wantErr: ServiceConflict},
+		{name: "existing", wantRepairs: 1},
+		{name: "repaired", changed: true, wantRepairs: 1},
+		{name: "published", publish: true, wantRepairs: 1},
+		{name: "wait", changed: true, wantPauses: 1, wantRepairs: 2},
+		{name: "exhausted", wantPauses: 20, wantRepairs: 21, wantErr: ServiceBusy},
+		{name: "cancelled", wantPauses: 1, wantRepairs: 1, wantErr: ServiceCancelled},
+		{name: "failed", changed: true, wantRepairs: 1, repairErr: localcell.ErrServiceRegistrationFailed, wantErr: ServiceRegistrationFailed},
+		{name: "refused", wantRepairs: 1, repairErr: localcell.ErrServiceOwnershipConflict, wantErr: ServiceConflict},
+		{name: "publish_refused", publish: true, wantRepairs: 1, repairErr: localcell.ErrServiceOwnershipConflict, wantErr: ServiceConflict},
 		{name: "start", wantErr: ServiceBusy},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			ctx := t.Context()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			r, _ := serviceFixture(t)
 			home := removeLogin(t, r.Root)
 			payload := removeStage(t, r.Root)
@@ -429,12 +432,15 @@ func TestServiceRegisterEnablement(t *testing.T) {
 				}
 				serviceGuard(t, r.Root, ".service-host.lock", true)
 				repairs++
-				if row.retry && repairs == 1 {
+				if row.wantPauses > 0 && repairs == 1 {
 					// Model an owner arriving between publication and adapter admission.
-					var err error
-					owner, err = lockfile.AcquireExisting(callCtx, r.Root, ".owner.lock")
+					guard, err := lockfile.AcquireExisting(callCtx, r.Root, ".owner.lock")
 					removeMust(t, err)
-					t.Cleanup(func() { removeMust(t, owner.Close()) })
+					owner = guard
+					t.Cleanup(func() { removeMust(t, guard.Close()) })
+				}
+				if owner != nil {
+					serviceGuard(t, r.Root, ".owner.lock", true)
 					return false, localcell.ErrLocked
 				}
 				serviceGuard(t, r.Root, ".owner.lock", false)
@@ -466,11 +472,17 @@ func TestServiceRegisterEnablement(t *testing.T) {
 				return StatusResult{InstallationID: r.InstallationID, Ready: true, State: "running", Endpoint: endpoint}, nil
 			}
 			c.pause = func(wait context.Context, delay time.Duration) {
-				if !row.retry || wait != ctx || delay != launchWaitTick || repairs != 1 || pauses != 0 {
+				if wait != ctx || delay != launchWaitTick || repairs != pauses+1 || pauses >= row.wantPauses {
 					t.Fatal("unexpected pause while repairing enablement")
 				}
 				serviceGuard(t, r.Root, ".owner.lock", true)
-				removeMust(t, owner.Close())
+				switch row.name {
+				case "wait":
+					removeMust(t, owner.Close())
+					owner = nil
+				case "cancelled":
+					cancel()
+				}
 				pauses++
 			}
 
@@ -482,15 +494,17 @@ func TestServiceRegisterEnablement(t *testing.T) {
 			if err != row.wantErr || got != want {
 				t.Fatalf("registration result = %+v, %v, want %+v, %v", got, err, want, row.wantErr)
 			}
-			wantObservations, wantPauses := 1, 0
+			wantObservations := 1
 			if !register {
 				wantObservations = 0
 			}
-			if row.retry {
-				wantPauses = 1
-			}
-			if observations != wantObservations || repairs != wantObservations+wantPauses || pauses != wantPauses {
+			if observations != wantObservations || repairs != row.wantRepairs || pauses != row.wantPauses {
 				t.Fatalf("got %d observations, %d repairs and %d pauses", observations, repairs, pauses)
+			}
+			if row.publish {
+				if record, err := readRegistration(r.Root, r.InstallationID); err != nil || record != paths {
+					t.Fatal("repair did not preserve the published registration record")
+				}
 			}
 		})
 	}
