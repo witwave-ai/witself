@@ -12,53 +12,60 @@ import (
 )
 
 // The fixture supplies separate snapshots for the previous and observed journal.
-func updateTxnObserve(input *updateTxnInput, state updateTxnRowState) {
+func updateTxnObserve(input *updateTxnTestInput, state updateTxnRowState) {
 	intent := input.preparation.expected
 	old := intent.handoff.old
 	staged := old
-	staged.revision = 21
-	staged.rows.target = updateTxnRow{id: intent.handoff.target, state: updateTxnRowStaged}
-	selection := updateTxnSelection{journal: staged, previous: old}
+	continuity := updateTxnContinuous{}
+	if staged.rows.target == (updateTxnRow{}) {
+		staged.revision++
+		staged.rows.target = updateTxnRow{id: intent.handoff.target, state: updateTxnRowStaged}
+		continuity.previous = old
+	}
+	selection := updateTxnSelection{journal: staged}
 	if state != updateTxnRowStaged {
 		binding := updateTxnBinding{
 			intent: "intent", key: intent.key, health: updateTxnLink{id: "event-16", revision: 16}, data: "staged-data",
 			healthProof: "proof-16",
 		}
 		activating := staged
-		activating.revision = 22
+		activating.revision++
 		activating.rows.target.state = updateTxnRowActivating
 		activating.rows.target.binding = binding
-		selection = updateTxnSelection{journal: activating, previous: staged, binding: binding}
+		selection = updateTxnSelection{journal: activating, binding: binding}
+		continuity.previous = staged
 		switch state {
 		case updateTxnRowFaulted:
-			selection.previous, selection.journal.revision = activating, 23
+			continuity.previous = activating
+			selection.journal.revision++
 			selection.journal.rows.target.state = updateTxnRowFaulted
-			selection.settlement = updateTxnExplicitDiscard
+			continuity.settlement = updateTxnExplicitDiscard
 		case updateTxnRowActivated:
-			selection.previous, selection.journal.revision = activating, 23
+			continuity.previous = activating
+			selection.journal.revision++
 			selection.journal.rows.source.state = updateTxnRowSuperseded
 			selection.journal.rows.target.state = updateTxnRowActivated
 			selection.journal.rows.target.receipt = "target-receipt"
 			selection.receipt = "target-receipt"
-			selection.settlement = updateTxnDefinitiveCommit
+			continuity.settlement = updateTxnDefinitiveCommit
 		}
 	}
-	input.selection = selection
+	input.selection, input.continuity = selection, continuity
 	input.exclusion.journalRevision = selection.journal.revision
 }
 
 func TestUpdateTxnSelector(t *testing.T) {
 	provisional := updateTxnFixture(14)
-	updateTxnWant(t, updateTxnEvaluate(provisional), updateTxnAbort, updateActivated, updateTxnSelectedSource)
+	updateTxnWant(t, updateTxnEvaluateContinuous(provisional), updateTxnAbort, updateActivated, updateTxnSelectedSource)
 	updateTxnObserve(&provisional, updateTxnRowStaged)
-	updateTxnWant(t, updateTxnEvaluate(provisional), updateTxnAbort, updateActivated, updateTxnSelectedSource)
+	updateTxnWant(t, updateTxnEvaluateContinuous(provisional), updateTxnAbort, updateActivated, updateTxnSelectedSource)
 	t.Run("already staged at preparation", func(t *testing.T) {
 		input := provisional
 		input.preparation.expected.handoff.old = input.selection.journal
 		input.preparation.expected.handoff.limit = 24
 		input.preparation.observed = input.preparation.expected
-		input.selection.previous = updateTxnProjection{}
-		updateTxnWant(t, updateTxnEvaluate(input), updateTxnAbort, updateActivated, updateTxnSelectedSource)
+		input.continuity.previous = updateTxnProjection{}
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, updateActivated, updateTxnSelectedSource)
 	})
 	t.Run("prior update binding on stable source", func(t *testing.T) {
 		input := updateTxnFixture(2)
@@ -69,7 +76,7 @@ func TestUpdateTxnSelector(t *testing.T) {
 		}
 		input.preparation.observed = *intent
 		input.selection.journal = intent.handoff.old
-		updateTxnWant(t, updateTxnEvaluate(input), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
 	})
 
 	for _, row := range []struct {
@@ -88,12 +95,12 @@ func TestUpdateTxnSelector(t *testing.T) {
 			}
 			input.preparation.observed = input.preparation.expected
 			input.selection.journal = input.preparation.expected.handoff.old
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
 
 			prior.healthProof = row.alias(*prior)
 			input.preparation.observed.handoff.old.rows.source.binding = *prior
 			input.selection.journal.rows.source.binding = *prior
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, "", updateTxnInvalidPreparation)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, "", updateTxnInvalidPreparation)
 
 			activeInput := updateTxnFixture(16)
 			updateTxnObserve(&activeInput, updateTxnRowActivated)
@@ -119,23 +126,23 @@ func TestUpdateTxnSelector(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			input := updateTxnFixture(15)
 			updateTxnObserve(&input, row.state)
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateActivated, updateTxnUnsettledSelection)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateActivated, updateTxnUnsettledSelection)
 		})
 	}
 
 	pending := updateTxnFixture(16)
 	updateTxnObserve(&pending, updateTxnRowActivating)
-	updateTxnWant(t, updateTxnEvaluate(pending), updateTxnHold, updateHealthVerified, updateTxnPendingSwitch)
+	updateTxnWant(t, updateTxnEvaluateContinuous(pending), updateTxnHold, updateHealthVerified, updateTxnPendingSwitch)
 	pendingWithoutExclusion := pending
 	pendingWithoutExclusion.exclusion = updateTxnExclusion{}
-	updateTxnWant(t, updateTxnEvaluate(pendingWithoutExclusion), updateTxnHold, updateHealthVerified, updateTxnPendingSwitch)
+	updateTxnWant(t, updateTxnEvaluateContinuous(pendingWithoutExclusion), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
 
 	discarded := updateTxnFixture(16)
 	updateTxnObserve(&discarded, updateTxnRowFaulted)
-	updateTxnWant(t, updateTxnEvaluate(discarded), updateTxnAbort, updateHealthVerified, updateTxnSelectedSource)
+	updateTxnWant(t, updateTxnEvaluateContinuous(discarded), updateTxnAbort, updateHealthVerified, updateTxnSelectedSource)
 	discardedWithoutExclusion := discarded
 	discardedWithoutExclusion.exclusion = updateTxnExclusion{}
-	updateTxnWant(t, updateTxnEvaluate(discardedWithoutExclusion), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
+	updateTxnWant(t, updateTxnEvaluateContinuous(discardedWithoutExclusion), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
 	for _, row := range []struct {
 		name   string
 		change func(*updateTxnSelection)
@@ -144,24 +151,25 @@ func TestUpdateTxnSelector(t *testing.T) {
 		{"mismatched operation binding", func(s *updateTxnSelection) { s.binding.key.operation = "other-operation" }},
 		{"mismatched health binding", func(s *updateTxnSelection) { s.binding.health.id = "other-health" }},
 		{"unbound fault", func(s *updateTxnSelection) { s.journal.rows.target.binding = updateTxnBinding{} }},
-		{"fault without definitive discard", func(s *updateTxnSelection) { s.settlement = updateTxnNoSettlement }},
-		{"discard lacks activating predecessor", func(s *updateTxnSelection) { s.previous = updateTxnProjection{} }},
 		{"unrelated faulted entry", func(s *updateTxnSelection) { s.journal.rows.target.id.entry = "other-target-entry" }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			input := discarded
 			row.change(&input.selection)
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			input.exclusion.journalRevision = input.selection.journal.revision
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 		})
 	}
 
 	committed := updateTxnFixture(16)
 	updateTxnObserve(&committed, updateTxnRowActivated)
-	committed.exclusion = updateTxnExclusion{}
-	updateTxnWant(t, updateTxnEvaluate(committed), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
+	updateTxnWant(t, updateTxnEvaluateContinuous(committed), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
+	committedWithoutExclusion := committed
+	committedWithoutExclusion.exclusion = updateTxnExclusion{}
+	updateTxnWant(t, updateTxnEvaluateContinuous(committedWithoutExclusion), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
 	t.Run("health_proof_reference", func(t *testing.T) {
 		rows := []struct {
-			input   updateTxnInput
+			input   updateTxnTestInput
 			outcome updateTxnOutcome
 			reason  updateTxnReason
 		}{
@@ -170,33 +178,33 @@ func TestUpdateTxnSelector(t *testing.T) {
 			{pending, updateTxnHold, updateTxnPendingSwitch},
 		}
 		for _, row := range rows {
-			updateTxnWant(t, updateTxnEvaluate(row.input), row.outcome, updateHealthVerified, row.reason)
+			updateTxnWant(t, updateTxnEvaluateContinuous(row.input), row.outcome, updateHealthVerified, row.reason)
 
 			changed := row.input
 			// The completed event link and all switch bindings remain unchanged.
 			changed.progress.entries[15].proof = "unused-health-proof"
-			updateTxnWant(t, updateTxnEvaluate(changed), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 
 			missing := row.input
 			missing.progress.entries[15].proof = ""
-			updateTxnWant(t, updateTxnEvaluate(missing), updateTxnHold, updateActivated, updateTxnInvalidProgress)
+			updateTxnWant(t, updateTxnEvaluateContinuous(missing), updateTxnHold, updateActivated, updateTxnInvalidProgress)
 
 			missing = row.input
 			missing.selection.binding.healthProof = ""
-			updateTxnWant(t, updateTxnEvaluate(missing), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			updateTxnWant(t, updateTxnEvaluateContinuous(missing), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 
 			drift := row.input
 			drift.selection.binding.healthProof = "unused-health-proof"
-			updateTxnWant(t, updateTxnEvaluate(drift), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			updateTxnWant(t, updateTxnEvaluateContinuous(drift), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 
 			drift = row.input
 			drift.selection.journal.rows.target.binding.healthProof = "unused-health-proof"
-			updateTxnWant(t, updateTxnEvaluate(drift), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			updateTxnWant(t, updateTxnEvaluateContinuous(drift), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 
-			if row.input.selection.settlement != updateTxnNoSettlement {
+			if row.input.continuity.settlement != updateTxnNoSettlement {
 				drift = row.input
-				drift.selection.previous.rows.target.binding.healthProof = "unused-health-proof"
-				updateTxnWant(t, updateTxnEvaluate(drift), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+				drift.continuity.previous.rows.target.binding.healthProof = "unused-health-proof"
+				updateTxnWant(t, updateTxnEvaluateContinuous(drift), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 			}
 		}
 	})
@@ -213,23 +221,24 @@ func TestUpdateTxnSelector(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			input := updateTxnFixture(16)
 			updateTxnObserve(&input, row.state)
-			updateTxnWant(t, updateTxnEvaluate(input), row.outcome, updateHealthVerified, row.reason)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), row.outcome, updateHealthVerified, row.reason)
 
 			health := &input.progress.entries[16-1]
 			health.proof = health.link.id
 			input.selection.binding.healthProof = health.proof
 			input.selection.journal.rows.target.binding.healthProof = health.proof
 			if row.state != updateTxnRowActivating {
-				input.selection.previous.rows.target.binding.healthProof = health.proof
+				input.continuity.previous.rows.target.binding.healthProof = health.proof
 			}
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateActivated, updateTxnInvalidProgress)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateActivated, updateTxnInvalidProgress)
 		})
 	}
 
 	t.Run("stale observed global revision", func(t *testing.T) {
 		input := committed
 		input.selection.journal.revision--
-		updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+		input.exclusion.journalRevision--
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 	})
 	for _, row := range []struct {
 		name   string
@@ -238,22 +247,37 @@ func TestUpdateTxnSelector(t *testing.T) {
 		{"old projection", func(s *updateTxnSelection) { s.journal = provisional.preparation.expected.handoff.old }},
 		{"mixed projection", func(s *updateTxnSelection) { s.journal.rows.source.state = updateTxnRowActivated }},
 		{"unrelated rows revision", func(s *updateTxnSelection) { s.journal.rows.other = "changed-other-rows" }},
-		{"unrelated change before activation", func(s *updateTxnSelection) { s.previous.rows.other = "changed-other-rows" }},
 		{"replaced source receipt", func(s *updateTxnSelection) { s.journal.rows.source.receipt = "other-source-receipt" }},
 		{"replaced target receipt", func(s *updateTxnSelection) { s.journal.rows.target.receipt = "other-target-receipt" }},
 		{"mismatched target data", func(s *updateTxnSelection) { s.journal.rows.target.binding.data = "other-data" }},
 		{"missing independent receipt", func(s *updateTxnSelection) { s.receipt = "" }},
-		{"unconfirmed settlement", func(s *updateTxnSelection) { s.settlement = updateTxnNoSettlement }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			input := committed
 			row.change(&input.selection)
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+			input.exclusion.journalRevision = input.selection.journal.revision
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
+		})
+	}
+	for _, row := range []struct {
+		name   string
+		input  updateTxnTestInput
+		change func(*updateTxnContinuous)
+	}{
+		{"fault without definitive discard", discarded, func(s *updateTxnContinuous) { s.settlement = updateTxnNoSettlement }},
+		{"discard lacks activating predecessor", discarded, func(s *updateTxnContinuous) { s.previous = updateTxnProjection{} }},
+		{"unrelated change before activation", committed, func(s *updateTxnContinuous) { s.previous.rows.other = "changed-other-rows" }},
+		{"unconfirmed settlement", committed, func(s *updateTxnContinuous) { s.settlement = updateTxnNoSettlement }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			input := row.input
+			row.change(&input.continuity)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateHealthVerified, updateTxnUnsettledSelection)
 		})
 	}
 	t.Run("committed marker alone does not switch", func(t *testing.T) {
 		input := updateTxnFixture(18)
-		updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateCommitted, updateTxnUnsettledSelection)
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateCommitted, updateTxnUnsettledSelection)
 	})
 	for _, row := range []struct {
 		name   string
@@ -267,7 +291,7 @@ func TestUpdateTxnSelector(t *testing.T) {
 			input := pending
 			row.change(&input.preparation.expected.handoff)
 			input.preparation.observed = input.preparation.expected
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, "", updateTxnInvalidPreparation)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, "", updateTxnInvalidPreparation)
 		})
 	}
 	t.Run("last representable revision", func(t *testing.T) {
@@ -275,9 +299,10 @@ func TestUpdateTxnSelector(t *testing.T) {
 		input.preparation.expected.handoff.old.revision = math.MaxUint64 - 3
 		input.preparation.expected.handoff.limit = math.MaxUint64
 		input.preparation.observed = input.preparation.expected
-		input.selection.previous.revision = math.MaxUint64 - 1
+		input.continuity.previous.revision = math.MaxUint64 - 1
 		input.selection.journal.revision = math.MaxUint64
-		updateTxnWant(t, updateTxnEvaluate(input), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
+		input.exclusion.journalRevision = math.MaxUint64
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnRollForward, updateHealthVerified, updateTxnClosedCommit)
 	})
 }
 
@@ -318,7 +343,7 @@ func updateTxnWantPublication(t *testing.T, got updateTxnPublicationResult, clas
 func TestUpdateTxnPublication(t *testing.T) {
 	control, _, visible := updateTxnPublicationFixture(updateTxnAppendEvidence)
 	visible.proof.parentSync = false
-	if got := updateTxnClassifyPublication(control, visible, updateTxnParentSyncFailed); got != (updateTxnPublicationResult{
+	if got := updateTxnClassifyPublication(control, updateTxnPublicationAuthor, visible, updateTxnParentSyncFailed); got != (updateTxnPublicationResult{
 		class: updateTxnInconclusive, primary: updateTxnParentSyncFailed,
 	}) {
 		t.Fatal("visible-only publication without parent sync must remain uncertain and retain its failure")
@@ -334,10 +359,10 @@ func TestUpdateTxnPublication(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			cut, old, landed := updateTxnPublicationFixture(row.kind)
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, old, updateTxnWriteFailed), updateTxnDefinitelyOld, updateTxnWriteFailed)
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, landed, 0), updateTxnDefinitelyNew, 0)
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, landed, updateTxnAcknowledgementLost), updateTxnDefinitelyNew, updateTxnAcknowledgementLost)
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationObservation{}, updateTxnReopenFailed),
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, old, updateTxnWriteFailed), updateTxnDefinitelyOld, updateTxnWriteFailed)
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, 0), updateTxnDefinitelyNew, 0)
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, updateTxnAcknowledgementLost), updateTxnDefinitelyNew, updateTxnAcknowledgementLost)
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, updateTxnPublicationObservation{}, updateTxnReopenFailed),
 				updateTxnInconclusive, updateTxnReopenFailed)
 			for _, check := range []struct {
 				name   string
@@ -366,33 +391,33 @@ func TestUpdateTxnPublication(t *testing.T) {
 				t.Run(check.name, func(t *testing.T) {
 					changed := landed
 					check.change(&changed)
-					updateTxnWantPublication(t, updateTxnClassifyPublication(cut, changed, updateTxnReopenFailed),
-						updateTxnInconclusive, updateTxnReopenFailed)
+					updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, changed, updateTxnAcknowledgementLost),
+						updateTxnInconclusive, updateTxnAcknowledgementLost)
 				})
 			}
 			noProof := old
 			noProof.effect = 0
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, noProof, updateTxnReplaceFailed),
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, noProof, updateTxnReplaceFailed),
 				updateTxnInconclusive, updateTxnReplaceFailed)
 			wrongCut := landed
 			wrongCut.cut.object = "other-object"
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, wrongCut, updateTxnCloseFailed),
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, wrongCut, updateTxnCloseFailed),
 				updateTxnInconclusive, updateTxnCloseFailed)
 			unsynced := landed
 			unsynced.proof.closed = false
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, unsynced, updateTxnCloseFailed),
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, unsynced, updateTxnCloseFailed),
 				updateTxnInconclusive, updateTxnCloseFailed)
 			unopened := landed
 			unopened.proof.parentOpened = false
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, unopened, updateTxnParentOpenFailed),
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, unopened, updateTxnParentOpenFailed),
 				updateTxnInconclusive, updateTxnParentOpenFailed)
 			for range 2 {
-				updateTxnWantPublication(t, updateTxnClassifyPublication(cut, landed, updateTxnCloseFailed),
+				updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, updateTxnCloseFailed),
 					updateTxnDefinitelyNew, updateTxnCloseFailed)
 			}
 			equalInvalid := landed
 			equalInvalid.cut.key.generation = 0
-			updateTxnWantPublication(t, updateTxnClassifyPublication(equalInvalid.cut, equalInvalid, updateTxnSyncFailed),
+			updateTxnWantPublication(t, updateTxnClassifyPublication(equalInvalid.cut, updateTxnPublicationAuthor, equalInvalid, updateTxnSyncFailed),
 				updateTxnInconclusive, updateTxnSyncFailed)
 		})
 	}
@@ -400,20 +425,20 @@ func TestUpdateTxnPublication(t *testing.T) {
 		cut, _, landed := updateTxnPublicationFixture(updateTxnPublishCommitEvidence)
 		cut.binding.health.revision++
 		landed.cut = cut
-		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, landed, 0), updateTxnInconclusive, 0)
+		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, 0), updateTxnInconclusive, 0)
 	})
 	t.Run("health_completion_revision", func(t *testing.T) {
 		cut, old, landed := updateTxnPublicationFixture(updateTxnPublishCommitEvidence)
 		primary := updateTxnCloseFailed
-		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, landed, primary), updateTxnDefinitelyNew, primary)
-		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, old, primary), updateTxnDefinitelyOld, primary)
+		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, primary), updateTxnDefinitelyNew, primary)
+		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, old, primary), updateTxnDefinitelyOld, primary)
 
 		earlier := cut
 		earlier.binding.health.revision = 15
 		landed.cut = earlier
 		old.cut = earlier
-		updateTxnWantPublication(t, updateTxnClassifyPublication(earlier, landed, primary), updateTxnInconclusive, primary)
-		updateTxnWantPublication(t, updateTxnClassifyPublication(earlier, old, primary), updateTxnInconclusive, primary)
+		updateTxnWantPublication(t, updateTxnClassifyPublication(earlier, updateTxnPublicationAuthor, landed, primary), updateTxnInconclusive, primary)
+		updateTxnWantPublication(t, updateTxnClassifyPublication(earlier, updateTxnPublicationAuthor, old, primary), updateTxnInconclusive, primary)
 
 		for _, row := range []struct {
 			name   string
@@ -438,8 +463,8 @@ func TestUpdateTxnPublication(t *testing.T) {
 				row.change(&invalid)
 				landed.cut, landed.reopened = invalid, invalid.next
 				old.cut, old.reopened = invalid, invalid.previous
-				updateTxnWantPublication(t, updateTxnClassifyPublication(invalid, landed, primary), updateTxnInconclusive, primary)
-				updateTxnWantPublication(t, updateTxnClassifyPublication(invalid, old, primary), updateTxnInconclusive, primary)
+				updateTxnWantPublication(t, updateTxnClassifyPublication(invalid, updateTxnPublicationAuthor, landed, primary), updateTxnInconclusive, primary)
+				updateTxnWantPublication(t, updateTxnClassifyPublication(invalid, updateTxnPublicationAuthor, old, primary), updateTxnInconclusive, primary)
 			})
 		}
 	})
@@ -454,13 +479,13 @@ func TestUpdateTxnPublication(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			cut, old, landed := updateTxnPublicationFixture(updateTxnPublishCommitEvidence)
 			primary := updateTxnCloseFailed
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, old, primary), updateTxnDefinitelyOld, primary)
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, landed, primary), updateTxnDefinitelyNew, primary)
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, old, primary), updateTxnDefinitelyOld, primary)
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, primary), updateTxnDefinitelyNew, primary)
 
 			cut.binding.healthProof = row.alias(cut)
 			old.cut, landed.cut = cut, cut
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, old, primary), updateTxnInconclusive, primary)
-			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, landed, primary), updateTxnInconclusive, primary)
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, old, primary), updateTxnInconclusive, primary)
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, primary), updateTxnInconclusive, primary)
 		})
 	}
 
@@ -470,16 +495,78 @@ func TestUpdateTxnPublication(t *testing.T) {
 		cut.next.revision = 18
 		landed.cut, landed.reopened = cut, cut.next
 		old.cut, old.reopened = cut, cut.previous
-		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, landed, 0), updateTxnDefinitelyNew, 0)
-		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, old, 0), updateTxnDefinitelyOld, 0)
+		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, 0), updateTxnDefinitelyNew, 0)
+		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, old, 0), updateTxnDefinitelyOld, 0)
 
 		cut.previous.revision++
 		cut.next.revision++
 		landed.cut, landed.reopened = cut, cut.next
 		old.cut, old.reopened = cut, cut.previous
-		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, landed, 0), updateTxnInconclusive, 0)
-		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, old, 0), updateTxnInconclusive, 0)
+		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, landed, 0), updateTxnInconclusive, 0)
+		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, old, 0), updateTxnInconclusive, 0)
 	})
+}
+
+func TestUpdateTxnPublicationOrigin(t *testing.T) {
+	cut, old, landed := updateTxnPublicationFixture(updateTxnAppendEvidence)
+	for _, row := range []struct {
+		name     string
+		observed updateTxnPublicationObservation
+		want     updateTxnPublicationClass
+	}{
+		{"old", old, updateTxnDefinitelyOld},
+		{"new", landed, updateTxnDefinitelyNew},
+	} {
+		t.Run(row.name+"_later_holder", func(t *testing.T) {
+			read := row.observed
+			read.effect = 0
+			read.proof = updateTxnPublicationProof{fileSync: true, parentOpened: true, parentSync: true, reopened: true}
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationLaterHolder, read, updateTxnReopenFailed),
+				row.want, updateTxnReopenFailed)
+		})
+		t.Run(row.name+"_author_reread", func(t *testing.T) {
+			read := row.observed
+			read.proof = updateTxnPublicationProof{fileSync: true, parentOpened: true, parentSync: true, reopened: true}
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, read, updateTxnParentSyncFailed),
+				updateTxnInconclusive, updateTxnParentSyncFailed)
+		})
+		t.Run(row.name+"_author_retries_failed_reopen", func(t *testing.T) {
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationAuthor, row.observed, updateTxnReopenFailed),
+				updateTxnInconclusive, updateTxnReopenFailed)
+		})
+	}
+	t.Run("later_holder_requires_old_link", func(t *testing.T) {
+		read := old
+		read.reopened.id = "unrelated-link"
+		read.proof = updateTxnPublicationProof{fileSync: true, parentOpened: true, parentSync: true, reopened: true}
+		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationLaterHolder, read, 0), updateTxnInconclusive, 0)
+	})
+	t.Run("unknown_origin", func(t *testing.T) {
+		updateTxnWantPublication(t, updateTxnClassifyPublication(cut, 0, landed, 0), updateTxnInconclusive, 0)
+	})
+
+	read := landed
+	read.effect = 0
+	read.proof = updateTxnPublicationProof{fileSync: true, parentOpened: true, parentSync: true, reopened: true}
+	for _, row := range []struct {
+		name   string
+		change func(*updateTxnPublicationObservation)
+	}{
+		{"file_sync", func(v *updateTxnPublicationObservation) { v.proof.fileSync = false }},
+		{"parent_open", func(v *updateTxnPublicationObservation) { v.proof.parentOpened = false }},
+		{"parent_sync", func(v *updateTxnPublicationObservation) { v.proof.parentSync = false }},
+		{"reread", func(v *updateTxnPublicationObservation) { v.proof.reopened = false }},
+		{"partial", func(v *updateTxnPublicationObservation) { v.proof.partial = true }},
+		{"cut", func(v *updateTxnPublicationObservation) { v.cut.parent = "other-parent" }},
+		{"link", func(v *updateTxnPublicationObservation) { v.reopened = cut.previous }},
+		{"view", func(v *updateTxnPublicationObservation) { v.view = 0 }},
+	} {
+		t.Run("later_holder_requires_"+row.name, func(t *testing.T) {
+			changed := read
+			row.change(&changed)
+			updateTxnWantPublication(t, updateTxnClassifyPublication(cut, updateTxnPublicationLaterHolder, changed, 0), updateTxnInconclusive, 0)
+		})
+	}
 }
 
 func TestUpdateTxnUnwired(t *testing.T) {
@@ -500,10 +587,17 @@ func TestUpdateTxnUnwired(t *testing.T) {
 		sources[name] = string(source)
 	}
 	for _, file := range []struct {
-		name, identifier string
+		name, receiver, identifier string
 	}{
-		{"update_transaction.go", "updateTxnEvaluate"},
-		{"update_selector.go", "updateTxnSelect"},
+		{"update_transaction.go", "", "updateTxnEvaluate"},
+		{"update_transaction.go", "", "updateTxnCompareOwner"},
+		{"update_transaction.go", "", "updateTxnObserverReport"},
+		{"update_transaction.go", "updateTxnContinuous", "updateTxnObserver"},
+		{"update_transaction.go", "updateTxnFresh", "updateTxnObserver"},
+		{"update_selector.go", "", "updateTxnSelect"},
+		{"update_selector.go", "", "updateTxnRebuildPrevious"},
+		{"update_selector.go", "", "updateTxnSelectObserved"},
+		{"update_selector.go", "", "updateTxnClassifyPublication"},
 	} {
 		parsed, err := parser.ParseFile(token.NewFileSet(), file.name, sources[file.name], 0)
 		if err != nil {
@@ -511,19 +605,23 @@ func TestUpdateTxnUnwired(t *testing.T) {
 		}
 		found := false
 		for _, decl := range parsed.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == file.identifier {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == file.identifier && updateReceiverName(fn) == file.receiver {
 				found = true
 			}
 		}
 		if !found {
-			t.Fatalf("%s lacks its private evaluator declaration", file.name)
+			t.Fatalf("%s lacks private declaration %s %s", file.name, file.receiver, file.identifier)
 		}
-		sources["ordinary_reference.go"] = "package localcell\nfunc ordinaryReference() { _ = " + file.identifier + " }\n"
+		reference, verb := file.identifier, "references"
+		if file.receiver != "" {
+			reference, verb = "("+file.receiver+"{})."+file.identifier, "selects"
+		}
+		sources["ordinary_reference.go"] = "package localcell\nfunc ordinaryReference() { _ = " + reference + " }\n"
 		violations := updateFoundationViolations(sources)
 		delete(sources, "ordinary_reference.go")
-		want := "ordinary_reference.go: ordinaryReference references update helper " + file.identifier
+		want := "ordinary_reference.go: ordinaryReference " + verb + " update helper " + file.identifier
 		if !slices.Contains(violations, want) {
-			t.Fatalf("%s ordinary-reference fixture failed to flag the evaluator", file.name)
+			t.Fatalf("%s ordinary-reference fixture failed to flag %s", file.name, reference)
 		}
 
 		original := sources[file.name]

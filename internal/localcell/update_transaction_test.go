@@ -9,7 +9,16 @@ import (
 	"time"
 )
 
-func updateTxnFixture(count int) updateTxnInput {
+type updateTxnTestInput struct {
+	updateTxnInput
+	continuity updateTxnContinuous
+}
+
+func updateTxnEvaluateContinuous(input updateTxnTestInput) updateTxnDecision {
+	return updateTxnEvaluate(input.updateTxnInput, input.continuity)
+}
+
+func updateTxnFixture(count int) updateTxnTestInput {
 	intent := updateTxnIntent{
 		version: 1, id: "intent",
 		key:            updateTxnKey{installation: "installation", operation: "operation", generation: 7},
@@ -57,17 +66,21 @@ func updateTxnFixture(count int) updateTxnInput {
 		}
 		progress.entries[index], progress.head = event, event.link
 	}
-	return updateTxnInput{
-		presence: updateTxnPresent,
-		preparation: updateTxnPreparation{
-			expected: intent, observed: intent, expectedOwner: owner, owner: owner,
-			retained: updateTxnRetention{highWaterScope: "retained-counter", sourceLineage: "source-lineage", sourceData: "source-data", highWater: 7},
-		},
-		progress:  progress,
-		cache:     updateTxnCache{presence: updateTxnAbsent},
-		selection: updateTxnSelection{journal: intent.handoff.old},
-		exclusion: updateTxnExclusion{
-			status: updateTxnPresent, subject: subject, head: progress.head, journalRevision: 20, proof: "observed-exclusion",
+	return updateTxnTestInput{
+		updateTxnInput: updateTxnInput{
+			presence: updateTxnPresent,
+			preparation: updateTxnPreparation{
+				expected: intent, observed: intent, expectedOwner: owner, owner: owner,
+				retained: updateTxnRetention{highWaterScope: "retained-counter", sourceLineage: "source-lineage", sourceData: "source-data", highWater: 7},
+			},
+			progress:  progress,
+			cache:     updateTxnCache{presence: updateTxnAbsent},
+			selection: updateTxnSelection{journal: intent.handoff.old},
+			exclusion: updateTxnExclusion{
+				status: updateTxnPresent, subject: subject, head: progress.head, journalRevision: 20, proof: "observed-exclusion",
+				boot: owner.boot, process: owner.process,
+			},
+			exclusionProof: "observed-exclusion",
 		},
 	}
 }
@@ -85,7 +98,7 @@ func TestUpdateTxnIdentity(t *testing.T) {
 	if !updateTxnPrepare(input.preparation) {
 		t.Fatal("valid preparation refused")
 	}
-	updateTxnWant(t, updateTxnEvaluate(input), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
+	updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, updatePrepared, updateTxnSelectedSource)
 
 	intentCases := []struct {
 		name   string
@@ -133,7 +146,7 @@ func TestUpdateTxnIdentity(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			changed := input
 			row.change(&changed.preparation.observed)
-			updateTxnWant(t, updateTxnEvaluate(changed), updateTxnHold, "", updateTxnInvalidPreparation)
+			updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, "", updateTxnInvalidPreparation)
 		})
 	}
 
@@ -163,46 +176,47 @@ func TestUpdateTxnIdentity(t *testing.T) {
 			changed := input
 			row.change(&changed.preparation.expected)
 			changed.preparation.observed = changed.preparation.expected
-			updateTxnWant(t, updateTxnEvaluate(changed), updateTxnHold, "", updateTxnInvalidPreparation)
+			updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, "", updateTxnInvalidPreparation)
 		})
 	}
 
 	ownerCases := []struct {
 		name   string
 		change func(*updateTxnOwner)
+		reason updateTxnReason
 	}{
-		{"owner identity", func(v *updateTxnOwner) { v.identity = "other-owner" }},
-		{"owner host", func(v *updateTxnOwner) { v.host = "other-host" }},
-		{"stale boot", func(v *updateTxnOwner) { v.boot = "other-boot" }},
-		{"process incarnation", func(v *updateTxnOwner) { v.process = "other-process" }},
-		{"directory", func(v *updateTxnOwner) { v.directory = "other-directory" }},
-		{"configuration", func(v *updateTxnOwner) { v.configuration = "other-configuration" }},
-		{"fence operation", func(v *updateTxnOwner) { v.fence.OperationID = "other-operation" }},
-		{"fence generation", func(v *updateTxnOwner) { v.fence.Generation++ }},
-		{"fence incarnation", func(v *updateTxnOwner) { v.fence.Since = v.fence.Since.Add(time.Second) }},
+		{"owner identity", func(v *updateTxnOwner) { v.identity = "other-owner" }, updateTxnStableMemberMismatch},
+		{"owner host", func(v *updateTxnOwner) { v.host = "other-host" }, updateTxnStableMemberMismatch},
+		{"stale boot", func(v *updateTxnOwner) { v.boot = "other-boot" }, updateTxnContinuousMismatch},
+		{"process incarnation", func(v *updateTxnOwner) { v.process = "other-process" }, updateTxnContinuousMismatch},
+		{"directory", func(v *updateTxnOwner) { v.directory = "other-directory" }, updateTxnStableMemberMismatch},
+		{"configuration", func(v *updateTxnOwner) { v.configuration = "other-configuration" }, updateTxnStableMemberMismatch},
+		{"fence operation", func(v *updateTxnOwner) { v.fence.OperationID = "other-operation" }, updateTxnInvalidPreparation},
+		{"fence generation", func(v *updateTxnOwner) { v.fence.Generation++ }, updateTxnInvalidPreparation},
+		{"fence incarnation", func(v *updateTxnOwner) { v.fence.Since = v.fence.Since.Add(time.Second) }, updateTxnInvalidPreparation},
 	}
 	for _, row := range ownerCases {
 		t.Run(row.name, func(t *testing.T) {
 			changed := input
 			row.change(&changed.preparation.owner)
-			updateTxnWant(t, updateTxnEvaluate(changed), updateTxnHold, "", updateTxnInvalidPreparation)
+			updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, "", row.reason)
 		})
 	}
 	t.Run("equal malformed owner", func(t *testing.T) {
 		changed := input
 		changed.preparation.expectedOwner.boot = ""
 		changed.preparation.owner.boot = ""
-		updateTxnWant(t, updateTxnEvaluate(changed), updateTxnHold, "", updateTxnInvalidPreparation)
+		updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, "", updateTxnInvalidPreparation)
 	})
 	t.Run("retained high water advanced", func(t *testing.T) {
 		changed := input
 		changed.preparation.retained.highWater++
-		updateTxnWant(t, updateTxnEvaluate(changed), updateTxnHold, "", updateTxnInvalidPreparation)
+		updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, "", updateTxnInvalidPreparation)
 	})
 	t.Run("retained source changed", func(t *testing.T) {
 		changed := input
 		changed.preparation.retained.sourceData = "other-data"
-		updateTxnWant(t, updateTxnEvaluate(changed), updateTxnHold, "", updateTxnInvalidPreparation)
+		updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, "", updateTxnInvalidPreparation)
 	})
 	t.Run("last positive generation binds", func(t *testing.T) {
 		changed := updateTxnFixture(0)
@@ -214,12 +228,12 @@ func TestUpdateTxnIdentity(t *testing.T) {
 		changed.preparation.retained.highWater = math.MaxInt
 		changed.exclusion.subject.key.generation = math.MaxInt
 		changed.exclusion.subject.owner = changed.preparation.owner
-		updateTxnWant(t, updateTxnEvaluate(changed), updateTxnAbort, "", updateTxnSelectedSource)
+		updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnAbort, "", updateTxnSelectedSource)
 	})
 }
 
 func TestUpdateTxnJournal(t *testing.T) {
-	pendingStart := updateTxnEvaluate(updateTxnFixture(7))
+	pendingStart := updateTxnEvaluateContinuous(updateTxnFixture(7))
 	if pendingStart.completed != updateAcknowledged {
 		t.Fatal("started evidence changed the last-completed boundary")
 	}
@@ -228,30 +242,32 @@ func TestUpdateTxnJournal(t *testing.T) {
 	for _, row := range []struct {
 		name       string
 		proofEvent int
-		alias      func(*updateTxnInput) string
+		alias      func(*updateTxnTestInput) string
 	}{
-		{"role_intent", 7, func(input *updateTxnInput) string { return input.preparation.expected.id }},
-		{"role_own", 7, func(input *updateTxnInput) string { return input.progress.entries[7-1].link.id }},
-		{"role_earlier", 7, func(input *updateTxnInput) string { return input.progress.entries[4-1].link.id }},
-		{"role_later", 6, func(input *updateTxnInput) string { return input.progress.entries[7-1].link.id }},
+		{"role_intent", 7, func(input *updateTxnTestInput) string { return input.preparation.expected.id }},
+		{"role_own", 7, func(input *updateTxnTestInput) string { return input.progress.entries[7-1].link.id }},
+		{"role_earlier", 7, func(input *updateTxnTestInput) string { return input.progress.entries[4-1].link.id }},
+		{"role_later", 6, func(input *updateTxnTestInput) string { return input.progress.entries[7-1].link.id }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			input := updateTxnFixture(7)
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnAbort, updateAcknowledged, updateTxnSelectedSource)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, updateAcknowledged, updateTxnSelectedSource)
 
 			input.progress.entries[row.proofEvent-1].proof = row.alias(&input)
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateAcknowledged, updateTxnInvalidProgress)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateAcknowledged, updateTxnInvalidProgress)
 		})
 	}
 	absence := updateTxnAbsence{status: updateTxnAbsent, installation: "installation", directory: "directory"}
 	absent := updateTxnInput{presence: updateTxnAbsent, expectedAbsence: absence, observedAbsence: absence}
-	updateTxnWant(t, updateTxnEvaluate(absent), updateTxnNothing, "", updateTxnVerifiedAbsent)
+	updateTxnWant(t, updateTxnEvaluate(absent, updateTxnFresh{}), updateTxnNothing, "", updateTxnVerifiedAbsent)
 	absent.observedAbsence.directory = "other-directory"
-	updateTxnWant(t, updateTxnEvaluate(absent), updateTxnHold, "", updateTxnUnverified)
-	updateTxnWant(t, updateTxnEvaluate(updateTxnInput{}), updateTxnHold, "", updateTxnUnverified)
+	updateTxnWant(t, updateTxnEvaluate(absent, updateTxnFresh{}), updateTxnHold, "", updateTxnUnverified)
+	updateTxnWant(t, updateTxnEvaluate(updateTxnInput{}, updateTxnFresh{}), updateTxnHold, "", updateTxnUnverified)
 	closed := updateTxnFixture(18)
 	updateTxnObserve(&closed, updateTxnRowActivated)
-	updateTxnWant(t, updateTxnEvaluate(closed), updateTxnRollForward, updateCommitted, updateTxnClosedCommit)
+	updateTxnWant(t, updateTxnEvaluateContinuous(closed), updateTxnRollForward, updateCommitted, updateTxnClosedCommit)
+	closed.exclusion = updateTxnExclusion{}
+	updateTxnWant(t, updateTxnEvaluateContinuous(closed), updateTxnHold, updateCommitted, updateTxnMissingExclusion)
 
 	bounds := [...]updateState{
 		"", "", updatePrepared, updatePrepared, updateMaintenanceRequested, updateMaintenanceRequested,
@@ -264,20 +280,29 @@ func TestUpdateTxnJournal(t *testing.T) {
 			input := updateTxnFixture(count)
 			if count >= 17 {
 				updateTxnObserve(&input, updateTxnRowActivated)
-				updateTxnWant(t, updateTxnEvaluate(input), updateTxnRollForward, boundary, updateTxnClosedCommit)
-				return
+				updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnRollForward, boundary, updateTxnClosedCommit)
+			} else {
+				updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnAbort, boundary, updateTxnSelectedSource)
 			}
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnAbort, boundary, updateTxnSelectedSource)
 			input.exclusion.status = updateTxnUnknown
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, boundary, updateTxnMissingExclusion)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, boundary, updateTxnMissingExclusion)
 		})
 	}
-
+	t.Run("opener with uncompleted cache", func(t *testing.T) {
+		input := updateTxnFixture(0)
+		completion := updateTxnFixture(2).progress.entries[1]
+		for _, observer := range []updateTxnObserver{updateTxnFresh{}, input.continuity} {
+			input.cache = updateTxnCache{presence: updateTxnAbsent}
+			updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, observer), updateTxnAbort, "", updateTxnSelectedSource)
+			input.cache = updateTxnCache{presence: updateTxnPresent, event: completion}
+			updateTxnWant(t, updateTxnEvaluate(input.updateTxnInput, observer), updateTxnHold, "", updateTxnInvalidCache)
+		}
+	})
 	pending := updateTxnFixture(7)
 	pending.cache = updateTxnCache{presence: updateTxnPresent, event: pending.progress.entries[5]}
-	updateTxnWant(t, updateTxnEvaluate(pending), updateTxnAbort, updateAcknowledged, updateTxnSelectedSource)
+	updateTxnWant(t, updateTxnEvaluateContinuous(pending), updateTxnAbort, updateAcknowledged, updateTxnSelectedSource)
 	pending.cache.event = pending.progress.entries[1]
-	updateTxnWant(t, updateTxnEvaluate(pending), updateTxnAbort, updateAcknowledged, updateTxnSelectedSource)
+	updateTxnWant(t, updateTxnEvaluateContinuous(pending), updateTxnAbort, updateAcknowledged, updateTxnSelectedSource)
 
 	progressCases := []struct {
 		name     string
@@ -310,38 +335,38 @@ func TestUpdateTxnJournal(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			input := pending
 			row.change(&input.progress)
-			updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, row.boundary, updateTxnInvalidProgress)
+			updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, row.boundary, updateTxnInvalidProgress)
 		})
 	}
 	t.Run("ahead cache", func(t *testing.T) {
 		input := pending
 		ahead := updateTxnFixture(8)
 		input.cache.event = ahead.progress.entries[7]
-		updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateAcknowledged, updateTxnInvalidCache)
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateAcknowledged, updateTxnInvalidCache)
 	})
 	t.Run("pending cache", func(t *testing.T) {
 		input := pending
 		input.cache.event = input.progress.entries[6]
-		updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateAcknowledged, updateTxnInvalidCache)
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateAcknowledged, updateTxnInvalidCache)
 	})
 	t.Run("conflicting cache", func(t *testing.T) {
 		input := pending
 		input.cache.event.proof = "other-proof"
-		updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateAcknowledged, updateTxnInvalidCache)
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateAcknowledged, updateTxnInvalidCache)
 	})
 	t.Run("foreign cache", func(t *testing.T) {
 		input := pending
 		input.cache.event.subject.owner.boot = "other-boot"
-		updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateAcknowledged, updateTxnInvalidCache)
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateAcknowledged, updateTxnInvalidCache)
 	})
 	t.Run("unobserved cache", func(t *testing.T) {
 		input := pending
 		input.cache = updateTxnCache{}
-		updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateAcknowledged, updateTxnInvalidCache)
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateAcknowledged, updateTxnInvalidCache)
 	})
 	t.Run("stale exclusion", func(t *testing.T) {
 		input := pending
 		input.exclusion.head = input.progress.entries[5].link
-		updateTxnWant(t, updateTxnEvaluate(input), updateTxnHold, updateAcknowledged, updateTxnMissingExclusion)
+		updateTxnWant(t, updateTxnEvaluateContinuous(input), updateTxnHold, updateAcknowledged, updateTxnMissingExclusion)
 	})
 }

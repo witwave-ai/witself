@@ -1,6 +1,9 @@
 package localcell
 
-import "math"
+import (
+	"fmt"
+	"math"
+)
 
 const updateTxnVersion = 1
 
@@ -34,6 +37,9 @@ const (
 	updateTxnMissingExclusion
 	updateTxnSelectedSource
 	updateTxnClosedCommit
+	updateTxnStableMemberUnreadable
+	updateTxnStableMemberMismatch
+	updateTxnContinuousMismatch
 )
 
 type updateTxnDecision struct {
@@ -127,6 +133,38 @@ type updateTxnOwner struct {
 	fence                         maintenanceFence
 }
 
+type updateTxnObserver interface {
+	updateTxnObserver()
+}
+
+type updateTxnContinuous struct {
+	previous   updateTxnProjection
+	settlement updateTxnSettlement
+}
+
+type updateTxnFresh struct{}
+
+func (updateTxnContinuous) updateTxnObserver() {}
+func (updateTxnFresh) updateTxnObserver()      {}
+
+// Compare the evaluator to the preparation, leaving the witnesses in the
+// prepared subject intact for matching the evidence recorded by the update.
+func updateTxnCompareOwner(prepared, evaluator updateTxnOwner, observer updateTxnObserver) updateTxnReason {
+	if !updateTxnIDs(prepared.identity, prepared.directory, prepared.host, prepared.configuration,
+		evaluator.identity, evaluator.directory, evaluator.host, evaluator.configuration) {
+		return updateTxnStableMemberUnreadable
+	}
+	if prepared.identity != evaluator.identity || prepared.directory != evaluator.directory ||
+		prepared.host != evaluator.host || prepared.configuration != evaluator.configuration {
+		return updateTxnStableMemberMismatch
+	}
+	if _, continuous := observer.(updateTxnContinuous); continuous &&
+		(prepared.boot != evaluator.boot || prepared.process != evaluator.process) {
+		return updateTxnContinuousMismatch
+	}
+	return 0
+}
+
 func updateTxnValidOwner(owner updateTxnOwner, key updateTxnKey) bool {
 	return updateTxnIDs(owner.identity, owner.host, owner.boot, owner.process, owner.directory, owner.configuration) &&
 		owner.fence.valid() && owner.fence.Generation == key.generation && owner.fence.OperationID == key.operation
@@ -158,15 +196,15 @@ type updateTxnRetention struct {
 
 type updateTxnPreparation struct {
 	expected, observed   updateTxnIntent
-	expectedOwner, owner updateTxnOwner
+	expectedOwner, owner updateTxnOwner // Recorded preparer and current evaluator. Both observe the preparation fence.
 	retained             updateTxnRetention
 }
 
 func updateTxnPrepare(preparation updateTxnPreparation) bool {
 	expected, observed := preparation.expected, preparation.observed
 	return updateTxnValidIntent(expected) && updateTxnValidIntent(observed) && expected == observed &&
-		updateTxnSameSubject(updateTxnSubject{expected.id, expected.key, preparation.expectedOwner},
-			updateTxnSubject{observed.id, observed.key, preparation.owner}) &&
+		updateTxnValidOwner(preparation.expectedOwner, expected.key) &&
+		preparation.expectedOwner.fence == preparation.owner.fence &&
 		preparation.retained == (updateTxnRetention{
 			highWaterScope: expected.highWaterScope, sourceLineage: expected.sourceLineage,
 			sourceData: expected.sourceData, highWater: expected.key.generation,
@@ -293,14 +331,25 @@ func updateTxnValidAbsence(proof updateTxnAbsence) bool {
 type updateTxnExclusion struct {
 	status          updateTxnPresence
 	subject         updateTxnSubject
+	boot, process   string
 	head            updateTxnLink
 	journalRevision uint64
 	proof           string
 }
 
-func updateTxnExcludes(exclusion updateTxnExclusion, expected updateTxnSubject, head updateTxnLink, revision uint64) bool {
+func updateTxnExcludes(exclusion updateTxnExclusion, expected updateTxnSubject, evaluator updateTxnOwner, head updateTxnLink, revision uint64, proof string) bool {
 	return exclusion.status == updateTxnPresent && updateTxnSameSubject(expected, exclusion.subject) &&
-		exclusion.head == head && exclusion.journalRevision == revision && updateTxnIDs(exclusion.proof)
+		exclusion.boot == evaluator.boot && exclusion.process == evaluator.process &&
+		exclusion.head == head && exclusion.journalRevision == revision &&
+		exclusion.proof == proof && updateTxnIDs(exclusion.boot, exclusion.process, proof)
+}
+
+func updateTxnObserverReport(observer updateTxnObserver, exclusion updateTxnExclusion) string {
+	if _, fresh := observer.(updateTxnFresh); fresh {
+		return fmt.Sprintf("Fresh observer at handoff journal revision %d with proof %s. Preparation witnesses were recorded and were not compared.",
+			exclusion.journalRevision, exclusion.proof)
+	}
+	return ""
 }
 
 type updateTxnInput struct {
@@ -311,9 +360,19 @@ type updateTxnInput struct {
 	cache                            updateTxnCache
 	selection                        updateTxnSelection
 	exclusion                        updateTxnExclusion
+	exclusionProof                   string
 }
 
-func updateTxnEvaluate(input updateTxnInput) updateTxnDecision {
+func updateTxnEvaluate(input updateTxnInput, observer updateTxnObserver) updateTxnDecision {
+	switch observer := observer.(type) {
+	case updateTxnContinuous:
+		if input.presence == updateTxnAbsent && observer != (updateTxnContinuous{}) {
+			return updateTxnDecision{outcome: updateTxnHold, reason: updateTxnUnverified}
+		}
+	case updateTxnFresh:
+	default:
+		return updateTxnDecision{outcome: updateTxnHold, reason: updateTxnUnverified}
+	}
 	if input.presence == updateTxnAbsent {
 		expected, observed := input.expectedAbsence, input.observedAbsence
 		if updateTxnValidAbsence(expected) && updateTxnValidAbsence(observed) &&
@@ -327,6 +386,10 @@ func updateTxnEvaluate(input updateTxnInput) updateTxnDecision {
 		input.observedAbsence != (updateTxnAbsence{}) {
 		return updateTxnDecision{outcome: updateTxnHold, reason: updateTxnUnverified}
 	}
+	evaluator := input.preparation.owner
+	if reason := updateTxnCompareOwner(input.preparation.expectedOwner, evaluator, observer); reason != 0 {
+		return updateTxnDecision{outcome: updateTxnHold, reason: reason}
+	}
 	if !updateTxnPrepare(input.preparation) {
 		return updateTxnDecision{outcome: updateTxnHold, reason: updateTxnInvalidPreparation}
 	}
@@ -339,15 +402,15 @@ func updateTxnEvaluate(input updateTxnInput) updateTxnDecision {
 	if !updateTxnCacheAgrees(subject, input.cache, progress) {
 		return updateTxnDecision{updateTxnHold, progress.completed, updateTxnInvalidCache}
 	}
-	switch updateTxnSelect(intent, progress, input.selection) {
+	if !updateTxnExcludes(input.exclusion, subject, evaluator, progress.head, input.selection.journal.revision, input.exclusionProof) {
+		return updateTxnDecision{updateTxnHold, progress.completed, updateTxnMissingExclusion}
+	}
+	switch updateTxnSelect(intent, progress, input.selection, observer) {
 	case updateTxnCommitSelected:
 		return updateTxnDecision{updateTxnRollForward, progress.completed, updateTxnClosedCommit}
 	case updateTxnSwitchPending:
 		return updateTxnDecision{updateTxnHold, progress.completed, updateTxnPendingSwitch}
 	case updateTxnSourceSelected:
-		if !updateTxnExcludes(input.exclusion, subject, progress.head, input.selection.journal.revision) {
-			return updateTxnDecision{updateTxnHold, progress.completed, updateTxnMissingExclusion}
-		}
 		// The abort classification applies only to this operation's protected staging.
 		return updateTxnDecision{updateTxnAbort, progress.completed, updateTxnSelectedSource}
 	default:

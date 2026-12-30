@@ -746,5 +746,5 @@ update_record.go
 update_selector.go
 	import math
 update_transaction.go
-	import math
+	import fmt math
 `

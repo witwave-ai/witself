@@ -53,6 +53,8 @@ type updateTxnRows struct {
 	other          string // Identity of the remaining journal rows.
 }
 
+// A generation's own revision and its predecessor pair are outside this
+// projection. BRIDGE2 supplies them.
 type updateTxnProjection struct {
 	revision uint64
 	rows     updateTxnRows
@@ -115,11 +117,41 @@ const (
 )
 
 type updateTxnSelection struct {
-	journal    updateTxnProjection
-	previous   updateTxnProjection
-	binding    updateTxnBinding // Independent observation for this operation and completed health proof.
-	settlement updateTxnSettlement
-	receipt    string
+	journal updateTxnProjection
+	binding updateTxnBinding // Independent observation for this operation and completed health proof.
+	receipt string           // Independent observation of the commit receipt.
+}
+
+func updateTxnRebuildPrevious(plan updateTxnHandoffPlan, journal updateTxnProjection) (updateTxnProjection, updateTxnSettlement, bool) {
+	if !updateTxnValidProjection(journal) {
+		return updateTxnProjection{}, updateTxnNoSettlement, false
+	}
+	previous := journal
+	settlement := updateTxnNoSettlement
+	target := &previous.rows.target
+	switch target.state {
+	case 0:
+		return updateTxnProjection{}, settlement, true
+	case updateTxnRowStaged:
+		if plan.old.rows.target != (updateTxnRow{}) {
+			return updateTxnProjection{}, settlement, true
+		}
+		*target = updateTxnRow{}
+	case updateTxnRowActivating:
+		target.state, target.binding = updateTxnRowStaged, updateTxnBinding{}
+	case updateTxnRowActivated:
+		settlement = updateTxnDefinitiveCommit
+		previous.rows.source.state = updateTxnRowActivated
+		target.state, target.receipt = updateTxnRowActivating, ""
+	case updateTxnRowFaulted:
+		settlement = updateTxnExplicitDiscard
+		target.state = updateTxnRowActivating
+	}
+	if previous.revision <= 1 {
+		return updateTxnProjection{}, updateTxnNoSettlement, false
+	}
+	previous.revision--
+	return previous, settlement, updateTxnValidProjection(previous)
 }
 
 type updateTxnSelectionResult uint8
@@ -133,21 +165,35 @@ const (
 
 // Selection comes from exact journal replacements. The progress log can
 // establish eligibility for a replacement but cannot select a generation.
-func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, observed updateTxnSelection) updateTxnSelectionResult {
+func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, observed updateTxnSelection, observer updateTxnObserver) updateTxnSelectionResult {
 	plan := intent.handoff
 	if !updateTxnValidHandoffPlan(plan) {
 		return updateTxnSelectionUnknown
 	}
+	switch observer := observer.(type) {
+	case updateTxnContinuous:
+		return updateTxnSelectObserved(intent, progress, observed, observer.previous, observer.settlement)
+	case updateTxnFresh:
+		previous, settlement, valid := updateTxnRebuildPrevious(plan, observed.journal)
+		if valid {
+			return updateTxnSelectObserved(intent, progress, observed, previous, settlement)
+		}
+	}
+	return updateTxnSelectionUnknown
+}
+
+func updateTxnSelectObserved(intent updateTxnIntent, progress updateTxnScanResult, observed updateTxnSelection, previous updateTxnProjection, settlement updateTxnSettlement) updateTxnSelectionResult {
+	plan := intent.handoff
 	staged := plan.old
 	if staged.rows.target == (updateTxnRow{}) {
 		staged.revision++
 		staged.rows.target = updateTxnRow{id: plan.target, state: updateTxnRowStaged}
 	}
-	old := updateTxnMatches(plan.old, observed.journal) && observed.previous == (updateTxnProjection{})
+	old := updateTxnMatches(plan.old, observed.journal) && previous == (updateTxnProjection{})
 	staging := plan.old.rows.target == (updateTxnRow{}) && updateTxnMatches(staged, observed.journal) &&
-		updateTxnMatches(plan.old, observed.previous)
+		updateTxnMatches(plan.old, previous)
 	if old || staging {
-		if observed.settlement == updateTxnNoSettlement && observed.binding == (updateTxnBinding{}) &&
+		if settlement == updateTxnNoSettlement && observed.binding == (updateTxnBinding{}) &&
 			observed.receipt == "" && progress.begun != updateCommitted {
 			return updateTxnSourceSelected
 		}
@@ -168,18 +214,18 @@ func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, obser
 	activating.rows.target.state = updateTxnRowActivating
 	activating.rows.target.binding = observed.binding
 	if updateTxnMatches(activating, observed.journal) {
-		if observed.settlement == updateTxnNoSettlement && observed.receipt == "" && progress.begun != updateCommitted &&
-			updateTxnMatches(staged, observed.previous) {
+		if settlement == updateTxnNoSettlement && observed.receipt == "" && progress.begun != updateCommitted &&
+			updateTxnMatches(staged, previous) {
 			return updateTxnSwitchPending
 		}
 		return updateTxnSelectionUnknown
 	}
 	settled := activating
 	settled.revision++
-	if !updateTxnMatches(activating, observed.previous) {
+	if !updateTxnMatches(activating, previous) {
 		return updateTxnSelectionUnknown
 	}
-	switch observed.settlement {
+	switch settlement {
 	case updateTxnExplicitDiscard:
 		settled.rows.target.state = updateTxnRowFaulted
 		if observed.receipt == "" && progress.begun != updateCommitted && updateTxnMatches(settled, observed.journal) {
@@ -295,14 +341,40 @@ type updateTxnPublicationResult struct {
 	primary updateTxnFailure
 }
 
-// A later proof can classify the same cut without changing its primary failure.
-func updateTxnClassifyPublication(expected updateTxnPublicationCut, observed updateTxnPublicationObservation, primary updateTxnFailure) updateTxnPublicationResult {
+type updateTxnPublicationOrigin uint8
+
+const (
+	updateTxnPublicationAuthor updateTxnPublicationOrigin = iota + 1
+	updateTxnPublicationLaterHolder
+)
+
+func updateTxnClassifyPublication(expected updateTxnPublicationCut, origin updateTxnPublicationOrigin, observed updateTxnPublicationObservation, primary updateTxnFailure) updateTxnPublicationResult {
 	result := updateTxnPublicationResult{primary: primary}
 	if !updateTxnValidPublicationCut(expected) || !updateTxnValidPublicationCut(observed.cut) || expected != observed.cut {
 		return result
 	}
 	proof := observed.proof
 	if !proof.reopened || proof.partial {
+		return result
+	}
+	switch origin {
+	case updateTxnPublicationLaterHolder:
+		// These syncs apply to the file and its parent before the holder rereads it.
+		if proof.fileSync && proof.parentOpened && proof.parentSync {
+			switch {
+			case observed.view == updateTxnViewOld && observed.reopened == expected.previous:
+				result.class = updateTxnDefinitelyOld
+			case observed.view == updateTxnViewNew && observed.reopened == expected.next:
+				result.class = updateTxnDefinitelyNew
+			}
+		}
+		return result
+	case updateTxnPublicationAuthor:
+		// A retry cannot replace the author's failed validation.
+		if primary == updateTxnReopenFailed {
+			return result
+		}
+	default:
 		return result
 	}
 	switch observed.view {
