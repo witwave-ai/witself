@@ -41,6 +41,8 @@ type updateStore struct {
 	owner     update.OwnerEvidence
 	issued    int
 	operation string
+
+	stageInstallation updateStageInstallationHold
 }
 
 func newUpdateStore(ctx context.Context, c *Cell, hold *UpdateHold) (updateStore, error) {
@@ -62,6 +64,10 @@ func (s updateStore) underUpdateColdSource(source updateColdSource) (updateStore
 }
 
 func (s updateStore) checkUpdateStore(ctx context.Context) bool {
+	if s.stageInstallation != nil && s.stageInstallation.RevalidateInstallation(ctx, s.scope.Root) != nil {
+		s.hold.failUpdatePublication(errUpdateStoreScope)
+		return false
+	}
 	current, err := newUpdateStore(ctx, s.cell, s.hold)
 	if err != nil || current.scope != s.scope || current.owner != s.owner || privateDir(s.cell.path("journal"), false) != nil {
 		return false

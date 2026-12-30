@@ -112,6 +112,10 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*Cell).readUpdateBarrierBoot
 newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes readUpdateStoreFile (updateStore).canInitializeUpdateCounter (*updateStore).spendUpdateGeneration
 (updateStore).writeUpdateStoreRecord (updateStore).observeUpdatePreparation (*updateStore).publishUpdatePreparation
+(updateStore).writeUpdateStageClaim (updateStore).readUpdateStageClaims (updateStore).writeUpdateStageTicket (updateStore).advanceUpdateStageTicket
+(updateStore).updateStageClaimPath (updateStore).readUpdateStageTickets (updateStore).ensureUpdateStageDir readUpdateStageNames (updateStore).readUpdateStageTemporary
+(updateStore).updateStageWriteView (updateStore).removeUpdateStageRecord (updateStore).consumeUpdateStageClaim (updateStore).advanceUpdateStageRecords
+(updateStageInstallationHold).RevalidateInstallation
 (*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).settleUpdateLog (*Cell).closeUpdateLog (*Cell).changeUpdateLog
 (*Cell).sameUpdateLogDirectory
 (*Cell).observeUpdateProgress (*Cell).settleUpdateProgress (updateStore).appendUpdateProgress (updateStore).ensureUpdateStoreRecord readUpdateProgressRecord
@@ -780,6 +784,20 @@ update_capacity.go
 	import context golang.org/x/sys/unix io/fs maps math math/bits os path
 	openUpdateCapacityEntry golang.org/x/sys/unix.Openat2 os.NewFile
 	walkUpdateCapacityTree openUpdateCapacityEntry x2
+update_claim.go
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath slices strings
+	(updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).ensureUpdateStoreRecord x2 (updateStore).removeUpdateStageRecord x4 (updateStore).settleUpdateStoreRecord x3 (updateStore).updateStageClaimPath golang.org/x/sys/unix.Renameat2
+	(updateStore).advanceUpdateStageTicket (updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).updateStageWriteView syncDirectory
+	(updateStore).consumeUpdateStageClaim (updateStore).checkUpdateStore x2 (updateStore).removeUpdateStageRecord (updateStore).updateStageClaimPath (updateStore).updateStageWriteView syncDirectory x2
+	(updateStore).ensureUpdateStageDir (updateStore).checkUpdateStore x2 os.Mkdir privateDir x2 syncDirectory
+	(updateStore).readUpdateStageClaims (updateStore).checkUpdateStore x2 (updateStore).readUpdateStageTemporary (updateStore).readUpdateStageTickets (updateStore).updateStageClaimPath privateDir readUpdateProgressRecord readUpdateStageNames x2
+	(updateStore).readUpdateStageTemporary readUpdateStoreBytes
+	(updateStore).readUpdateStageTickets (updateStore).readUpdateStageTemporary readUpdateProgressRecord readUpdateStageNames
+	(updateStore).removeUpdateStageRecord (updateStore).checkUpdateStore x2 readUpdateStoreBytes removePrivateFile syncDirectory
+	(updateStore).updateStageWriteView (updateStore).readUpdateStageClaims
+	(updateStore).writeUpdateStageClaim (*Cell).readUpdateLog (*Cell).settleUpdateLog (updateStore).checkUpdateStore (updateStore).ensureUpdateStageDir (updateStore).ensureUpdateStoreRecord (updateStore).updateStageClaimPath privateDir x2 readUpdateStoreBytes
+	(updateStore).writeUpdateStageTicket (updateStore).ensureUpdateStageDir (updateStore).ensureUpdateStoreRecord (updateStore).settleUpdateStoreRecord (updateStore).updateStageClaimPath (updateStore).updateStageWriteView
+	readUpdateStageNames os.Open
 update_cold.go
 update_cold_linux.go
 	import context crypto/sha256 errors fmt golang.org/x/sys/unix io os path/filepath reflect regexp slices strconv strings syscall unicode/utf8
@@ -896,7 +914,7 @@ update_store.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath strings time
 	(updateStore).canInitializeUpdateCounter (updateStore).canInitializeUpdateJournalNames os.ReadDir
 	(updateStore).canInitializeUpdateJournalNames os.ReadDir
-	(updateStore).checkUpdateStore (updateColdSource).checkUpdateColdHolds newUpdateStore privateDir
+	(updateStore).checkUpdateStore (updateColdSource).checkUpdateColdHolds (updateStageInstallationHold).RevalidateInstallation newUpdateStore privateDir
 	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord os.Mkdir privateDir readUpdateStoreBytes syncDirectory
 	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory
 	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory

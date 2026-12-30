@@ -101,12 +101,14 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["ValidOperationIdentifier"] = true
 	helpers["ValidSet"] = true
 	helpers["BindingCommitment"] = true
+	helpers["ClassifyStageClaim"] = true
 	// The source's host session is a private interface, with no shipped selector.
 	helpers["RevalidateHostSession"] = true
+	helpers["RevalidateInstallation"] = true
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
-			"update_barrier.go", "update_capacity.go", "update_cold.go", "update_cold_linux.go", "update_progress.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go":
+			"update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_progress.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go":
 			return true
 		default:
 			return false
@@ -415,6 +417,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_publication_author", `func shipped(h *UpdateHold) { h.MarkPublicationAttempted() }`, "", true},
 		{"shipped_publication_query", `var result = (*UpdateHold).PublicationAttempted`, "", true},
 		{"shipped_update_identifier", `var result = update.ValidOperationIdentifier`, "", true},
+		{"shipped_stage_claim_classifier", `var result = update.ClassifyStageClaim`, "", true},
 		{"shipped_probe_supplier_import", `import candidate "` + updateProbeImport + `"; var result = candidate.Dial`, "", true},
 		{"shipped_update_set_validator", `var result = update.ValidSet`, "", true},
 		{"shipped_update_binding_commitment", `var result = update.BindingCommitment`, "", true},
@@ -538,7 +541,7 @@ func (s updateStore) proveUpdateExitWith() updateExitResult { return updateExitR
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go", "update_capacity.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go"} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_reap.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go"} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -582,6 +585,7 @@ var updateProgressWriteEffects = []string{
 	"settleUpdateLog", "settleUpdateProgress", "closeUpdateLog", "changeUpdateLog", "appendUpdateJournalEntry",
 	"writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes", "writeAtomicBytesOnce", "writeAtomicRecord",
 	"removeUpdateCounterPending", "syncUpdateReapDirectory",
+	"writeUpdateStageClaim", "writeUpdateStageTicket", "advanceUpdateStageTicket", "consumeUpdateStageClaim", "ensureUpdateStageDir", "removeUpdateStageRecord", "advanceUpdateStageRecords",
 	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
 }
 
@@ -590,7 +594,7 @@ var updateProgressWriteEffects = []string{
 func updateProgressObservationReferences(t *testing.T, sources map[string]string) (map[string]bool, []string) {
 	t.Helper()
 	bodies := map[string][]ast.Node{}
-	for _, name := range []string{"update_progress.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_terminal.go", "update_owner.go"} {
+	for _, name := range []string{"update_progress.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_terminal.go", "update_owner.go"} {
 		file, err := admissionReadOnlyParse(name, sources[name])
 		if err != nil {
 			t.Fatalf("cannot parse observation source %s: %v", name, err)
@@ -661,6 +665,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"reap_value", "updateStore.reapUpdatePreparations", "", "reapUpdatePreparations"},
 		{"reap_sync_value", "syncUpdateReap", "", "syncUpdateReap"},
 		{"settled_progress", "(*Cell).settleUpdateProgress", "", "settleUpdateProgress"},
+		{"stage_ticket_advance_value", "updateStore.advanceUpdateStageTicket", "", "advanceUpdateStageTicket"},
 		{"derived_writer", "updateStore.writeUpdateDerived", "", "writeUpdateDerived"},
 		{"terminal_writer", "updateStore.advanceUpdateTerminal", "", "advanceUpdateTerminal"},
 	} {

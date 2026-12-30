@@ -113,6 +113,8 @@ var packageReferencesRows = []struct {
 			"ref:update_reap.go:(updateStore).removeUpdateReapMember:os.Remove", "ref:update_reap.go:(updateStore).removeUpdateReapMember:os.RemoveAll"}},
 	{"update_reserve_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar reserveProbe = (updateStore).createUpdateReserve\n"}},
 		[]string{"ref:process_linux.go:reserveProbe:(updateStore).createUpdateReserve"}},
+	{"update_stage_ticket_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar stageTicketProbe = (updateStore).advanceUpdateStageTicket\n"}},
+		[]string{"ref:process_linux.go:stageTicketProbe:(updateStore).advanceUpdateStageTicket"}},
 	{"file_removed", [][4]string{{"doc.go", "-", "", ""}}, []string{"file:doc.go"}},
 	{"type_error", [][4]string{{"lifecycle.go", "before", referencesAtRecover, "func zzBroken() { _ = zzUndefined }\n\n"}}, []string{"types:darwin:lifecycle.go", "types:freebsd:lifecycle.go", "types:linux:lifecycle.go", "types:solaris:lifecycle.go", "types:windows:lifecycle.go"}},
 	{"unknown_name", [][4]string{{"", "guard", "", "os.OpenFil"}}, []string{"unknown:os.OpenFil"}},
@@ -328,6 +330,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const trustBudget = "internal/localcell/trust/update_budget.go"
 	const pairBudget = "internal/localcell/update/budget.go"
 	const identifier = "internal/localcell/update/identifier.go"
+	const claim = "internal/localcell/update/claim.go"
 	const bridge = "internal/localcell/update/bridge/bridge.go"
 	const projection = "internal/localcell/trust/update_project_linux.go"
 	const publication = "internal/localcell/trust/managed_publication_unix.go"
@@ -335,6 +338,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const bindingWriter = "internal/localcell/trust/binding_unix.go"
 	const stableLock = "internal/localcell/lockfile/lock.go"
 	const log = "internal/localcell/update_log.go"
+	const claimStore = "internal/localcell/update_claim.go"
+	const store = "internal/localcell/update_store.go"
 	const cold = "internal/localcell/update_cold_linux.go"
 	const terminal = "internal/localcell/update_terminal.go"
 	projectionOwners := []string{
@@ -401,7 +406,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != pairBudget || !isFunction || function.Recv != nil || id != function.Name
 					case "ValidOperationIdentifier":
 						referenced = (path != identifier || !isFunction || function.Recv != nil || id != function.Name) &&
-							(path != bridge || owner != "Handoff")
+							(path != bridge || owner != "Handoff") &&
+							(path != claim || owner != "(StageClaim).Valid" && owner != "(StageTicket).Valid")
 					case "RevalidatePair":
 						ownerReader := path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner"
 						journalWriter := path == log && owner == "(*Cell).changeUpdateLog"
@@ -434,7 +440,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "holdUpdate":
 						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
 					case "RevalidateInstallation":
-						referenced = (path != record || owner != "HoldInstallation") && (path != session || owner != "WithUpdateSession")
+						referenced = (path != record || owner != "HoldInstallation") && (path != session || owner != "WithUpdateSession") &&
+							(path != claimStore || owner != "updateStageInstallationHold") && (path != store || owner != "(updateStore).checkUpdateStore")
 					case "UpdateHold":
 						referenced = path != pair && id != retainedHoldType
 					case "InstallationHold":

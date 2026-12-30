@@ -464,6 +464,7 @@ func TestPairImports(t *testing.T) {
 	want := map[string][]string{
 		"binding.go":    {"crypto/sha256", "encoding/binary", "encoding/hex"},
 		"budget.go":     {"math"},
+		"claim.go":      {"slices", "strings"},
 		"discard.go":    nil,
 		"identifier.go": {"math"},
 		"owner.go":      {"strconv", "strings"},
@@ -503,16 +504,23 @@ func TestPairImports(t *testing.T) {
 	}
 }
 
-func TestDiscardAndResultRemainUnwired(t *testing.T) {
+func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const discard = "internal/localcell/update/discard.go"
 	const result = "internal/localcell/update/result.go"
-	entries := map[string]string{
-		"ConsentToDiscard":    discard,
-		"AdmitDiscard":        discard,
-		"ReadDiscard":         discard,
-		"OperationForDiscard": discard,
-		"matchesDiscard":      discard,
-		"FinalUpdateResult":   result,
+	const claim = "internal/localcell/update/claim.go"
+	const claimStore = "internal/localcell/update_claim.go"
+	const progress = "internal/localcell/update_progress.go"
+	entries := map[string][]string{
+		"ConsentToDiscard":    {discard},
+		"AdmitDiscard":        {discard},
+		"ReadDiscard":         {discard},
+		"OperationForDiscard": {discard},
+		"matchesDiscard":      {discard},
+		"FinalUpdateResult":   {result},
+		"ClassifyStageClaim":  {claim, claimStore},
+		"StageClaim":          {claim, claimStore, progress},
+		"StageTicket":         {claim, claimStore, progress},
+		"StageMember":         {claim, claimStore},
 	}
 	repo := os.DirFS("../../..")
 	fset := token.NewFileSet()
@@ -533,8 +541,8 @@ func TestDiscardAndResultRemainUnwired(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		for name, owner := range entries {
-			if path == owner || !bytes.Contains(source, []byte(name)) {
+		for name, owners := range entries {
+			if slices.Contains(owners, path) || !bytes.Contains(source, []byte(name)) {
 				continue
 			}
 			file, err := parser.ParseFile(fset, path, source, parser.SkipObjectResolution)

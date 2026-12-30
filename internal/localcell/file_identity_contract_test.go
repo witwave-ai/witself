@@ -51,6 +51,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/set_directory.go":             {3, 1}, // Pin the initial pathname before opening the document.
 	"trust/update_session_linux.go":      {2, 0}, // Linux binds the settled name to the synced file and the publication root to the held installation root.
 	"trust/writer_session_unix.go":       {1, 0}, // Linux and Darwin compare the open marker with its current name.
+	"update_claim.go":                    {1, 0}, // Linux pins the opened claim census directory to the observed name.
 	"update_cold_linux.go":               {1, 0}, // Linux compares run directory identities before and after reading launch records.
 	"update_hold_linux.go":               {4, 0}, // Linux compares the pinned directories during partial acquisition and revalidation, and each lock against its before-open and current name.
 	"update_log.go":                      {5, 0}, // Linux-only journal file and directory checks, including terminal closure settlement.
@@ -644,6 +645,8 @@ func TestFileIdentitySourceContractRejectsMutations(t *testing.T) {
 		{"inventory_update_publication_root_removed", "trust/update_session_linux.go", " || !os.SameFile(pinned, opened)", "",
 			nil, true, false, false, false},
 		{"inventory_update_reap_folder_check_removed", "update_reap.go", "!os.SameFile(want.dir, got.dir)", "false",
+			nil, true, false, false, false},
+		{"inventory_update_claim_directory_check_removed", "update_claim.go", "if opened, err := f.Stat(); err != nil || !os.SameFile(info, opened) {", "if _, err := f.Stat(); err != nil {",
 			nil, true, false, false, false},
 	} {
 		t.Run(mutant.name, func(t *testing.T) {
