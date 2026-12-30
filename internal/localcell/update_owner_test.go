@@ -6,6 +6,7 @@ import (
 	"os"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,6 +113,38 @@ func TestUpdateStableOwnerReadRefusal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpdateStableOwnerRecordBounds(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		path string
+		max  int
+	}{
+		{"manifest", "manifest.json", updateStoreMaxBytes},
+		{"marker", updateHoldMarker, lockfile.InstallationRecordMaxBytes},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			cell, hold, _ := updateOwnerFixture(t)
+			path := cell.path(row.path)
+			record := paddedUpdateLocalRecord(t, path, row.max)
+			updateHoldCheck(t, os.WriteFile(path, []byte(record), 0o600))
+			if _, reason := cell.readUpdateStableOwner(t.Context(), hold); reason != 0 {
+				t.Fatal("owner record at the limit was refused")
+			}
+			updateHoldCheck(t, os.WriteFile(path, []byte(record+" "), 0o600))
+			if _, reason := cell.readUpdateStableOwner(t.Context(), hold); reason != updateTxnStableMemberUnreadable {
+				t.Fatal("oversized owner record with a valid prefix was accepted")
+			}
+		})
+	}
+}
+
+func paddedUpdateLocalRecord(t *testing.T, path string, size int) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	updateHoldCheck(t, err)
+	return string(raw) + strings.Repeat(" ", size-len(raw))
 }
 
 func TestUpdateStableOwnerRetriesUnderSameHold(t *testing.T) {

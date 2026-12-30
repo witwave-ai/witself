@@ -4,14 +4,18 @@ package localcell
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func updateReapAbsent(t *testing.T, path string) {
@@ -102,6 +106,377 @@ func TestUpdateReapWriterCuts(t *testing.T) {
 	}
 }
 
+func TestUpdateReapCounterWriterCuts(t *testing.T) {
+	pendingCuts := []string{"temp_create", "full_write", "temp_sync", "temp_close"}
+	publishedCuts := []string{"rename", "directory_sync", "readback"}
+	for _, image := range []string{"first", "later"} {
+		var cuts []string
+		if image == "first" {
+			cuts = []string{"updates_mkdir", "journal_sync"}
+		}
+		cuts = append(append(cuts, pendingCuts...), publishedCuts...)
+		for _, cut := range cuts {
+			t.Run(image+"/"+cut, func(t *testing.T) {
+				s := newUpdateStoreFixture(t)
+				wantRetained := 0
+				if image == "later" {
+					spent, err := s.spendUpdateGeneration(t.Context(), 0)
+					updateHoldCheck(t, err)
+					if spent != 2 {
+						t.Fatal("fixture did not spend the first generation")
+					}
+					wantRetained = 2
+				}
+				updateHoldCheck(t, s.hold.Close())
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestUpdateReapCounterCutHelper$", "--", "update-reap-counter-cut", image, cut, s.cell.cfg.Root)
+				cmd.Env = []string{"GORACE=atexit_sleep_ms=0", "TMPDIR=" + t.TempDir()}
+				out, err := cmd.CombinedOutput()
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) || exit.ExitCode() != 73 {
+					t.Fatalf("counter writer did not stop at the selected cut: %v\n%s", err, out)
+				}
+
+				dir := s.cell.path("journal", "updates")
+				entries, err := os.ReadDir(dir)
+				updateHoldCheck(t, err)
+				var pending string
+				for _, entry := range entries {
+					if entry.Name() == "high-water.json" {
+						continue
+					}
+					if pending != "" || !privateTempName(entry.Name()) {
+						t.Fatal("counter writer left an unexpected private artifact")
+					}
+					pending = filepath.Join(dir, entry.Name())
+				}
+				if (pending != "") != slices.Contains(pendingCuts, cut) {
+					t.Fatal("counter writer left the wrong pending image for the cut")
+				}
+				if slices.Contains(publishedCuts, cut) {
+					wantRetained++
+				}
+
+				fresh := openUpdateStoreFixture(t, s.cell)
+				updateHoldCheck(t, fresh.reapUpdatePreparations(t.Context()))
+				if pending != "" {
+					updateReapAbsent(t, pending)
+				}
+				if wantRetained == 0 {
+					updateReapAbsent(t, filepath.Join(dir, "high-water.json"))
+				} else {
+					assertUpdateStoreGeneration(t, fresh, wantRetained)
+				}
+				fresh = updateReapResume(t, fresh)
+				next, err := fresh.spendUpdateGeneration(t.Context(), wantRetained)
+				updateHoldCheck(t, err)
+				if next != max(2, wantRetained+1) {
+					t.Fatal("counter reap reused a spent value or skipped an unspent value")
+				}
+				assertUpdateStoreGeneration(t, fresh, next)
+			})
+		}
+	}
+}
+
+func TestUpdateReapCounterCutHelper(t *testing.T) {
+	args := os.Args
+	if len(args) < 6 || args[len(args)-5] != "--" || args[len(args)-4] != "update-reap-counter-cut" {
+		return
+	}
+	image, cut, root := args[len(args)-3], args[len(args)-2], args[len(args)-1]
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	cell, err := New(Config{Root: root})
+	updateHoldCheck(t, err)
+	s := openUpdateStoreFixture(t, cell)
+	old := syncFile
+	t.Cleanup(func() { syncFile = old })
+	synced := false
+	syncFile = func(f *os.File) error {
+		err := old(f)
+		synced = err == nil
+		if synced && cut == "temp_sync" {
+			os.Exit(73)
+		}
+		return err
+	}
+	next := 1
+	if image == "later" {
+		next = 3
+	}
+	empty, published := 0, 0
+	guard := func(context.Context, string) error {
+		entries, err := os.ReadDir(cell.path("journal", "updates"))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		updateHoldCheck(t, err)
+		if len(entries) == 0 {
+			empty++
+			if cut == "updates_mkdir" && empty == 1 || cut == "journal_sync" && empty == 2 {
+				os.Exit(73)
+			}
+			return nil
+		}
+		for _, entry := range entries {
+			if !privateTempName(entry.Name()) {
+				continue
+			}
+			info, err := entry.Info()
+			updateHoldCheck(t, err)
+			if cut == "temp_create" && info.Size() == 0 ||
+				cut == "full_write" && info.Size() > 0 && !synced ||
+				cut == "temp_close" && synced {
+				os.Exit(73)
+			}
+			return nil
+		}
+		raw, err := os.ReadFile(cell.path("journal", "updates", "high-water.json"))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		updateHoldCheck(t, err)
+		var retained updateCounter
+		updateHoldCheck(t, json.Unmarshal(raw, &retained))
+		if retained.Value == next {
+			// The first guard precedes the directory sync, the next is the
+			// cleanup guard and the last follows independent readback.
+			published++
+			if cut == "rename" && published == 1 || cut == "directory_sync" && published == 2 || cut == "readback" && published == 3 {
+				os.Exit(73)
+			}
+		}
+		return nil
+	}
+	s, err = s.underUpdateColdSource(updateColdSource{cell: cell, hold: s.hold, installationID: s.scope.InstallationID, hostSession: updateColdTestHost(guard)})
+	updateHoldCheck(t, err)
+	_, err = s.spendUpdateGeneration(t.Context(), 0)
+	updateHoldCheck(t, err)
+	t.Fatal("counter writer passed the selected cut")
+}
+
+func TestUpdateReapCounterPendingRefusesAmbiguity(t *testing.T) {
+	for _, name := range []string{
+		"second_pending", "foreign_name", "noncanonical_name", "out_of_range_name",
+		"public_file", "symlink", "hard_link", "directory",
+		"no_counter_extra", "no_counter_closed_update", "no_counter_standalone_intent",
+		"open_update", "torn_journal", "competing_operation",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			dir := s.cell.path("journal", "updates")
+			withoutCounter := strings.HasPrefix(name, "no_counter_")
+			if withoutCounter {
+				updateHoldCheck(t, os.Mkdir(dir, 0o700))
+			} else {
+				seedUpdateStoreCounter(t, s, updateCounter{s.scope, 2})
+			}
+			path := filepath.Join(dir, ".pending-1234")
+			switch name {
+			case "foreign_name":
+				path = filepath.Join(dir, ".pending-other")
+			case "noncanonical_name":
+				path = filepath.Join(dir, ".pending-01234")
+			case "out_of_range_name":
+				path = filepath.Join(dir, ".pending-4294967296")
+			case "symlink":
+				target := s.cell.path("journal", "source")
+				updateHoldCheck(t, os.WriteFile(target, nil, 0o600))
+				updateHoldCheck(t, os.Symlink(target, path))
+			case "directory":
+				updateHoldCheck(t, os.Mkdir(path, 0o700))
+			}
+			if name != "symlink" && name != "directory" {
+				updateHoldCheck(t, os.WriteFile(path, []byte("{"), 0o600))
+			}
+			switch name {
+			case "second_pending":
+				updateHoldCheck(t, os.WriteFile(filepath.Join(dir, ".pending-4321"), nil, 0o600))
+			case "public_file":
+				updateHoldCheck(t, os.Chmod(path, 0o644))
+			case "hard_link":
+				updateHoldCheck(t, os.Link(path, s.cell.path("journal", "link")))
+			case "no_counter_extra":
+				updateHoldCheck(t, os.WriteFile(filepath.Join(dir, "current.json"), nil, 0o600))
+			case "no_counter_closed_update":
+				repairSeed(t, s.cell, journalUpdateTestClosed())
+			case "no_counter_standalone_intent":
+				updateHoldCheck(t, os.WriteFile(s.cell.path("journal", "update-earlier.intent.json"), nil, 0o600))
+			case "open_update":
+				repairSeed(t, s.cell, journalUpdateTestOpen(journalUpdateTestID))
+			case "torn_journal":
+				repairSeed(t, s.cell, `{"operation":"update"`)
+			case "competing_operation":
+				repairSeed(t, s.cell, journalUpdateTestLine("stop", "operation", "started", ""))
+			}
+			fresh := updateReapResume(t, s)
+			preserveUpdateReapHooks(t)
+			removeUpdateReap = func(string) error {
+				t.Fatal("ambiguous counter residue reached removal")
+				return nil
+			}
+			if err := fresh.reapUpdatePreparations(t.Context()); err == nil {
+				t.Fatal("reap accepted ambiguous counter residue")
+			}
+			if _, err := os.Lstat(path); err != nil {
+				t.Fatal("reap removed ambiguous counter residue")
+			}
+			if withoutCounter {
+				if _, err := fresh.spendUpdateGeneration(t.Context(), 0); err != errUpdateHistoryMissing {
+					t.Fatal("counter initialization accepted ambiguous residue")
+				}
+				updateReapAbsent(t, filepath.Join(dir, "high-water.json"))
+			} else {
+				assertUpdateStoreGeneration(t, fresh, 2)
+			}
+		})
+	}
+}
+
+type updateReapForeignFileInfo struct {
+	os.FileInfo
+	stat syscall.Stat_t
+}
+
+func (info updateReapForeignFileInfo) Sys() any { return &info.stat }
+
+func TestUpdateReapCounterPendingRejectsForeignUID(t *testing.T) {
+	pending, err := createPrivateTemp(t.TempDir())
+	updateHoldCheck(t, err)
+	info, err := pending.Stat()
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, pending.Close())
+	if !privateUpdateLockFile(info) {
+		t.Fatal("private pending file was not admitted for its owner")
+	}
+	stat := *info.Sys().(*syscall.Stat_t)
+	stat.Uid ^= 1
+	if privateUpdateLockFile(updateReapForeignFileInfo{info, stat}) {
+		t.Fatal("counter pending file with a foreign UID was admitted")
+	}
+}
+
+func TestUpdateReapCounterPendingRechecksBeforeRemoval(t *testing.T) {
+	for _, name := range []string{"file_exchange", "lost_hold", "lost_hold_after_remove"} {
+		t.Run(name, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			seedUpdateStoreCounter(t, s, updateCounter{s.scope, 2})
+			path := s.cell.path("journal", "updates", ".pending-1234")
+			raw := []byte("{")
+			updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+			fresh := updateReapResume(t, s)
+			restore := preserveUpdateReapHooks(t)
+			old := s.cell.path("journal", "saved-pending")
+			lock := s.cell.path(updateHoldOwnerFile)
+			savedLock := s.cell.path("journal", "saved-lock")
+			beforeUpdateReapRemove = func(string) {
+				switch name {
+				case "file_exchange":
+					updateHoldCheck(t, os.Rename(path, old))
+					updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+				case "lost_hold":
+					updateHoldCheck(t, os.Rename(lock, savedLock))
+				}
+			}
+			removeUpdateReap = func(path string) error {
+				if name != "lost_hold_after_remove" {
+					t.Fatal("changed counter residue or lost hold reached removal")
+				}
+				updateHoldCheck(t, os.Remove(path))
+				updateHoldCheck(t, os.Rename(lock, savedLock))
+				return nil
+			}
+			syncUpdateReap = func(string) error {
+				t.Fatal("lost hold reached a counter removal sync")
+				return nil
+			}
+			if err := fresh.reapUpdatePreparations(t.Context()); err == nil {
+				t.Fatal("reap accepted changed counter residue or a lost hold")
+			}
+			restore()
+			if name == "file_exchange" {
+				updateReapFileUnchanged(t, old, raw)
+				updateReapFileUnchanged(t, path, raw)
+			} else {
+				updateHoldCheck(t, os.Rename(savedLock, lock))
+			}
+			fresh = updateReapResume(t, fresh)
+			updateHoldCheck(t, fresh.reapUpdatePreparations(t.Context()))
+			updateReapAbsent(t, path)
+			assertUpdateStoreGeneration(t, fresh, 2)
+		})
+	}
+}
+
+func TestUpdateReapCounterPendingSettlesAbsence(t *testing.T) {
+	for _, step := range []string{"removal_cut", "sync_cut", "reappearance", "different_pending"} {
+		t.Run(step, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			dir := s.cell.path("journal", "updates")
+			path := filepath.Join(dir, ".pending-1234")
+			wantNext := 2
+			if step == "reappearance" {
+				updateReapPublishedFixture(t, &s)
+				wantNext = 3
+			} else {
+				updateHoldCheck(t, os.Mkdir(dir, 0o700))
+			}
+			updateHoldCheck(t, os.WriteFile(path, []byte("{"), 0o600))
+			fresh := updateReapResume(t, s)
+			restore := preserveUpdateReapHooks(t)
+			cut := errors.New("interrupted counter reap")
+			removed, synced := false, false
+			removeUpdateReap = func(got string) error {
+				if got != path {
+					t.Fatal("reap began another removal before proving counter residue was absent")
+				}
+				updateHoldCheck(t, os.Remove(got))
+				removed = true
+				if step == "removal_cut" {
+					return cut
+				}
+				return nil
+			}
+			syncUpdateReap = func(path string) error {
+				if path != dir || !removed {
+					t.Fatal("counter reap synced the wrong parent or synced before removal")
+				}
+				updateHoldCheck(t, syncDirectory(path))
+				synced = true
+				if step == "sync_cut" {
+					return cut
+				}
+				if step == "different_pending" {
+					return os.WriteFile(filepath.Join(dir, ".pending-4321"), nil, 0o600)
+				}
+				return os.WriteFile(filepath.Join(dir, ".pending-1234"), nil, 0o600)
+			}
+			if err := fresh.reapUpdatePreparations(t.Context()); err == nil || !removed || synced != (step != "removal_cut") {
+				t.Fatal("counter reap did not stop at the interrupted absence")
+			}
+			restore()
+			fresh = updateReapResume(t, fresh)
+			resynced := false
+			syncUpdateReap = func(path string) error {
+				resynced = path == dir
+				return syncDirectory(path)
+			}
+			updateHoldCheck(t, fresh.reapUpdatePreparations(t.Context()))
+			if !resynced {
+				t.Fatal("fresh holder did not sync the surviving counter directory")
+			}
+			updateReapAbsent(t, path)
+			updateReapAbsent(t, filepath.Join(dir, ".pending-4321"))
+			want, err := fresh.spendUpdateGeneration(t.Context(), 0)
+			updateHoldCheck(t, err)
+			if want != wantNext {
+				t.Fatal("interrupted counter reap changed the next counter")
+			}
+		})
+	}
+}
+
 func TestUpdateReapPreservesClosedHistory(t *testing.T) {
 	s := newUpdateStoreFixture(t)
 	closed, keep, contents := updateReapPublishedFixture(t, &s)
@@ -113,6 +488,8 @@ func TestUpdateReapPreservesClosedHistory(t *testing.T) {
 		journalUpdateTestLine("stop", "operation", "started", "") +
 		journalUpdateTestLine("stop", "operation", "done", "")
 	repairSeed(t, s.cell, journal)
+	pending := s.cell.path("journal", "updates", ".pending-1234")
+	updateHoldCheck(t, os.WriteFile(pending, nil, 0o600))
 	event := filepath.Join(laterDir, "events.jsonl")
 	updateHoldCheck(t, os.WriteFile(event, []byte("retained"), 0o600))
 	root := s.cell.path("reap-sentinel")
@@ -130,6 +507,7 @@ func TestUpdateReapPreservesClosedHistory(t *testing.T) {
 	updateReapFileUnchanged(t, s.cell.path(repairLog), []byte(journal))
 	updateReapFileUnchanged(t, outside, []byte("retained"))
 	updateReapAbsent(t, remove)
+	updateReapAbsent(t, pending)
 	assertUpdateStoreGeneration(t, fresh, closed.Initial.Counter+2)
 }
 

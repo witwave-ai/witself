@@ -4,6 +4,7 @@ package localcell
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/update"
@@ -512,6 +515,167 @@ func TestUpdateStorePreparationRevalidatesBeforeRename(t *testing.T) {
 	path := s.cell.path("journal", "updates", p.OperationID, "preparation.json")
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("preparation was published after losing its operation pair")
+	}
+	if pending, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".pending-*")); err != nil || len(pending) != 1 {
+		t.Fatal("publication removed its temporary record after losing its operation pair")
+	}
+}
+
+func TestUpdateStoreColdBinding(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	var hostErr error
+	source := updateColdSource{s.cell, s.hold, s.scope.InstallationID, updateColdTestHost(func(_ context.Context, root string) error {
+		if root != s.scope.Root {
+			t.Fatal("host was checked for another root")
+		}
+		return hostErr
+	})}
+	for _, row := range []struct {
+		name   string
+		change func(*updateColdSource)
+	}{
+		{"cell", func(source *updateColdSource) { source.cell = &Cell{} }},
+		{"pair", func(source *updateColdSource) { source.hold = &UpdateHold{} }},
+		{"installation", func(source *updateColdSource) { source.installationID = "other" }},
+		{"host", func(source *updateColdSource) { source.hostSession = nil }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			foreign := source
+			row.change(&foreign)
+			if _, err := s.underUpdateColdSource(foreign); err != errUpdateStoreScope {
+				t.Fatal("foreign or incomplete cold source bound to the store")
+			}
+		})
+	}
+	bound, err := s.underUpdateColdSource(source)
+	updateHoldCheck(t, err)
+	if _, err := bound.underUpdateColdSource(source); err != errUpdateStoreScope {
+		t.Fatal("bound store accepted a replacement host guard")
+	}
+	if !bound.checkUpdateStore(t.Context()) {
+		t.Fatal("bound store refused its current holds")
+	}
+	hostErr = errUpdateColdHold
+	if spent, err := bound.spendUpdateGeneration(t.Context(), 0); spent != 0 || err != errUpdateStoreScope {
+		t.Fatal("bound store spent a counter after losing its host hold")
+	}
+	hostErr = nil
+	if bound.checkUpdateStore(t.Context()) {
+		t.Fatal("bound store recovered mutation authority after a failed host check")
+	}
+}
+
+// Break O only once the tested record open has encountered the real lease.
+func loseUpdateStorePairAtLease(t *testing.T, s updateStore, path string) <-chan error {
+	t.Helper()
+	lease := leaseTaken(t, &writerLease{lease: unix.F_WRLCK}, path)
+	t.Cleanup(lease.close)
+	result := make(chan error, 1)
+	go func() {
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		poll := time.NewTicker(time.Millisecond)
+		defer poll.Stop()
+		for {
+			if lease.broken() {
+				err := os.Rename(s.cell.path(".owner.lock"), s.cell.path(".owner.lock.moved"))
+				lease.release()
+				result <- err
+				return
+			}
+			select {
+			case <-timer.C:
+				lease.release()
+				result <- errors.New("record read did not reach the lease")
+				return
+			case <-poll.C:
+			}
+		}
+	}()
+	return result
+}
+
+func TestUpdateStoreCounterChecksAfterLeasedRead(t *testing.T) {
+	for _, at := range []string{"before_rename", "final_readback"} {
+		t.Run(at, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			seedUpdateStoreCounter(t, s, updateCounter{s.scope, 2})
+			path := s.cell.path("journal", "updates", "high-water.json")
+			var lost <-chan error
+			want := 2
+			if at == "before_rename" {
+				original := syncFile
+				t.Cleanup(func() { syncFile = original })
+				syncFile = func(f *os.File) error {
+					if err := original(f); err != nil {
+						return err
+					}
+					lost = loseUpdateStorePairAtLease(t, s, path)
+					return nil
+				}
+			} else {
+				want = 3
+				prior, err := os.Lstat(path)
+				updateHoldCheck(t, err)
+				s, err = s.underUpdateColdSource(updateColdSource{s.cell, s.hold, s.scope.InstallationID, updateColdTestHost(func(context.Context, string) error {
+					got, err := os.Lstat(path)
+					updateHoldCheck(t, err)
+					if lost == nil && !os.SameFile(prior, got) {
+						lost = loseUpdateStorePairAtLease(t, s, path)
+					}
+					return nil
+				})})
+				updateHoldCheck(t, err)
+			}
+			spent, err := s.spendUpdateGeneration(t.Context(), 0)
+			if lost == nil {
+				t.Fatal("counter did not reach the leased-read cut")
+			}
+			updateHoldCheck(t, <-lost)
+			if spent != 0 || err != errUpdateStoreRecord || s.issued != 0 || s.operation != "" {
+				t.Fatal("counter issued a generation after losing its operation pair during a record read")
+			}
+			assertUpdateStoreGeneration(t, s, want)
+		})
+	}
+}
+
+func TestUpdateStoreEnsureChecksAfterLeasedRead(t *testing.T) {
+	for _, at := range []string{"prior", "readback"} {
+		t.Run(at, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			path := s.cell.path("journal", "immutable-record")
+			image := []byte("durable image")
+			updateHoldCheck(t, os.WriteFile(path, image, 0o600))
+			var lost <-chan error
+			if at == "prior" {
+				lost = loseUpdateStorePairAtLease(t, s, path)
+			}
+			original := syncUpdateJournalDirectory
+			t.Cleanup(func() { syncUpdateJournalDirectory = original })
+			synced := false
+			syncUpdateJournalDirectory = func(pathDir string) error {
+				synced = true
+				if err := original(pathDir); err != nil {
+					return err
+				}
+				if at == "readback" {
+					lost = loseUpdateStorePairAtLease(t, s, path)
+				}
+				return nil
+			}
+			err := s.ensureUpdateStoreRecord(t.Context(), path, image)
+			if lost == nil {
+				t.Fatal("ensure did not reach the leased-read cut")
+			}
+			updateHoldCheck(t, <-lost)
+			if synced != (at == "readback") {
+				t.Fatal("ensure synced the directory across the refused hold check")
+			}
+			if err != errUpdateStoreRecord {
+				t.Fatal("ensure succeeded after losing the operation pair during its read")
+			}
+		})
 	}
 }
 

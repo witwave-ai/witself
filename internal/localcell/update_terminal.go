@@ -42,6 +42,7 @@ const (
 // The removal receipt is valid only under the uninterrupted hold that made it.
 type updateTerminalRemoval struct {
 	hold   *UpdateHold
+	cold   *updateColdSource
 	record updateTerminalRecord
 }
 
@@ -75,6 +76,9 @@ func (s updateStore) advanceUpdateTerminal(ctx context.Context, prep updatePrepa
 		return 0, err
 	}
 	head := seen.progress.head
+	if head.revision >= 5 && s.cold == nil {
+		return 0, errUpdatePartialState
+	}
 	data := prep.Initial.Data
 	switch {
 	case direction == updateTerminalCommitted && head.revision == updateTxnEventLimit:
@@ -113,7 +117,7 @@ func (s updateStore) advanceUpdateTerminal(ctx context.Context, prep updatePrepa
 			s.hold.failUpdatePublication(err)
 		}
 	}()
-	log, err = s.cell.settleUpdateLog(ctx, s.hold, log, suffix)
+	log, err = s.cell.settleUpdateLog(ctx, s.hold, log, suffix, &s)
 	if err != nil {
 		return 0, err
 	}
@@ -123,7 +127,7 @@ func (s updateStore) advanceUpdateTerminal(ctx context.Context, prep updatePrepa
 	switch {
 	case closed:
 		return updateTerminalClosed, nil
-	case absent && (raw == nil || *removal != (updateTerminalRemoval{s.hold, record})):
+	case absent && (raw == nil || *removal != (updateTerminalRemoval{s.hold, s.cold, record})):
 		return updateTerminalFenceReplayed, s.publishUpdateMaintenance(ctx, prep, log)
 	case raw == nil:
 		if fence, err := readUpdateStoreBytes(ctx, fencePath); err != nil || !bytes.Equal(fence, expected) {
@@ -140,16 +144,16 @@ func (s updateStore) advanceUpdateTerminal(ctx context.Context, prep updatePrepa
 		}
 		return updateTerminalWritten, s.writeUpdateStoreRecord(ctx, path, nil, body)
 	case absent:
-		_, err := s.cell.closeUpdateLog(ctx, s.hold, log, updateLogClosure{hold: s.hold, settled: settled, line: line})
+		_, err := s.cell.closeUpdateLog(ctx, s.hold, log, updateLogClosure{hold: s.hold, settled: settled, line: line}, &s)
 		return updateTerminalClosed, err
 	default:
 		fence, err := readUpdateStoreBytes(ctx, fencePath)
 		if err != nil || !bytes.Equal(fence, expected) || !s.checkUpdateStore(ctx) ||
-			removePrivateFile(fencePath) != nil || syncUpdateJournalDirectory(s.cell.path("journal")) != nil ||
+			removePrivateFile(fencePath) != nil || !s.checkUpdateStore(ctx) || syncUpdateJournalDirectory(s.cell.path("journal")) != nil ||
 			!s.cell.updateFenceAbsent() || !s.checkUpdateStore(ctx) {
 			return 0, errUpdatePartialState
 		}
-		*removal = updateTerminalRemoval{s.hold, record}
+		*removal = updateTerminalRemoval{s.hold, s.cold, record}
 		return updateTerminalFenceRemoved, nil
 	}
 }

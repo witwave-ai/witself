@@ -81,7 +81,7 @@ github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateRemoveSameFil
 (*Cell).appendUpdateJournalEntry (*Cell).copyCheckpoint (*Cell).deleteDrillLocked (*Cell).discardJournalTail (*Cell).discardOwnCheckpoint (*Cell).finishRemoval (*Cell).journal (*Cell).journalCause (*Cell).listenRunServiceControl (*Cell).listenServiceControl (*Cell).preparePostgresDirectory
 (*Cell).completeServiceLease (*Cell).publishServiceControlEndpoint (*Cell).publishServiceControlEndpointWithBoot (*Cell).publishServiceLease removeServiceEndpointFile (*Cell).reconcileOldBoot (*Cell).reconcileStartBoot (*Cell).removeCheckpointHeld (*Cell).removeOwnedServiceControlEndpoint (*Cell).removeServiceControlEndpoint (*Cell).stopChildOutcomeWithBudget (*Cell).sweepPostgresPending (*Cell).unsealCheckpointHeld
 (*Cell).writePostgresConfig (*Cell).writeServiceDescriptor (*Cell).retireServiceTransition (*launchdAgentAdapter).inspectDirectories (*launchdAgentAdapter).removePlistIdentity (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit acquireLock createWindowsTaskRecord
-drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile writeAtomic writeAtomicBytes writeAtomicBytesOnce writeAtomicOnce
+drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile writeAtomic writeAtomicBytes writeAtomicBytesOnce writeAtomicOnce writeAtomicRecord
 (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader (*Cell).deleteCheckpointLocked (*Cell).inventoryCheckpoint (*Cell).launchChild (*Cell).launchWindows
 (*Cell).logFile (*Cell).startChild (*Cell).startChildContext (*Cell).startChildPrepared (*Cell).stopChildOutcome (*Cell).terminateChild (*Cell).updateStep
 (*Cell).waitReadyWithPortRecovery (*Cell).witnessCheckpoint (*Cell).writeUpdateRecord (*launchdAgentAdapter).cleanupPartial (*systemdUserAdapter).cleanupPartial InstallLocalShutdown
@@ -103,7 +103,8 @@ newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes readUpdateSto
 (*Cell).checkUpdateDerived (*Cell).readUpdateDerivedIntent (updateStore).writeUpdateDerived (updateStore).advanceUpdateTerminal
 observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).writeUpdatePermit
 (*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent (*Cell).writeUpdateJournalEnd writeUpdateJournalLine writeUpdateJournalBytes
-(updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember
+(updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory
+(updateStore).canInitializeUpdateJournalNames (*Cell).matchesUpdatePreparation decodeUpdateLocalRecord
 (updateStore).createUpdateReserve (updateStore).readUpdateReserve (updateStore).shrinkUpdateReserve (updateStore).releaseUpdateReserve (updateStore).disposeUpdateReserve
 (updateStore).withUpdateReserve (updateStore).clearUpdateReserve (*updateReserveSession).reserveEffect (*updateReserveSession).observeReserve
 (*updateReserveSession).allocateReserveFile (*updateReserveSession).removeReserveFile (*updateReserveSession).reserveFileBytes (*updateReserveSession).syncReserveWorking
@@ -344,7 +345,8 @@ files.go
 	syncPrivateDirParent syncDirectory
 	writeAtomic writeAtomicOnce
 	writeAtomicBytes writeAtomicBytesOnce
-	writeAtomicBytesOnce (*os.File).Write createPrivateTemp publishPrivateFile removePrivateFile syncDirectory
+	writeAtomicBytesOnce writeAtomicRecord
+	writeAtomicRecord (*os.File).Write createPrivateTemp publishPrivateFile removePrivateFile syncDirectory
 	writeAtomicOnce writeAtomicBytesOnce
 files_other.go
 	import context errors os runtime syscall time
@@ -769,7 +771,7 @@ update_cold_linux.go
 	(updateColdObservation).syncUpdateCold (updateColdSource).checkUpdateColdHolds
 	confirmUpdateDeparture golang.org/x/sys/unix.PidfdOpen
 	openUpdateColdReader os.OpenFile
-	readUpdateColdRecord openRegularBy
+	readUpdateColdRecord decodeUpdateLocalRecord openRegularBy
 	walkUpdateColdPG golang.org/x/sys/unix.Openat2 os.NewFile
 update_exit_linux.go
 	import cmp context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath slices time
@@ -788,19 +790,20 @@ update_hold_linux.go
 	(*Cell).holdUpdate (*UpdateHold).check acquireLock os.OpenFile
 	(*UpdateHold).RevalidatePair (*UpdateHold).check
 update_log.go
-	import bytes context crypto/sha256 errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath strings time
-	(*Cell).changeUpdateLog (*Cell).observeUpdateLog x2 (*Cell).sameUpdateLogDirectory (*Cell).updateFenceAbsent (*UpdateHold).check x3 (*os.File).Truncate (*os.File).Write openRegularWriter syncDirectory writeUpdateJournalBytes
+	import bytes context crypto/sha256 errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath strings sync time
+	(*Cell).changeUpdateLog (*Cell).observeUpdateLog x2 (*Cell).sameUpdateLogDirectory (*Cell).updateFenceAbsent (*UpdateHold).RevalidatePair (*os.File).Truncate (*os.File).Write (updateStore).checkUpdateStore openRegularWriter syncDirectory writeUpdateJournalBytes
 	(*Cell).closeUpdateLog (*Cell).changeUpdateLog
 	(*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).sameUpdateLogDirectory
 	(*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup openRegular
 	(*Cell).settleUpdateLog (*Cell).changeUpdateLog
-	(updateStore).acknowledgeUpdateMaintenance (*Cell).observeUpdateProgress (*Cell).observeUpdateStopped (*Cell).readUpdateLog (*Cell).settleUpdateLog (updateColdSource).checkUpdateColdHolds x2 (updateStore).checkUpdateMaintenancePreparation (updateStore).settleUpdateStoreRecord readUpdateStoreBytes
+	(updateStore).acknowledgeUpdateMaintenance (*Cell).observeUpdateProgress (*Cell).observeUpdateStopped (*Cell).readUpdateLog (*Cell).settleUpdateLog (updateStore).checkUpdateMaintenancePreparation (updateStore).checkUpdateStore (updateStore).settleUpdateStoreRecord readUpdateStoreBytes
 	(updateStore).checkUpdateMaintenancePreparation (updateStore).checkUpdateStore privateDir x2 readUpdateStoreBytes
 	(updateStore).publishUpdateMaintenance (*Cell).settleUpdateLog (updateStore).checkUpdateMaintenancePreparation (updateStore).settleUpdateStoreRecord (updateStore).writeUpdateStoreRecord readUpdateStoreBytes
-	(updateStore).settleUpdateStoreRecord (updateStore).checkUpdateStore readUpdateStoreBytes syncDirectory
+	(updateStore).settleUpdateStoreRecord (updateStore).checkUpdateStore x2 readUpdateStoreBytes syncDirectory
 update_owner.go
-	import context github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update io os time
-	(*Cell).loadUpdateStableOwner openUpdateOwnerRecord x2 readManifestBy
+	import context encoding/json github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update io os path/filepath time
+	(*Cell).loadUpdateStableOwner decodeUpdateLocalRecord openUpdateOwnerRecord x2 readManifestBy
+	(*Cell).matchesUpdatePreparation readUpdateStoreBytes
 	(*Cell).readUpdateStableOwner (*Cell).loadUpdateStableOwner (*UpdateHold).RevalidatePair x2
 	openUpdateOwnerRecord openPrivateReader openRegularBy
 update_permit.go
@@ -816,16 +819,18 @@ update_permit.go
 update_progress.go
 	import bytes context crypto/sha256 encoding/json errors fmt github.com/witwave-ai/witself/internal/localcell/update os path/filepath strings time
 	(*Cell).checkUpdateDerived (*Cell).readUpdateDerivedIntent readUpdateStoreBytes
-	(*Cell).observeUpdateProgress (*Cell).checkUpdateDerived os.ReadDir privateDir x3 readUpdateProgressRecord x2
+	(*Cell).observeUpdateProgress (*Cell).checkUpdateDerived (*Cell).matchesUpdatePreparation os.ReadDir privateDir x3 readUpdateProgressRecord x2
 	(*Cell).readUpdateDerivedIntent readUpdateStoreBytes
-	(updateStore).appendUpdateProgress (*Cell).changeUpdateLog (*Cell).observeUpdateProgress x2 (*Cell).readUpdateLog (*Cell).settleUpdateLog (*UpdateHold).RevalidatePair x2 (updateColdSource).checkUpdateColdHolds x2 (updateStore).checkUpdateStore (updateStore).ensureUpdateStoreRecord x2
+	(updateStore).appendUpdateProgress (*Cell).changeUpdateLog (*Cell).observeUpdateProgress x2 (*Cell).readUpdateLog (*Cell).settleUpdateLog (updateStore).checkUpdateStore x2 (updateStore).ensureUpdateStoreRecord x2
 	(updateStore).writeUpdateDerived (*Cell).observeUpdateProgress (*Cell).readUpdateDerivedIntent (*Cell).readUpdateLog (*Cell).settleUpdateLog (updateStore).checkUpdateStore (updateStore).writeUpdateStoreRecord
 	readUpdateProgressRecord readUpdateStoreBytes
 update_reap.go
-	import bytes context encoding/json errors os path/filepath strings
+	import bytes context encoding/json errors os path/filepath strconv strings
 	(updateStore).readUpdateReapFolder os.ReadDir readUpdateStoreFile
-	(updateStore).readUpdateReapInventory (*Cell).readUpdateLog (updateStore).checkUpdateStore x2 (updateStore).readUpdateReapFolder os.ReadDir readUpdateStoreFile
-	(updateStore).reapUpdatePreparations (*Cell).settleUpdateLog (updateStore).canInitializeUpdateCounter (updateStore).readUpdateReapInventory x2 (updateStore).removeUpdateReapMember x2 syncDirectory x3
+	(updateStore).readUpdateReapInventory (*Cell).readUpdateLog (updateStore).canInitializeUpdateJournalNames (updateStore).checkUpdateStore x2 (updateStore).readUpdateReapFolder os.ReadDir readUpdateStoreFile
+	(updateStore).reapUpdatePreparations (*Cell).settleUpdateLog (updateStore).canInitializeUpdateCounter (updateStore).readUpdateReapInventory x2 (updateStore).removeUpdateCounterPending (updateStore).removeUpdateReapMember x2 (updateStore).syncUpdateReapDirectory x3
+	(updateStore).removeUpdateCounterPending (updateStore).readUpdateReapInventory (updateStore).syncUpdateReapDirectory os.Remove
+	(updateStore).syncUpdateReapDirectory (updateStore).checkUpdateStore syncDirectory
 	(updateStore).removeUpdateReapMember (updateStore).readUpdateReapInventory os.Remove x2
 	removeUpdateReap os.Remove
 	syncUpdateReap syncDirectory
@@ -868,12 +873,13 @@ update_selector.go
 	import math
 update_store.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath strings time
-	(updateStore).canInitializeUpdateCounter os.ReadDir x2
-	(updateStore).checkUpdateStore newUpdateStore privateDir
-	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x2 (updateStore).writeUpdateStoreRecord os.Mkdir privateDir readUpdateStoreBytes syncDirectory
-	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x2 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory
-	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x2 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory
-	(updateStore).writeUpdateStoreRecord (updateStore).checkUpdateStore privateDir readUpdateStoreBytes x2 writeAtomicBytes
+	(updateStore).canInitializeUpdateCounter (updateStore).canInitializeUpdateJournalNames os.ReadDir
+	(updateStore).canInitializeUpdateJournalNames os.ReadDir
+	(updateStore).checkUpdateStore (updateColdSource).checkUpdateColdHolds newUpdateStore privateDir
+	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord os.Mkdir privateDir readUpdateStoreBytes syncDirectory
+	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory
+	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory
+	(updateStore).writeUpdateStoreRecord (updateStore).checkUpdateStore privateDir readUpdateStoreBytes x2 writeAtomicRecord
 	newUpdateStore (*Cell).readUpdateStableOwner
 	publishUpdateReserveRecord (*os.File).Write createPrivateTemp golang.org/x/sys/unix.Renameat2
 	(updateStore).observeUpdatePreparation os.ReadDir privateDir readUpdateStoreBytes x2
@@ -881,7 +887,7 @@ update_store.go
 	readUpdateStoreFile openPrivateReader openRegularBy
 update_terminal.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update os time
-	(updateStore).advanceUpdateTerminal (*Cell).closeUpdateLog (*Cell).observeUpdateProgress (*Cell).readUpdateLog (*Cell).settleUpdateLog (*Cell).updateFenceAbsent (updateStore).checkUpdateMaintenancePreparation (updateStore).checkUpdateStore x2 (updateStore).publishUpdateMaintenance (updateStore).settleUpdateStoreRecord (updateStore).writeUpdateStoreRecord readUpdateProgressRecord readUpdateStoreBytes x3 removePrivateFile syncDirectory
+	(updateStore).advanceUpdateTerminal (*Cell).closeUpdateLog (*Cell).observeUpdateProgress (*Cell).readUpdateLog (*Cell).settleUpdateLog (*Cell).updateFenceAbsent (updateStore).checkUpdateMaintenancePreparation (updateStore).checkUpdateStore x3 (updateStore).publishUpdateMaintenance (updateStore).settleUpdateStoreRecord (updateStore).writeUpdateStoreRecord readUpdateProgressRecord readUpdateStoreBytes x3 removePrivateFile syncDirectory
 update_transaction.go
-	import fmt math
+	import fmt github.com/witwave-ai/witself/internal/localcell/update math
 `

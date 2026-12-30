@@ -1,6 +1,10 @@
 package update
 
-import "testing"
+import (
+	"crypto/sha256"
+	"fmt"
+	"testing"
+)
 
 func TestOwnerCanonicalEvidence(t *testing.T) {
 	owner := StableOwner{InstallationID: "lc-1", UID: "42", Root: "/é", Host: "witself-cell-lc-1.service",
@@ -9,14 +13,17 @@ func TestOwnerCanonicalEvidence(t *testing.T) {
 	original := owner.Evidence()
 	const domain = "witself-localcell-update-owner-v1-"
 	t.Run("canonical_bytes", func(t *testing.T) {
-		want := OwnerEvidence{
-			Identity:      domain + "identity\x004:lc-12:42",
-			Directory:     domain + "directory\x003:/é",
-			Host:          domain + "host\x002:4225:witself-cell-lc-1.service",
-			Configuration: domain + "configuration\x0020:2026-12-30T08:00:00Z1:21:17:witself9:localcell1:22:ab1:c",
-		}
-		if original != want {
-			t.Errorf("canonical owner evidence = %#v, want %#v", original, want)
+		for _, row := range []struct{ member, preimage, digest string }{
+			{"identity", domain + "identity\x004:lc-12:42", original.Identity},
+			{"directory", domain + "directory\x003:/é", original.Directory},
+			{"host", domain + "host\x002:4225:witself-cell-lc-1.service", original.Host},
+			{"configuration", domain + "configuration\x0020:2026-12-30T08:00:00Z1:21:17:witself9:localcell1:22:ab1:c", original.Configuration},
+		} {
+			t.Run(row.member, func(t *testing.T) {
+				if row.digest != fmt.Sprintf("%x", sha256.Sum256([]byte(row.preimage))) {
+					t.Fatal("member is not the SHA-256 of its canonical preimage")
+				}
+			})
 		}
 	})
 	for _, row := range []struct {

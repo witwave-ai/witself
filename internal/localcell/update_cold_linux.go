@@ -180,7 +180,7 @@ func readUpdateColdRecord(ctx context.Context, path string, dst any) error {
 		defer func() { _ = f.Close() }()
 		return decodeMaintenanceFence(f, dst)
 	}
-	return decodeLocalRecord(f, dst)
+	return decodeUpdateLocalRecord(f, dst, refusal)
 }
 
 func (c *Cell) observeUpdateStopped(ctx context.Context, installationID string, inspect func(int) (string, bool, error), launches *[3]ProcessRecord) (updateHostLeaseState, error) {

@@ -369,27 +369,63 @@ func windowsPrivateTempName(name string) bool {
 	return ok && len(suffix) == 24 && strings.Trim(suffix, "0123456789abcdef") == ""
 }
 
+type atomicRecordPolicy struct {
+	invalid, create, persist error
+	beforeWrite              func(*os.File)
+}
+
 func writeAtomicBytesOnce(path string, data []byte, beforeRename func() error) error {
+	policy := atomicRecordPolicy{
+		invalid: errors.New("local cell record must be a regular file"),
+		create:  errors.New("cannot create local cell record"),
+		beforeWrite: func(f *os.File) {
+			if (filepath.Base(path) == "postgres.password" || filepath.Base(filepath.Dir(path)) == "credentials") && beforePasswordWrite != nil {
+				beforePasswordWrite(f)
+			}
+		},
+		persist: errors.New("cannot persist local cell record"),
+	}
+	return writeAtomicRecord(path, data, beforeRename, nil, policy)
+}
+
+// An update record supplies a hold check that also governs temporary cleanup.
+func writeAtomicRecord(path string, data []byte, beforeRename, check func() error, policy atomicRecordPolicy) error {
+	if check == nil {
+		check = func() error { return nil }
+	}
 	if err := validateWriteTarget(path); err != nil {
 		return err
 	}
 	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
-		return errors.New("local cell record must be a regular file")
+		return policy.invalid
+	}
+	if err := check(); err != nil {
+		return err
 	}
 	f, err := createPrivateTemp(filepath.Dir(path))
 	if err != nil {
-		return errors.New("cannot create local cell record")
+		return policy.create
 	}
-	defer func() { _ = removePrivateFile(f.Name()) }()
-	if (filepath.Base(path) == "postgres.password" || filepath.Base(filepath.Dir(path)) == "credentials") && beforePasswordWrite != nil {
-		beforePasswordWrite(f)
+	defer func() {
+		if check() == nil {
+			_ = removePrivateFile(f.Name())
+		}
+	}()
+	if policy.beforeWrite != nil {
+		policy.beforeWrite(f)
 	}
-	if _, err = f.Write(data); err == nil {
+	if err = check(); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = check()
+	}
+	if err == nil {
 		err = syncFile(f)
 	}
 	closeErr := f.Close()
 	if err != nil || closeErr != nil {
-		return errors.New("cannot persist local cell record")
+		return policy.persist
 	}
 	if beforeRename != nil {
 		if err := beforeRename(); err != nil {
@@ -402,8 +438,14 @@ func writeAtomicBytesOnce(path string, data []byte, beforeRename func() error) e
 	if err := validateWriteTarget(f.Name()); err != nil {
 		return err
 	}
+	if err := check(); err != nil {
+		return err
+	}
 	if err := publishPrivateFile(f.Name(), path); err != nil {
 		return &publishError{cause: err}
+	}
+	if err := check(); err != nil {
+		return err
 	}
 	return syncDirectory(filepath.Dir(path))
 }

@@ -36,6 +36,7 @@ type updateCounter struct {
 type updateStore struct {
 	cell      *Cell
 	hold      *UpdateHold
+	cold      *updateColdSource
 	scope     updateStoreScope
 	owner     update.OwnerEvidence
 	issued    int
@@ -50,10 +51,26 @@ func newUpdateStore(ctx context.Context, c *Cell, hold *UpdateHold) (updateStore
 	return updateStore{cell: c, hold: hold, owner: owner.Evidence(),
 		scope: updateStoreScope{owner.InstallationID, owner.Root, owner.UID}}, nil
 }
+
+func (s updateStore) underUpdateColdSource(source updateColdSource) (updateStore, error) {
+	if s.cold != nil || s.cell == nil || s.hold == nil || source.cell != s.cell || source.hold != s.hold ||
+		source.installationID != s.scope.InstallationID || missingUpdateColdHold(source.hostSession) {
+		return updateStore{}, errUpdateStoreScope
+	}
+	s.cold = &source
+	return s, nil
+}
+
 func (s updateStore) checkUpdateStore(ctx context.Context) bool {
 	current, err := newUpdateStore(ctx, s.cell, s.hold)
-	return err == nil && current.scope == s.scope && current.owner == s.owner &&
-		privateDir(s.cell.path("journal"), false) == nil
+	if err != nil || current.scope != s.scope || current.owner != s.owner || privateDir(s.cell.path("journal"), false) != nil {
+		return false
+	}
+	if s.cold != nil && s.cold.checkUpdateColdHolds(ctx) != nil {
+		s.hold.failUpdatePublication(errUpdateColdHold)
+		return false
+	}
+	return true
 }
 
 func readUpdateStoreBytes(ctx context.Context, path string) ([]byte, error) {
@@ -80,7 +97,15 @@ func (s updateStore) canInitializeUpdateCounter(ctx context.Context, minimum int
 	if minimum > 0 || len(names) != 0 || err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false
 	}
-	names, err = os.ReadDir(s.cell.path("journal"))
+	if !s.canInitializeUpdateJournalNames() {
+		return false
+	}
+	progress, err := s.cell.readUpdateJournal()
+	return err == nil && ctx.Err() == nil && !progress.tornTail && progress.updateID == ""
+}
+
+func (s updateStore) canInitializeUpdateJournalNames() bool {
+	names, err := os.ReadDir(s.cell.path("journal"))
 	if err != nil {
 		return false
 	}
@@ -89,8 +114,7 @@ func (s updateStore) canInitializeUpdateCounter(ctx context.Context, minimum int
 			return false
 		}
 	}
-	progress, err := s.cell.readUpdateJournal()
-	return err == nil && ctx.Err() == nil && !progress.tornTail && progress.updateID == ""
+	return true
 }
 
 // minimum is the greatest spent value proved by the history and binding readers.
@@ -110,7 +134,8 @@ func (s *updateStore) spendUpdateGeneration(ctx context.Context, minimum int) (i
 		if !s.canInitializeUpdateCounter(ctx, minimum) {
 			return 0, errUpdateHistoryMissing
 		}
-		if !s.checkUpdateStore(ctx) || privateDir(dir, true) != nil || syncDirectory(s.cell.path("journal")) != nil {
+		if !s.checkUpdateStore(ctx) || privateDir(dir, true) != nil ||
+			!s.checkUpdateStore(ctx) || syncDirectory(s.cell.path("journal")) != nil {
 			return 0, errUpdateStoreRecord
 		}
 		prior, _ = json.Marshal(counter)
@@ -146,20 +171,28 @@ func (s *updateStore) spendUpdateGeneration(ctx context.Context, minimum int) (i
 	return counter.Value, nil
 }
 func (s updateStore) writeUpdateStoreRecord(ctx context.Context, path string, prior, next []byte) error {
+	dir := filepath.Dir(path)
+	lost := false
 	check := func() error {
-		if !s.checkUpdateStore(ctx) || privateDir(filepath.Dir(path), false) != nil {
+		lost = lost || privateDir(dir, false) != nil || !s.checkUpdateStore(ctx)
+		if lost {
 			return errUpdateStoreRecord
 		}
+		return nil
+	}
+	checkPrior := func() error {
 		got, err := readUpdateStoreBytes(ctx, path)
 		if prior == nil && errors.Is(err, os.ErrNotExist) || prior != nil && err == nil && bytes.Equal(got, prior) {
 			return nil
 		}
 		return errUpdateStoreRecord
 	}
-	if len(next) > updateStoreMaxBytes || check() != nil || writeAtomicBytes(path, next, check) != nil {
+	policy := atomicRecordPolicy{invalid: errUpdateStoreRecord, create: errUpdateStoreRecord, persist: errUpdateStoreRecord}
+	if len(next) > updateStoreMaxBytes || check() != nil || checkPrior() != nil ||
+		writeAtomicRecord(path, next, checkPrior, check, policy) != nil {
 		return errUpdateStoreRecord
 	}
-	if got, err := readUpdateStoreBytes(ctx, path); err != nil || !bytes.Equal(got, next) {
+	if got, err := readUpdateStoreBytes(ctx, path); check() != nil || err != nil || !bytes.Equal(got, next) {
 		return errUpdateStoreRecord
 	}
 	return nil
@@ -176,10 +209,10 @@ func (s updateStore) ensureUpdateStoreRecord(ctx context.Context, path string, n
 	if errors.Is(err, os.ErrNotExist) {
 		return s.writeUpdateStoreRecord(ctx, path, nil, next)
 	}
-	if err != nil || !bytes.Equal(got, next) || syncDirectory(dir) != nil {
+	if err != nil || !bytes.Equal(got, next) || !s.checkUpdateStore(ctx) || syncUpdateJournalDirectory(dir) != nil {
 		return errUpdateStoreRecord
 	}
-	if got, err = readUpdateStoreBytes(ctx, path); err != nil || !bytes.Equal(got, next) || !s.checkUpdateStore(ctx) {
+	if got, err = readUpdateStoreBytes(ctx, path); !s.checkUpdateStore(ctx) || err != nil || !bytes.Equal(got, next) {
 		return errUpdateStoreRecord
 	}
 	return nil
@@ -280,7 +313,7 @@ func (s *updateStore) publishUpdatePreparation(ctx context.Context, p updatePrep
 	if err != nil || !bytes.Equal(counter, wantCounter) {
 		return errUpdateStoreRecord
 	}
-	if !s.checkUpdateStore(ctx) || os.Mkdir(dir, 0o700) != nil || syncDirectory(parent) != nil {
+	if !s.checkUpdateStore(ctx) || os.Mkdir(dir, 0o700) != nil || !s.checkUpdateStore(ctx) || syncDirectory(parent) != nil {
 		return errUpdateStoreRecord
 	}
 	return s.writeUpdateStoreRecord(ctx, filepath.Join(dir, "preparation.json"), nil, data)

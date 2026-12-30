@@ -103,6 +103,7 @@ var packageReferencesRows = []struct {
 		{"files.go", "before", referencesAtProgress, "func openPlainDirectory(string) (*os.File, error) { return nil, errInterrupted }\n\n"}}, []string{"ref:files.go:syncDirectory:os.Open"}},
 	{"update_reap_recursive_remove", [][4]string{{"update_reap.go", "replace", "os.Remove", "os.RemoveAll"}},
 		[]string{"ref:update_reap.go:removeUpdateReap:os.Remove", "ref:update_reap.go:removeUpdateReap:os.RemoveAll",
+			"ref:update_reap.go:(updateStore).removeUpdateCounterPending:os.Remove", "ref:update_reap.go:(updateStore).removeUpdateCounterPending:os.RemoveAll",
 			"ref:update_reap.go:(updateStore).removeUpdateReapMember:os.Remove", "ref:update_reap.go:(updateStore).removeUpdateReapMember:os.RemoveAll"}},
 	{"update_reserve_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar reserveProbe = (updateStore).createUpdateReserve\n"}},
 		[]string{"ref:process_linux.go:reserveProbe:(updateStore).createUpdateReserve"}},
@@ -328,7 +329,6 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const stableLock = "internal/localcell/lockfile/lock.go"
 	const log = "internal/localcell/update_log.go"
 	const cold = "internal/localcell/update_cold_linux.go"
-	const progress = "internal/localcell/update_progress.go"
 	const terminal = "internal/localcell/update_terminal.go"
 	projectionOwners := []string{
 		"(*updateSession).projectEntry", "(*updateSession).projectBinding", "(*updateSession).projectUpdateName", "(*updateSession).projectionCheck",
@@ -397,11 +397,11 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != bridge || owner != "Handoff")
 					case "RevalidatePair":
 						ownerReader := path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner"
-						progressWriter := path == progress && owner == "(updateStore).appendUpdateProgress"
+						journalWriter := path == log && owner == "(*Cell).changeUpdateLog"
 						coldReader := path == cold && (owner == "updateColdPairHold" || owner == "(updateColdSource).checkUpdateColdHolds")
 						trustEntry := path == session && (owner == "revalidateUpdateOperationPair" || owner == "UpdateOperationPair")
 						processLauncher := path == process && owner == "updateProcessHolds"
-						referenced = !ownerReader && !progressWriter && !coldReader && !trustEntry && !processLauncher
+						referenced = !ownerReader && !journalWriter && !coldReader && !trustEntry && !processLauncher
 					case "MarkPublicationAttempted", "PublicationAttempted":
 						referenced = path != session || owner != "UpdateOperationPair" && owner != "(*updateSession).withUpdatePublication"
 					case "UpdateOperationPair":

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -28,6 +29,8 @@ type updateReapInventory struct {
 	parent, counter os.FileInfo
 	log             updateLog
 	folders         []updateReapFolder
+	pending         string
+	pendingFile     os.FileInfo
 }
 
 func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateReapInventory, err error) {
@@ -68,6 +71,18 @@ func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateRe
 			continue
 		}
 		dir := filepath.Join(parent, name)
+		if updateCounterPendingName(name) {
+			if view.pending != "" || !view.log.updateReapIdle() ||
+				view.counter == nil && (len(names) != 1 || len(view.log.history) != 0 || !s.canInitializeUpdateJournalNames()) {
+				return view, errUpdateStoreRecord
+			}
+			view.pendingFile, err = updateLockNamedFile(dir)
+			if err != nil {
+				return view, errUpdateStoreRecord
+			}
+			view.pending = name
+			continue
+		}
 		folder := updateReapFolder{name: name}
 		folder.dir, err = updateLockDirectory(dir)
 		if err != nil {
@@ -84,6 +99,13 @@ func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateRe
 		return view, errUpdateStoreRecord
 	}
 	return view, nil
+}
+
+func updateCounterPendingName(name string) bool {
+	// The Linux shared writer's os.CreateTemp suffix is a decimal uint32.
+	suffix, ok := strings.CutPrefix(name, ".pending-")
+	number, err := strconv.ParseUint(suffix, 10, 32)
+	return ok && err == nil && suffix == strconv.FormatUint(number, 10)
 }
 
 func (log updateLog) updateReapIdle() bool {
@@ -134,16 +156,22 @@ func (s updateStore) reapUpdatePreparations(ctx context.Context) error {
 	if err != nil || !view.log.updateReapIdle() {
 		return errUpdateStoreRecord
 	}
-	if view.counter == nil && !s.canInitializeUpdateCounter(ctx, 0) {
+	if view.counter == nil && view.pending == "" && !s.canInitializeUpdateCounter(ctx, 0) {
 		return errUpdateHistoryMissing
 	}
 	if !view.log.absent { // A visible end line must survive a cut before the next spend.
-		if _, err := s.cell.settleUpdateLog(ctx, s.hold, view.log, updateLogSuffix{}); err != nil {
+		if _, err := s.cell.settleUpdateLog(ctx, s.hold, view.log, updateLogSuffix{}, &s); err != nil {
 			return errUpdatePartialState
 		}
 	}
 	parent := s.cell.path("journal", "updates")
 	synced := false
+	if view.pending != "" {
+		if !s.removeUpdateCounterPending(ctx, view, parent) {
+			return errUpdateStoreRecord
+		}
+		synced = true
+	}
 	for _, folder := range view.folders {
 		if folder.opened {
 			continue
@@ -152,10 +180,10 @@ func (s updateStore) reapUpdatePreparations(ctx context.Context) error {
 		if folder.member != "" && !s.removeUpdateReapMember(ctx, view, folder, filepath.Join(dir, folder.member)) {
 			return errUpdateStoreRecord
 		}
-		dirSynced := sameUpdateReapDir(dir, folder.dir) && syncUpdateReap(dir) == nil
+		dirSynced := s.syncUpdateReapDirectory(ctx, dir, folder.dir)
 		folder.member, folder.file = "", nil
 		if !dirSynced || !s.removeUpdateReapMember(ctx, view, folder, dir) ||
-			!sameUpdateReapDir(parent, view.parent) || syncUpdateReap(parent) != nil {
+			!s.syncUpdateReapDirectory(ctx, parent, view.parent) {
 			return errUpdateStoreRecord
 		}
 		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
@@ -163,11 +191,11 @@ func (s updateStore) reapUpdatePreparations(ctx context.Context) error {
 		}
 		synced = true
 	}
-	if !synced && view.parent != nil && (!sameUpdateReapDir(parent, view.parent) || syncUpdateReap(parent) != nil) {
+	if !synced && view.parent != nil && !s.syncUpdateReapDirectory(ctx, parent, view.parent) {
 		return errUpdateStoreRecord
 	}
 	after, err := s.readUpdateReapInventory(ctx)
-	if err != nil || !view.sameUpdateReapInventory(after) {
+	if err != nil || after.pending != "" || !view.sameUpdateReapInventory(after) {
 		return errUpdateStoreRecord
 	}
 	for _, folder := range after.folders {
@@ -176,6 +204,29 @@ func (s updateStore) reapUpdatePreparations(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (s updateStore) syncUpdateReapDirectory(ctx context.Context, path string, want os.FileInfo) bool {
+	return s.checkUpdateStore(ctx) && sameUpdateReapDir(path, want) && syncUpdateReap(path) == nil
+}
+
+func (s updateStore) removeUpdateCounterPending(ctx context.Context, view updateReapInventory, parent string) bool {
+	path := filepath.Join(parent, view.pending)
+	if beforeUpdateReapRemove != nil {
+		beforeUpdateReapRemove(path)
+	}
+	now, err := s.readUpdateReapInventory(ctx)
+	if err != nil || !view.sameUpdateReapInventory(now) || view.pending != now.pending ||
+		!sameUpdateReapDir(parent, view.parent) {
+		return false
+	}
+	named, err := updateLockNamedFile(path)
+	if err != nil || !sameUpdateLogFile(view.pendingFile, named) || removeUpdateReap(path) != nil ||
+		!s.syncUpdateReapDirectory(ctx, parent, view.parent) {
+		return false
+	}
+	_, err = os.Lstat(path)
+	return errors.Is(err, os.ErrNotExist)
 }
 
 func (view updateReapInventory) sameUpdateReapInventory(now updateReapInventory) bool {

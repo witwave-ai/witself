@@ -98,7 +98,8 @@ func TestUpdateTxnObserverMatrix(t *testing.T) {
 	})
 }
 
-func updateTxnRestartObserver(input *updateTxnTestInput, boot, process string, pid int) {
+func updateTxnRestartObserver(input *updateTxnTestInput, boot, ticks string, pid int) {
+	process := boot + "-" + ticks
 	input.preparation.owner.boot, input.preparation.owner.process = boot, process
 	input.exclusion.boot, input.exclusion.process = boot, process
 	input.preparation.owner.pid, input.exclusion.pid = pid, pid
@@ -111,12 +112,12 @@ func TestUpdateTxnObserverRestart(t *testing.T) {
 		for _, row := range []struct {
 			name, boot string
 		}{
-			{"new_boot", "restarted-boot"},
+			{"new_boot", updateTxnRestartBoot},
 			{"reused_boot", input.preparation.expectedOwner.boot},
 		} {
 			t.Run(image.name+"/"+row.name, func(t *testing.T) {
 				restarted := input
-				updateTxnRestartObserver(&restarted, row.boot, "restarted-process", input.preparation.expectedOwner.pid+1)
+				updateTxnRestartObserver(&restarted, row.boot, "85", input.preparation.expectedOwner.pid+1)
 				updateTxnWant(t, updateTxnEvaluate(restarted.updateTxnInput, updateTxnFresh{}), before.outcome, before.completed, before.reason)
 			})
 		}
@@ -124,14 +125,14 @@ func TestUpdateTxnObserverRestart(t *testing.T) {
 
 	input := updateTxnFixture(16)
 	for _, row := range []struct {
-		name, boot, process string
+		name, boot, ticks string
 	}{
-		{"boot", "restarted-boot", input.preparation.expectedOwner.process},
-		{"process", input.preparation.expectedOwner.boot, "restarted-process"},
+		{"boot", updateTxnRestartBoot, "84"},
+		{"process", input.preparation.expectedOwner.boot, "85"},
 	} {
 		t.Run("continuity_changed/"+row.name, func(t *testing.T) {
 			changed := input
-			updateTxnRestartObserver(&changed, row.boot, row.process, input.preparation.expectedOwner.pid)
+			updateTxnRestartObserver(&changed, row.boot, row.ticks, input.preparation.expectedOwner.pid)
 			updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, changed.continuity), updateTxnHold, "", updateTxnContinuousMismatch)
 		})
 	}
@@ -139,12 +140,14 @@ func TestUpdateTxnObserverRestart(t *testing.T) {
 		name   string
 		change func(*updateTxnOwner)
 	}{
-		{"boot", func(owner *updateTxnOwner) { owner.boot = "restarted-boot" }},
-		{"process", func(owner *updateTxnOwner) { owner.process = "restarted-process" }},
+		{"boot", func(owner *updateTxnOwner) {
+			owner.boot, owner.process = updateTxnRestartBoot, updateTxnRestartBoot+"-84"
+		}},
+		{"process", func(owner *updateTxnOwner) { owner.process = owner.boot + "-85" }},
 	} {
 		t.Run("recorded_witness_changed/"+row.name, func(t *testing.T) {
 			changed := input
-			updateTxnRestartObserver(&changed, "restarted-boot", "restarted-process", input.preparation.expectedOwner.pid+1)
+			updateTxnRestartObserver(&changed, updateTxnRestartBoot, "85", input.preparation.expectedOwner.pid+1)
 			row.change(&changed.progress.entries[15].subject.owner)
 			updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateActivated, updateTxnInvalidProgress)
 		})
@@ -166,9 +169,10 @@ func TestUpdateTxnObserverStableMembers(t *testing.T) {
 			name, value string
 			want        updateTxnReason
 		}{
-			{"different", "different-stable-value", updateTxnStableMemberMismatch},
+			{"different", strings.Repeat("0", 64), updateTxnStableMemberMismatch},
 			{"unreadable", "", updateTxnStableMemberUnreadable},
 			{"malformed", "invalid/member", updateTxnStableMemberUnreadable},
+			{"uppercase_digest", strings.Repeat("A", 64), updateTxnStableMemberUnreadable},
 		} {
 			t.Run(member.name+"/"+row.name, func(t *testing.T) {
 				changed := input
@@ -198,7 +202,7 @@ func TestUpdateTxnObserverExclusion(t *testing.T) {
 		})
 	}
 	input := updateTxnObserverFixture(16, updateTxnObserverActivated)
-	updateTxnRestartObserver(&input, "restarted-boot", "restarted-process", input.preparation.expectedOwner.pid+1)
+	updateTxnRestartObserver(&input, updateTxnRestartBoot, "85", input.preparation.expectedOwner.pid+1)
 	for _, row := range []struct {
 		name   string
 		change func(*updateTxnExclusion)
@@ -246,13 +250,13 @@ func TestUpdateTxnObserverExclusion(t *testing.T) {
 	})
 	t.Run("matching_malformed_boot", func(t *testing.T) {
 		changed := input
-		changed.preparation.owner.boot, changed.exclusion.boot = "invalid/boot", "invalid/boot"
-		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
+		changed.preparation.owner.boot, changed.exclusion.boot = "invalid-boot", "invalid-boot"
+		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, "", updateTxnInvalidPreparation)
 	})
 	t.Run("matching_malformed_process", func(t *testing.T) {
 		changed := input
-		changed.preparation.owner.process, changed.exclusion.process = "invalid/process", "invalid/process"
-		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updateHealthVerified, updateTxnMissingExclusion)
+		changed.preparation.owner.process, changed.exclusion.process = changed.preparation.owner.boot+"-085", changed.preparation.owner.boot+"-085"
+		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, "", updateTxnInvalidPreparation)
 	})
 	t.Run("unsettled_without_exclusion", func(t *testing.T) {
 		changed := input

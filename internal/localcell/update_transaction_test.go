@@ -7,7 +7,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
+
+const updateTxnTestBoot = "linux-993dec2a-a76a-43a5-a4a2-639b6af30237"
+const updateTxnRestartBoot = "linux-993dec2a-a76a-43a5-a4a2-639b6af30238"
 
 type updateTxnTestInput struct {
 	updateTxnInput
@@ -42,9 +47,10 @@ func updateTxnFixture(count int) updateTxnTestInput {
 		target: updateTxnRowID{generation: "target-generation", entry: "target-entry", components: intent.target},
 		limit:  23,
 	}
+	evidence := (update.StableOwner{InstallationID: intent.key.installation, UID: "42", Root: "/test", Host: "host", LayoutVersion: 2}).Evidence()
 	owner := updateTxnOwner{
-		identity: "owner", host: "host", boot: "boot", process: "process", pid: 41,
-		directory: "directory", configuration: "configuration",
+		identity: evidence.Identity, host: evidence.Host, boot: updateTxnTestBoot, process: updateTxnTestBoot + "-84", pid: 42,
+		directory: evidence.Directory, configuration: evidence.Configuration,
 		fence: maintenanceFence{OperationID: intent.key.operation, Generation: intent.key.generation, Since: time.Unix(30, 0).UTC()},
 	}
 	subject := updateTxnSubject{intent: intent.id, key: intent.key, owner: owner}
@@ -186,13 +192,13 @@ func TestUpdateTxnIdentity(t *testing.T) {
 		change func(*updateTxnOwner)
 		reason updateTxnReason
 	}{
-		{"owner identity", func(v *updateTxnOwner) { v.identity = "other-owner" }, updateTxnStableMemberMismatch},
-		{"owner host", func(v *updateTxnOwner) { v.host = "other-host" }, updateTxnStableMemberMismatch},
-		{"stale boot", func(v *updateTxnOwner) { v.boot = "other-boot" }, updateTxnContinuousMismatch},
-		{"process incarnation", func(v *updateTxnOwner) { v.process = "other-process" }, updateTxnContinuousMismatch},
+		{"owner identity", func(v *updateTxnOwner) { v.identity = strings.Repeat("0", 64) }, updateTxnStableMemberMismatch},
+		{"owner host", func(v *updateTxnOwner) { v.host = strings.Repeat("0", 64) }, updateTxnStableMemberMismatch},
+		{"stale boot", func(v *updateTxnOwner) { v.boot, v.process = updateTxnRestartBoot, updateTxnRestartBoot+"-84" }, updateTxnContinuousMismatch},
+		{"process incarnation", func(v *updateTxnOwner) { v.process = v.boot + "-85" }, updateTxnContinuousMismatch},
 		{"same birth different PID", func(v *updateTxnOwner) { v.pid++ }, updateTxnContinuousMismatch},
-		{"directory", func(v *updateTxnOwner) { v.directory = "other-directory" }, updateTxnStableMemberMismatch},
-		{"configuration", func(v *updateTxnOwner) { v.configuration = "other-configuration" }, updateTxnStableMemberMismatch},
+		{"directory", func(v *updateTxnOwner) { v.directory = strings.Repeat("0", 64) }, updateTxnStableMemberMismatch},
+		{"configuration", func(v *updateTxnOwner) { v.configuration = strings.Repeat("0", 64) }, updateTxnStableMemberMismatch},
 		{"fence operation", func(v *updateTxnOwner) { v.fence.OperationID = "other-operation" }, updateTxnInvalidPreparation},
 		{"fence generation", func(v *updateTxnOwner) { v.fence.Generation++ }, updateTxnInvalidPreparation},
 		{"fence incarnation", func(v *updateTxnOwner) { v.fence.Since = v.fence.Since.Add(time.Second) }, updateTxnInvalidPreparation},
@@ -206,8 +212,15 @@ func TestUpdateTxnIdentity(t *testing.T) {
 	}
 	t.Run("equal malformed owner", func(t *testing.T) {
 		changed := input
-		changed.preparation.expectedOwner.boot = ""
-		changed.preparation.owner.boot = ""
+		changed.preparation.expectedOwner.boot = "boot"
+		changed.preparation.expectedOwner.process = "birth"
+		changed.preparation.owner = changed.preparation.expectedOwner
+		if updateTxnValidOwner(changed.preparation.owner, changed.preparation.expected.key) {
+			t.Fatal("matching malformed Linux witness passed owner validation")
+		}
+		if updateTxnCompareOwner(changed.preparation.expectedOwner, changed.preparation.owner, changed.continuity) != updateTxnInvalidPreparation {
+			t.Fatal("matching malformed Linux witness passed owner comparison")
+		}
 		updateTxnWant(t, updateTxnEvaluateContinuous(changed), updateTxnHold, "", updateTxnInvalidPreparation)
 	})
 	t.Run("prepared PID absent", func(t *testing.T) {
@@ -274,7 +287,7 @@ func TestUpdateTxnPIDBinding(t *testing.T) {
 	t.Run("matching absent evaluator PID", func(t *testing.T) {
 		changed := input
 		changed.preparation.owner.pid, changed.exclusion.pid = 0, 0
-		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, updatePrepared, updateTxnMissingExclusion)
+		updateTxnWant(t, updateTxnEvaluate(changed.updateTxnInput, updateTxnFresh{}), updateTxnHold, "", updateTxnInvalidPreparation)
 	})
 	t.Run("fresh evaluator PID changed", func(t *testing.T) {
 		changed := input

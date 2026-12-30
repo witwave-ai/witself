@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
@@ -164,7 +165,7 @@ func (s updateStore) checkUpdateMaintenancePreparation(ctx context.Context, prep
 }
 
 func (s updateStore) settleUpdateStoreRecord(ctx context.Context, path string, want []byte) error {
-	if syncUpdateJournalDirectory(filepath.Dir(path)) == nil {
+	if s.checkUpdateStore(ctx) && syncUpdateJournalDirectory(filepath.Dir(path)) == nil {
 		if got, err := readUpdateStoreBytes(ctx, path); err == nil && bytes.Equal(got, want) && s.checkUpdateStore(ctx) {
 			return nil
 		}
@@ -177,7 +178,7 @@ func (s updateStore) publishUpdateMaintenance(ctx context.Context, prep updatePr
 		s.checkUpdateMaintenancePreparation(ctx, prep) != nil {
 		return errUpdatePartialState
 	}
-	settled, err := s.cell.settleUpdateLog(ctx, s.hold, log, updateLogSuffix{})
+	settled, err := s.cell.settleUpdateLog(ctx, s.hold, log, updateLogSuffix{}, &s)
 	if err != nil || settled.pending == nil || settled.updateID != prep.OperationID {
 		return errUpdatePartialState
 	}
@@ -204,11 +205,11 @@ func currentUpdateEvaluator() (update.EvaluatorIdentity, error) {
 	return update.EvaluatorIdentity(witness), nil
 }
 
-func (s updateStore) acknowledgeUpdateMaintenance(ctx context.Context, source updateColdSource, prep updatePreparation, revision uint64, subject updateTxnSubject) (updateFenceAcknowledgment, error) {
+func (s updateStore) acknowledgeUpdateMaintenance(ctx context.Context, prep updatePreparation, revision uint64, subject updateTxnSubject) (updateFenceAcknowledgment, error) {
 	var ack updateFenceAcknowledgment
-	if source.cell != s.cell || source.hold != s.hold || source.installationID != s.scope.InstallationID ||
+	if s.cold == nil ||
 		subject.key != (updateTxnKey{s.scope.InstallationID, prep.OperationID, prep.Fence.Generation}) || subject.owner.fence != prep.Fence ||
-		revision != prep.StopEpoch || source.checkUpdateColdHolds(ctx) != nil || s.checkUpdateMaintenancePreparation(ctx, prep) != nil {
+		revision != prep.StopEpoch || s.checkUpdateMaintenancePreparation(ctx, prep) != nil {
 		return ack, errUpdatePartialState
 	}
 	log, err := s.cell.readUpdateLog(ctx)
@@ -220,7 +221,7 @@ func (s updateStore) acknowledgeUpdateMaintenance(ctx context.Context, source up
 	if err != nil || head.revision != 5 {
 		return ack, errUpdatePartialState
 	}
-	if _, err := s.cell.settleUpdateLog(ctx, s.hold, log, seen.suffix); err != nil {
+	if _, err := s.cell.settleUpdateLog(ctx, s.hold, log, seen.suffix, &s); err != nil {
 		return ack, errUpdatePartialState
 	}
 	want := updateMaintenanceBytes(prep.Fence)
@@ -228,17 +229,20 @@ func (s updateStore) acknowledgeUpdateMaintenance(ctx context.Context, source up
 	if s.settleUpdateStoreRecord(ctx, path, want) != nil {
 		return ack, errMaintenanceFenceActive
 	}
-	if _, err := s.cell.observeUpdateStopped(ctx, source.installationID, updateColdProcessIdentity, new([3]ProcessRecord)); err != nil {
+	if _, err := s.cell.observeUpdateStopped(ctx, s.scope.InstallationID, updateColdProcessIdentity, new([3]ProcessRecord)); err != nil {
 		return ack, err
 	}
 	evaluator, err := currentUpdateEvaluator()
-	if err != nil || source.checkUpdateColdHolds(ctx) != nil {
+	if err != nil {
 		return ack, errUpdatePartialState
 	}
 	if got, err := readUpdateStoreBytes(ctx, path); err != nil || !bytes.Equal(got, want) {
 		return ack, errMaintenanceFenceActive
 	}
-	return updateFenceAcknowledgment{s.scope.InstallationID, prep.Fence, evaluator, revision, updateProgressLink{head.id, head.revision}, &source}, nil
+	if !s.checkUpdateStore(ctx) {
+		return ack, errUpdatePartialState
+	}
+	return updateFenceAcknowledgment{s.scope.InstallationID, prep.Fence, evaluator, revision, updateProgressLink{head.id, head.revision}, s.cold}, nil
 }
 
 // updateSettled attests the terminal settlement of one operation. The step
@@ -255,7 +259,7 @@ type updateLogClosure struct {
 
 const errUpdateLogTornOpener fixedCause = "torn local cell journal opener requires whole-cell repair"
 
-func (c *Cell) settleUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, suffix updateLogSuffix) (updateLog, error) {
+func (c *Cell) settleUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, suffix updateLogSuffix, store *updateStore) (updateLog, error) {
 	if seen.tornOpener {
 		return updateLog{}, errUpdateLogTornOpener
 	}
@@ -272,14 +276,14 @@ func (c *Cell) settleUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 			return updateLog{}, errUpdatePartialState
 		}
 	}
-	return c.changeUpdateLog(ctx, hold, seen, "", "")
+	return c.changeUpdateLog(ctx, hold, seen, "", "", store)
 }
 
-func (c *Cell) closeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, proof updateLogClosure) (updateLog, error) {
+func (c *Cell) closeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, proof updateLogClosure, store *updateStore) (updateLog, error) {
 	if proof.hold == nil || proof.hold != hold || proof.settled.operationID == "" || !validUpdateEndLine(proof.line) {
 		return updateLog{}, errUpdatePartialState
 	}
-	return c.changeUpdateLog(ctx, hold, seen, proof.settled.operationID, proof.line)
+	return c.changeUpdateLog(ctx, hold, seen, proof.settled.operationID, proof.line, store)
 }
 
 func validUpdateEndLine(line string) bool {
@@ -299,17 +303,26 @@ func (h *UpdateHold) failUpdatePublication(err error) {
 	}
 }
 
-func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, endID, appendLine string) (_ updateLog, err error) {
-	if hold == nil || hold.root != c.cfg.Root {
+// Store checks revalidate the pair themselves. Serialize journal effects per
+// hold without keeping the pair's mutex across those checks.
+var activeUpdateLogWriters sync.Map
+
+func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, endID, appendLine string, store *updateStore) (_ updateLog, err error) {
+	if hold == nil || hold.root != c.cfg.Root || store != nil && (store.cell != c || store.hold != hold) {
 		return updateLog{}, errUpdatePartialState
 	}
-	hold.mu.Lock()
-	defer hold.mu.Unlock()
-	if hold.failure == nil {
-		hold.failure = hold.check(ctx, hold.root)
+	if _, busy := activeUpdateLogWriters.LoadOrStore(hold, struct{}{}); busy {
+		return updateLog{}, errUpdatePartialState
 	}
-	if hold.failure != nil {
-		return updateLog{}, hold.failure
+	defer activeUpdateLogWriters.Delete(hold)
+	check := func() bool {
+		if store != nil {
+			return store.checkUpdateStore(ctx)
+		}
+		return hold.RevalidatePair(ctx, c.cfg.Root) == nil
+	}
+	if !check() {
+		return updateLog{}, errUpdatePartialState
 	}
 	f, err := openRegularWriter(ctx, c.path("journal", "operations.jsonl"), os.O_RDWR|os.O_APPEND, 0, errUpdatePartialState, errUpdatePartialState)
 	if err != nil {
@@ -324,9 +337,6 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 		seen.length != current.length || seen.digest != current.digest || seen.tail != current.tail {
 		return updateLog{}, errUpdatePartialState
 	}
-	if hold.failure = hold.check(ctx, hold.root); hold.failure != nil {
-		return updateLog{}, hold.failure
-	}
 	if named, err := os.Lstat(f.Name()); err != nil ||
 		!sameUpdateLogFile(current.nameFile, named) || !c.sameUpdateLogDirectory(current.directory) {
 		return updateLog{}, errUpdatePartialState
@@ -334,13 +344,12 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 	if endID != "" && (current.updateID != endID || !c.updateFenceAbsent()) {
 		return updateLog{}, errUpdatePartialState
 	}
-	defer func() {
-		if err != nil && hold.failure == nil {
-			hold.failure = err
-		}
-	}()
+	defer func() { hold.failUpdatePublication(err) }()
 	if appendLine != "" {
 		if current.tornTail || current.pending == nil || current.pending.Operation != "update" {
+			return updateLog{}, errUpdatePartialState
+		}
+		if !check() {
 			return updateLog{}, errUpdatePartialState
 		}
 		if err := writeUpdateJournalBytes(f, []byte(appendLine)); err != nil {
@@ -348,11 +357,11 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 		}
 		_, _ = current.prefix.Write([]byte(appendLine))
 	} else if current.tornTail {
-		if err := f.Truncate(current.durableBytes); err != nil {
+		if !check() || f.Truncate(current.durableBytes) != nil {
 			return updateLog{}, errUpdatePartialState
 		}
 	}
-	if syncFile(f) != nil || syncUpdateJournalDirectory(c.path("journal")) != nil {
+	if !check() || syncFile(f) != nil || !check() || syncUpdateJournalDirectory(c.path("journal")) != nil {
 		return updateLog{}, errUpdatePartialState
 	}
 	after, err := c.observeUpdateLog(ctx, f)
@@ -363,8 +372,8 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 		!bytes.Equal(after.digest[:], current.prefix.Sum(nil)) {
 		return updateLog{}, errUpdatePartialState
 	}
-	if hold.failure = hold.check(ctx, hold.root); hold.failure != nil {
-		return updateLog{}, hold.failure
+	if !check() {
+		return updateLog{}, errUpdatePartialState
 	}
 	return after, nil
 }

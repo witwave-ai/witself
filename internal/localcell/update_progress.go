@@ -52,14 +52,10 @@ func newUpdateProgressRecord(event updateTxnEvent, line string) updateProgressRe
 	}
 }
 
-func (r updateProgressRecord) event() updateTxnEvent {
+func (r updateProgressRecord) event(subject updateTxnSubject) updateTxnEvent {
 	return updateTxnEvent{
-		version: r.Version,
-		subject: updateTxnSubject{
-			intent: r.Intent, key: updateTxnKey{installation: r.Installation, operation: r.Operation, generation: r.Generation},
-			owner: updateTxnOwner{identity: r.Owner, host: r.Host, boot: r.Boot, process: r.Process,
-				pid: r.PID, directory: r.Directory, configuration: r.Configuration, fence: r.Fence},
-		},
+		version:  r.Version,
+		subject:  subject,
 		previous: updateTxnLink{id: r.Previous.ID, revision: r.Previous.Revision},
 		link:     updateTxnLink{id: r.Link.ID, revision: r.Link.Revision},
 		state:    r.Step, kind: r.Kind, proof: r.Proof,
@@ -128,7 +124,8 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 	}
 	parent := c.path("journal", "updates")
 	dir := filepath.Join(parent, subject.key.operation)
-	if privateDir(c.path("journal"), false) != nil || privateDir(parent, false) != nil || privateDir(dir, false) != nil {
+	if privateDir(c.path("journal"), false) != nil || privateDir(parent, false) != nil || privateDir(dir, false) != nil ||
+		!c.matchesUpdatePreparation(ctx, dir, subject) {
 		return seen, errUpdateProgress
 	}
 	names, err := os.ReadDir(dir)
@@ -154,10 +151,11 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 		if i == len(log.lines) && errors.Is(err, os.ErrNotExist) {
 			break
 		}
-		event := record.event()
+		event := record.event(subject)
 		var proof updateProgressProof
 		raw, proofErr := readUpdateProgressRecord(ctx, filepath.Join(dir, updateProgressName("proof", i+1)), &proof)
-		if err != nil || proofErr != nil || proof.Version != updateTxnVersion || proof.Event != event.link.id ||
+		if err != nil || newUpdateProgressRecord(event, record.Line) != record ||
+			proofErr != nil || proof.Version != updateTxnVersion || proof.Event != event.link.id ||
 			!validUpdateOperationID(proof.Kind) || updateProgressDigest(raw) != event.proof ||
 			event.link.revision != uint64(i+1) || !validUpdateProgressLine(event, record.Line) {
 			return updateProgressObservation{}, errUpdateProgress
@@ -206,7 +204,10 @@ func (c *Cell) observeUpdateProgress(ctx context.Context, log updateLog, subject
 // The caller supplies the subject authenticated by preparation and serializes
 // use of its operation pair. Event six requires the held acknowledgment.
 func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEvent, line, kind string, body []byte, ack updateFenceAcknowledgment) (err error) {
-	if s.hold == nil || s.hold.RevalidatePair(ctx, s.cell.cfg.Root) != nil || !s.checkUpdateStore(ctx) {
+	if event.link.revision >= 6 && s.cold == nil {
+		return errUpdateProgress
+	}
+	if !s.checkUpdateStore(ctx) {
 		return errUpdateStoreScope
 	}
 	subject := event.subject
@@ -215,7 +216,7 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 		return errUpdateProgress
 	}
 	if event.link.revision == 6 {
-		if ack.source == nil || ack.source.hold != s.hold || ack.source.checkUpdateColdHolds(ctx) != nil || !validateUpdateAcknowledgment(event, ack) {
+		if ack.source != s.cold || !validateUpdateAcknowledgment(event, ack) {
 			return errUpdateProgress
 		}
 		kind = updateAcknowledgmentProofKind
@@ -265,7 +266,7 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 
 	// An inconclusive publication can be settled only by an independent hold.
 	defer func() { s.hold.failUpdatePublication(err) }()
-	log, err = s.cell.settleUpdateLog(ctx, s.hold, log, seen.suffix)
+	log, err = s.cell.settleUpdateLog(ctx, s.hold, log, seen.suffix, &s)
 	if err != nil {
 		return errUpdatePartialState
 	}
@@ -277,10 +278,7 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 		return err
 	}
 	if revision > head {
-		if revision == 6 && ack.source.checkUpdateColdHolds(ctx) != nil {
-			return errUpdateProgress
-		}
-		log, err = s.cell.changeUpdateLog(ctx, s.hold, log, "", line)
+		log, err = s.cell.changeUpdateLog(ctx, s.hold, log, "", line, &s)
 		if err != nil {
 			return errUpdatePartialState
 		}
@@ -289,7 +287,7 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 	if err != nil || final.progress.head != event.link || final.progress.entries[revision-1] != event {
 		return errUpdateProgress
 	}
-	if s.hold.RevalidatePair(ctx, s.cell.cfg.Root) != nil {
+	if !s.checkUpdateStore(ctx) {
 		return errUpdateStoreScope
 	}
 	return nil
@@ -335,7 +333,7 @@ func (s updateStore) writeUpdateDerived(ctx context.Context, subject updateTxnSu
 	if err != nil || log.pending == nil || log.pending.Operation != "update" || log.updateID != key.operation {
 		return errUpdateProgress
 	}
-	log, err = s.cell.settleUpdateLog(ctx, s.hold, log, updateLogSuffix{})
+	log, err = s.cell.settleUpdateLog(ctx, s.hold, log, updateLogSuffix{}, &s)
 	if err != nil {
 		return err
 	}

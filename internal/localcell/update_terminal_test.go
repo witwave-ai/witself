@@ -4,6 +4,7 @@ package localcell
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -56,8 +57,12 @@ func (f *updateTerminalFixture) refuse(t *testing.T, assertion string) {
 
 func (f *updateTerminalFixture) successor(t *testing.T) {
 	t.Helper()
+	bound := f.cold != nil
 	updateHoldCheck(t, f.hold.Close())
 	f.updateStore = openUpdateStoreFixture(t, f.cell)
+	if bound {
+		f.bindStopped(t)
+	}
 }
 
 func (f *updateTerminalFixture) terminal(t *testing.T) (updateTerminalRecord, []byte) {
@@ -144,6 +149,63 @@ func TestUpdateTerminalSteps(t *testing.T) {
 				t.Fatal("terminal replay replaced the original record")
 			}
 		})
+	}
+}
+
+func TestUpdateTerminalRequiresStoppedStore(t *testing.T) {
+	f := newUpdateTerminalFixture(t, updateTerminalAborted, 5)
+	f.refuse(t, "terminal accepted an OP-only store after event five")
+	f.assertFence(t, false)
+	if _, err := os.Lstat(f.path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("unbound store created a terminal file")
+	}
+	f.bindStopped(t)
+	f.step(t, updateTerminalFenceReplayed)
+	f.step(t, updateTerminalWritten)
+}
+
+func TestUpdateTerminalReceiptRequiresSameStoppedHold(t *testing.T) {
+	f := newUpdateTerminalFixture(t, updateTerminalAborted, 5)
+	unbound := f.updateStore
+	f.bindStopped(t)
+	f.step(t, updateTerminalFenceReplayed)
+	f.step(t, updateTerminalWritten)
+	f.step(t, updateTerminalFenceRemoved)
+	f.updateStore = unbound
+	f.bindStopped(t)
+	f.step(t, updateTerminalFenceReplayed)
+	f.assertFence(t, true)
+	if updateLogContents(t, f.cell.path(repairLog)) != f.prefix {
+		t.Fatal("another stopped hold trusted the previous removal receipt")
+	}
+}
+
+func TestUpdateTerminalChecksHoldAfterFenceRemoval(t *testing.T) {
+	f := newUpdateTerminalFixture(t, updateTerminalAborted, 5)
+	f.bindStopped(t)
+	f.step(t, updateTerminalFenceReplayed)
+	f.step(t, updateTerminalWritten)
+	f.successor(t)
+	lost, syncs := false, 0
+	f.cold.hostSession = updateColdTestHost(func(context.Context, string) error {
+		if _, err := os.Lstat(f.fence); errors.Is(err, os.ErrNotExist) {
+			lost = true
+			return errUpdateColdHold
+		}
+		return nil
+	})
+	sync := syncUpdateJournalDirectory
+	t.Cleanup(func() { syncUpdateJournalDirectory = sync })
+	syncUpdateJournalDirectory = func(path string) error {
+		if path == f.cell.path("journal") {
+			syncs++
+		}
+		return sync(path)
+	}
+	f.refuse(t, "terminal returned the removal receipt after host custody ended")
+	f.assertFence(t, false)
+	if !lost || syncs != 1 || f.removal != (updateTerminalRemoval{}) {
+		t.Fatal("terminal synced an unheld removal or supplied a receipt")
 	}
 }
 

@@ -286,7 +286,7 @@ func TestUpdateLogSettlementRechecksObservation(t *testing.T) {
 			}
 			repairSeed(t, c, row.present)
 			proof := updateLogSuffix{operationID: journalUpdateTestID, line: proposed}
-			if _, err := c.settleUpdateLog(t.Context(), hold, seen, proof); err == nil {
+			if _, err := c.settleUpdateLog(t.Context(), hold, seen, proof, nil); err == nil {
 				t.Fatal("truncator accepted a changed observation")
 			}
 			if updateLogContents(t, path) != row.present {
@@ -316,7 +316,7 @@ func TestUpdateLogRefusesExchangedDirectory(t *testing.T) {
 	if err := os.Link(c.path("old-journal", "operations.jsonl"), c.path(repairLog)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.settleUpdateLog(t.Context(), hold, seen, updateLogSuffix{operationID: journalUpdateTestID, line: step}); err == nil {
+	if _, err := c.settleUpdateLog(t.Context(), hold, seen, updateLogSuffix{operationID: journalUpdateTestID, line: step}, nil); err == nil {
 		t.Fatal("truncator accepted the same inode under an exchanged journal directory")
 	}
 	if updateLogContents(t, c.path(repairLog)) != data {
@@ -357,7 +357,7 @@ func TestUpdateLogSettlementRequiresHeldMatchingTail(t *testing.T) {
 				}
 			}
 			repairSeed(t, c, row.data)
-			cut, err := c.settleUpdateLog(t.Context(), hold, updateLogObserve(t, c), row.proof)
+			cut, err := c.settleUpdateLog(t.Context(), hold, updateLogObserve(t, c), row.proof, nil)
 			result := updateLogContents(t, c.path(repairLog))
 			if row.accept {
 				if err != nil || cut.tornTail || cut.length != int64(len(open)) || cut.durableBytes != cut.length || cut.updateID != journalUpdateTestID || result != open {
@@ -408,7 +408,7 @@ func TestUpdateLogSettlementRetriesInterruptedBarrier(t *testing.T) {
 				return saveDirectory(path)
 			}
 			proof := updateLogSuffix{operationID: journalUpdateTestID, line: step}
-			if _, err := c.settleUpdateLog(t.Context(), hold, seen, proof); err == nil {
+			if _, err := c.settleUpdateLog(t.Context(), hold, seen, proof, nil); err == nil {
 				t.Fatal("interrupted durability was acknowledged")
 			}
 			expected := "file"
@@ -425,7 +425,7 @@ func TestUpdateLogSettlementRetriesInterruptedBarrier(t *testing.T) {
 			fail, events = "", nil
 			updateHoldCheck(t, hold.Close())
 			fresh := updateLogHoldFixture(t, c)
-			if _, err := c.settleUpdateLog(t.Context(), fresh, surviving, updateLogSuffix{}); err != nil {
+			if _, err := c.settleUpdateLog(t.Context(), fresh, surviving, updateLogSuffix{}, nil); err != nil {
 				t.Fatal(err)
 			}
 			if strings.Join(events, "/") != "file/directory" || updateLogContents(t, c.path(repairLog)) != open {
@@ -452,7 +452,7 @@ func TestUpdateLogSettlementRereadsSyncedBytes(t *testing.T) {
 		return testWriteFile(c.path(repairLog), []byte(replacement), 0o600)
 	}
 	proof := updateLogSuffix{operationID: journalUpdateTestID, line: step}
-	if _, err := c.settleUpdateLog(t.Context(), hold, seen, proof); err == nil {
+	if _, err := c.settleUpdateLog(t.Context(), hold, seen, proof, nil); err == nil {
 		t.Fatal("truncator acknowledged different bytes after the sync")
 	}
 	if updateLogContents(t, c.path(repairLog)) != replacement {
@@ -494,7 +494,7 @@ func TestUpdateLogClosureRequiresProofAndOpenOperation(t *testing.T) {
 				contents += done + journalUpdateTestLine("stop", "operation", "started", "")
 			}
 			repairSeed(t, c, contents)
-			if _, err := c.closeUpdateLog(t.Context(), hold, updateLogObserve(t, c), proof); err == nil {
+			if _, err := c.closeUpdateLog(t.Context(), hold, updateLogObserve(t, c), proof, nil); err == nil {
 				t.Fatal("closer accepted invalid fence-absence proof or an ineligible operation")
 			}
 			if updateLogContents(t, c.path(repairLog)) != contents {
@@ -511,7 +511,7 @@ func TestUpdateLogClosureWritesExactlyOneEnd(t *testing.T) {
 	open := journalUpdateTestOpen(journalUpdateTestID)
 	repairSeed(t, c, open)
 	proof := updateLogClosure{hold: hold, settled: updateSettled{journalUpdateTestID}, line: journalUpdateTestStep("operation", "done")}
-	closed, err := c.closeUpdateLog(t.Context(), hold, updateLogObserve(t, c), proof)
+	closed, err := c.closeUpdateLog(t.Context(), hold, updateLogObserve(t, c), proof, nil)
 	if err != nil || closed.pending != nil || closed.tornTail || !closed.updateComplete || closed.updateID != journalUpdateTestID {
 		t.Fatalf("closer did not return the settled end: %v", err)
 	}
@@ -520,7 +520,7 @@ func TestUpdateLogClosureWritesExactlyOneEnd(t *testing.T) {
 		strings.Count(contents, "\"update_id\":") != 1 || strings.Count(contents, "\"step\":\"operation\",\"state\":\"done\"") != 1 {
 		t.Fatal("closer did not append a single end line without an ID")
 	}
-	if _, err := c.closeUpdateLog(t.Context(), hold, closed, proof); err == nil {
+	if _, err := c.closeUpdateLog(t.Context(), hold, closed, proof, nil); err == nil {
 		t.Fatal("closer acknowledged a second end for the same operation")
 	}
 	if updateLogContents(t, path) != contents {
@@ -553,7 +553,7 @@ func TestUpdateLogClosureSettlesVisibleEndAfterSyncFails(t *testing.T) {
 		resynced = true
 		return save(file)
 	}
-	if _, err := c.closeUpdateLog(t.Context(), hold, seen, proof); err == nil || !failedEndSync {
+	if _, err := c.closeUpdateLog(t.Context(), hold, seen, proof, nil); err == nil || !failedEndSync {
 		t.Fatal("closer acknowledged a visible outer end before sync succeeded")
 	}
 	contents := updateLogContents(t, path)
@@ -562,16 +562,16 @@ func TestUpdateLogClosureSettlesVisibleEndAfterSyncFails(t *testing.T) {
 		t.Fatal("reader did not recognize the visible complete end")
 	}
 	fail = false
-	if _, err := c.closeUpdateLog(t.Context(), hold, seen, proof); err == nil || updateLogContents(t, path) != contents {
+	if _, err := c.closeUpdateLog(t.Context(), hold, seen, proof, nil); err == nil || updateLogContents(t, path) != contents {
 		t.Fatal("stale open observation appended an extra outer end")
 	}
 	resynced = false
-	if _, err := c.settleUpdateLog(t.Context(), hold, visible, updateLogSuffix{}); err == nil || resynced {
+	if _, err := c.settleUpdateLog(t.Context(), hold, visible, updateLogSuffix{}, nil); err == nil || resynced {
 		t.Fatal("closer settled its own inconclusive end")
 	}
 	updateHoldCheck(t, hold.Close())
 	fresh := updateLogHoldFixture(t, c)
-	if _, err := c.settleUpdateLog(t.Context(), fresh, visible, updateLogSuffix{}); err != nil || !resynced {
+	if _, err := c.settleUpdateLog(t.Context(), fresh, visible, updateLogSuffix{}, nil); err != nil || !resynced {
 		t.Fatal("successor relied on a visible outer end without settling it")
 	}
 	if updateLogContents(t, path) != contents {
@@ -585,7 +585,7 @@ func TestUpdateLogProgressAppendExactBytes(t *testing.T) {
 	open := journalUpdateTestOpen(journalUpdateTestID)
 	line := " {\"state\":\"started\", \"step\":\"prepared\", \"at\":\"2026-01-02T03:04:05.123Z\", \"operation\":\"update\"}\n"
 	repairSeed(t, c, open)
-	after, err := c.changeUpdateLog(t.Context(), hold, updateLogObserve(t, c), "", line)
+	after, err := c.changeUpdateLog(t.Context(), hold, updateLogObserve(t, c), "", line, nil)
 	if err != nil || !slices.Equal(after.lines, []string{line}) || updateLogContents(t, c.path(repairLog)) != open+line {
 		t.Fatalf("writer did not append and reread the exact proposed line: %v", err)
 	}
@@ -602,7 +602,7 @@ func TestUpdateLogProgressAppendRequiresCleanOpenOperation(t *testing.T) {
 			c, _ := unitCell(t)
 			hold := updateLogHoldFixture(t, c)
 			repairSeed(t, c, row.contents)
-			if _, err := c.changeUpdateLog(t.Context(), hold, updateLogObserve(t, c), "", line); err == nil ||
+			if _, err := c.changeUpdateLog(t.Context(), hold, updateLogObserve(t, c), "", line, nil); err == nil ||
 				updateLogContents(t, c.path(repairLog)) != row.contents {
 				t.Fatal("writer appended to a journal without a settled open operation")
 			}
@@ -643,7 +643,7 @@ func TestUpdateLogProgressAppendSettlesVisibleCut(t *testing.T) {
 				}
 				return saveDirectory(path)
 			}
-			if _, err := c.changeUpdateLog(t.Context(), hold, seen, "", line); err == nil {
+			if _, err := c.changeUpdateLog(t.Context(), hold, seen, "", line, nil); err == nil {
 				t.Fatal("writer acknowledged a complete line before its durability barrier")
 			}
 			wantFlushes := []string{"file"}
@@ -667,10 +667,10 @@ func TestUpdateLogProgressAppendSettlesVisibleCut(t *testing.T) {
 				}
 			})
 			cut, flushed = false, nil
-			if _, err := c.changeUpdateLog(t.Context(), fresh, seen, "", line); err == nil || len(flushed) != 0 {
+			if _, err := c.changeUpdateLog(t.Context(), fresh, seen, "", line, nil); err == nil || len(flushed) != 0 {
 				t.Fatal("writer reused the pre-append observation after the interrupted flush")
 			}
-			if _, err := c.settleUpdateLog(t.Context(), fresh, visible, updateLogSuffix{}); err != nil {
+			if _, err := c.settleUpdateLog(t.Context(), fresh, visible, updateLogSuffix{}, nil); err != nil {
 				t.Fatalf("fresh holder could not settle the complete line: %v", err)
 			}
 			if !slices.Equal(flushed, []string{"file", "directory"}) || updateLogContents(t, path) != open+line {
@@ -696,7 +696,7 @@ func TestUpdateLogProgressAppendRereadsSyncedBytes(t *testing.T) {
 		}
 		return testWriteFile(c.path(repairLog), []byte(changed), 0o600)
 	}
-	if _, err := c.changeUpdateLog(t.Context(), hold, seen, "", line); err == nil {
+	if _, err := c.changeUpdateLog(t.Context(), hold, seen, "", line, nil); err == nil {
 		t.Fatal("writer acknowledged different progress bytes on the synced file")
 	}
 	if updateLogContents(t, c.path(repairLog)) != changed {
@@ -784,8 +784,81 @@ func TestUpdateMaintenancePublicationExactBytes(t *testing.T) {
 	}
 }
 
+func TestUpdateLogChecksHeldSourceAtEveryEffect(t *testing.T) {
+	for _, row := range []struct {
+		name                  string
+		check, files, folders int
+		torn, appended        bool
+	}{
+		{name: "append", check: 2},
+		{name: "truncate", check: 2, torn: true},
+		{name: "file_sync", check: 3, appended: true},
+		{name: "directory_sync", check: 4, files: 1, appended: true},
+		{name: "readback", check: 5, files: 1, folders: 1, appended: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			c := s.cell
+			before, line := journalUpdateTestOpen(journalUpdateTestID), journalUpdateTestStep("prepared", "started")
+			if row.torn {
+				before, line = before+line[:len(line)-1], ""
+			}
+			repairSeed(t, c, before)
+			var checks, files, folders int
+			source := updateColdSource{cell: c, hold: s.hold, installationID: s.scope.InstallationID,
+				hostSession: updateColdTestHost(func(context.Context, string) error {
+					checks++
+					if checks == row.check {
+						return errUpdateColdHold
+					}
+					return nil
+				})}
+			s, err := s.underUpdateColdSource(source)
+			updateHoldCheck(t, err)
+			fileSync, folderSync := syncFile, syncUpdateJournalDirectory
+			t.Cleanup(func() { syncFile, syncUpdateJournalDirectory = fileSync, folderSync })
+			syncFile = func(file *os.File) error { files++; return fileSync(file) }
+			syncUpdateJournalDirectory = func(path string) error { folders++; return folderSync(path) }
+			after, err := c.changeUpdateLog(t.Context(), s.hold, updateLogObserve(t, c), "", line, &s)
+			want := before
+			if row.appended {
+				want += line
+			}
+			if got := updateLogContents(t, c.path(repairLog)); got != want {
+				t.Fatal("journal mutated after loss of its hold")
+			}
+			if files != row.files || folders != row.folders {
+				t.Fatal("journal synced after loss of its hold")
+			}
+			if !errors.Is(err, errUpdatePartialState) || after.nameFile != nil {
+				t.Fatalf("journal returned evidence without all holds (checks=%d, err=%v, evidence=%t)", checks, err, after.nameFile != nil)
+			}
+		})
+	}
+}
+
+func TestUpdateStoreSettlementChecksHoldBeforeSync(t *testing.T) {
+	s, prep := updateMaintenanceStoreFixture(t)
+	path := s.cell.path("journal", "maintenance.json")
+	want := updateMaintenanceBytes(prep.Fence)
+	updateHoldCheck(t, os.WriteFile(path, want, 0o600))
+	source := updateColdSource{cell: s.cell, hold: s.hold, installationID: s.scope.InstallationID,
+		hostSession: updateColdTestHost(func(context.Context, string) error { return errUpdateColdHold })}
+	s, err := s.underUpdateColdSource(source)
+	updateHoldCheck(t, err)
+	save := syncUpdateJournalDirectory
+	t.Cleanup(func() { syncUpdateJournalDirectory = save })
+	syncUpdateJournalDirectory = func(string) error {
+		t.Fatal("store synced an existing record after host loss")
+		return nil
+	}
+	if err := s.settleUpdateStoreRecord(t.Context(), path, want); !errors.Is(err, errUpdatePartialState) {
+		t.Fatal("store settled an existing record without the host lock")
+	}
+}
+
 func TestUpdateMaintenanceAcknowledgment(t *testing.T) {
-	for _, row := range []string{"held", "early_mint", "unproven_prefix", "host_released", "pair_released", "live_lease", "stale_lease", "unknown_lease", "wrong_operation", "wrong_revision", "missing_fence", "event5_barrier", "prefix_barrier", "fence_barrier", "fence_replaced"} {
+	for _, row := range []string{"held", "unbound", "early_mint", "unproven_prefix", "host_released", "pair_released", "live_lease", "stale_lease", "unknown_lease", "wrong_operation", "wrong_revision", "missing_fence", "event5_barrier", "prefix_barrier", "fence_barrier", "fence_replaced", "readback_host_loss"} {
 		t.Run(row, func(t *testing.T) {
 			f := newUpdateProgressFixture(t)
 			s, prep := f.updateStore, f.preparation
@@ -873,8 +946,21 @@ func TestUpdateMaintenanceAcknowledgment(t *testing.T) {
 					}
 					return check.RevalidateHostSession(ctx, root)
 				})
+			case "readback_host_loss":
+				check, calls := source.hostSession, 0
+				source.hostSession = updateColdTestHost(func(ctx context.Context, root string) error {
+					calls++
+					if calls == 8 {
+						updateHoldCheck(t, host.Close())
+					}
+					return check.RevalidateHostSession(ctx, root)
+				})
 			}
-			ack, err := s.acknowledgeUpdateMaintenance(t.Context(), source, prep, rev, f.events[0].subject)
+			if row != "unbound" {
+				s, err = s.underUpdateColdSource(source)
+				updateHoldCheck(t, err)
+			}
+			ack, err := s.acknowledgeUpdateMaintenance(t.Context(), prep, rev, f.events[0].subject)
 			if !errors.Is(err, want) {
 				t.Fatalf("acknowledgment refused with %v, want %v", err, want)
 			}

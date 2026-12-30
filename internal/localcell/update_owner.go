@@ -4,8 +4,10 @@ package localcell
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
@@ -53,7 +55,7 @@ func (c *Cell) loadUpdateStableOwner(ctx context.Context) (update.StableOwner, e
 		if err != nil {
 			return err
 		}
-		return decodeLocalRecord(f, dst)
+		return decodeUpdateLocalRecord(f, dst, errUpdateOwnerUnreadable)
 	})
 	if err != nil || m.InstallationID != id || m.CreatedAt.IsZero() {
 		return update.StableOwner{}, errUpdateOwnerUnreadable
@@ -67,4 +69,35 @@ func (c *Cell) loadUpdateStableOwner(ctx context.Context) (update.StableOwner, e
 func openUpdateOwnerRecord(ctx context.Context, path string) (*os.File, error) {
 	return openRegularBy(ctx, openPrivateReader, privateUpdateLockFile, path,
 		errUpdateOwnerUnreadable, errUpdateOwnerUnreadable, errUpdateOwnerUnreadable)
+}
+
+func decodeUpdateLocalRecord(f *os.File, dst any, refusal error) error {
+	defer func() { _ = f.Close() }()
+	limit := &io.LimitedReader{R: f, N: updateStoreMaxBytes + 1}
+	decoder := json.NewDecoder(limit)
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(dst) != nil || decoder.Decode(new(any)) != io.EOF || limit.N == 0 {
+		return refusal
+	}
+	return nil
+}
+
+func (p updatePreparation) updateTxnOwner() updateTxnOwner {
+	evidence := p.Owner.Evidence()
+	return updateTxnOwner{identity: evidence.Identity, directory: evidence.Directory, host: evidence.Host,
+		configuration: evidence.Configuration, boot: p.Witness.BootID, process: p.Witness.StartIdentity,
+		pid: p.Witness.PID, fence: p.Fence}
+}
+
+func (c *Cell) matchesUpdatePreparation(ctx context.Context, dir string, subject updateTxnSubject) bool {
+	raw, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "preparation.json"))
+	uid, uidErr := serviceOwner()
+	if err != nil || uidErr != nil {
+		return false
+	}
+	store := updateStore{scope: updateStoreScope{subject.key.installation, c.cfg.Root, uid}}
+	prep, err := store.decodeUpdatePreparation(raw)
+	prepared := updateTxnSubject{intent: subject.intent,
+		key: updateTxnKey{prep.Initial.Scope.InstallationID, prep.OperationID, prep.Initial.Counter}, owner: prep.updateTxnOwner()}
+	return err == nil && updateTxnSameSubject(prepared, subject)
 }

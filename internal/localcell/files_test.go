@@ -59,12 +59,73 @@ func TestManifestAtomicPublishInterruptionPreservesOld(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(observed, before) {
 		t.Fatal("interrupted publication replaced the durable manifest")
 	}
+	if pending, err := filepath.Glob(c.path(".pending-*")); err != nil || len(pending) != 0 {
+		t.Fatal("ordinary interrupted publication left its temporary record")
+	}
 	if err := writeAtomic(c.path("manifest.json"), &after, nil); err != nil {
 		t.Fatal(err)
 	}
 	observed, err = readManifest(t.Context(), c.cfg.Root)
 	if err != nil || !reflect.DeepEqual(observed, &after) {
 		t.Fatal("successful atomic publication did not replace the manifest")
+	}
+}
+
+func TestAtomicRecordRevalidatesEachEffect(t *testing.T) {
+	const next = "record bytes"
+	for _, row := range []struct {
+		name        string
+		check       int
+		pendingSize int64
+		fileSynced  bool
+		final       bool
+	}{
+		{"temporary_creation", 1, -1, false, false},
+		{"temporary_write", 2, 0, false, false},
+		{"file_sync", 3, int64(len(next)), false, false},
+		{"rename", 4, int64(len(next)), true, false},
+		{"directory_sync", 5, -1, true, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root := testPrivateRoot(t)
+			path := filepath.Join(root, "record")
+			original := syncFile
+			t.Cleanup(func() { syncFile = original })
+			fileSynced := false
+			syncFile = func(f *os.File) error {
+				fileSynced = true
+				return original(f)
+			}
+			refused := errors.New("effect check refused")
+			checks := 0
+			check := func() error {
+				checks++
+				if checks < row.check {
+					return nil
+				}
+				return refused
+			}
+			if err := writeAtomicRecord(path, []byte(next), nil, check, atomicRecordPolicy{persist: errInterrupted}); err == nil || checks < row.check {
+				t.Fatal("writer did not refuse at the named effect check")
+			}
+			if fileSynced != row.fileSynced {
+				t.Fatal("file sync crossed the refused effect check")
+			}
+			pending, err := filepath.Glob(filepath.Join(root, ".pending-*"))
+			if err != nil || row.pendingSize < 0 && len(pending) != 0 || row.pendingSize >= 0 && len(pending) != 1 {
+				t.Fatal("temporary creation, publication or cleanup crossed the refused effect check")
+			}
+			if row.pendingSize >= 0 {
+				info, err := os.Lstat(pending[0])
+				if err != nil || info.Size() != row.pendingSize {
+					t.Fatal("temporary data changed across the refused effect check")
+				}
+			}
+			if data, err := os.ReadFile(path); row.final && (err != nil || string(data) != next) ||
+				!row.final && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("rename crossed the refused effect check")
+			}
+		})
 	}
 }
 

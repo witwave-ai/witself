@@ -47,6 +47,26 @@ func TestUpdateStoppedRecordOpenPreservesAtime(t *testing.T) {
 	t.Fatal("the stopped-record opener requires O_NOATIME")
 }
 
+func TestUpdateStoppedRecordBounds(t *testing.T) {
+	cell := updateHoldPairFixture(t)
+	path := cell.path("run", "postgres.json")
+	want := ProcessRecord{PID: 24}
+	updateHoldCheck(t, writeAtomic(path, want, nil))
+	record := paddedUpdateLocalRecord(t, path, updateStoreMaxBytes)
+	var got ProcessRecord
+	updateHoldCheck(t, os.WriteFile(path, []byte(record), 0o600))
+	if err := readUpdateColdRecord(t.Context(), path, &got); err != nil || got.PID != want.PID {
+		t.Fatal("stopped-source record at the limit was refused")
+	}
+	updateHoldCheck(t, os.WriteFile(path, []byte(record+" "), 0o600))
+	if err := readUpdateColdRecord(t.Context(), path, &got); err != errUpdateServiceUnverified {
+		t.Fatal("oversized stopped-source record with a valid prefix was accepted")
+	}
+	if err := readJSON(t.Context(), path, &got); err != nil || got.PID != want.PID {
+		t.Fatal("the shipped decoder changed its handling of a valid prefix")
+	}
+}
+
 func TestUpdateStoppedKernelDeparture(t *testing.T) {
 	t.Run("occupied_pid", func(t *testing.T) {
 		if confirmUpdateDeparture(os.Getpid()) {

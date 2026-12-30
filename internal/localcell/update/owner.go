@@ -13,7 +13,7 @@ type StableOwner struct {
 	Database, Role                             string
 }
 
-// OwnerEvidence holds the four independent canonical owner projections.
+// OwnerEvidence holds the digests of the four independent owner projections.
 type OwnerEvidence struct{ Identity, Directory, Host, Configuration string }
 
 // Evidence encodes byte lengths and preserves the order of principal roles.
@@ -21,10 +21,10 @@ func (o StableOwner) Evidence() OwnerEvidence {
 	configuration := []string{o.CreatedAt, strconv.Itoa(o.LayoutVersion), strconv.Itoa(o.PrincipalLayoutVersion),
 		o.Database, o.Role, strconv.Itoa(len(o.PrincipalRoles))}
 	return OwnerEvidence{
-		Identity:      ownerMember("identity", o.InstallationID, o.UID),
-		Directory:     ownerMember("directory", o.Root),
-		Host:          ownerMember("host", o.UID, o.Host),
-		Configuration: ownerMember("configuration", append(configuration, o.PrincipalRoles...)...),
+		Identity:      Digest([]byte(ownerMember("identity", o.InstallationID, o.UID))),
+		Directory:     Digest([]byte(ownerMember("directory", o.Root))),
+		Host:          Digest([]byte(ownerMember("host", o.UID, o.Host))),
+		Configuration: Digest([]byte(ownerMember("configuration", append(configuration, o.PrincipalRoles...)...))),
 	}
 }
 

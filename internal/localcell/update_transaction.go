@@ -3,6 +3,8 @@ package localcell
 import (
 	"fmt"
 	"math"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 const updateTxnVersion = 1
@@ -134,6 +136,15 @@ type updateTxnOwner struct {
 	fence                         maintenanceFence
 }
 
+func (owner updateTxnOwner) validUpdateOwnerEvidence() bool {
+	return update.ValidDigest(owner.identity) && update.ValidDigest(owner.directory) &&
+		update.ValidDigest(owner.host) && update.ValidDigest(owner.configuration)
+}
+
+func (owner updateTxnOwner) updatePrepWitness() update.PreparationWitness {
+	return update.PreparationWitness{BootID: owner.boot, StartIdentity: owner.process, PID: owner.pid}
+}
+
 type updateTxnObserver interface {
 	updateTxnObserver()
 }
@@ -151,13 +162,15 @@ func (updateTxnFresh) updateTxnObserver()      {}
 // Compare the evaluator to the preparation, leaving the witnesses in the
 // prepared subject intact for matching the evidence recorded by the update.
 func updateTxnCompareOwner(prepared, evaluator updateTxnOwner, observer updateTxnObserver) updateTxnReason {
-	if !updateTxnIDs(prepared.identity, prepared.directory, prepared.host, prepared.configuration,
-		evaluator.identity, evaluator.directory, evaluator.host, evaluator.configuration) {
+	if !prepared.validUpdateOwnerEvidence() || !evaluator.validUpdateOwnerEvidence() {
 		return updateTxnStableMemberUnreadable
 	}
 	if prepared.identity != evaluator.identity || prepared.directory != evaluator.directory ||
 		prepared.host != evaluator.host || prepared.configuration != evaluator.configuration {
 		return updateTxnStableMemberMismatch
+	}
+	if !prepared.updatePrepWitness().Valid() || !evaluator.updatePrepWitness().Valid() {
+		return updateTxnInvalidPreparation
 	}
 	if _, continuous := observer.(updateTxnContinuous); continuous &&
 		(prepared.boot != evaluator.boot || prepared.process != evaluator.process || prepared.pid != evaluator.pid) {
@@ -167,7 +180,7 @@ func updateTxnCompareOwner(prepared, evaluator updateTxnOwner, observer updateTx
 }
 
 func updateTxnValidOwner(owner updateTxnOwner, key updateTxnKey) bool {
-	return owner.pid > 0 && updateTxnIDs(owner.identity, owner.host, owner.boot, owner.process, owner.directory, owner.configuration) &&
+	return owner.updatePrepWitness().Valid() && owner.validUpdateOwnerEvidence() &&
 		owner.fence.valid() && owner.fence.Generation == key.generation && owner.fence.OperationID == key.operation
 }
 
@@ -345,7 +358,7 @@ func updateTxnExcludes(exclusion updateTxnExclusion, expected updateTxnSubject, 
 		exclusion.boot == evaluator.boot && exclusion.process == evaluator.process &&
 		exclusion.pid > 0 && exclusion.pid == evaluator.pid &&
 		exclusion.head == head && exclusion.journalRevision == revision &&
-		exclusion.proof == proof && updateTxnIDs(exclusion.boot, exclusion.process, proof)
+		exclusion.proof == proof && updateTxnIDs(proof)
 }
 
 func updateTxnObserverReport(observer updateTxnObserver, exclusion updateTxnExclusion) string {

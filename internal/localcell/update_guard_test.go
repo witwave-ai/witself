@@ -549,7 +549,8 @@ var updateProgressWriteEffects = []string{
 	"appendUpdateProgress", "ensureUpdateStoreRecord", "settleUpdateStoreRecord", "writeUpdateStoreRecord", "writeUpdateDerived",
 	"reapUpdatePreparations", "publishUpdateMaintenance", "advanceUpdateTerminal", "removePrivateFile",
 	"settleUpdateLog", "closeUpdateLog", "changeUpdateLog", "appendUpdateJournalEntry",
-	"writeUpdateJournalEnd", "writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes",
+	"writeUpdateJournalEnd", "writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes", "writeAtomicBytesOnce", "writeAtomicRecord",
+	"removeUpdateCounterPending", "syncUpdateReapDirectory",
 	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
 }
 
@@ -558,7 +559,7 @@ var updateProgressWriteEffects = []string{
 func updateProgressObservationReferences(t *testing.T, sources map[string]string) (map[string]bool, []string) {
 	t.Helper()
 	bodies := map[string][]ast.Node{}
-	for _, name := range []string{"update_progress.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_terminal.go"} {
+	for _, name := range []string{"update_progress.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_terminal.go", "update_owner.go"} {
 		file, err := admissionReadOnlyParse(name, sources[name])
 		if err != nil {
 			t.Fatalf("cannot parse observation source %s: %v", name, err)
@@ -614,7 +615,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 	for _, ending := range []string{"\n", "\r\n"} {
 		ended := referencesEnding(sources, ending)
 		references, effects := updateProgressObservationReferences(t, ended)
-		for _, required := range []string{"checkUpdateDerived", "readUpdateStoreBytes", "updateTxnScan"} {
+		for _, required := range []string{"checkUpdateDerived", "matchesUpdatePreparation", "readUpdateStoreBytes", "updateTxnScan"} {
 			if !references[required] {
 				t.Fatalf("progress observer does not reach %s", required)
 			}

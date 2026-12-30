@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/update"
@@ -48,7 +49,7 @@ func newUpdateProgressFixture(t *testing.T) updateProgressFixture {
 	for i := range f.events {
 		event := &f.events[i]
 		event.subject.key = updateTxnKey{installation: s.scope.InstallationID, operation: preparation.OperationID, generation: preparation.Initial.Counter}
-		event.subject.owner.fence = preparation.Fence
+		event.subject.owner = preparation.updateTxnOwner()
 		event.proof = ""
 	}
 	raw, err := json.Marshal(f.intent)
@@ -88,8 +89,60 @@ func (f updateProgressFixture) seed(t *testing.T, event updateTxnEvent, line str
 	}
 }
 
-func (f updateProgressFixture) append(t *testing.T, event updateTxnEvent, line string) error {
+func TestUpdateProgressBindsPreparation(t *testing.T) {
+	f := newUpdateProgressFixture(t)
+	event := f.events[0]
+	line := progressTestLine(event)
+	f.seed(t, event, line, true)
+	repairSeed(t, f.cell, f.open+line)
+	seen, err := f.observe(t)
+	if err != nil || seen.progress.head != event.link {
+		t.Fatal("progress from the recorded preparation was refused")
+	}
+	for _, row := range []struct {
+		name   string
+		change func(*updateTxnSubject)
+	}{
+		{"installation", func(v *updateTxnSubject) { v.key.installation = "other-installation" }},
+		{"generation", func(v *updateTxnSubject) { v.key.generation++; v.owner.fence.Generation++ }},
+		{"identity", func(v *updateTxnSubject) { v.owner.identity = strings.Repeat("0", 64) }},
+		{"directory", func(v *updateTxnSubject) { v.owner.directory = strings.Repeat("0", 64) }},
+		{"host", func(v *updateTxnSubject) { v.owner.host = strings.Repeat("0", 64) }},
+		{"configuration", func(v *updateTxnSubject) { v.owner.configuration = strings.Repeat("0", 64) }},
+		{"boot", func(v *updateTxnSubject) {
+			v.owner.boot, v.owner.process = updateTxnRestartBoot, updateTxnRestartBoot+"-84"
+		}},
+		{"process", func(v *updateTxnSubject) { v.owner.process = v.owner.boot + "-85" }},
+		{"pid", func(v *updateTxnSubject) { v.owner.pid++ }},
+		{"fence", func(v *updateTxnSubject) { v.owner.fence.Since = v.owner.fence.Since.Add(time.Second) }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			changed := event
+			row.change(&changed.subject)
+			if !updateTxnSameSubject(changed.subject, changed.subject) {
+				t.Fatal("fixture is not a valid subject")
+			}
+			f.seed(t, changed, line, true)
+			_, err := f.cell.observeUpdateProgress(t.Context(), updateLogObserve(t, f.cell), changed.subject)
+			if err != errUpdateProgress {
+				t.Fatal("progress accepted a subject that disagreed with the preparation")
+			}
+		})
+	}
+	t.Run("preparation_absent", func(t *testing.T) {
+		f.seed(t, event, line, true)
+		updateHoldCheck(t, os.Remove(filepath.Join(f.dir, "preparation.json")))
+		if _, err := f.observe(t); err != errUpdateProgress {
+			t.Fatal("progress was accepted without a preparation")
+		}
+	})
+}
+
+func (f *updateProgressFixture) append(t *testing.T, event updateTxnEvent, line string) error {
 	t.Helper()
+	if event.link.revision >= 6 && f.cold == nil {
+		f.bindStopped(t)
+	}
 	var ack updateFenceAcknowledgment
 	if event.link.revision == 6 {
 		ack = f.ack()
@@ -97,13 +150,21 @@ func (f updateProgressFixture) append(t *testing.T, event updateTxnEvent, line s
 	return f.appendUpdateProgress(t.Context(), event, line, progressProofKind, progressProofBody, ack)
 }
 
+func (f *updateProgressFixture) bindStopped(t *testing.T) {
+	t.Helper()
+	source := updateColdSource{cell: f.cell, hold: f.hold, installationID: f.scope.InstallationID,
+		hostSession: updateColdTestHost(func(context.Context, string) error { return nil })}
+	bound, err := f.underUpdateColdSource(source)
+	updateHoldCheck(t, err)
+	f.updateStore = bound
+}
+
 func (f updateProgressFixture) ack() updateFenceAcknowledgment {
 	return updateFenceAcknowledgment{
 		InstallationID: f.scope.InstallationID, Fence: f.preparation.Fence,
 		Evaluator: update.EvaluatorIdentity(f.preparation.Witness), JournalRevision: f.preparation.StopEpoch,
 		Previous: updateProgressLink{f.events[4].link.id, f.events[4].link.revision},
-		source: &updateColdSource{cell: f.cell, hold: f.hold, installationID: f.scope.InstallationID,
-			hostSession: updateColdTestHost(func(context.Context, string) error { return nil })},
+		source:   f.cold,
 	}
 }
 
@@ -369,7 +430,7 @@ func TestUpdateProgressWritesProofEventThenLine(t *testing.T) {
 }
 
 func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
-	for _, row := range []string{"missing", "other_holder", "other_fence", "other_link", "unknown_evaluator", "unknown_revision",
+	for _, row := range []string{"missing", "unbound_store", "other_holder", "other_fence", "other_link", "unknown_evaluator", "unknown_revision",
 		"opaque_on_disk", "host_released", "host_cut_before_line", "typed"} {
 		t.Run(row, func(t *testing.T) {
 			f := newUpdateProgressFixture(t)
@@ -379,14 +440,22 @@ func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
 			event := f.events[5]
 			line := progressTestLine(event)
 			before := updateLogContents(t, f.cell.path(repairLog))
+			unbound := f.updateStore
+			if row != "typed" && row != "host_released" && row != "host_cut_before_line" {
+				f.bindStopped(t)
+			}
 			ack := f.ack()
 			hostCut := false
 			switch row {
 			case "missing":
 				ack = updateFenceAcknowledgment{}
+			case "unbound_store":
+				f.updateStore = unbound
+				ack.source = nil
 			case "other_holder":
 				updateHoldCheck(t, f.hold.Close())
 				f.updateStore = openUpdateStoreFixture(t, f.cell)
+				f.bindStopped(t)
 			case "other_fence":
 				ack.Fence.Generation++
 			case "other_link":
@@ -411,7 +480,9 @@ func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
 				t.Cleanup(func() { updateHoldCheck(t, host.Close()) })
 				source := updateColdSource{cell: f.cell, hold: f.hold, installationID: f.scope.InstallationID,
 					hostSession: updateColdTestHost(func(ctx context.Context, root string) error { return host.RevalidateAt(ctx, root, name) })}
-				ack, err = f.acknowledgeUpdateMaintenance(t.Context(), source, f.preparation, f.preparation.StopEpoch, event.subject)
+				f.updateStore, err = f.underUpdateColdSource(source)
+				updateHoldCheck(t, err)
+				ack, err = f.acknowledgeUpdateMaintenance(t.Context(), f.preparation, f.preparation.StopEpoch, event.subject)
 				updateHoldCheck(t, err)
 				if row == "host_released" {
 					updateHoldCheck(t, host.Close())
@@ -430,16 +501,26 @@ func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
 			}
 			err := f.appendUpdateProgress(t.Context(), event, line, "", nil, ack)
 			if row != "typed" {
-				if !errors.Is(err, errUpdateProgress) || updateLogContents(t, f.cell.path(repairLog)) != before {
+				want := error(errUpdateProgress)
+				if row == "host_released" {
+					want = errUpdateStoreScope
+				}
+				if row == "host_cut_before_line" {
+					want = errUpdateStoreRecord
+				}
+				if !errors.Is(err, want) || updateLogContents(t, f.cell.path(repairLog)) != before {
 					t.Fatal("unbound acknowledgment changed the prefix")
 				}
 				_, err := os.Lstat(f.path("proof", 6))
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("unbound acknowledgment wrote evidence")
+				}
 				if row == "host_cut_before_line" {
-					if !hostCut || err != nil {
+					pending, err := filepath.Glob(filepath.Join(f.dir, ".pending-*"))
+					updateHoldCheck(t, err)
+					if !hostCut || len(pending) != 1 {
 						t.Fatal("test did not lose the host lock during protected publication")
 					}
-				} else if !errors.Is(err, os.ErrNotExist) {
-					t.Fatal("unbound acknowledgment wrote evidence")
 				}
 				return
 			}
@@ -455,6 +536,24 @@ func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
 				t.Fatal("completed event lost the exact held acknowledgment")
 			}
 		})
+	}
+}
+
+func TestUpdateProgressLaterEventRequiresStoppedStore(t *testing.T) {
+	f := newUpdateProgressFixture(t)
+	unbound := f.updateStore
+	for _, event := range f.events[:6] {
+		updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+	}
+	event := f.events[6]
+	before := updateLogContents(t, f.cell.path(repairLog))
+	if err := unbound.appendUpdateProgress(t.Context(), event, progressTestLine(event), progressProofKind, progressProofBody,
+		updateFenceAcknowledgment{}); !errors.Is(err, errUpdateProgress) {
+		t.Fatal("later event accepted a store without the stopped source")
+	}
+	if _, err := os.Lstat(f.path("proof", 7)); !errors.Is(err, os.ErrNotExist) ||
+		updateLogContents(t, f.cell.path(repairLog)) != before {
+		t.Fatal("later event changed the durable prefix or published proof without the host lock")
 	}
 }
 
