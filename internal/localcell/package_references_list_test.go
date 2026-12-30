@@ -611,7 +611,7 @@ service_boot.go
 	(*Cell).bindServiceProcessBootWithReader readJSON writeAtomic
 	(*Cell).checkOldPostmaster openPostgresReader readRegular
 	(*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).postmaster readJSON removePrivateFile x2 syncDirectory x2
-	(*Cell).reconcileServiceBootLocked (*Cell).reconcileStartBoot (*Cell).updateLineAllows ErrUpdateOpen readJSON writeAtomic
+	(*Cell).reconcileServiceBootLocked (*Cell).reconcileStartBoot (*Cell).updateLineAllows readJSON writeAtomic
 	(*Cell).reconcileStartBoot (*Cell).postmaster (*Cell).reconcileOldBoot readJSON removePrivateFile x2 syncDirectory x2
 	(*Cell).startServicePostgres (*Cell).bindServiceProcessBoot
 service_boot_darwin.go
@@ -966,7 +966,7 @@ update_pgconfig.go
 	import fmt path/filepath slices
 update_plan.go
 	import bytes encoding/json github.com/witwave-ai/witself/internal/localcell/update math strconv strings
-	(updatePlan).matchesUpdatePreparation github.com/witwave-ai/witself/internal/localcell/update.ValidSet
+	(updatePlan).matchesUpdatePreparation github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier github.com/witwave-ai/witself/internal/localcell/update.ValidSet
 	(updatePlan).updatePlanIntent github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
 	(updatePlan).validUpdatePlan github.com/witwave-ai/witself/internal/localcell/update.ValidSet
 update_postgres_linux.go

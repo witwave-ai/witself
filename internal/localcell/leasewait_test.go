@@ -352,7 +352,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_claim.go:(updateStore).consumeUpdateStageClaim":       "checkUpdateStore checkUpdateStore removeUpdateStageRecord updateStageWriteView",
 	"update_claim.go:(updateStore).advanceUpdateStageTicket":      "advanceUpdateStageRecords checkUpdateStore settleUpdateStageTicket",
 	"update_claim.go:(updateStore).advanceUpdateStageRecords":     "checkUpdateStore ensureUpdateStoreRecord ensureUpdateStoreRecord removeUpdateStageRecord removeUpdateStageRecord removeUpdateStageRecord removeUpdateStageRecord settleUpdateStoreRecord settleUpdateStoreRecord",
-	"update_reference.go:(updateStore).currentUpdateReference":    "checkUpdateStore checkUpdateStore readUpdateReference readUpdateStoreBytes",
+	"update_reference.go:(updateStore).currentUpdateReference":    "checkReadUpdateStore checkReadUpdateStore readUpdateReference readUpdateStoreBytes",
 	"update_reference.go:(updateStore).readUpdateReference":       "readUpdateStoreBytes",
 	"update_reap.go:(updateStore).readUpdateReapFolder":           "readUpdateStoreFile readUpdateStoreFileLimited",
 	"update_reap.go:(updateStore).readUpdateReapInventory":        "checkReadUpdateStore checkReadUpdateStore readUpdateHistoryNames readUpdateLog readUpdateReapFolder readUpdateReference readUpdateStageMembers readUpdateStoreFile",
