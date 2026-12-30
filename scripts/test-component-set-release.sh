@@ -247,9 +247,9 @@ cat > "$work/bin/go" <<'SH'
 #!/bin/bash
 set -eu
 if [[ $1 == test ]]; then
-  [[ $# == 7 && $2 == -json && $3 == -count=1 && $4 == -timeout=15m ]] || exit 1
-  [[ $5 == -run && $6 == '^TestHostHandoverRelease$' && $7 == ./internal/localcell/install ]] || exit 1
-  [[ $PWD == "$work/source" && $GOFLAGS == -mod=readonly ]] || exit 1
+  [[ $# == 8 && $2 == -mod=readonly && $3 == -json && $4 == -count=1 && $5 == -timeout=15m ]] || exit 1
+  [[ $6 == -run && $7 == '^TestHostHandoverRelease$' && $8 == ./internal/localcell/install ]] || exit 1
+  [[ $PWD == "$work/source" ]] || exit 1
   [[ $WITSELF_HANDOVER_TREE == "$RUNNER_TEMP/component-set."*/unpacked ]] || exit 1
   [[ $WITSELF_HANDOVER_PACK == "$work/pack" && ! -e $work/pack/SHA256SUMS ]] || exit 1
   [[ $(cat "${WITSELF_HANDOVER_TREE%/*}/component-set.json") == trial ]] || exit 1
