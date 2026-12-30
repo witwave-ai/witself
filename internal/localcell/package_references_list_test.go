@@ -90,6 +90,9 @@ drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile wr
 (*Cell).prepareDrillStartupLocked (*Cell).prepareDrillStartupWithSource (*Cell).publishDrillConfig (*Cell).stageDrillConfig (*drillPortGuard).release
 drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFile drillStartupRefusal drillLaunchArgs
 (*Cell).HoldUpdate (*Cell).HoldUpdateForStart (*Cell).holdUpdate
+(*Cell).readUpdateStableOwner (*Cell).loadUpdateStableOwner openUpdateOwnerRecord
+newUpdateStore (updateStore).checkUpdateStore readUpdateStoreBytes (updateStore).canInitializeUpdateCounter (*updateStore).spendUpdateGeneration
+(updateStore).writeUpdateStoreRecord observeUpdatePreparation (*updateStore).publishUpdatePreparation
 `)
 
 // packageReferencesList is every non-test file of the package, then its import
@@ -738,6 +741,11 @@ update_hold_linux.go
 	(*Cell).HoldUpdate (*Cell).holdUpdate
 	(*Cell).HoldUpdateForStart (*Cell).holdUpdate
 	(*Cell).holdUpdate acquireLock
+update_owner.go
+	import context github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update io os time
+	(*Cell).loadUpdateStableOwner openUpdateOwnerRecord x2 readManifestBy
+	(*Cell).readUpdateStableOwner (*Cell).loadUpdateStableOwner
+	openUpdateOwnerRecord openPrivateReader openRegularBy
 update_record.go
 	import bytes context encoding/hex encoding/json errors io os strings time
 	(*Cell).appendUpdateJournalEntry (*os.File).Write openPrivateFile syncDirectory
@@ -751,6 +759,16 @@ update_record.go
 	syncUpdateJournalDirectory syncDirectory
 update_selector.go
 	import math
+update_store.go
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update io math os path/filepath strings time
+	(updateStore).canInitializeUpdateCounter os.ReadDir x2
+	(updateStore).checkUpdateStore newUpdateStore privateDir
+	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x2 (updateStore).writeUpdateStoreRecord os.Mkdir privateDir readUpdateStoreBytes syncDirectory
+	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x2 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory
+	(updateStore).writeUpdateStoreRecord (updateStore).checkUpdateStore privateDir readUpdateStoreBytes x2 writeAtomicBytes
+	newUpdateStore (*Cell).readUpdateStableOwner
+	observeUpdatePreparation os.ReadDir privateDir readUpdateStoreBytes x2
+	readUpdateStoreBytes openPrivateReader openRegularBy
 update_transaction.go
 	import fmt math
 `

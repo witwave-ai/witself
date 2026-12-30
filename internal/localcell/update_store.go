@@ -1,0 +1,240 @@
+//go:build linux
+
+package localcell
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/id"
+	"github.com/witwave-ai/witself/internal/localcell/update"
+)
+
+const (
+	errUpdateStoreScope      fixedCause = "update_store_scope"
+	errUpdateHistoryMissing  fixedCause = "update_history_missing"
+	errUpdateCounterBackward fixedCause = "update_counter_regressed"
+	errUpdateCounterFull     fixedCause = "update_counter_exhausted"
+	errUpdateStoreRecord     fixedCause = "update_store_record"
+	updateStoreMaxBytes                 = 1 << 20
+)
+
+type updateStoreScope struct{ InstallationID, Root, UID string }
+type updateCounter struct {
+	Scope updateStoreScope
+	Value int
+}
+type updateStore struct {
+	cell      *Cell
+	hold      *UpdateHold
+	scope     updateStoreScope
+	owner     update.OwnerEvidence
+	issued    int
+	operation string
+}
+
+func newUpdateStore(ctx context.Context, c *Cell, hold *UpdateHold) (updateStore, error) {
+	owner, reason := c.readUpdateStableOwner(ctx, hold)
+	if reason != 0 {
+		return updateStore{}, errUpdateStoreScope
+	}
+	return updateStore{cell: c, hold: hold, owner: owner.Evidence(),
+		scope: updateStoreScope{owner.InstallationID, owner.Root, owner.UID}}, nil
+}
+func (s updateStore) checkUpdateStore(ctx context.Context) bool {
+	current, err := newUpdateStore(ctx, s.cell, s.hold)
+	return err == nil && current.scope == s.scope && current.owner == s.owner &&
+		privateDir(s.cell.path("journal"), false) == nil
+}
+
+func readUpdateStoreBytes(ctx context.Context, path string) ([]byte, error) {
+	file, err := openRegularBy(ctx, openPrivateReader, privateUpdateLockFile, path, errUpdateStoreRecord, errUpdateStoreRecord, errUpdateStoreRecord)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.LimitReader(file, updateStoreMaxBytes+1))
+	if err != nil || len(data) > updateStoreMaxBytes {
+		return nil, errUpdateStoreRecord
+	}
+	return data, nil
+}
+func (s updateStore) canInitializeUpdateCounter(ctx context.Context, minimum int) bool {
+	names, err := os.ReadDir(s.cell.path("journal", "updates"))
+	if minimum > 0 || len(names) != 0 || err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	names, err = os.ReadDir(s.cell.path("journal"))
+	if err != nil {
+		return false
+	}
+	for _, entry := range names {
+		if name := entry.Name(); name == "maintenance.json" || strings.HasPrefix(name, "update-") {
+			return false
+		}
+	}
+	progress, err := s.cell.readUpdateJournal()
+	return err == nil && ctx.Err() == nil && !progress.tornTail && progress.updateID == ""
+}
+
+// minimum is the greatest spent value proved by the history and binding readers.
+func (s *updateStore) spendUpdateGeneration(ctx context.Context, minimum int) (int, error) {
+	s.issued, s.operation = 0, ""
+	if !s.checkUpdateStore(ctx) {
+		return 0, errUpdateStoreScope
+	}
+	dir := s.cell.path("journal", "updates")
+	if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) && privateDir(dir, false) != nil {
+		return 0, errUpdateStoreRecord
+	}
+	path := filepath.Join(dir, "high-water.json")
+	prior, err := readUpdateStoreBytes(ctx, path)
+	counter := updateCounter{s.scope, 1}
+	if errors.Is(err, os.ErrNotExist) {
+		if !s.canInitializeUpdateCounter(ctx, minimum) {
+			return 0, errUpdateHistoryMissing
+		}
+		if !s.checkUpdateStore(ctx) || privateDir(dir, true) != nil || syncDirectory(s.cell.path("journal")) != nil {
+			return 0, errUpdateStoreRecord
+		}
+		prior, _ = json.Marshal(counter)
+		if err := s.writeUpdateStoreRecord(ctx, path, nil, prior); err != nil {
+			return 0, err
+		}
+	} else if err != nil {
+		return 0, err
+	} else if json.Unmarshal(prior, &counter) != nil {
+		return 0, errUpdateStoreRecord
+	}
+	canonical, _ := json.Marshal(counter)
+	switch {
+	case !bytes.Equal(prior, canonical):
+		return 0, errUpdateStoreRecord
+	case counter.Scope != s.scope:
+		return 0, errUpdateStoreScope
+	case counter.Value < max(1, minimum):
+		return 0, errUpdateCounterBackward
+	case counter.Value == math.MaxInt:
+		return 0, errUpdateCounterFull
+	}
+	counter.Value++
+	operation, err := id.New("update")
+	if err != nil {
+		return 0, errUpdateStoreRecord
+	}
+	next, _ := json.Marshal(counter)
+	if err := s.writeUpdateStoreRecord(ctx, path, prior, next); err != nil {
+		return 0, err
+	}
+	s.issued, s.operation = counter.Value, operation
+	return counter.Value, nil
+}
+func (s updateStore) writeUpdateStoreRecord(ctx context.Context, path string, prior, next []byte) error {
+	check := func() error {
+		if !s.checkUpdateStore(ctx) || privateDir(filepath.Dir(path), false) != nil {
+			return errUpdateStoreRecord
+		}
+		got, err := readUpdateStoreBytes(ctx, path)
+		if prior == nil && errors.Is(err, os.ErrNotExist) || prior != nil && err == nil && bytes.Equal(got, prior) {
+			return nil
+		}
+		return errUpdateStoreRecord
+	}
+	if len(next) > updateStoreMaxBytes || check() != nil || writeAtomicBytes(path, next, check) != nil {
+		return errUpdateStoreRecord
+	}
+	if got, err := readUpdateStoreBytes(ctx, path); err != nil || !bytes.Equal(got, next) {
+		return errUpdateStoreRecord
+	}
+	return nil
+}
+
+// The reference carries the independently observed high-water value.
+type updateRetainedReference struct {
+	Scope         updateStoreScope
+	Counter       int
+	Lineage, Data string
+}
+type updatePreparation struct {
+	Initial                              updateRetainedReference
+	OperationID, SourceInventory         string
+	Owner                                update.StableOwner
+	Witness                              update.PreparationWitness
+	Fence                                maintenanceFence
+	StopEpoch                            uint64
+	Target                               updateComponentSetIdentity
+	Generation, Entry, Data, BindingPlan string
+	Barrier                              json.RawMessage // Reserved for the later barrier proof.
+}
+
+func (p updatePreparation) updateReferenceImage(observed updateRetainedReference) (successor, valid bool) {
+	next := p.Initial
+	next.Data = p.Data
+	return observed == next && next != p.Initial, next != p.Initial && (observed == p.Initial || observed == next)
+}
+func (s updateStore) updatePreparationBytes(p updatePreparation) ([]byte, error) {
+	if p.Initial.Scope != s.scope || p.Initial.Counter < 2 || p.Fence.Generation != p.Initial.Counter ||
+		p.Fence.OperationID != p.OperationID || !p.Fence.valid() || p.Fence.Since.Location() != time.UTC ||
+		!p.Witness.Valid() || p.StopEpoch == 0 || p.Barrier != nil || p.Data == p.Initial.Data ||
+		!updateTxnIDs(p.Initial.Lineage, p.Initial.Data, p.SourceInventory, p.Generation, p.Entry, p.Data, p.BindingPlan) ||
+		!validUpdateSetIdentity(p.Target, false) {
+		return nil, errUpdateStoreRecord
+	}
+	return json.Marshal(p)
+}
+
+// A private prefix is a possible cut, never proof of durable preparation.
+func observeUpdatePreparation(ctx context.Context, dir string, expected []byte) (updateTxnPresence, error) {
+	if err := privateDir(dir, false); err != nil {
+		return updateTxnUnknown, err
+	}
+	final, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "preparation.json"))
+	if err == nil && bytes.Equal(final, expected) {
+		return updateTxnPresent, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return updateTxnUnknown, errUpdateStoreRecord
+	}
+	names, err := os.ReadDir(dir)
+	switch {
+	case err == nil && len(names) == 0:
+		return updateTxnAbsent, nil
+	case err == nil && len(names) == 1 && privateTempName(names[0].Name()):
+		pending, err := readUpdateStoreBytes(ctx, filepath.Join(dir, names[0].Name()))
+		if err == nil && bytes.HasPrefix(expected, pending) {
+			return updateTxnUnknown, nil
+		}
+	}
+	return updateTxnUnknown, errUpdateStoreRecord
+}
+func (s *updateStore) publishUpdatePreparation(ctx context.Context, p updatePreparation) error {
+	if s.issued != p.Initial.Counter || s.operation != p.OperationID {
+		return errUpdateStoreRecord
+	}
+	data, err := s.updatePreparationBytes(p)
+	if err != nil {
+		return err
+	}
+	parent := s.cell.path("journal", "updates")
+	dir := filepath.Join(parent, p.OperationID)
+	if !s.checkUpdateStore(ctx) || s.owner != p.Owner.Evidence() || privateDir(parent, false) != nil {
+		return errUpdateStoreScope
+	}
+	wantCounter, _ := json.Marshal(updateCounter{s.scope, p.Initial.Counter})
+	counter, err := readUpdateStoreBytes(ctx, filepath.Join(parent, "high-water.json"))
+	if err != nil || !bytes.Equal(counter, wantCounter) {
+		return errUpdateStoreRecord
+	}
+	if !s.checkUpdateStore(ctx) || os.Mkdir(dir, 0o700) != nil || syncDirectory(parent) != nil {
+		return errUpdateStoreRecord
+	}
+	return s.writeUpdateStoreRecord(ctx, filepath.Join(dir, "preparation.json"), nil, data)
+}

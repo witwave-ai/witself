@@ -52,7 +52,12 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		helpers[key.name] = true
 	}
 	isUpdateFile := func(name string) bool {
-		return name == "update_record.go" || name == "update_fence.go" || name == "update_transaction.go" || name == "update_selector.go"
+		switch name {
+		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_owner.go", "update_store.go":
+			return true
+		default:
+			return false
+		}
 	}
 	for name, source := range sourceText {
 		if strings.HasSuffix(name, "_test.go") || !strings.HasSuffix(name, ".go") {
@@ -365,6 +370,27 @@ func TestUpdateFoundationGuardPairHoldType(t *testing.T) {
 					}
 				} else if len(violations) != 0 {
 					t.Fatalf("reviewed UpdateHold type was refused: %v", violations)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
+	for _, path := range []string{"update_owner.go", "update_store.go"} {
+		t.Run(path, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				sources := map[string]string{
+					"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+					path: strings.Join([]string{
+						"package localcell",
+						"func retainedUpdateFixture() {}",
+					}, ending),
+					"shipped.go": "package localcell\nfunc shipped() { retainedUpdateFixture() }\n",
+				}
+				violations := updateFoundationViolations(sources)
+				if len(violations) != 1 || violations[0] != "shipped.go: shipped references update helper retainedUpdateFixture" {
+					t.Fatalf("want only the shipped call refused, got %v", violations)
 				}
 			}
 		})

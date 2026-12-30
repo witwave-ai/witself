@@ -321,6 +321,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		}
 		for _, declaration := range file.Decls {
 			referencesDeclarations(declaration, func(owner string, node ast.Node) {
+				retainedHoldType := updateRetainedHoldType(path, owner, node)
 				if function, ok := node.(*ast.FuncDecl); ok && (path == pair || path == record) {
 					if function.Body == nil {
 						return
@@ -339,7 +340,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "holdUpdate":
 						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
 					case "UpdateHold":
-						referenced = path != pair
+						referenced = path != pair && id != retainedHoldType
 					case "InstallationHold":
 						referenced = path != record
 					}
@@ -355,6 +356,30 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// The dark retained store and owner reader accept the actual pair hold. The
+// approved references are the pointer types on their named fields.
+func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
+	var fields []*ast.Field
+	switch declaration := node.(type) {
+	case *ast.FuncDecl:
+		if path == "internal/localcell/update_store.go" && owner == "newUpdateStore" ||
+			path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner" {
+			fields = declaration.Type.Params.List
+		}
+	case *ast.TypeSpec:
+		if structure, ok := declaration.Type.(*ast.StructType); ok && path == "internal/localcell/update_store.go" && owner == "updateStore" {
+			fields = structure.Fields.List
+		}
+	}
+	for _, field := range fields {
+		if pointer, ok := field.Type.(*ast.StarExpr); ok && len(field.Names) == 1 && field.Names[0].Name == "hold" {
+			identifier, _ := pointer.X.(*ast.Ident)
+			return identifier
+		}
+	}
+	return nil
 }
 
 func TestUpdateHoldReleaseSourceOrder(t *testing.T) {

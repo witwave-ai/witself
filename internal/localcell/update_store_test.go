@@ -1,0 +1,463 @@
+//go:build linux
+
+package localcell
+
+import (
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/update"
+)
+
+func writeUpdateStoreFixtureOwner(t *testing.T, c *Cell, id string) {
+	t.Helper()
+	marker, err := lockfile.EncodeInstallationRecord(c.cfg.Root, strconv.Itoa(os.Geteuid()), id)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(c.path(updateHoldMarker), marker, 0o600))
+	manifest := Manifest{
+		InstallationID: id, LayoutVersion: LayoutVersion, Installed: true,
+		CreatedAt: time.Unix(1700000000, 0).UTC(), Database: localDatabaseName, Role: "localcell",
+		Ports:                  Ports{Postgres: 10101, ServerAPI: 10102, ServerHealth: 10103, ServerMetrics: 10104, WorkerHealth: 10105, WorkerMetrics: 10106},
+		PrincipalLayoutVersion: PrincipalLayoutVersion, PrincipalRoles: installerRoleNames(),
+	}
+	data, err := json.Marshal(manifest)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(c.path("manifest.json"), data, 0o600))
+}
+
+func openUpdateStoreFixture(t *testing.T, c *Cell) updateStore {
+	t.Helper()
+	hold, err := c.HoldUpdate(t.Context())
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, hold.Close()) })
+	s, err := newUpdateStore(t.Context(), c, hold)
+	updateHoldCheck(t, err)
+	return s
+}
+
+func newUpdateStoreFixture(t *testing.T) updateStore {
+	t.Helper()
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	if os.Geteuid() == 0 {
+		t.Skip("an installation marker requires a nonroot user")
+	}
+	c := updateHoldPairFixture(t)
+	updateHoldCheck(t, os.Mkdir(c.path("journal"), 0o700))
+	writeUpdateStoreFixtureOwner(t, c, "store-installation")
+	return openUpdateStoreFixture(t, c)
+}
+
+func assertUpdateStoreGeneration(t *testing.T, s updateStore, want int) {
+	t.Helper()
+	path := s.cell.path("journal", "updates", "high-water.json")
+	info, err := os.Lstat(path)
+	updateHoldCheck(t, err)
+	if info.Mode() != 0o600 {
+		t.Fatalf("counter mode = %v, want private regular file", info.Mode())
+	}
+	data, err := os.ReadFile(path)
+	updateHoldCheck(t, err)
+	expected, err := json.Marshal(updateCounter{Scope: s.scope, Value: want})
+	updateHoldCheck(t, err)
+	if string(data) != string(expected) {
+		t.Fatalf("durable counter did not preserve scope and generation %d", want)
+	}
+}
+
+func seedUpdateStoreCounter(t *testing.T, s updateStore, counter updateCounter) {
+	t.Helper()
+	updateHoldCheck(t, os.MkdirAll(s.cell.path("journal", "updates"), 0o700))
+	raw, err := json.Marshal(counter)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(s.cell.path("journal", "updates", "high-water.json"), raw, 0o600))
+}
+
+func TestUpdateStoreCounterFirstAndLater(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	for _, want := range []int{2, 3, 4} {
+		spent, err := s.spendUpdateGeneration(t.Context(), 0)
+		if spent != want || err != nil {
+			t.Fatalf("generation = %d, %v, want %d", spent, err, want)
+		}
+		assertUpdateStoreGeneration(t, s, want)
+	}
+}
+
+func TestUpdateStoreCounterCut(t *testing.T) {
+	t.Run("before_increase", func(t *testing.T) {
+		s := newUpdateStoreFixture(t)
+		originalSync := syncFile
+		t.Cleanup(func() { syncFile = originalSync })
+		attempts := 0
+		syncFile = func(f *os.File) error {
+			attempts++
+			if attempts == 2 {
+				assertUpdateStoreGeneration(t, s, 1)
+				return errors.New("cut before increase")
+			}
+			return originalSync(f)
+		}
+		spent, err := s.spendUpdateGeneration(t.Context(), 0)
+		syncFile = originalSync
+		if spent != 0 || err == nil || attempts != 2 {
+			t.Fatalf("cut returned %d, %v after %d file syncs", spent, err, attempts)
+		}
+		assertUpdateStoreGeneration(t, s, 1)
+		updateHoldCheck(t, s.hold.Close())
+		resumed := openUpdateStoreFixture(t, s.cell)
+		if spent, err = resumed.spendUpdateGeneration(t.Context(), 0); spent != 2 || err != nil {
+			t.Fatalf("resume after pre-increase cut = %d, %v, want 2", spent, err)
+		}
+	})
+	t.Run("after_increase", func(t *testing.T) {
+		s := newUpdateStoreFixture(t)
+		spent, err := s.spendUpdateGeneration(t.Context(), 0)
+		if spent != 2 || err != nil {
+			t.Fatalf("initial spend = %d, %v", spent, err)
+		}
+		assertUpdateStoreGeneration(t, s, 2)
+		// The first holder ends before writing a preparation or an opener.
+		updateHoldCheck(t, s.hold.Close())
+		resumed := openUpdateStoreFixture(t, s.cell)
+		if spent, err = resumed.spendUpdateGeneration(t.Context(), 0); spent != 3 || err != nil {
+			t.Fatalf("resume after durable increase = %d, %v, want 3", spent, err)
+		}
+		assertUpdateStoreGeneration(t, resumed, 3)
+	})
+}
+
+func TestUpdateStoreCounterMissingHistory(t *testing.T) {
+	for _, row := range []struct {
+		name, artifact, data string
+		minimum              int
+	}{
+		{name: "known_lower_bound", minimum: 2},
+		{name: "unexplained_residue", artifact: "updates/foreign", data: "unknown"},
+		{name: "retained_current_reference", artifact: "updates/current.json", data: "retained"},
+		{name: "fence", artifact: "maintenance.json", data: "fence"},
+		{name: "standalone_update_intent", artifact: "update-earlier.intent.json", data: "intent"},
+		{name: "closed_opener", artifact: "operations.jsonl", data: `{"operation":"update","step":"operation","state":"started","at":"2026-12-30T00:00:00Z","update_id":"earlier"}` + "\n" +
+			`{"operation":"update","step":"operation","state":"done","at":"2026-12-30T00:00:01Z"}` + "\n" +
+			`{"operation":"stop","step":"operation","state":"started","at":"2026-12-30T00:00:02Z"}` + "\n" +
+			`{"operation":"stop","step":"operation","state":"done","at":"2026-12-30T00:00:03Z"}` + "\n"},
+		{name: "torn_opener", artifact: "operations.jsonl", data: `{"operation":"update","step":"operation"`},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			if row.artifact != "" {
+				path := s.cell.path("journal", row.artifact)
+				updateHoldCheck(t, os.MkdirAll(filepath.Dir(path), 0o700))
+				updateHoldCheck(t, os.WriteFile(path, []byte(row.data), 0o600))
+			}
+			spent, err := s.spendUpdateGeneration(t.Context(), row.minimum)
+			if spent != 0 || !errors.Is(err, errUpdateHistoryMissing) {
+				t.Fatalf("missing counter returned %d, %v, want missing history", spent, err)
+			}
+			if _, err := os.Lstat(s.cell.path("journal", "updates", "high-water.json")); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal("missing-history refusal initialized a counter")
+			}
+		})
+	}
+}
+
+func TestUpdateStoreCounterRefusesChangedScope(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*updateStoreScope)
+	}{
+		{"uid", func(s *updateStoreScope) { s.UID += "1" }},
+		{"root", func(s *updateStoreScope) { s.Root += "-other" }},
+		{"installation", func(s *updateStoreScope) { s.InstallationID += "-other" }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			counter := updateCounter{Scope: s.scope, Value: 3}
+			row.change(&counter.Scope)
+			seedUpdateStoreCounter(t, s, counter)
+			spent, err := s.spendUpdateGeneration(t.Context(), 0)
+			if spent != 0 || !errors.Is(err, errUpdateStoreScope) {
+				t.Fatalf("counter in other scope returned %d, %v, want scope refusal", spent, err)
+			}
+			s.scope = counter.Scope
+			assertUpdateStoreGeneration(t, s, 3)
+		})
+	}
+}
+
+func TestUpdateStoreCounterReplacementAtSamePath(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	c := s.cell
+	const saved = "-saved"
+	seedUpdateStoreCounter(t, s, updateCounter{Scope: s.scope, Value: 4})
+	counterPath := c.path("journal", "updates", "high-water.json")
+	oldCounter, err := os.ReadFile(counterPath)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.Rename(c.cfg.Root, c.cfg.Root+saved))
+	updateHoldCheck(t, os.Mkdir(c.cfg.Root, 0o700))
+	updateHoldCheck(t, os.Mkdir(c.path("run"), 0o700))
+	updateHoldCheck(t, os.MkdirAll(filepath.Dir(counterPath), 0o700))
+	for _, name := range []string{updateHoldOwnerFile, updateHoldRunFile} {
+		updateHoldCheck(t, os.WriteFile(c.path(name), nil, 0o600))
+	}
+	writeUpdateStoreFixtureOwner(t, c, "different-installation")
+	updateHoldCheck(t, os.WriteFile(counterPath, oldCounter, 0o600))
+	if spent, err := s.spendUpdateGeneration(t.Context(), 0); spent != 0 || !errors.Is(err, errUpdateStoreScope) {
+		t.Fatalf("old hold used a replaced root: %d, %v", spent, err)
+	}
+	replacement := openUpdateStoreFixture(t, c)
+	if spent, err := replacement.spendUpdateGeneration(t.Context(), 0); spent != 0 || !errors.Is(err, errUpdateStoreScope) {
+		t.Fatalf("new installation used the old counter: %d, %v", spent, err)
+	}
+	assertUpdateStoreGeneration(t, s, 4)
+}
+
+func TestUpdateStoreCounterBounds(t *testing.T) {
+	t.Run("regression", func(t *testing.T) {
+		s := newUpdateStoreFixture(t)
+		seedUpdateStoreCounter(t, s, updateCounter{Scope: s.scope, Value: 5})
+		if spent, err := s.spendUpdateGeneration(t.Context(), 6); spent != 0 || !errors.Is(err, errUpdateCounterBackward) {
+			t.Fatalf("counter below known history returned %d, %v", spent, err)
+		}
+		assertUpdateStoreGeneration(t, s, 5)
+	})
+	t.Run("exhaustion", func(t *testing.T) {
+		s := newUpdateStoreFixture(t)
+		seedUpdateStoreCounter(t, s, updateCounter{Scope: s.scope, Value: math.MaxInt - 1})
+		if spent, err := s.spendUpdateGeneration(t.Context(), math.MaxInt-1); spent != math.MaxInt || err != nil {
+			t.Fatalf("last available value returned %d, %v", spent, err)
+		}
+		if spent, err := s.spendUpdateGeneration(t.Context(), math.MaxInt); spent != 0 || !errors.Is(err, errUpdateCounterFull) {
+			t.Fatalf("exhausted counter returned %d, %v", spent, err)
+		}
+		assertUpdateStoreGeneration(t, s, math.MaxInt)
+	})
+}
+
+func TestUpdateStoreReferenceImages(t *testing.T) {
+	initial := updateRetainedReference{
+		Scope:   updateStoreScope{InstallationID: "cell-1", Root: "/cell-1", UID: "1000"},
+		Counter: 2, Lineage: "lineage-1", Data: "source-1",
+	}
+	preparation := updatePreparation{Initial: initial, Data: "target-1"}
+	for _, row := range []struct {
+		name                  string
+		change                func(*updateRetainedReference)
+		wantNew, wantAccepted bool
+	}{
+		{"old", func(*updateRetainedReference) {}, false, true},
+		{"new", func(r *updateRetainedReference) { r.Data = "target-1" }, true, true},
+		{"wrong_installation", func(r *updateRetainedReference) { r.Scope.InstallationID = "cell-2" }, false, false},
+		{"wrong_root", func(r *updateRetainedReference) { r.Scope.Root = "/cell-2" }, false, false},
+		{"wrong_uid", func(r *updateRetainedReference) { r.Scope.UID = "1001" }, false, false},
+		{"wrong_counter", func(r *updateRetainedReference) { r.Counter++ }, false, false},
+		{"wrong_lineage", func(r *updateRetainedReference) { r.Lineage = "lineage-2" }, false, false},
+		{"wrong_data", func(r *updateRetainedReference) { r.Data = "third-data" }, false, false},
+		{"new_with_wrong_counter", func(r *updateRetainedReference) { r.Data = "target-1"; r.Counter++ }, false, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			observed := initial
+			row.change(&observed)
+			successor, valid := preparation.updateReferenceImage(observed)
+			if successor != row.wantNew || valid != row.wantAccepted {
+				t.Fatalf("successor, valid = %t, %t, want %t, %t", successor, valid, row.wantNew, row.wantAccepted)
+			}
+			if preparation.Initial != initial {
+				t.Fatal("reference observation changed the initial record")
+			}
+		})
+	}
+	t.Run("identical_images", func(t *testing.T) {
+		preparation.Data = initial.Data
+		if successor, valid := preparation.updateReferenceImage(initial); successor || valid {
+			t.Fatal("accepted an observation when both reference images are identical")
+		}
+	})
+}
+
+func updateStorePreparationFixture(t *testing.T, s *updateStore) updatePreparation {
+	t.Helper()
+	gen, err := s.spendUpdateGeneration(t.Context(), 0)
+	updateHoldCheck(t, err)
+	owner, reason := s.cell.readUpdateStableOwner(t.Context(), s.hold)
+	if reason != 0 {
+		t.Fatal("stable owner not established")
+	}
+	boot := "linux:993dec2a-a76a-43a5-a4a2-639b6af30237"
+	witness, ok := update.PreparationWitnessFromLinuxLease(boot, boot+":84", 42)
+	if !ok {
+		t.Fatal("fixture witness invalid")
+	}
+	return updatePreparation{
+		Initial:     updateRetainedReference{Scope: s.scope, Counter: gen, Lineage: "lineage", Data: "source-data"},
+		OperationID: s.operation, Owner: owner, Witness: witness, StopEpoch: 7, SourceInventory: "source-inventory",
+		Fence:      maintenanceFence{Generation: gen, OperationID: s.operation, Since: time.Unix(1700000001, 0).UTC()},
+		Target:     updateComponentSetIdentity{ManifestDigest: strings.Repeat("a", 64), Sequence: 2, Tag: "v2", Channel: "stable"},
+		Generation: "target-generation", Entry: "target-entry", Data: "target-data", BindingPlan: "target-binding",
+	}
+}
+
+func TestUpdateStorePreparationPublication(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	first := updateStorePreparationFixture(t, &s)
+	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), first))
+	dir := s.cell.path("journal", "updates", first.OperationID)
+	raw, err := s.updatePreparationBytes(first)
+	updateHoldCheck(t, err)
+	file := filepath.Join(dir, "preparation.json")
+	info, err := os.Lstat(file)
+	updateHoldCheck(t, err)
+	if info.Mode() != 0o600 {
+		t.Fatal("preparation was not private")
+	}
+	if view, err := observeUpdatePreparation(t.Context(), dir, raw); view != updateTxnPresent || err != nil {
+		t.Fatalf("whole preparation = %v, %v", view, err)
+	}
+	if err := s.publishUpdatePreparation(t.Context(), first); err != errUpdateStoreRecord {
+		t.Fatalf("replacement of immutable preparation returned %v", err)
+	}
+	second := updateStorePreparationFixture(t, &s)
+	if second.StopEpoch != first.StopEpoch || second.Initial.Counter != first.Initial.Counter+1 || second.OperationID == first.OperationID {
+		t.Fatal("repeated handoff revision did not spend a distinct generation and operation ID")
+	}
+	if err := s.publishUpdatePreparation(t.Context(), first); err != errUpdateStoreRecord {
+		t.Fatalf("spent generation reuse returned %v", err)
+	}
+	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), second))
+	after, err := os.ReadFile(file)
+	updateHoldCheck(t, err)
+	if string(after) != string(raw) {
+		t.Fatal("later preparation modified the first record")
+	}
+	for _, name := range []string{"operations.jsonl", "maintenance.json"} {
+		if _, err := os.Lstat(s.cell.path("journal", name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("preparation created %s", name)
+		}
+	}
+}
+
+func TestUpdateStorePreparationCuts(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	p := updateStorePreparationFixture(t, &s)
+	expected, err := s.updatePreparationBytes(p)
+	updateHoldCheck(t, err)
+	foreign := p
+	foreign.OperationID = "foreign-operation"
+	foreignBytes, err := json.Marshal(foreign)
+	updateHoldCheck(t, err)
+	for _, row := range []struct {
+		name, file string
+		data       []byte
+		mode       fs.FileMode
+		view       updateTxnPresence
+		err        error
+	}{
+		{"before_create", "", nil, 0, updateTxnAbsent, nil},
+		{"temp_empty", ".pending-1", nil, 0o600, updateTxnUnknown, nil},
+		{"temp_partial", ".pending-1", expected[:len(expected)/2], 0o600, updateTxnUnknown, nil},
+		{"full_write", ".pending-1", expected, 0o600, updateTxnUnknown, nil},
+		{"file_synced", ".pending-1", expected, 0o600, updateTxnUnknown, nil},
+		{"file_closed", ".pending-1", expected, 0o600, updateTxnUnknown, nil},
+		{"renamed", "preparation.json", expected, 0o600, updateTxnPresent, nil},
+		{"parent_synced", "preparation.json", expected, 0o600, updateTxnPresent, nil},
+		{"foreign_pending", ".pending-1", foreignBytes, 0o600, updateTxnUnknown, errUpdateStoreRecord},
+		{"foreign_name", "arbitrary", expected, 0o600, updateTxnUnknown, errUpdateStoreRecord},
+		{"foreign_final", "preparation.json", foreignBytes, 0o600, updateTxnUnknown, errUpdateStoreRecord},
+		{"public_file", "preparation.json", expected, 0o644, updateTxnUnknown, errUpdateStoreRecord},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			dir := testPrivateRoot(t)
+			if row.file != "" {
+				updateHoldCheck(t, os.WriteFile(filepath.Join(dir, row.file), row.data, row.mode))
+			}
+			view, err := observeUpdatePreparation(t.Context(), dir, expected)
+			if view != row.view || err != row.err {
+				t.Fatalf("preparation observation = %v, %v; want %v, %v", view, err, row.view, row.err)
+			}
+		})
+	}
+}
+
+func TestUpdateStorePreparationRefusals(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	p := updateStorePreparationFixture(t, &s)
+	for _, row := range []struct {
+		name string
+		edit func(*updatePreparation)
+		want error
+	}{
+		{"scope", func(p *updatePreparation) { p.Initial.Scope.Root = "/foreign" }, errUpdateStoreRecord},
+		{"spend", func(p *updatePreparation) { p.Initial.Counter++; p.Fence.Generation++ }, errUpdateStoreRecord},
+		{"operation", func(p *updatePreparation) { p.OperationID = "other"; p.Fence.OperationID = "other" }, errUpdateStoreRecord},
+		{"owner", func(p *updatePreparation) { p.Owner.Host = "foreign-host" }, errUpdateStoreScope},
+		{"fence_generation", func(p *updatePreparation) { p.Fence.Generation++ }, errUpdateStoreRecord},
+		{"fence_operation", func(p *updatePreparation) { p.Fence.OperationID = "other" }, errUpdateStoreRecord},
+		{"fence_time", func(p *updatePreparation) { p.Fence.Since = p.Fence.Since.In(time.FixedZone("UTC", 3600)) }, errUpdateStoreRecord},
+		{"witness", func(p *updatePreparation) { p.Witness.PID = 0 }, errUpdateStoreRecord},
+		{"stop_epoch", func(p *updatePreparation) { p.StopEpoch = 0 }, errUpdateStoreRecord},
+		{"barrier", func(p *updatePreparation) { p.Barrier = json.RawMessage("true") }, errUpdateStoreRecord},
+		{"source_inventory", func(p *updatePreparation) { p.SourceInventory = "" }, errUpdateStoreRecord},
+		{"target_set", func(p *updatePreparation) { p.Target.Sequence = 0 }, errUpdateStoreRecord},
+		{"target_generation", func(p *updatePreparation) { p.Generation = "" }, errUpdateStoreRecord},
+		{"target_entry", func(p *updatePreparation) { p.Entry = "" }, errUpdateStoreRecord},
+		{"target_binding", func(p *updatePreparation) { p.BindingPlan = "" }, errUpdateStoreRecord},
+		{"candidate_data", func(p *updatePreparation) { p.Data = p.Initial.Data }, errUpdateStoreRecord},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			changed := p
+			row.edit(&changed)
+			if row.name == "spend" {
+				seedUpdateStoreCounter(t, s, updateCounter{Scope: s.scope, Value: changed.Initial.Counter})
+				t.Cleanup(func() {
+					seedUpdateStoreCounter(t, s, updateCounter{Scope: s.scope, Value: p.Initial.Counter})
+				})
+			}
+			if err := s.publishUpdatePreparation(t.Context(), changed); err != row.want {
+				t.Fatalf("preparation returned %v, want %v", err, row.want)
+			}
+			if _, err := os.Lstat(s.cell.path("journal", "updates", changed.OperationID)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("refused preparation created its operation directory")
+			}
+		})
+	}
+}
+
+func TestUpdateStorePreparationBound(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	target := s.cell.path("journal", "bounded-record.json")
+	if err := s.writeUpdateStoreRecord(t.Context(), target, nil, make([]byte, updateStoreMaxBytes+1)); err != errUpdateStoreRecord {
+		t.Fatalf("oversized publication returned %v", err)
+	}
+	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("oversized publication modified the target")
+	}
+}
+
+func TestUpdateStorePreparationRevalidatesBeforeRename(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	p := updateStorePreparationFixture(t, &s)
+	originalSync := syncFile
+	t.Cleanup(func() { syncFile = originalSync })
+	syncFile = func(f *os.File) error {
+		syncFile = originalSync
+		if err := originalSync(f); err != nil {
+			return err
+		}
+		return os.Rename(s.cell.path(".owner.lock"), s.cell.path(".owner.lock.moved"))
+	}
+	if err := s.publishUpdatePreparation(t.Context(), p); err != errUpdateStoreRecord {
+		t.Fatalf("preparation with lost operation pair returned %v", err)
+	}
+	path := s.cell.path("journal", "updates", p.OperationID, "preparation.json")
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("preparation was published after losing its operation pair")
+	}
+}

@@ -162,6 +162,9 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).openCheckpointSource", "(*Cell).repairOwnedJournal", "(*Cell).syncCheckpointJournalPrefix", "openCheckpointJournalFile", "openRegularBy", "readRegular", "openRegular", "openRegularWriter", "openServiceRecord", "checkpointComplete",
 	"readMaintenanceFenceJSON", "(*Cell).readMaintenanceFence", "acquireLock", "(*Cell).readJournal", "(*Cell).journal", "(*Cell).journalCause",
 	"(*Cell).HoldUpdate", "(*Cell).HoldUpdateForStart", "(*Cell).holdUpdate",
+	"(*Cell).readUpdateStableOwner", "(*Cell).loadUpdateStableOwner", "openUpdateOwnerRecord",
+	"newUpdateStore", "(updateStore).checkUpdateStore", "readUpdateStoreBytes", "(updateStore).canInitializeUpdateCounter", "(*updateStore).spendUpdateGeneration",
+	"(updateStore).writeUpdateStoreRecord", "observeUpdatePreparation", "(*updateStore).publishUpdatePreparation",
 	"(*Cell).step", "(*Cell).begin", "(*Cell).syncLifecycleJournalPrefix", "(*Cell).finish", "(*Cell).discardJournalTail", "(*Cell).finishRemoval", "(*Cell).finishRetainedRemoval",
 	"(*Cell).postmaster", "(*Cell).observePostmaster", "(*Cell).maintenanceFenceAllows", "(*Cell).refuseBeforeLockNames", "(*Cell).password", "(*Cell).logFile", "(*Cell).childEnvironment",
 	"(*Cell).prepareComponentPorts", "(*Cell).prepareComponentPortsFor", "(*Cell).credentialPassword", "(*Cell).validatePrincipalPasswords", "(*Cell).makePrincipalPasswords",
@@ -246,6 +249,16 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_hold_linux.go:(*Cell).HoldUpdate":                     "holdUpdate",
 	"update_hold_linux.go:(*Cell).HoldUpdateForStart":             "holdUpdate",
 	"update_hold_linux.go:(*Cell).holdUpdate":                     "acquireLock",
+	"update_owner.go:(*Cell).loadUpdateStableOwner":               "openUpdateOwnerRecord openUpdateOwnerRecord readManifestBy",
+	"update_owner.go:(*Cell).readUpdateStableOwner":               "loadUpdateStableOwner",
+	"update_owner.go:openUpdateOwnerRecord":                       "openRegularBy",
+	"update_store.go:(updateStore).checkUpdateStore":              "newUpdateStore",
+	"update_store.go:(*updateStore).publishUpdatePreparation":     "checkUpdateStore checkUpdateStore readUpdateStoreBytes writeUpdateStoreRecord",
+	"update_store.go:(*updateStore).spendUpdateGeneration":        "canInitializeUpdateCounter checkUpdateStore checkUpdateStore readUpdateStoreBytes writeUpdateStoreRecord writeUpdateStoreRecord",
+	"update_store.go:(updateStore).writeUpdateStoreRecord":        "checkUpdateStore readUpdateStoreBytes readUpdateStoreBytes",
+	"update_store.go:newUpdateStore":                              "readUpdateStableOwner",
+	"update_store.go:observeUpdatePreparation":                    "readUpdateStoreBytes readUpdateStoreBytes",
+	"update_store.go:readUpdateStoreBytes":                        "openRegularBy",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Inspect":    "ownedUnit",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Apply":      "cleanupPartial maintenanceFenceAllows ownedUnit serviceAdapterAdmission",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Remove":     "exitServiceHostForRemoval maintenanceFenceAllows ownedUnit serviceAdapterRemovalAdmission serviceAdapterRemovalHostLock",
@@ -454,6 +467,8 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
+	"update_owner.go:openUpdateOwnerRecord":           1,
+	"update_store.go:readUpdateStoreBytes":            1,
 	"service_foreground.go:(*heldServiceLease).admit": 1,
 	"service_boot.go:(*Cell).checkOldPostmaster":      1,
 	// LC-LEASE-2E3-F1 (m2): principalStartOperations, the account field's key and the method value c.verifyStartAccount.
@@ -596,7 +611,9 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 					case "service_control_exit.go:(*supervisor).finishHostExit/readJournal":
 						own = leaseWaitBoundContext(info, holder, call, "drainCtx, cancel := s.hooks.shutdownContext(ctx, serviceHostExitPhaseBudget(ctx, ServiceShutdownTimeout))")
 					case "update_hold_linux.go:(*Cell).HoldUpdateForStart/holdUpdate":
-						own = leaseWaitUpdateRetryContext(info, self, holder, call)
+						own = leaseWaitUpdateCallbackContext(info, self, holder, call, "retryServiceContention", 2)
+					case "update_owner.go:(*Cell).loadUpdateStableOwner/openUpdateOwnerRecord":
+						own = own || leaseWaitUpdateCallbackContext(info, self, holder, call, "readManifestBy", 3)
 					case "service_supervisor.go:(*Cell).Run/acquireServiceLeaseWithBoot", "lifecycle.go:(*Cell).Start/account":
 						// Run's exact closure and its dispatch with Run's own ctx are also pinned in maintenanceHostSupervisorPins;
 						// Start's account step passes the step's own context, its innermost literal's.
@@ -654,20 +671,20 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 	return calls, resolved, failed
 }
 
-// The startup hold uses the retry's own callback parameter. The retry receives
-// the startup context directly, and the callback passes it through unchanged.
-func leaseWaitUpdateRetryContext(info *types.Info, self *types.Package, holder *ast.FuncDecl, acquire *ast.CallExpr) bool {
+// The reviewed helper receives its caller's context directly. Its final
+// argument is the callback, which hands its own parameter through unchanged.
+func leaseWaitUpdateCallbackContext(info *types.Info, self *types.Package, holder *ast.FuncDecl, nested *ast.CallExpr, name string, arity int) bool {
 	valid := false
 	ast.Inspect(holder.Body, func(node ast.Node) bool {
-		retry, ok := node.(*ast.CallExpr)
-		if !ok || len(retry.Args) != 2 || !leaseWaitOwnTyped(info, holder, retry.Args) {
+		call, ok := node.(*ast.CallExpr)
+		if !ok || len(call.Args) != arity || !leaseWaitOwnTyped(info, holder, call.Args) {
 			return true
 		}
-		helper, _ := referencesNamed(info, retry.Fun).(*types.Func)
-		callback, _ := retry.Args[1].(*ast.FuncLit)
-		if helper != nil && helper.Pkg() == self && helper.Name() == "retryServiceContention" &&
-			callback != nil && callback.Pos() < acquire.Pos() && acquire.End() < callback.End() {
-			valid = leaseWaitOwnTyped(info, &ast.FuncDecl{Type: callback.Type}, acquire.Args) && !leaseWaitExposed(info, callback, acquire.Args)
+		helper, _ := referencesNamed(info, call.Fun).(*types.Func)
+		callback, _ := call.Args[arity-1].(*ast.FuncLit)
+		if helper != nil && helper.Pkg() == self && helper.Name() == name &&
+			callback != nil && callback.Pos() < nested.Pos() && nested.End() < callback.End() {
+			valid = leaseWaitOwnTyped(info, &ast.FuncDecl{Type: callback.Type}, nested.Args) && !leaseWaitExposed(info, callback, nested.Args)
 		}
 		return true
 	})
