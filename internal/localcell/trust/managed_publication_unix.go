@@ -268,6 +268,7 @@ type managedPublicationProbe struct {
 	update      bool
 
 	beforeRename  func() error
+	finalCheck    func() error
 	rename        func(*os.Root, string, string) error
 	priorIdentity *[2]uint64
 }
@@ -547,6 +548,12 @@ func (t *managedRecordTarget) publishRecord(change managedPublicationChange, pro
 			return managedInconclusive, ReasonStateIO
 		}
 		if err := probe.revalidateHolds(); err != nil {
+			return managedInconclusive, err
+		}
+	}
+	// The switch's liveness check must immediately precede the rename.
+	if probe.finalCheck != nil {
+		if err := probe.finalCheck(); err != nil {
 			return managedInconclusive, err
 		}
 	}

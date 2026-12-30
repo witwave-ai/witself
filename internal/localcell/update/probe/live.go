@@ -105,6 +105,7 @@ type liveJudgement struct {
 	random                                 io.Reader
 	round                                  string
 	reason                                 LiveReason
+	switchClaimed                          bool
 	record                                 liveRecord
 }
 
@@ -215,6 +216,13 @@ func (p *liveJudgement) AcceptAnswer(role string, answer Answer, now time.Time) 
 
 // Ask issues one RequestSample for delivery to both roles in the same round.
 func (p *liveJudgement) Ask(moment LiveMoment, now time.Time) (HoldRequest, LiveReason) {
+	if p.switchClaimed {
+		return HoldRequest{}, p.fail(LiveMomentOrder)
+	}
+	return p.ask(moment, now, func(dst []byte) (int, error) { return io.ReadFull(p.random, dst) })
+}
+
+func (p *liveJudgement) ask(moment LiveMoment, now time.Time, draw func([]byte) (int, error)) (HoldRequest, LiveReason) {
 	status := p.Status(now)
 	if status.Reason != LivePending && status.Reason != LiveOK {
 		return HoldRequest{}, status.Reason
@@ -226,7 +234,7 @@ func (p *liveJudgement) Ask(moment LiveMoment, now time.Time) (HoldRequest, Live
 		return HoldRequest{}, p.fail(LiveMomentOrder)
 	}
 	var randomBytes [sha256.Size]byte
-	if _, err := io.ReadFull(p.random, randomBytes[:]); err != nil {
+	if n, err := draw(randomBytes[:]); err != nil || n != len(randomBytes) {
 		return HoldRequest{}, p.fail(LiveChallengeFailed)
 	}
 	round := base64.RawURLEncoding.EncodeToString(randomBytes[:])

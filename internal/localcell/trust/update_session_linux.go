@@ -39,8 +39,8 @@ type UpdateSession struct {
 	Sweep              func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)
 	GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)
 
-	PublishActivationIntent func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult
-	PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult
+	PublishActivationIntent func(UpdateObservation, HandoffPredecessor, string, string, func() error, func() error) UpdateSwitchResult
+	PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, func() error, func() error) UpdateSwitchResult
 }
 
 // AdvanceTrust, Materialize, Stage and FaultBound

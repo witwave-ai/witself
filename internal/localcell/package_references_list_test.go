@@ -5,12 +5,22 @@ import "strings"
 // The coordinator's plan, judgement and evidence stay in live.go. Its Live and
 // live prefixes reserve types, reasons and helpers alongside these entry names.
 var updateLiveProbeNames = strings.Fields(`
-AddressFingerprint BeforeIntent BeforeCommit NewLiveJudge ReadLiveEvidence validProofFingerprint
+AddressFingerprint BeforeIntent BeforeCommit NewLiveJudge ReadLiveEvidence validProofFingerprint switchClaimed ask
 `)
 
 // The live judgement reads caller-supplied bytes and times.
 var updateLiveProbeImports = strings.Fields(`
 bytes crypto/sha256 encoding/base64 encoding/json github.com/witwave-ai/witself/internal/localcell/update io math time
+`)
+
+// The switch gate is private to the coordinator's unused driver.
+var updateProbeSwitchNames = strings.Fields(`
+NewSwitchGate SwitchGate switchGate errSwitchProof SwitchPublication SwitchUnproved SwitchNotReplaced SwitchReplaced nextSwitch
+SwitchNext SwitchStopHere SwitchGiveUp SwitchCommit SwitchForward SwitchHold Checks Resolve Abandon checkSwitchHolds
+`)
+
+var updateProbeSwitchLinuxImports = strings.Fields(`
+context golang.org/x/sys/unix os sync sync/atomic time
 `)
 
 // The order can construct the supplier. Its internals stay in the dial file.

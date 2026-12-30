@@ -442,6 +442,16 @@ func TestLiveSampleRounds(t *testing.T) {
 
 func TestLiveRoundChallengeSource(t *testing.T) {
 	draw := bytes.Repeat([]byte{'i'}, 32)
+	t.Run("short_successful_draw", func(t *testing.T) {
+		f := newLiveFixture(t)
+		f.acceptBoth(t)
+		request, reason := f.judge.ask(BeforeIntent, f.start, func(dst []byte) (int, error) {
+			return copy(dst, draw[:31]), nil
+		})
+		if request != (HoldRequest{}) || reason != LiveChallengeFailed || f.judge.Status(f.start).Reason != LiveChallengeFailed {
+			t.Fatal("partial entropy draw issued a question or did not latch")
+		}
+	})
 	for _, row := range []struct {
 		name string
 		next []byte

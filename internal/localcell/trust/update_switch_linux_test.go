@@ -2,9 +2,11 @@ package trust
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -12,6 +14,8 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/probe"
+	"golang.org/x/sys/unix"
 )
 
 type updateSwitchFixture struct {
@@ -71,10 +75,19 @@ func (f updateSwitchFixture) run(t *testing.T, work func(UpdateSession, *updateS
 }
 
 func (f updateSwitchFixture) apply(s UpdateSession, commit bool, o UpdateObservation, check func() error) UpdateSwitchResult {
-	if commit {
-		return s.PublishActivationCommit(o, f.source, f.target.Name, f.binding, check)
+	if check == nil {
+		check = switchTestAccept
 	}
-	return s.PublishActivationIntent(o, f.source, f.target.Name, f.binding, check)
+	return f.applyChecks(s, commit, o, check, switchTestAccept)
+}
+
+func switchTestAccept() error { return nil }
+
+func (f updateSwitchFixture) applyChecks(s UpdateSession, commit bool, o UpdateObservation, check, finalCheck func() error) UpdateSwitchResult {
+	if commit {
+		return s.PublishActivationCommit(o, f.source, f.target.Name, f.binding, check, finalCheck)
+	}
+	return s.PublishActivationIntent(o, f.source, f.target.Name, f.binding, check, finalCheck)
 }
 
 func (f updateSwitchFixture) ready(t *testing.T, s UpdateSession, commit bool) UpdateObservation {
@@ -300,12 +313,15 @@ func TestUpdateSwitchCallerCheck(t *testing.T) {
 					return nil
 				}
 				var calls int
-				result := f.apply(s, step.commit, before, func() error {
+				result := f.applyChecks(s, step.commit, before, func() error {
 					calls++
 					if last != managedRenameReady || switchNamedBytes(t, f.journal) != before.handoffRecord.bytes {
 						t.Fatal("caller was checked outside the last pre-rename point")
 					}
 					return refused
+				}, func() error {
+					t.Fatal("full check refusal reached the final check")
+					return nil
 				})
 				requireSwitchOutcome(t, result, UpdateSwitchNotReplaced)
 				if calls != 1 || result.Publication.FirstError != refused || result.Publication.Stages.RenameTried ||
@@ -315,6 +331,39 @@ func TestUpdateSwitchCallerCheck(t *testing.T) {
 			})
 			managedTestOK(t, err)
 		})
+	}
+}
+
+func TestUpdateSwitchRequiresBothChecks(t *testing.T) {
+	for _, step := range []struct {
+		name   string
+		commit bool
+	}{{"intent", false}, {"commit", true}} {
+		for _, missing := range []string{"full", "final"} {
+			t.Run(step.name+"/"+missing, func(t *testing.T) {
+				f := newUpdateSwitchFixture(t)
+				err := f.run(t, func(s UpdateSession, private *updateSession) {
+					before := f.ready(t, s, step.commit)
+					private.switchProbe.at = func(managedPublicationPoint) error {
+						t.Fatal("missing check reached the pending file")
+						return nil
+					}
+					full, final := switchTestAccept, switchTestAccept
+					if missing == "full" {
+						full = nil
+					} else {
+						final = nil
+					}
+					result := f.applyChecks(s, step.commit, before, full, final)
+					requireSwitchOutcome(t, result, UpdateSwitchNotReplaced)
+					if result.Publication.Attempt != 0 || result.Publication.FirstError == nil ||
+						result.After.handoffRecord != before.handoffRecord || switchNamedBytes(t, f.journal) != before.handoffRecord.bytes {
+						t.Fatal("missing check counted as a publication attempt or changed the old journal")
+					}
+				})
+				managedTestOK(t, err)
+			})
+		}
 	}
 }
 
@@ -631,7 +680,7 @@ func TestUpdateSwitchSequence(t *testing.T) {
 			current := f.ready(t, s, false)
 			wrong := f.source
 			wrong.Revision++
-			result := s.PublishActivationIntent(current, wrong, f.target.Name, f.binding, nil)
+			result := s.PublishActivationIntent(current, wrong, f.target.Name, f.binding, switchTestAccept, switchTestAccept)
 			requireSwitchOutcome(t, result, UpdateSwitchNotReplaced)
 			if result.Publication.Attempt != 0 || f.pair.PublicationAttempted() {
 				t.Fatal("invalid intent marked an attempt")
@@ -963,8 +1012,11 @@ func TestUpdateSwitchCallerCheckKeepsHolds(t *testing.T) {
 				restore()
 			}
 		}()
-		result := f.apply(s, false, before, func() error {
+		result := f.applyChecks(s, false, before, func() error {
 			restore = changeUpdateHostName(t, filepath.Join(f.root, ".service-host.lock"), true)
+			return nil
+		}, func() error {
+			t.Fatal("lost hold reached the final check")
 			return nil
 		})
 		requireSwitchOutcome(t, result, UpdateSwitchUnproved)
@@ -1056,8 +1108,11 @@ func TestUpdateSwitchCallerCheckKeepsPrior(t *testing.T) {
 						restore()
 					}
 				}()
-				result := f.apply(s, false, before, func() error {
+				result := f.applyChecks(s, false, before, func() error {
 					restore = row.change(t, f)
+					return nil
+				}, func() error {
+					t.Fatal("changed prior reached the final check")
 					return nil
 				})
 				requireSwitchOutcome(t, result, UpdateSwitchUnproved)
@@ -1068,5 +1123,206 @@ func TestUpdateSwitchCallerCheckKeepsPrior(t *testing.T) {
 			})
 			managedTestOK(t, err)
 		})
+	}
+}
+
+func TestUpdateSwitchWithLiveGate(t *testing.T) {
+	for _, moment := range []struct {
+		name string
+		step probe.LiveMoment
+		next probe.SwitchNext
+	}{
+		{"intent", probe.BeforeIntent, probe.SwitchGiveUp},
+		{"commit", probe.BeforeCommit, probe.SwitchHold},
+	} {
+		t.Run(moment.name, func(t *testing.T) {
+			for _, loss := range []string{"full_refusal", "process_ended", "line_closed", "round_expired", "after_commit"} {
+				if loss == "after_commit" && moment.step != probe.BeforeCommit {
+					continue
+				}
+				t.Run(loss, func(t *testing.T) {
+					f := newUpdateSwitchFixture(t)
+					var refuseFull bool
+					var deadline time.Time
+					refused := errors.New("recorded process changed")
+					gate, programs, kill := switchPublisherGate(t, func(ctx context.Context) error {
+						deadline, _ = ctx.Deadline()
+						if refuseFull {
+							return refused
+						}
+						return nil
+					}, loss == "process_ended" || loss == "after_commit")
+					pair := f.pair
+					var afterRound func()
+					f.pair = updatePairTestAdapter{pair, func(ctx context.Context, root string) error {
+						if afterRound != nil {
+							step := afterRound
+							afterRound = nil
+							step()
+						}
+						return pair.RevalidatePair(ctx, root)
+					}}
+					err := f.run(t, func(s UpdateSession, private *updateSession) {
+						before := f.ready(t, s, false)
+						if moment.step == probe.BeforeCommit {
+							full, final := gate.Checks(probe.BeforeIntent)
+							intent := f.applyChecks(s, false, before, full, final)
+							requireSwitchOutcome(t, intent, UpdateSwitchReplaced)
+							if next := gate.Resolve(probe.BeforeIntent, switchGatePublication(intent.Outcome)); next != probe.SwitchCommit {
+								t.Fatalf("intent next step = %v, want commit", next)
+							}
+							before = intent.After
+						}
+						old := switchNamedBytes(t, f.journal)
+						refuseFull = loss == "full_refusal"
+						full, final := gate.Checks(moment.step)
+						if loss == "after_commit" {
+							private.switchProbe.at = func(point managedPublicationPoint) error {
+								if point == managedRenamed {
+									kill()
+								}
+								return nil
+							}
+						}
+						result := f.applyChecks(s, moment.step == probe.BeforeCommit, before, func() error {
+							if err := full(); err != nil {
+								return err
+							}
+							switch loss {
+							case "process_ended":
+								afterRound = kill
+							case "line_closed":
+								afterRound = func() { managedTestOK(t, programs[1].Close()) }
+							case "round_expired":
+								afterRound = func() { time.Sleep(time.Until(deadline)) }
+							}
+							return nil
+						}, final)
+						next := gate.Resolve(moment.step, switchGatePublication(result.Outcome))
+						if loss == "after_commit" {
+							requireSwitchOutcome(t, result, UpdateSwitchReplaced)
+							if next != probe.SwitchForward {
+								t.Fatalf("read-back commit next step = %v, want forward", next)
+							}
+							return
+						}
+						requireSwitchOutcome(t, result, UpdateSwitchNotReplaced)
+						if result.Publication.Stages.RenameTried || switchNamedBytes(t, f.journal) != old {
+							t.Fatal("a refused gate changed the old journal bytes")
+						}
+						if next != moment.next {
+							t.Fatalf("refused switch next step = %v, want %v", next, moment.next)
+						}
+					})
+					managedTestOK(t, err)
+				})
+			}
+		})
+	}
+}
+
+func switchGatePublication(outcome UpdateSwitchOutcome) probe.SwitchPublication {
+	switch outcome {
+	case UpdateSwitchNotReplaced:
+		return probe.SwitchNotReplaced
+	case UpdateSwitchReplaced:
+		return probe.SwitchReplaced
+	default:
+		return probe.SwitchUnproved
+	}
+}
+
+func switchPublisherGate(t *testing.T, checkProcesses func(context.Context) error, child bool) (*probe.SwitchGate, [2]*probe.ProgramLink, func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	now := time.Now()
+	peer := probe.Peer{Network: "unix", Address: "/candidate/socket"}
+	role := probe.LiveRole{Image: "program", Instance: "instance", Attempt: "attempt_abcdefghijklmnop",
+		Peer: probe.Peer{Network: peer.Network, Address: probe.AddressFingerprint(peer.Address)}}
+	plan := probe.LivePlan{
+		Installation: "installation", Operation: "update-1", Generation: 2,
+		Candidate: probe.Candidate{Identity: "candidate", Database: "private_db", Role: "proof_reader",
+			DefaultAccount: "99d3d288-9be3-4d78-88ef-e8160d3aaf59", Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+		Core: 18, Sync: 9, PostmasterStart: 1730000000000000,
+		Server: role, Worker: role, DeliveryDeadline: now.Add(3 * time.Second), HoldDeadline: now.Add(9 * time.Second),
+		SampleLimit: time.Second,
+	}
+	plan.Worker.Instance, plan.Worker.Attempt = "worker-instance", "attempt_bcdefghijklmnopq"
+	judge, reason := probe.NewLiveJudge(plan, rand.Reader)
+	if reason != probe.LiveOK {
+		t.Fatalf("live plan refused: %v", reason)
+	}
+	var lines [2]*probe.UpdateLink
+	var programs [2]*probe.ProgramLink
+	for i, role := range [...]string{probe.ServerRole, probe.WorkerRole} {
+		grant, _ := judge.Grant(role)
+		line, file, err := probe.NewLink()
+		managedTestOK(t, err)
+		t.Cleanup(func() { _ = line.Close() })
+		program, err := probe.OpenProgramLink(file, grant.Binding)
+		managedTestOK(t, err)
+		t.Cleanup(func() { _ = program.Close() })
+		channel := program.Channel()
+		managedTestOK(t, line.SendGrant(ctx, grant, func(_, _ uint64) bool { return true }))
+		_, err = channel.TakeGrant(ctx)
+		managedTestOK(t, err)
+		proof := probe.Proof{Candidate: plan.Candidate.Identity, Marker: plan.Candidate.Marker, Peer: peer,
+			Database: plan.Candidate.Database, Role: plan.Candidate.Role, SessionRole: plan.Candidate.Role, ReadOnly: true,
+			BackendPID: 123 + int64(i), PostmasterStart: plan.PostmasterStart, Core: plan.Core, Sync: plan.Sync,
+			DefaultAccount: plan.Candidate.DefaultAccount}
+		answer := probe.Answer{Version: probe.Version, Binding: grant.Binding, Process: grant.Binding.Process, Proof: proof}
+		managedTestOK(t, channel.SendAnswer(ctx, answer))
+		accepted, err := line.ReceiveAnswer(ctx)
+		managedTestOK(t, err)
+		if reason := judge.AcceptAnswer(role, accepted, time.Now()); reason != probe.LiveOK {
+			t.Fatalf("proof answer refused: %v", reason)
+		}
+		lines[i], programs[i] = line, program
+		go switchPublisherProgram(ctx, channel, answer)
+	}
+	pid, kill := os.Getpid(), func() {}
+	if child {
+		command := exec.CommandContext(ctx, "/bin/cat")
+		stdin, err := command.StdinPipe()
+		managedTestOK(t, err)
+		managedTestOK(t, command.Start())
+		pid = command.Process.Pid
+		kill = func() {
+			if command.ProcessState == nil {
+				_ = command.Process.Kill()
+				_ = stdin.Close()
+				_ = command.Wait()
+			}
+		}
+		t.Cleanup(kill)
+	}
+	var handles [3]*os.File
+	for i, process := range [...]int{pid, os.Getpid(), os.Getpid()} {
+		fd, err := unix.PidfdOpen(process, 0)
+		managedTestOK(t, err)
+		handle := os.NewFile(uintptr(fd), "switch process")
+		t.Cleanup(func() { _ = handle.Close() })
+		handles[i] = handle
+	}
+	gate, err := probe.NewSwitchGate(ctx, judge, lines[0], lines[1], handles, checkProcesses, func(context.Context) error { return nil })
+	managedTestOK(t, err)
+	t.Cleanup(func() { gate.Abandon() })
+	return gate, programs, kill
+}
+
+func switchPublisherProgram(ctx context.Context, channel probe.Channel, answer probe.Answer) {
+	p := answer.Proof
+	for seq := uint64(1); ; seq++ {
+		request, err := channel.NextRequest(ctx)
+		if err != nil || request.Kind != probe.RequestSample {
+			return
+		}
+		sample := probe.Sample{Version: answer.Version, Binding: answer.Binding, Round: request.Round, Sequence: seq,
+			BackendPID: p.BackendPID, PostmasterStart: p.PostmasterStart, Marker: p.Marker, Database: p.Database,
+			Role: p.Role, SessionRole: p.SessionRole, ReadOnly: p.ReadOnly}
+		if channel.SendSample(ctx, sample) != nil {
+			return
+		}
 	}
 }

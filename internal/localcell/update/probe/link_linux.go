@@ -73,6 +73,7 @@ type proofLink struct {
 type UpdateLink struct {
 	*proofLink
 	dev, ino uint64
+	answer   Answer
 }
 
 // ProgramLink owns the restricted program's end of a single proof attempt.
@@ -95,7 +96,7 @@ func NewLink() (*UpdateLink, *os.File, error) {
 		_ = unix.Close(fds[1])
 		return nil, nil, err
 	}
-	return &UpdateLink{local.proofLink, uint64(stat.Dev), stat.Ino}, os.NewFile(uintptr(fds[1]), "proof endpoint"), nil
+	return &UpdateLink{proofLink: local.proofLink, dev: uint64(stat.Dev), ino: stat.Ino}, os.NewFile(uintptr(fds[1]), "proof endpoint"), nil
 }
 
 // OpenProgramLink takes ownership, retaining the original fd for the launch check.
@@ -329,13 +330,27 @@ func (l *ProgramLink) sendAnswer(ctx context.Context, answer Answer) error {
 // ReceiveAnswer preserves the observed address as a base64url SHA-256 fingerprint.
 func (l *UpdateLink) ReceiveAnswer(ctx context.Context) (Answer, error) {
 	var wire linkAnswer
+	var answer Answer
 	err := linkExchange(ctx, l.proofLink, 1, false, &wire, func() bool {
-		return wire.Binding == bindingDigest(l.binding) && linkNetwork(wire.Network) && validProofFingerprint(wire.Address)
+		if wire.Binding != bindingDigest(l.binding) || !linkNetwork(wire.Network) || !validProofFingerprint(wire.Address) {
+			return false
+		}
+		answer = wire.answer(l.binding, wire.Address)
+		l.answer = answer
+		return true
 	})
 	if err != nil {
 		return Answer{}, err
 	}
-	return wire.answer(l.binding, wire.Address), nil
+	return answer, nil
+}
+
+func (l *UpdateLink) switchReady(answer Answer) bool {
+	if l == nil || l.proofLink == nil || !l.mu.TryLock() {
+		return false
+	}
+	defer l.mu.Unlock()
+	return l.turn == 2 && l.answer == answer && l.idle() == nil
 }
 
 func (l *ProgramLink) sendSample(ctx context.Context, sample Sample) error {

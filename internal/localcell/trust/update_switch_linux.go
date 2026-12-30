@@ -17,15 +17,15 @@ type UpdateSwitchResult struct {
 	ReceiptIdentity string
 }
 
-func (s *updateSession) publishActivationIntent(expected UpdateObservation, source HandoffPredecessor, target, binding string, check func() error) UpdateSwitchResult {
-	return s.switchActivation(expected, source, target, binding, check, 0)
+func (s *updateSession) publishActivationIntent(expected UpdateObservation, source HandoffPredecessor, target, binding string, check, finalCheck func() error) UpdateSwitchResult {
+	return s.switchActivation(expected, source, target, binding, check, finalCheck, 0)
 }
 
-func (s *updateSession) publishActivationCommit(expected UpdateObservation, source HandoffPredecessor, target, binding string, check func() error) UpdateSwitchResult {
-	return s.switchActivation(expected, source, target, binding, check, 1)
+func (s *updateSession) publishActivationCommit(expected UpdateObservation, source HandoffPredecessor, target, binding string, check, finalCheck func() error) UpdateSwitchResult {
+	return s.switchActivation(expected, source, target, binding, check, finalCheck, 1)
 }
 
-func (s *updateSession) switchActivation(expected UpdateObservation, source HandoffPredecessor, target, binding string, check func() error, step int) (result UpdateSwitchResult) {
+func (s *updateSession) switchActivation(expected UpdateObservation, source HandoffPredecessor, target, binding string, check, finalCheck func() error, step int) (result UpdateSwitchResult) {
 	result.Publication = UpdatePublicationEvidence{Record: UpdatePublicationHandoff, FirstError: ReasonInstallationInvalid}
 	if !s.mu.TryLock() {
 		s.switchBlocked.Store(true)
@@ -57,12 +57,16 @@ func (s *updateSession) switchActivation(expected UpdateObservation, source Hand
 		return result
 	}
 
-	next, receipt, err := s.activationSwitchImage(before, source, target, binding, step)
-	result.ReceiptIdentity = receipt
-	result.Publication.FirstError = err
-	if err == nil {
+	var next string
+	if check == nil || finalCheck == nil {
+		result.Publication.FirstError = ReasonStateInvalid
+	} else {
+		next, result.ReceiptIdentity, result.Publication.FirstError = s.activationSwitchImage(before, source, target, binding, step)
+	}
+	if result.Publication.FirstError == nil {
 		probe := s.switchProbe
 		probe.beforeRename = check
+		probe.finalCheck = finalCheck
 		id := before.handoffRecord.identity
 		probe.priorIdentity = &[2]uint64{id.Device, id.Inode}
 		result.Publication = s.publishUpdateRecordWith(func(work func() error) error { return work() },

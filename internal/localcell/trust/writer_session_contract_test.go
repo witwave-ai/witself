@@ -324,12 +324,13 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	raw, err := os.ReadFile(name)
 	requireInstallationPublishFixture(t, err)
 	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
-	const switchSignature = "func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult"
+	const switchSignature = "func(UpdateObservation, HandoffPredecessor, string, string, func() error, func() error) UpdateSwitchResult"
+	const singleCheckSignature = "func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult"
 	wantFields := []string{"HostSession UpdateHostSession", "Observe", "Revalidate", "ProjectEntry", "ProjectBinding",
-		"PublishActivationIntent " + switchSignature, "PublishActivationCommit " + switchSignature,
 		"ObserveStages func(operations []string, members map[string]update.StageMember) (map[string]update.StageObservation, error)",
 		"Sweep func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)",
-		"GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)"}
+		"GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)",
+		"PublishActivationIntent " + switchSignature, "PublishActivationCommit " + switchSignature}
 	wantWiring := []string{"HostSession=s", "Observe=s.observe", "Revalidate=s.revalidate", "ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding",
 		"PublishActivationIntent=s.publishActivationIntent", "PublishActivationCommit=s.publishActivationCommit",
 		"ObserveStages=s.observeStages", "Sweep=s.sweepStage", "GenerationCapacity=s.generationCapacity"}
@@ -347,8 +348,10 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		{"binding_wired_to_entry", "s.projectBinding", "s.projectEntry"},
 		{"intent_wired_to_commit", "s.publishActivationIntent", "s.publishActivationCommit"},
 		{"commit_wired_to_intent", "s.publishActivationCommit", "s.publishActivationIntent"},
+		{"intent_single_check", "PublishActivationIntent " + switchSignature, "PublishActivationIntent " + singleCheckSignature},
+		{"commit_single_check", "PublishActivationCommit " + switchSignature, "PublishActivationCommit " + singleCheckSignature},
 		{"caller_supplies_receipt", "PublishActivationCommit " + switchSignature,
-			"PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, ActivationReceipt, func() error) UpdateSwitchResult"},
+			"PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, ActivationReceipt, func() error, func() error) UpdateSwitchResult"},
 		{"unreviewed_stage_observer", "s.observeStages", "s.uncheckedStageObservation"},
 		{"unreviewed_sweep", "s.sweepStage", "s.uncheckedSweep"},
 		{"unreviewed_generation_capacity", "s.generationCapacity", "s.uncheckedGenerationCapacity"},

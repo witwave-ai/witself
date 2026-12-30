@@ -454,6 +454,78 @@ func TestManagedPublicationLegacyStages(t *testing.T) {
 	}
 }
 
+func TestManagedPublicationFinalCheck(t *testing.T) {
+	destination := managedTestDestinations[2]
+	refused := errors.New("final check refused")
+	for _, row := range []struct {
+		name string
+		err  error
+	}{{"rename", nil}, {"refuse", refused}} {
+		t.Run(row.name, func(t *testing.T) {
+			root, verifyEvidence := managedTestFixture(t, destination)
+			named := filepath.Join(root, destination.dir, destination.name)
+			prior := managedTestStat(t, named)
+			info, err := unixPrivateRecordInfo(prior)
+			managedTestOK(t, err)
+			identity := [2]uint64(info.identity[:2])
+			var full, heldAfterFull, finalAccepted, renamed bool
+			var finalCalls int
+			probe := managedPublicationProbe{
+				priorIdentity: &identity,
+				at: func(managedPublicationPoint) error {
+					if finalAccepted && !renamed {
+						t.Fatal("publication hook ran between the final check and rename")
+					}
+					return nil
+				},
+				beforeRename: func() error {
+					full = true
+					return nil
+				},
+				checkHolds: func() error {
+					if finalAccepted && !renamed {
+						t.Fatal("holds were checked between the final check and rename")
+					}
+					heldAfterFull = full
+					return nil
+				},
+				finalCheck: func() error {
+					finalCalls++
+					if !heldAfterFull {
+						t.Fatal("final check preceded the full check or its hold recheck")
+					}
+					finalAccepted = row.err == nil
+					return row.err
+				},
+				rename: func(dir *os.Root, pending, name string) error {
+					if !finalAccepted {
+						t.Fatal("rename preceded an accepted final check")
+					}
+					renamed = true
+					return dir.Rename(pending, name)
+				},
+			}
+			target := destination.open(t, root)
+			outcome, stages, err := target.publish(managedTestChange(), probe, true)
+			if finalCalls != 1 || err != row.err {
+				t.Fatalf("final check calls = %d, error = %v", finalCalls, err)
+			}
+			if row.err == nil {
+				if !renamed || outcome != managedPublished || !stages.Renamed || !stages.RenameTried {
+					t.Fatal("accepted final check lost replacement evidence")
+				}
+				managedTestFile(t, named, managedTestNext, nil)
+			} else {
+				if renamed || outcome != managedUnchanged || stages.Renamed || stages.RenameTried || stages.Check != UpdatePublicationOld {
+					t.Fatal("refused final check lost old-image evidence")
+				}
+				managedTestFile(t, named, managedTestPrevious, prior)
+			}
+			verifyEvidence()
+		})
+	}
+}
+
 func TestManagedPublicationHoldLoss(t *testing.T) {
 	d := managedTestDestinations[2]
 	lost := errors.New("modeled exclusion loss")

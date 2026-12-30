@@ -591,6 +591,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != publication || owner != "managedPublicationProbe" && owner != "(*managedPublicationProbe).revalidateHolds") &&
 							(path != session || owner != "(*updateSession).publishUpdateRecordWith" && owner != "(*updateSession).settleUpdateRecord") &&
 							(path != host || owner != "withUpdateHost")
+					case "finalCheck":
+						referenced = (path != publication || owner != "managedPublicationProbe" && owner != "(*managedRecordTarget).publishRecord") &&
+							(path != switchStep || !slices.Contains([]string{"(*updateSession).publishActivationIntent",
+								"(*updateSession).publishActivationCommit", "(*updateSession).switchActivation"}, owner))
 					case "checkPublicationEffect":
 						sweepEffect := path == updateSweepFile &&
 							slices.Contains([]string{"(*updateSession).stageEffect", "(*updateSession).observeStages", "(*updateSession).sweepStage"}, owner)
@@ -746,6 +750,8 @@ const (
 	updateLiveProbeFile    = updateProbePath + "/live.go"
 	updateProbeSupplier    = updateProbePath + "/dial_linux.go"
 	updateProbeLink        = updateProbePath + "/link_linux.go"
+	updateProbeSwitch      = updateProbePath + "/switch.go"
+	updateProbeSwitchLinux = updateProbePath + "/switch_linux.go"
 	updateProbeOrder       = updateProbePath + "/order.go"
 	updateProbeOrderLinux  = updateProbePath + "/order_linux.go"
 	updateProbeOrderOther  = updateProbePath + "/order_other.go"
@@ -762,6 +768,12 @@ func checkUpdateProbeBoundary(report func(string, ...any), fset *token.FileSet, 
 		name, _ := strconv.Unquote(imported.Path.Value)
 		if path == updateLiveProbeFile && (imported.Name != nil || !slices.Contains(updateLiveProbeImports, name)) {
 			report("%s: live update judgement imports %s", fset.PositionFor(imported.Pos(), false), name)
+		}
+		if path == updateProbeSwitch {
+			report("%s: switch decision imports %s", fset.PositionFor(imported.Pos(), false), name)
+		}
+		if path == updateProbeSwitchLinux && (imported.Name != nil || !slices.Contains(updateProbeSwitchLinuxImports, name)) {
+			report("%s: private switch gate imports %s", fset.PositionFor(imported.Pos(), false), name)
 		}
 		if strings.HasPrefix(path, updateProbePath+"/") {
 			switch name {
@@ -781,12 +793,39 @@ func updateLiveProbeName(name string) bool {
 	return strings.HasPrefix(name, "Live") || strings.HasPrefix(name, "live") || slices.Contains(updateLiveProbeNames, name)
 }
 
+func updateSwitchUsesLive(path, owner, member string) bool {
+	if path == updateProbeSwitch {
+		return owner == "nextSwitch" && slices.Contains([]string{"LiveMoment", "BeforeIntent", "BeforeCommit"}, member)
+	}
+	if path != updateProbeSwitchLinux {
+		return false
+	}
+	switch member {
+	case "LiveJudge", "LivePending", "switchClaimed":
+		return owner == "NewSwitchGate"
+	case "liveJudgement":
+		return owner == "NewSwitchGate" || owner == "switchGate"
+	case "LiveMoment":
+		return slices.Contains([]string{"switchGate", "(*switchGate).Checks", "(*switchGate).full", "(*switchGate).final", "(*switchGate).Resolve"}, owner)
+	case "BeforeIntent":
+		return owner == "NewSwitchGate"
+	case "BeforeCommit":
+		return owner == "(*switchGate).Resolve"
+	case "LiveOK":
+		return slices.Contains([]string{"(*switchGate).full", "(*switchGate).sample", "(*switchGate).final"}, owner)
+	case "ask":
+		return owner == "(*switchGate).full"
+	}
+	return false
+}
+
 func checkUpdateLiveProbeReferences(report func(string, ...any), fset *token.FileSet, path, owner string, declaration ast.Node) {
 	if path != updateLiveProbeFile {
 		ast.Inspect(declaration, func(node ast.Node) bool {
 			if id, ok := node.(*ast.Ident); ok && updateLiveProbeName(id.Name) {
 				if path == updateProbeLink && owner == "(*ProgramLink).sendAnswer" && id.Name == "AddressFingerprint" ||
 					path == updateProbeLink && (owner == "linkExchange" || owner == "(*UpdateLink).ReceiveAnswer") && id.Name == "validProofFingerprint" ||
+					updateSwitchUsesLive(path, owner, id.Name) ||
 					path == updateProbeOrder && owner == "(programOrder).valid" && id.Name == "liveRecordMember" {
 					return true
 				}
@@ -846,6 +885,22 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 	switch directory {
 	case updateProbePath + "/":
 		checkUpdateLiveProbeReferences(report, fset, path, owner, declaration)
+		if path == updateProbeSwitch || path == updateProbeSwitchLinux {
+			if owner == "init" {
+				report("%s: private switch gate declares init", fset.PositionFor(declaration.Pos(), false))
+			}
+			checkPrivateProbeInitializer(report, fset, declaration, "switch gate")
+			if path == updateProbeSwitchLinux {
+				checkUpdateSwitchHandleReferences(report, fset, declaration)
+			}
+		} else {
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				if id, ok := node.(*ast.Ident); ok && slices.Contains(updateProbeSwitchNames, id.Name) {
+					report("%s: private switch gate member %s is reachable from %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
+				}
+				return true
+			})
+		}
 		if path != updateProbeSupplier {
 			ast.Inspect(declaration, func(node ast.Node) bool {
 				if id, ok := node.(*ast.Ident); ok && slices.Contains(updateProbeSupplierNames[:], id.Name) {
@@ -862,11 +917,14 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 			ast.Inspect(declaration, func(node ast.Node) bool {
 				if id, ok := node.(*ast.Ident); ok {
 					switch id.Name {
-					case "NewLink", "OpenProgramLink", "UpdateLink", "ProgramLink", "SendGrant", "SendRequest", "ReceiveAnswer", "ReceiveSample",
+					case "NewLink", "OpenProgramLink", "UpdateLink", "ProgramLink", "SendGrant", "SendRequest", "ReceiveAnswer", "ReceiveSample", "switchReady",
 						"proofLink", "linkError", "linkGrant", "linkAnswer", "linkSample", "linkPacket", "linkTurns", "maxLinkPacket",
 						"linkExchange", "readLinkPacket", "linkNetwork", "bindingDigest",
 						"errLinkClosed", "errLinkPacket", "errLinkOrder", "errLinkLimit", "errLinkPeer":
 						if id.Name == "OpenProgramLink" && path == updateProbeOrderLinux && owner == "readProgramOrder" {
+							return true
+						}
+						if path == updateProbeSwitchLinux && updateSwitchUsesLink(owner, id.Name) {
 							return true
 						}
 						report("%s: private proof link member %s is reachable from %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
@@ -943,6 +1001,36 @@ func checkUpdateProbeReferences(report func(string, ...any), fset *token.FileSet
 	if main && !mainHasWrapper {
 		report("%s: main does not call restricted entry %s", fset.PositionFor(declaration.Pos(), false), wrapper)
 	}
+}
+
+func checkUpdateSwitchHandleReferences(report func(string, ...any), fset *token.FileSet, declaration ast.Node) {
+	ast.Inspect(declaration, func(node ast.Node) bool {
+		if selector, ok := node.(*ast.SelectorExpr); ok {
+			if namespace, ok := selector.X.(*ast.Ident); ok {
+				name := selector.Sel.Name
+				if namespace.Name == "os" && name != "File" || namespace.Name == "unix" && !slices.Contains([]string{"Poll", "PollFd", "POLLIN", "Getrandom", "GRND_NONBLOCK"}, name) {
+					report("%s: private switch gate uses %s.%s", fset.PositionFor(selector.Pos(), false), namespace.Name, name)
+				}
+			}
+		}
+		return true
+	})
+}
+
+func updateSwitchUsesLink(owner, member string) bool {
+	switch member {
+	case "linkError":
+		return owner == "errSwitchProof"
+	case "UpdateLink":
+		return owner == "switchGate" || owner == "NewSwitchGate"
+	case "switchReady":
+		return owner == "NewSwitchGate" || owner == "(*switchGate).final"
+	case "SendRequest":
+		return owner == "(*switchGate).sample" || owner == "(*switchGate).release"
+	case "ReceiveSample":
+		return owner == "(*switchGate).sample"
+	}
+	return false
 }
 
 func updateProbeMainOrder(call *ast.CallExpr, wrapper, reader string) (*ast.Ident, *ast.Ident) {
@@ -1052,6 +1140,16 @@ func TestUpdateHoldProbeReferenceFixtures(t *testing.T) {
 		{"caller_import", "cmd/witself/main.go", "var _ probe.Sample\n", "private update probe import outside its restricted entry"},
 		{"link_init", updateProbeLink, "func init() { NewLink() }\n", "private proof link declares init"},
 		{"link_initializer", updateProbeLink, "var link, file, err = NewLink()\n", "private proof link calls from a package initializer"},
+		{"switch_init", updateProbeSwitchLinux, "func init() {}\n", "private switch gate declares init"},
+		{"switch_initializer", updateProbeSwitchLinux, "var gate = NewSwitchGate()\n", "private switch gate calls from a package initializer"},
+		{"switch_decision_import", updateProbeSwitch, "import \"os\"\n", "switch decision imports os"},
+		{"switch_driver_import", updateProbeSwitchLinux, "import \"path/filepath\"\n", "private switch gate imports path/filepath"},
+		{"switch_driver_open", updateProbeSwitchLinux, "import \"os\"\nfunc open() { _ = os.Open }\n", "private switch gate uses os.Open"},
+		{"switch_driver_unix_open", updateProbeSwitchLinux, "import \"golang.org/x/sys/unix\"\nfunc open() { _ = unix.Open }\n", "private switch gate uses unix.Open"},
+		{"switch_historical_evidence", updateProbeSwitchLinux, "func NewSwitchGate() { _ = ReadLiveEvidence }\n", "live update judgement member ReadLiveEvidence outside live.go"},
+		{"switch_open_program_endpoint", updateProbeSwitchLinux, "func NewSwitchGate() { _ = OpenProgramLink }\n", "private proof link member OpenProgramLink is reachable from NewSwitchGate"},
+		{"switch_in_program_order", updateProbeOrderLinux, "func readProgramOrder() { _ = NewSwitchGate }\n", "private switch gate member NewSwitchGate is reachable from readProgramOrder"},
+		{"switch_in_worker_entry", updateProbeWorkerEntry, forward + "var gate = probe.NewSwitchGate\n", "private proof member NewSwitchGate outside its role's restricted entry"},
 		{"order_init", updateProbeOrderLinux, "func init() {}\n", "private program order declares init"},
 		{"order_initializer", updateProbeOrder, "var order = decodeOrder()\n", "private program order calls from a package initializer"},
 		{"order_reader_in_probe", updateProbePath + "/probe.go", "var entry = ProgramOrderReader\n", "private program order member ProgramOrderReader is reachable from entry"},

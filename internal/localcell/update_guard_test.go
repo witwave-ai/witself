@@ -100,6 +100,11 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["checkPublicationEffect"] = true
 	helpers["PublishActivationIntent"] = true
 	helpers["PublishActivationCommit"] = true
+	for _, name := range updateProbeSwitchNames {
+		if name == "NewSwitchGate" || strings.HasPrefix(name, "Switch") {
+			helpers[name] = true
+		}
+	}
 	helpers["ValidOperationIdentifier"] = true
 	helpers["ValidAttemptIdentifier"] = true
 	helpers["ValidProcessNumber"] = true
@@ -451,6 +456,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_publication_query", `var result = (*UpdateHold).PublicationAttempted`, "", true},
 		{"shipped_activation_intent", `func shipped(session any) { _ = session.PublishActivationIntent }`, "", true},
 		{"shipped_activation_commit", `func shipped(session any) { _ = session.PublishActivationCommit }`, "", true},
+		{"shipped_switch_gate", `func shipped() { _ = probe.NewSwitchGate }`, "", true},
 		{"shipped_update_identifier", `var result = update.ValidOperationIdentifier`, "", true},
 		{"shipped_update_attempt", `var result = update.ValidAttemptIdentifier`, "", true},
 		{"shipped_update_pid", `var result = update.ValidProcessNumber`, "", true},
