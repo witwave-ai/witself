@@ -19,6 +19,7 @@ func serviceAdapterRemovalAdmission(ctx context.Context, owner string, d Service
 	return serviceAdapterAdmissionForStep(ctx, owner, d, artifactDir, "remove", false)
 }
 
+//nolint:unused // The Windows build has no adapter that repairs automatic start.
 func serviceAdapterRepairAdmission(ctx context.Context, owner string, d ServiceDescriptor, artifactDir string) (*Cell, ServiceDescriptor, func(), error) {
 	return serviceAdapterAdmissionForStep(ctx, owner, d, artifactDir, "enablement_repair", true)
 }
