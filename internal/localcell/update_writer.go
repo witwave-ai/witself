@@ -126,3 +126,30 @@ func (c *Cell) AdmitServiceRegistration(ctx context.Context) error {
 	}
 	return nil
 }
+
+// ErrRemovalBlocked identifies an update or maintenance fence that prevents removal.
+var ErrRemovalBlocked = errors.New("local cell removal blocked")
+
+type guardedRemovalKey struct{}
+
+// WithGuardedRemoval marks calls shared with other operations. The caller
+// must retain the installation record lock until those calls return.
+func WithGuardedRemoval(ctx context.Context) context.Context {
+	return context.WithValue(ctx, guardedRemovalKey{}, true)
+}
+
+func guardedRemoval(ctx context.Context) bool { return ctx.Value(guardedRemovalKey{}) == true }
+
+// RemovalAllows reads the fence and then the operation journal. The caller holds
+// the operation lock through the effect when available. Without it, the caller
+// holds the installation record lock and checks immediately before the effect.
+func (c *Cell) RemovalAllows(ctx context.Context) error {
+	err := c.maintenanceFenceAllows(ctx, 0)
+	if err == nil {
+		err = c.updateLineAllows(ctx)
+	}
+	if errors.Is(err, errMaintenanceFenceActive) || errors.Is(err, ErrUpdateOpen) {
+		return errors.Join(ErrRemovalBlocked, err)
+	}
+	return err
+}

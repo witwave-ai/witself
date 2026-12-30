@@ -1696,14 +1696,15 @@ func TestRemoveBindingNotInstalled(t *testing.T) {
 	}
 }
 
+func removeMaintenanceFence(t *testing.T, root string) {
+	t.Helper()
+	removeJSON(t, root, "journal/maintenance.json", map[string]any{"generation": 1, "operation_id": "update-1", "since": "2026-01-01T00:00:00Z"})
+}
+
 // Some cells cannot be settled, whatever programs a removal has. A good record
 // changes none of these answers, and the next removal gives the same one.
 func TestRemoveUnsettled(t *testing.T) {
 	const previous = "linux:previous:1"
-	maintenance := func(t *testing.T, root string) {
-		t.Helper()
-		removeJSON(t, root, "journal/maintenance.json", map[string]any{"generation": 1, "operation_id": "update-1", "since": "2026-01-01T00:00:00Z"})
-	}
 	for _, row := range []struct {
 		name    string
 		put     func(t *testing.T, root string) []int // What has to live on.
@@ -1726,14 +1727,14 @@ func TestRemoveUnsettled(t *testing.T) {
 			return nil
 		}, RemoveFailed, false},
 		{"maintenance", func(t *testing.T, root string) []int {
-			maintenance(t, root)
+			removeMaintenanceFence(t, root)
 			return []int{removeLivePostgres(t, root)}
-		}, RemoveBusy, true},
+		}, RemoveUnfinished, false},
 		{"maintenance_and_nothing_alive", func(t *testing.T, root string) []int {
-			maintenance(t, root)
+			removeMaintenanceFence(t, root)
 			removeOpenOperation(t, root, "start")
 			return nil
-		}, RemoveFailed, true},
+		}, RemoveUnfinished, false},
 		{"unmatched_server", func(t *testing.T, root string) []int {
 			other := removeChild(t)
 			removeProcess(t, root, "server", other, "wrong")

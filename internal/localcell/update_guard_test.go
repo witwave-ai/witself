@@ -340,13 +340,14 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		}
 		for _, declaration := range file.Decls {
 			violations = append(violations, updateExitProofViolations(name, declaration)...)
+			violations = append(violations, updateRemovalFoundationViolations(name, declaration)...)
 			switch declaration := declaration.(type) {
 			case *ast.FuncDecl:
 				if declaration.Name.Name == "Update" || declaration.Name.Name == "repairUpdate" {
 					violations = append(violations, name+": public update or Repair bridge was reintroduced")
 				}
 				key := updateDeclarationKey{name, updateReceiverName(declaration), declaration.Name.Name}
-				if inventory[key] && key != ordinaryWriter {
+				if inventory[key] && key != ordinaryWriter || key == (updateDeclarationKey{updateWriterFile, "Cell", "RemovalAllows"}) {
 					continue
 				}
 				startReader := key == (updateDeclarationKey{"update_writer.go", "Cell", "updateLineAllows"})
@@ -401,6 +402,216 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	}
 	sort.Strings(violations)
 	return violations
+}
+
+const updateWriterFile = "update_writer.go"
+
+var updateRemovalNames = map[string]bool{
+	"RemovalAllows": true, "updateLineAllows": true, "ErrUpdateOpen": true,
+	"ErrRemovalBlocked": true, "setServiceDesiredStateForRemoval": true,
+	"WithGuardedRemoval": true, "guardedRemoval": true, "guardedRemovalKey": true,
+}
+
+// These bodies connect an otherwise private update observation to removal. A
+// body pin also prevents a caller through that observation reaching an update
+// writer or taking a lock that its caller must already hold.
+var updateRemovalBodyPins = map[updateDeclarationKey]string{
+	{updateWriterFile, "Cell", "updateLineAllows"}: `progress, err := c.readJournal(ctx)
+if err != nil { return err }
+if progress.pending != nil && progress.pending.Operation == "update" { return ErrUpdateOpen }
+return ctx.Err()`,
+	{updateWriterFile, "Cell", "RemovalAllows"}: `err := c.maintenanceFenceAllows(ctx, 0)
+if err == nil { err = c.updateLineAllows(ctx) }
+if errors.Is(err, errMaintenanceFenceActive) || errors.Is(err, ErrUpdateOpen) { return errors.Join(ErrRemovalBlocked, err) }
+return err`,
+	{updateWriterFile, "", "WithGuardedRemoval"}: `return context.WithValue(ctx, guardedRemovalKey{}, true)`,
+	{updateWriterFile, "", "guardedRemoval"}:     `return ctx.Value(guardedRemovalKey{}) == true`,
+}
+
+var updateRemovalCallPins = map[updateDeclarationKey][]string{
+	{"removal_hold.go", "Cell", "ReconcileRemovalBoot"}:                   {"c.RemovalAllows(ctx)"},
+	{"removal_hold.go", "Cell", "StopInterruptedInstall"}:                 {"c.RemovalAllows(ctx)"},
+	{"service_descriptor.go", "Cell", "setServiceDesiredStateForRemoval"}: {"guardedRemoval(ctx)", "c.RemovalAllows(ctx)"},
+	{"service_descriptor.go", "Cell", "RepairService"}:                    {"c.setServiceDesiredStateForRemoval(ctx)", "guardedRemoval(ctx)", "c.RemovalAllows(ctx)"},
+	{"service_control_exit.go", "Cell", "exitServiceHostForRemoval"}: {
+		"c.setServiceDesiredStateForRemoval(ctx)",
+		"guardedRemoval(ctx)", "c.RemovalAllows(ctx)",
+		"guardedRemoval(ctx)", "c.RemovalAllows(ctx)",
+	},
+	{"service_systemd_adapter.go", "systemdUserAdapter", "Remove"}: {"errors.Is(err, ErrRemovalBlocked)", "guardedRemoval(ctx)", "cell.RemovalAllows(ctx)"},
+}
+
+func updateRemovalFoundationViolations(file string, declaration ast.Decl) []string {
+	fn, _ := declaration.(*ast.FuncDecl)
+	var expected []string
+	var receiver *ast.Ident
+	if fn != nil {
+		key := updateDeclarationKey{file, updateReceiverName(fn), fn.Name.Name}
+		if source := updateRemovalBodyPins[key]; source != "" {
+			statements := admissionStatements(source)
+			if fn.Body == nil || len(fn.Body.List) != len(statements) {
+				return []string{file + ": changed removal admission body " + fn.Name.Name}
+			}
+			for index, want := range statements {
+				if admissionNodeText(fn.Body.List[index]) != want {
+					return []string{file + ": changed removal admission body " + fn.Name.Name}
+				}
+			}
+			return nil
+		}
+		expected = updateRemovalCallPins[key]
+		if key.receiver == "systemdUserAdapter" {
+			receiver = maintenanceUnixAdapterCellBinding(fn)
+		} else if fn.Recv != nil && len(fn.Recv.List[0].Names) == 1 {
+			receiver = fn.Recv.List[0].Names[0]
+		}
+	}
+	declarations := map[string]string{
+		"ErrUpdateOpen":     `ErrUpdateOpen = errors.New("local cell update unfinished")`,
+		"ErrRemovalBlocked": `ErrRemovalBlocked = errors.New("local cell removal blocked")`,
+		"guardedRemovalKey": "guardedRemovalKey struct{}",
+	}
+	var calls []string
+	var violations []string
+	admitted := map[ast.Node]bool{}
+	ast.Inspect(declaration, func(node ast.Node) bool {
+		if admitted[node] {
+			return false
+		}
+		switch node := node.(type) {
+		case *ast.FuncDecl:
+			if slices.Contains(expected, "guardedRemoval(ctx)") && node.Name.Name == "setServiceDesiredStateForRemoval" {
+				admitted[node.Name] = true
+			}
+		case *ast.ValueSpec:
+			if file == updateWriterFile && len(node.Names) == 1 && admissionNodeText(node) == declarations[node.Names[0].Name] {
+				return false
+			}
+		case *ast.TypeSpec:
+			if file == updateWriterFile && admissionNodeText(node) == declarations[node.Name.Name] {
+				return false
+			}
+		case *ast.CallExpr:
+			var name string
+			switch callee := node.Fun.(type) {
+			case *ast.SelectorExpr:
+				name = callee.Sel.Name
+				if id, ok := callee.X.(*ast.Ident); len(expected) > 0 && name == "Is" && ok && id.Name == "errors" &&
+					len(node.Args) == 2 && admissionNodeText(node.Args[1]) == "ErrRemovalBlocked" {
+					const comparison = "errors.Is(err, ErrRemovalBlocked)"
+					if slices.Contains(expected, comparison) && admissionNodeText(node) == comparison {
+						admitted[node.Args[1]] = true
+						calls = append(calls, comparison)
+					}
+				}
+				binding, ok := callee.X.(*ast.Ident)
+				if !ok || receiver == nil || binding.Obj == nil || binding.Obj != receiver.Obj {
+					return true
+				}
+			case *ast.Ident:
+				name = callee.Name
+			}
+			if updateRemovalNames[name] && fn != nil && len(node.Args) > 0 && leaseWaitOwnContext(fn, node.Args[0]) {
+				call := admissionNodeText(node)
+				if slices.Contains(expected, call) {
+					admitted[node.Fun] = true
+					calls = append(calls, call)
+				}
+			}
+		case *ast.SelectorExpr:
+			if updateRemovalNames[node.Sel.Name] {
+				violations = append(violations, file+": unexpected removal admission selector "+node.Sel.Name)
+				return false
+			}
+		case *ast.Ident:
+			if updateRemovalNames[node.Name] {
+				violations = append(violations, file+": unexpected removal admission name "+node.Name)
+			}
+		}
+		return true
+	})
+	if fn != nil && !slices.Equal(calls, expected) {
+		violations = append(violations, file+": changed removal admission references "+fn.Name.Name)
+	}
+	if fn != nil && file == "service_control_exit.go" && fn.Name.Name == "exitServiceHostForRemoval" && !removalHostRequestOrder(fn) {
+		violations = append(violations, file+": changed removal request admission order")
+	}
+	if fn != nil && file == "removal_hold.go" && len(expected) != 0 && !removalHoldAdmissionOrder(fn) {
+		violations = append(violations, file+": changed removal hold admission order "+fn.Name.Name)
+	}
+	return violations
+}
+
+func removalHoldAdmissionOrder(fn *ast.FuncDecl) bool {
+	if fn.Body == nil {
+		return false
+	}
+	const own = `lock, err := acquireLock(ctx, c.cfg.Root, false)
+if err != nil { return err }
+if lock == nil { return ErrCellNotStopped }
+defer func() { _ = lock.Close() }()`
+	var before, after string
+	if fn.Name.Name == "StopInterruptedInstall" {
+		before = `if err := c.validateRoot(false); err != nil { return err }`
+		after = `if err := c.removalBoundary("before_interrupted_install_stop"); err != nil { return err }
+if err := c.RemovalAllows(ctx); err != nil { return err }
+progress, err := c.readJournal(ctx)`
+	} else {
+		before = `if observed.earlierBoot == "" { return nil }`
+		after = `if err := c.removalBoundary("before_boot_reconciliation"); err != nil { return err }
+if err := c.RemovalAllows(ctx); err != nil { return err }
+boot, err := serviceBootID()`
+	}
+	want := admissionStatements(before + "\n" + own + "\n" + after)
+	if len(fn.Body.List) < len(want) {
+		return false
+	}
+	for i, statement := range want {
+		if admissionNodeText(fn.Body.List[i]) != statement {
+			return false
+		}
+	}
+	return true
+}
+
+func removalHostRequestOrder(fn *ast.FuncDecl) bool {
+	if fn.Body == nil {
+		return false
+	}
+	stopped := admissionStatements(`if err := c.setServiceDesiredStateForRemoval(ctx); err != nil { return err }`)[0]
+	stop := admissionStatements(`if guardedRemoval(ctx) {
+ if err := c.RemovalAllows(ctx); err != nil {
+  if repeated { return errors.Join(ErrServiceRemovalFailed, err) }
+  return err
+ }
+}
+_, err := c.Control(ctx, "stop")`)
+	exit := admissionStatements(`if guardedRemoval(ctx) {
+ if err := c.RemovalAllows(ctx); err != nil { return errors.Join(ErrServiceRemovalFailed, err) }
+}
+session, err := c.startHostExitRequest(ctx, envelope)`)
+	matches := func(statements []ast.Stmt, want []string) bool {
+		return len(statements) >= 2 && admissionNodeText(statements[0]) == want[0] && admissionNodeText(statements[1]) == want[1]
+	}
+	hostless, stops, exits := 0, 0, 0
+	for i, statement := range fn.Body.List {
+		switch statement := statement.(type) {
+		case *ast.IfStmt:
+			if admissionNodeText(statement.Cond) == "!held" && len(statement.Body.List) > 0 &&
+				admissionNodeText(statement.Body.List[0]) == stopped {
+				hostless++
+			}
+			if matches(fn.Body.List[i:], exit) {
+				exits++
+			}
+		case *ast.ForStmt:
+			if statement.Init != nil && admissionNodeText(statement.Init) == "repeated := false" && statement.Cond == nil &&
+				statement.Post != nil && admissionNodeText(statement.Post) == "repeated = true" && matches(statement.Body.List, stop) {
+				stops++
+			}
+		}
+	}
+	return hostless == 1 && stops == 1 && exits == 1
 }
 
 func isUpdateFilePresent(sources map[string]*ast.File) bool {
@@ -478,6 +689,41 @@ func TestUpdateFoundationsRemainUnwired(t *testing.T) {
 			}
 			if violations := updateFoundationViolations(sources); len(violations) != 0 {
 				t.Fatalf("update foundations are wired: %s", strings.Join(violations, "; "))
+			}
+		})
+	}
+}
+
+func TestUpdateRemovalFoundationGuardFixtures(t *testing.T) {
+	control := admissionReadSources(t)
+	for _, row := range []struct {
+		name, file, from, to, want string
+	}{
+		{"alias", "service_boot.go", "", `var removalAlias = (*Cell).RemovalAllows`, "unexpected removal admission selector RemovalAllows"},
+		{"marker", "service_boot.go", "", `func qualify(ctx context.Context) { _ = WithGuardedRemoval(ctx) }`, "unexpected removal admission name WithGuardedRemoval"},
+		{"other_foundation", "update_owner.go", "", `func (c *Cell) bad(ctx context.Context) { _ = c.updateLineAllows(ctx) }`, "unexpected removal admission selector updateLineAllows"},
+		{"fence_order", updateWriterFile, "if err == nil {\n\t\terr = c.updateLineAllows(ctx)", "if err != nil {\n\t\terr = c.updateLineAllows(ctx)", "changed removal admission body RemovalAllows"},
+		{"stop_retry_order", "service_control_exit.go", "repeated = true {", "repeated = false {", "changed removal request admission order"},
+		{"operation_hold", "removal_hold.go", "acquireLock(ctx, c.cfg.Root, false)", "acquireLock(ctx, c.cfg.Root, true)", "changed removal hold admission order StopInterruptedInstall"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			source := strings.ReplaceAll(control[row.file], "\r\n", "\n")
+			mutant := source + "\n" + row.to + "\n"
+			if row.from != "" {
+				mutant = strings.Replace(source, row.from, row.to, 1)
+				if mutant == source {
+					t.Fatal("removal source mutation did not change its site")
+				}
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				candidate := referencesEnding(map[string]string{
+					"update_fence.go": "package localcell\ntype maintenanceFence struct{}",
+					row.file:          mutant,
+				}, ending)
+				want := []string{row.file + ": " + row.want}
+				if got := updateFoundationViolations(candidate); !slices.Equal(got, want) {
+					t.Fatalf("removal guard mutation with %q reported %v, want %v", ending, got, want)
+				}
 			}
 		})
 	}
@@ -1179,6 +1425,15 @@ return cell.updateLineAllows(ctx)`, "cell")
 	if fn.Name.Name == "setServiceDesiredStateLocked" {
 		// Only the full setter predicate permits this one nested path.
 		statements = fn.Body.List[3].(*ast.IfStmt).Body.List
+	}
+	if fn.Name.Name == "RepairService" {
+		for _, statement := range fn.Body.List {
+			branch, ok := statement.(*ast.IfStmt)
+			if ok && admissionNodeText(branch.Cond) == "guardedRemoval(ctx)" {
+				statements = []ast.Stmt{branch.Else}
+				break
+			}
+		}
 	}
 	for index, statement := range statements {
 		conditional, ok := statement.(*ast.IfStmt)

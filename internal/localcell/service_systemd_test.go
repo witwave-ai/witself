@@ -1580,6 +1580,88 @@ func TestServiceSystemdSyncAfterDisable(t *testing.T) {
 	}
 }
 
+// Observe the scope read immediately before an admission without modifying it.
+type removalAdmissionTestContext struct {
+	context.Context
+	beforeLook func()
+}
+
+func (ctx removalAdmissionTestContext) Value(key any) any {
+	if _, marker := key.(guardedRemovalKey); marker {
+		ctx.beforeLook()
+	}
+	return ctx.Context.Value(key)
+}
+
+func TestServiceSystemdRemoveChecksUpdateAfterDrain(t *testing.T) {
+	for _, block := range []struct {
+		name  string
+		cause error
+	}{{"open_line", ErrUpdateOpen}, {"fence", errMaintenanceFenceActive}} {
+		t.Run(block.name, func(t *testing.T) {
+			a, d, m := systemdEnablementFixture(t)
+			if err := a.Apply(t.Context(), ServicePlan{Spec: d, RequiredPrivilege: "user"}); err != nil {
+				t.Fatal(err)
+			}
+			unitBefore := unixServiceArtifactSnapshot(t, a.unitDir)
+			var cellBefore map[string]serviceMaintenanceEntry
+			ctx := removalAdmissionTestContext{Context: WithGuardedRemoval(t.Context()), beforeLook: func() {
+				if cellBefore != nil {
+					t.Fatal("systemd removal reached the admission more than once")
+				}
+				serviceRemovalLocksHeld(t, m.cell)
+				plantServiceRemovalBlock(t, m.cell, block.cause)
+				cellBefore = serviceMaintenanceSnapshot(t, m.cell)
+			}}
+			err := a.Remove(ctx, d)
+			if cellBefore == nil {
+				t.Fatal("systemd removal never reached the admission")
+			}
+			if m.disabled || !reflect.DeepEqual(unitBefore, unixServiceArtifactSnapshot(t, a.unitDir)) {
+				t.Fatal("systemd removal disabled the registration or changed its artifacts")
+			}
+			serviceMaintenanceUnchanged(t, m.cell, cellBefore)
+			if !errors.Is(err, ErrRemovalBlocked) || !errors.Is(err, block.cause) || !errors.Is(err, ErrServiceRemovalFailed) {
+				t.Fatalf("systemd removal admission returned %v", err)
+			}
+			serviceRemovalLocksFree(t, m.cell)
+		})
+	}
+}
+
+func TestServiceSystemdRemovePreservesDrainRefusal(t *testing.T) {
+	for _, block := range []struct {
+		name  string
+		cause error
+	}{{"open_line", ErrUpdateOpen}, {"fence", errMaintenanceFenceActive}} {
+		t.Run(block.name, func(t *testing.T) {
+			a, d, m := systemdEnablementFixture(t)
+			owner, err := serviceOwner()
+			if err != nil {
+				t.Fatal("could not identify the fixture owner")
+			}
+			d.UID, a.uid = owner, owner
+			m.descriptor = d
+			unixServicePersistDescriptor(t, m.cell, d)
+			if err := a.Apply(t.Context(), ServicePlan{Spec: d, RequiredPrivilege: "user"}); err != nil {
+				t.Fatal(err)
+			}
+			a.drain = nil
+			plantServiceRemovalBlock(t, m.cell, block.cause)
+			cellBefore := serviceMaintenanceSnapshot(t, m.cell)
+			unitBefore := unixServiceArtifactSnapshot(t, a.unitDir)
+			err = a.Remove(WithGuardedRemoval(t.Context()), d)
+			if !errors.Is(err, ErrRemovalBlocked) || !errors.Is(err, block.cause) || errors.Is(err, ErrServiceRemovalFailed) {
+				t.Fatalf("systemd adapter changed its pre-effect drain refusal: %v", err)
+			}
+			if m.disabled || !reflect.DeepEqual(unitBefore, unixServiceArtifactSnapshot(t, a.unitDir)) {
+				t.Fatal("systemd drain refusal changed the registration")
+			}
+			serviceMaintenanceUnchanged(t, m.cell, cellBefore)
+		})
+	}
+}
+
 func TestServiceSystemdRemoveLateEnablement(t *testing.T) {
 	a, d, m := systemdEnablementFixture(t)
 	if err := a.Apply(t.Context(), ServicePlan{Spec: d, RequiredPrivilege: "user"}); err != nil {

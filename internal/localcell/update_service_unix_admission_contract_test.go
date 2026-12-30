@@ -348,7 +348,8 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 				failures = append(failures, systemdAdapterEffectFailures(fn)...)
 				continue
 			}
-			removalOwner := fn.Name.Name == "Remove" && updateReceiverName(fn) == receiver && maintenanceRemovalAdmissionOwner(filename, fn) == ""
+			removalOwner := receiver == "launchdAgentAdapter" && fn.Name.Name == "Remove" && updateReceiverName(fn) == receiver &&
+				maintenanceRemovalAdmissionOwner(filename, fn) == ""
 			ast.Inspect(fn, func(node ast.Node) bool {
 				if selector, ok := node.(*ast.SelectorExpr); ok {
 					switch selector.Sel.Name {
@@ -839,8 +840,10 @@ const serviceUnixDrainGuards = `if err := a.drain(ctx, d); err != nil { return s
 if err := cell.exitServiceHostForRemoval(ctx); err != nil { return serviceAdapterReadFailure(ctx, err, serviceSystemdError(ErrServiceRemovalFailed, "remove:host_exit", "host_exit_failed")) }`
 
 var serviceAdapterDrainGuards = map[string]string{
-	"service_systemd_adapter.go:systemdUserAdapter.Remove": serviceUnixDrainGuards,
-	"service_launchd.go:launchdAgentAdapter.Remove":        serviceUnixDrainGuards,
+	"service_systemd_adapter.go:systemdUserAdapter.Remove": strings.Replace(serviceUnixDrainGuards,
+		`if err := cell.exitServiceHostForRemoval(ctx); err != nil { return`,
+		`if err := cell.exitServiceHostForRemoval(ctx); err != nil { if errors.Is(err, ErrRemovalBlocked) { return err }; return`, 1),
+	"service_launchd.go:launchdAgentAdapter.Remove": serviceUnixDrainGuards,
 	"service_windows_task.go:windowsLogonTaskAdapter.Remove": `if err := a.drain(ctx, d); err != nil { return serviceAdapterReadFailure(ctx, err, windowsTaskError(ErrServiceRemovalFailed, "remove:host_exit", 0, "host_exit_failed")) }
 if err := cell.exitServiceHostForRemoval(ctx); err != nil { return serviceAdapterReadFailure(ctx, err, windowsTaskError(ErrServiceRemovalFailed, "remove:host_exit", 0, "host_exit_failed")) }`,
 }
@@ -878,6 +881,7 @@ func TestServiceAdapterDrainGuardSourceContract(t *testing.T) {
 	sources := admissionReadSources(t)
 	const systemd, launchd, task = "service_systemd_adapter.go", "service_launchd.go", "service_windows_task.go"
 	const hook, builtin = "if err := a.drain(ctx, d); err != nil {", "if err := cell.exitServiceHostForRemoval(ctx); err != nil {"
+	const removalCause = "\n\t\t\tif errors.Is(err, ErrRemovalBlocked) {\n\t\t\t\treturn err\n\t\t\t}"
 	const kept, typeOnly = "\n\t\t\treturn serviceAdapterReadFailure(ctx, err, ", "\n\t\t\treturn serviceReadFailure(err, "
 	for _, fixture := range []struct{ name, filename, old, replacement, invariant string }{
 		{"none", "", "", "", ""},
@@ -886,10 +890,11 @@ func TestServiceAdapterDrainGuardSourceContract(t *testing.T) {
 		{"task_builtin_runs_on", task, builtin, "if err := cell.exitServiceHostForRemoval(ctx); err != nil && !serviceContextLeaseCut(ctx, err) {", "windowsLogonTaskAdapter.Remove"},
 		{"systemd_hook_runs_on", systemd, hook, "if err := a.drain(ctx, d); err != nil && !serviceContextLeaseCut(ctx, err) {", "systemdUserAdapter.Remove"},
 		{"systemd_builtin_detached", systemd, builtin, "if err := cell.exitServiceHostForRemoval(context.Background()); err != nil {", "systemdUserAdapter.Remove"},
-		{"systemd_builtin_type_only", systemd, builtin + kept, builtin + typeOnly, "systemdUserAdapter.Remove"},
+		{"systemd_builtin_type_only", systemd, builtin + removalCause + kept, builtin + removalCause + typeOnly, "systemdUserAdapter.Remove"},
 		{"launchd_builtin_type_only", launchd, builtin + kept, builtin + typeOnly, "launchdAgentAdapter.Remove"},
 		{"task_builtin_type_only", task, builtin + kept, builtin + typeOnly, "windowsLogonTaskAdapter.Remove"},
-		{"systemd_builtin_fixed", systemd, builtin + kept + "serviceSystemdError(", builtin + "\n\t\t\treturn (serviceSystemdError(", "systemdUserAdapter.Remove"},
+		{"systemd_builtin_fixed", systemd, builtin + removalCause + kept + "serviceSystemdError(", builtin + removalCause + "\n\t\t\treturn (serviceSystemdError(", "systemdUserAdapter.Remove"},
+		{"systemd_builtin_hides_removal_blocker", systemd, builtin + removalCause, builtin, "systemdUserAdapter.Remove"},
 		{"systemd_builtin_removed", systemd, builtin, "if false {", "systemdUserAdapter.Remove"},
 	} {
 		for _, ending := range []string{"LF", "CRLF"} {

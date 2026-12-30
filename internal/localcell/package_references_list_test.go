@@ -65,7 +65,7 @@ github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivatePostgresOpen 
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenRoot github.com/witwave-ai/witself/internal/runtimeconfig.OpenSpoolRoot
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHold github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHoldPath github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateNameIdentity github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenFlush
 openPrivateFile openPrivateReader openPrivateWriter openPlainReader openPostgresReader readPrivateFile readPostgresFile createPrivateTemp
-openLockFile openRegular openRegularBy openRegularWriter readRegular openServiceRecord openAdmissionRecord openWindowsServiceSnapshot readServiceRecordJSON readManifestJSON readManifestBy readWindowsTaskRecord readJSON readMaintenanceFenceJSON
+openLockFile openRegular openRegularBy openRegularWriter readRegular openServiceRecord openAdmissionRecord openWindowsServiceSnapshot readServiceRecordJSON readManifestJSON readManifestBy readWindowsTaskRecord readJSON readMaintenanceFenceJSON (*Cell).RemovalAllows
 (*Cell).observePostmaster (*Cell).postmaster (*Cell).checkOldPostmaster
 syncDirectory installPostgresSyncForTest (*Cell).openCheckpointSource (*Cell).holdCheckpoint (*Cell).holdRecovery
 (reflect.Value).Call (reflect.Value).CallSlice (reflect.Value).Method (reflect.Value).MethodByName (reflect.Type).Method (reflect.Type).MethodByName
@@ -585,9 +585,9 @@ reinstall.go
 	(*Cell).startRetainedPostgres (*Cell).bindServiceProcessBoot
 removal_hold.go
 	import context errors os strconv strings
-	(*Cell).ReconcileRemovalBoot (*Cell).reconcileOldBoot acquireLock
+	(*Cell).ReconcileRemovalBoot (*Cell).RemovalAllows (*Cell).reconcileOldBoot acquireLock
 	(*Cell).HoldForRemoval acquireLock
-	(*Cell).StopInterruptedInstall acquireLock openPostgresReader readRegular removePrivateFile
+	(*Cell).StopInterruptedInstall (*Cell).RemovalAllows acquireLock openPostgresReader readRegular removePrivateFile
 	(*Cell).proveStopped (*Cell).postmaster readJSON
 removal_retention.go
 	import context errors os time
@@ -638,7 +638,7 @@ service_control_endpoint.go
 	(*Cell).removeOwnedServiceControlEndpointBy openServiceRecord privateDir removeServiceEndpointFile
 service_control_exit.go
 	import bytes context crypto/rand encoding/base32 encoding/json errors fmt io net net/http os runtime strconv strings sync syscall time
-	(*Cell).exitServiceHostForRemoval (*Cell).postmaster readJSON
+	(*Cell).exitServiceHostForRemoval (*Cell).RemovalAllows x2 (*Cell).postmaster readJSON
 	(*Cell).serveHostExit (*os.File).Write x2
 	(*Cell).serviceHostExitIdentity readServiceRecordJSON
 	(*Cell).serviceHostLeaseHeld openLockFile
@@ -680,12 +680,13 @@ service_binding.go
 service_descriptor.go
 	import context crypto/rand encoding/base64 errors io os os/user path/filepath reflect runtime strconv strings
 	(*Cell).PrepareService (*Cell).updateLineAllows (*Cell).writeServiceDescriptor privateDir writeAtomicBytes
-	(*Cell).RepairService (*Cell).writeServiceDescriptor
+	(*Cell).RepairService (*Cell).RemovalAllows (*Cell).writeServiceDescriptor
 	(*Cell).commitServiceFault (*Cell).writeServiceDescriptor
 	(*Cell).readServiceDescriptorForOwner privateDir readManifestBy readManifestJSON readServiceRecordJSON
 	(*Cell).serviceControlSecret openServiceRecord
 	(*Cell).serviceControlSecretBy privateDir
 	(*Cell).setServiceDesiredStateLocked (*Cell).updateLineAllows (*Cell).writeServiceDescriptor
+	(*Cell).setServiceDesiredStateForRemoval (*Cell).RemovalAllows
 	(*Cell).writeServiceDescriptor removePrivateFile syncDirectory writeAtomic x2
 	openServiceRecord openPrivateReader openRegularBy
 	validateServiceHost path/filepath.EvalSymlinks x2
@@ -771,7 +772,7 @@ service_systemd.go
 service_systemd_adapter.go
 	import bytes context encoding/json errors fmt io os path/filepath reflect strings syscall time
 	(*systemdUserAdapter).Apply (*Cell).updateLineAllows (*os.File).Write (*systemdUserAdapter).admitStartEffect x6 (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit x3 os.Link os.OpenFile os.Remove x2
-	(*systemdUserAdapter).Remove os.Remove
+	(*systemdUserAdapter).Remove (*Cell).RemovalAllows os.Remove
 	(*systemdUserAdapter).RepairEnablement (*Cell).updateLineAllows (*systemdUserAdapter).admitStartEffect x3 os.Mkdir os.Symlink
 	(*systemdUserAdapter).admitStartEffect (*Cell).updateLineAllows
 	(*systemdUserAdapter).capabilityForRoot (*systemdUserAdapter).inspectDirectories

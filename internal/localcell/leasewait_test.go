@@ -214,7 +214,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).proveUpdateRestrictedExit", "(updateStore).proveUpdateExit", "(updateStore).proveUpdateDeparture", "(updateStore).proveUpdateExitWith",
 	"(updateStore).proveUpdateExitStage", "(updateStore).observeUpdateExitAttempt", "(updateStore).stopUpdateExitProcess", "(*processSurvey).runUpdatePass",
 	"(*Cell).step", "(*Cell).begin", "(*Cell).syncLifecycleJournalPrefix", "(*Cell).finish", "(*Cell).discardJournalTail", "(*Cell).finishRemoval", "(*Cell).finishRetainedRemoval",
-	"(*Cell).postmaster", "(*Cell).observePostmaster", "(*Cell).maintenanceFenceAllows", "(*Cell).OrdinaryWriterAdvice", "(*Cell).updateLineAllows", "(*Cell).settleUpdateJournalClosure", "(*Cell).refuseBeforeLockNames", "(*Cell).password", "(*Cell).logFile", "(*Cell).childEnvironment",
+	"(*Cell).postmaster", "(*Cell).observePostmaster", "(*Cell).maintenanceFenceAllows", "(*Cell).OrdinaryWriterAdvice", "(*Cell).updateLineAllows", "(*Cell).settleUpdateJournalClosure", "(*Cell).refuseBeforeLockNames", "(*Cell).password", "(*Cell).logFile", "(*Cell).childEnvironment", "(*Cell).RemovalAllows",
 	"(*Cell).prepareComponentPorts", "(*Cell).prepareComponentPortsFor", "(*Cell).credentialPassword", "(*Cell).validatePrincipalPasswords", "(*Cell).makePrincipalPasswords",
 	"(*Cell).principalDSN", "(*Cell).maintenanceDSN", "(*Cell).lastValueFreeDiagnostic", "(*Cell).admitReinstall", "(*Cell).reinstallAvailable", "(*Cell).finishReinstall",
 	"(*Cell).checkpointOps", "(*Cell).checkpointSummaries", "(*Cell).closeCheckpointFailure", "(*Cell).closeCheckpointLeftover", "(*Cell).listCheckpoints",
@@ -237,15 +237,15 @@ var leaseWaitServiceOpeners = strings.Fields(`(*Cell).serviceDescriptor (*Cell).
 (*Cell).removeServiceControlEndpoint (*Cell).reconcileServiceBoot (*Cell).reconcileServiceBootLocked (*Cell).reconcileStartBoot (*Cell).reconcileOldBoot (*Cell).checkOldPostmaster (*Cell).proveStopped (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader
 serviceAdapterAdmission serviceAdapterRemovalAdmission serviceAdapterRepairAdmission serviceAdapterAdmissionForStep serviceAdapterExistingLocks (*systemdUserAdapter).ownedUnit (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).admitStartEffect
 (*launchdAgentAdapter).ownedPlist (*launchdAgentAdapter).cleanupPartial
-(*Cell).serviceHostExitIdentity (*Cell).validateHostExitEnvelope (*Cell).newHostExitEnvelope (*Cell).serviceHostLeaseHeld (*Cell).retainServiceExitHost (*Cell).exitServiceHostForRemoval
+(*Cell).serviceHostExitIdentity (*Cell).validateHostExitEnvelope (*Cell).newHostExitEnvelope (*Cell).serviceHostLeaseHeld (*Cell).retainServiceExitHost (*Cell).exitServiceHostForRemoval (*Cell).setServiceDesiredStateForRemoval
 (*Cell).acquireServiceLease (*Cell).acquireServiceLeaseWithBoot (*Cell).acquireServiceLeaseForPlatform
 (*Cell).readServiceBinding (*Cell).AdmitServicePreparation
 (*Cell).ServiceHealth (*Cell).healthPrincipal (*Cell).healthDSN (*Cell).healthStore (*Cell).serviceAPICredential (*Cell).serviceLiveTree
 (*Cell).prepareSelectedHealthCredential (*Cell).verifyStartAccount (*supervisor).load (*supervisor).rememberProcesses`)
 
 var leaseWaitServiceCalls = map[string]string{
-	"removal_hold.go:(*Cell).ReconcileRemovalBoot":              "acquireLock proveStopped reconcileOldBoot",
-	"removal_hold.go:(*Cell).StopInterruptedInstall":            "acquireLock readJournal readRegular recoverPostgresRecord",
+	"removal_hold.go:(*Cell).ReconcileRemovalBoot":              "RemovalAllows acquireLock proveStopped reconcileOldBoot",
+	"removal_hold.go:(*Cell).StopInterruptedInstall":            "RemovalAllows acquireLock readJournal readRegular recoverPostgresRecord",
 	"removal_hold.go:(*Cell).HoldForRemoval":                    "acquireLock proveStopped",
 	"removal_hold.go:(*Cell).proveStopped":                      "postmaster readJSON",
 	drillProcessAdmissionFile + ":(*Cell).admitDrillProcess":    "checkDrillCopyBindings checkDrillProfileRecord drillCopyOpen drillCopySameName drillProfileBytesMatch drillSourceCold drillSourceIntent verifyClone",
@@ -378,7 +378,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_process_linux.go:updateProcessHolds":                  "checkUpdateStore",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Inspect":    "ownedUnit",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Apply":      "admitStartEffect admitStartEffect admitStartEffect admitStartEffect admitStartEffect admitStartEffect cleanupPartial maintenanceFenceAllows ownedUnit serviceAdapterAdmission updateLineAllows",
-	"service_systemd_adapter.go:(*systemdUserAdapter).Remove":     "exitServiceHostForRemoval maintenanceFenceAllows ownedUnit serviceAdapterRemovalAdmission serviceAdapterRemovalHostLock",
+	"service_systemd_adapter.go:(*systemdUserAdapter).Remove":     "RemovalAllows exitServiceHostForRemoval ownedUnit serviceAdapterRemovalAdmission serviceAdapterRemovalHostLock",
 	"service_systemd_adapter.go:(*systemdUserAdapter).ownedUnit":  "openPlainReader",
 	"service_launchd.go:(*launchdAgentAdapter).Inspect":           "ownedPlist",
 	"service_launchd.go:(*launchdAgentAdapter).Apply":             "cleanupPartial maintenanceFenceAllows ownedPlist ownedPlist serviceAdapterAdmission",
@@ -479,7 +479,7 @@ var leaseWaitServiceCalls = map[string]string{
 
 	"service_control_exit.go:(*Cell).ExitServiceHost":              "newHostExitEnvelope retainServiceExitHost",
 	"service_control_exit.go:(*Cell).controlExitHost":              "newHostExitEnvelope retainServiceExitHost",
-	"service_control_exit.go:(*Cell).exitServiceHostForRemoval":    "newHostExitEnvelope own postmaster readJSON retainServiceExitHost serviceDescriptor serviceHostLeaseHeld serviceHostLeaseHeld",
+	"service_control_exit.go:(*Cell).exitServiceHostForRemoval":    "RemovalAllows RemovalAllows newHostExitEnvelope own postmaster readJSON retainServiceExitHost serviceDescriptor serviceHostLeaseHeld serviceHostLeaseHeld setServiceDesiredStateForRemoval",
 	"service_control_exit.go:(*Cell).newHostExitEnvelope":          "serviceHostExitIdentity",
 	"service_control_exit.go:(*Cell).retainServiceExitHost":        "serviceDescriptor",
 	"service_control_exit.go:(*Cell).serveHostExit":                "validateHostExitEnvelope",
@@ -524,7 +524,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_control.go:(*Cell).serveServiceControlForPlatform":        "listenRunServiceControl readServiceControlSecret removeServiceControlEndpoint",
 	"service_control_exit.go:(*Cell).startHostExitRequest":             "readServiceControlSecret validateHostExitEndpoint",
 	"service_descriptor.go:(*Cell).PrepareService":                     "maintenanceFenceAllows own readManifest serviceControlSecret serviceControlSecret serviceDescriptor updateLineAllows",
-	"service_descriptor.go:(*Cell).RepairService":                      "maintenanceFenceAllows own serviceDescriptor",
+	"service_descriptor.go:(*Cell).RepairService":                      "RemovalAllows maintenanceFenceAllows own serviceDescriptor setServiceDesiredStateForRemoval",
 	"service_descriptor.go:(*Cell).SetServiceDesiredState":             "own setServiceDesiredStateLocked",
 	"service_binding.go:(*Cell).AdmitServicePreparation":               "maintenanceFenceAllows updateLineAllows",
 	"service_binding.go:(*Cell).readServiceBinding":                    "openRegularBy",
@@ -541,6 +541,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_writer.go:(*Cell).updateLineAllows":                        "readJournal settleUpdateJournalClosure",
 	"update_writer.go:(*Cell).OrdinaryWriterAdvice":                    "readMaintenanceFence updateLineAllows",
 	"update_writer.go:(*Cell).settleUpdateJournalClosure":              "openRegularWriter",
+	"service_descriptor.go:(*Cell).setServiceDesiredStateForRemoval":   "RemovalAllows own setServiceDesiredStateLocked",
+	"update_writer.go:(*Cell).RemovalAllows":                           "maintenanceFenceAllows updateLineAllows",
 	"service_descriptor.go:(*Cell).setServiceFaulted":                  "commitServiceFault",
 	"service_maintenance.go:(*Cell).serviceMaintenanceObservation":     "maintenanceFenceAllows own readServiceDescriptor",
 	"service_repair_linux.go:(*faultRepair).stopPrograms":              "checkOldPostmaster postmaster processState",

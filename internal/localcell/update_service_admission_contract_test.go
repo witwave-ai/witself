@@ -47,7 +47,7 @@ if err == nil {
 if !errors.Is(err, os.ErrNotExist) { return err }
 ` + maintenanceReleasedAdmissionStatement + "\n" + linuxStartUpdateLineAdmissionStatement + `
 if err := privateDir(c.path("service"), true); err != nil { return err }`,
-	"RepairService": `if err := c.SetServiceDesiredState(ctx, "stopped"); err != nil { return err }
+	"RepairService": `if err := c.setServiceDesiredStateForRemoval(ctx); err != nil { return err }
 if err := c.Repair(ctx); err != nil { return err }
 if err := c.stopServiceChildren(ctx); err != nil { return err }
 lock, err := c.own(ctx, false)
@@ -55,7 +55,7 @@ if err != nil { return err }
 defer func() { _ = lock.Close() }()
 d, err := c.serviceDescriptor(ctx)
 if err != nil { return err }
-` + maintenanceReleasedAdmissionStatement + `
+` + repairServiceAdmissionStatement + `
 d.Faulted, d.Revision, d.RepairRevision = false, d.Revision+1, d.RepairRevision+1`,
 	"reconcileServiceBootLocked": `boot, err := serviceBootID()
 if err != nil { return err }
@@ -90,8 +90,16 @@ defer func() { _ = lock.Close() }()
 return c.deleteCheckpointLocked(ctx, options)`,
 }
 
+const repairServiceAdmissionStatement = `if guardedRemoval(ctx) {
+ c.serviceDescriptorBoundary("repair_acknowledgement", d)
+ if err := c.RemovalAllows(ctx); err != nil { return errors.Join(ErrServiceRemovalFailed, err) }
+} else if err := c.maintenanceFenceAllows(ctx, 0); err != nil { return err }`
+
 // maintenanceOwnerStatement is owner's admission (LC-LEASE-2C2).
 func maintenanceOwnerStatement(owner string) string {
+	if owner == "RepairService" {
+		return repairServiceAdmissionStatement
+	}
 	return map[bool]string{true: maintenanceReleasedAdmissionStatement, false: maintenanceAdmissionStatement}[owner == "Checkpoint" || owner == "DeleteCheckpoint" || owner == "PrepareService" || owner == "RepairService" || owner == "serviceMaintenanceObservation" || owner == "reconcileServiceBootLocked" || owner == "ServiceHealth"]
 }
 
@@ -463,7 +471,7 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 		case "service_descriptor.go":
 			expectedReferences = 3
 		case "service_systemd_adapter.go":
-			expectedReferences = 4
+			expectedReferences = 3
 		case "service_windows_task.go":
 			expectedReferences = 3
 		case "service_launchd.go":
@@ -472,7 +480,9 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			expectedReferences = 1
 		case "checkpoint.go":
 			expectedReferences = 2
-		case drillStartupAdmissionFile, serviceRepairFile, "update_writer.go":
+		case "update_writer.go":
+			expectedReferences = 2
+		case drillStartupAdmissionFile, serviceRepairFile:
 			expectedReferences = 1
 		}
 		if fileReferences != expectedReferences {

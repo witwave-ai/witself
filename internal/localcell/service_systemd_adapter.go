@@ -921,7 +921,7 @@ func (a *systemdUserAdapter) Remove(ctx context.Context, d ServiceIdentity) erro
 		return serviceSystemdError(ErrServiceOwnershipConflict, "remove:ownership", "not_owned")
 	}
 	// Draining needs the operation lock and must finish before either lock.
-	// The operation's own cut stays typed; every other failure is refused.
+	// The operation's own cut and a removal admission refusal stay typed.
 	if a.drain != nil {
 		if err := a.drain(ctx, d); err != nil {
 			return serviceAdapterReadFailure(ctx, err, serviceSystemdError(ErrServiceRemovalFailed, "remove:host_exit", "host_exit_failed"))
@@ -932,6 +932,9 @@ func (a *systemdUserAdapter) Remove(ctx context.Context, d ServiceIdentity) erro
 			return serviceSystemdError(ErrServiceRemovalFailed, "remove:host_exit", "host_exit_failed")
 		}
 		if err := cell.exitServiceHostForRemoval(ctx); err != nil {
+			if errors.Is(err, ErrRemovalBlocked) {
+				return err
+			}
 			return serviceAdapterReadFailure(ctx, err, serviceSystemdError(ErrServiceRemovalFailed, "remove:host_exit", "host_exit_failed"))
 		}
 	}
@@ -954,8 +957,12 @@ func (a *systemdUserAdapter) Remove(ctx context.Context, d ServiceIdentity) erro
 		return serviceSystemdError(ErrServiceRemovalFailed, "remove:host_lease", "unavailable")
 	}
 	defer releaseHost()
-	if err := cell.maintenanceFenceAllows(ctx, 0); err != nil {
-		return err
+	guarded := guardedRemoval(ctx)
+	if err := cell.RemovalAllows(ctx); err != nil {
+		if !guarded && errors.Is(err, errMaintenanceFenceActive) {
+			return errMaintenanceFenceActive
+		}
+		return serviceReadFailure(err, errors.Join(ErrServiceRemovalFailed, err))
 	}
 	observation, err = a.Inspect(ctx, d)
 	if err != nil {

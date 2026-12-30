@@ -1,6 +1,7 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -11,6 +12,48 @@ import (
 	"testing"
 	"time"
 )
+
+func placeRemovalHostBlocker(t *testing.T, c *Cell, blocker string) error {
+	t.Helper()
+	if blocker == "fence" {
+		updateTestFence(t, c)
+		return errMaintenanceFenceActive
+	}
+	if err := os.WriteFile(c.path("journal", "operations.jsonl"), []byte(journalUpdateTestOpen(journalUpdateTestID)), 0o600); err != nil {
+		t.Fatal("cannot publish the pending update fixture")
+	}
+	return ErrUpdateOpen
+}
+
+func TestRemovalHostStoppedAdmission(t *testing.T) {
+	for _, blocker := range []string{"line", "fence"} {
+		t.Run(blocker, func(t *testing.T) {
+			c, _ := descriptorTestCell(t)
+			if err := c.SetServiceDesiredState(t.Context(), "running"); err != nil {
+				t.Fatal("cannot prepare running intent without a host")
+			}
+			path := c.path("service", "descriptor.json")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal("cannot read the original descriptor")
+			}
+			var want error
+			c.observeServiceDescriptor = func(stage string, _ ServiceDescriptor) {
+				if stage == "removal_stopped" {
+					want = placeRemovalHostBlocker(t, c, blocker)
+				}
+			}
+			err = c.exitServiceHostForRemoval(WithGuardedRemoval(t.Context()))
+			after, readErr := os.ReadFile(path)
+			if readErr != nil || !bytes.Equal(before, after) {
+				t.Fatal("removal wrote stopped intent past the hostless admission")
+			}
+			if want == nil || !errors.Is(err, want) || !errors.Is(err, ErrRemovalBlocked) || errors.Is(err, ErrServiceRemovalFailed) {
+				t.Fatalf("hostless stopped admission returned %v, want %v", err, want)
+			}
+		})
+	}
+}
 
 func TestServiceHostExitChallenge(t *testing.T) {
 	for _, value := range []string{"", "A234567ABCDEFGHIJKLMNOPQRSTUVWXYZ", "aaaaaaaaaaaaaaaaaaaaaaaaab", "aaaaaaaaaaaaaaaaaaaaaaaaaa!", "../private"} {

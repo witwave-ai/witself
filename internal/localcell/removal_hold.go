@@ -31,6 +31,12 @@ func (c *Cell) StopInterruptedInstall(ctx context.Context) error {
 		return ErrCellNotStopped
 	}
 	defer func() { _ = lock.Close() }()
+	if err := c.removalBoundary("before_interrupted_install_stop"); err != nil {
+		return err
+	}
+	if err := c.RemovalAllows(ctx); err != nil {
+		return err
+	}
 	progress, err := c.readJournal(ctx)
 	if err != nil {
 		return err
@@ -135,6 +141,12 @@ func (c *Cell) ReconcileRemovalBoot(ctx context.Context, observed Inspection) er
 		return ErrCellNotStopped
 	}
 	defer func() { _ = lock.Close() }()
+	if err := c.removalBoundary("before_boot_reconciliation"); err != nil {
+		return err
+	}
+	if err := c.RemovalAllows(ctx); err != nil {
+		return err
+	}
 	boot, err := serviceBootID()
 	if err != nil {
 		return err

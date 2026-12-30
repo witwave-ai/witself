@@ -99,6 +99,7 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if err := removal.HoldRecord(ctx); err != nil {
 		return result, removeLockError(ctx, err)
 	}
+	ctx = localcell.WithGuardedRemoval(ctx)
 	if service.repair {
 		if err := service.chooseStopGeneration(ctx, root, first.Processes["postgres"].Alive); err != nil {
 			result.DirectoryAdvice = service.advice
@@ -111,7 +112,7 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if first.Interrupted != nil && first.Interrupted.Operation == "install" {
 		pending = first.Interrupted
 		if err := removeStopInstall(ctx, root, cell, first); err != nil {
-			return result, err
+			return result, removeAfterBoot(ctx, cell, first, err)
 		}
 	} else if err := cell.ReconcileRemovalBoot(ctx, first); err != nil {
 		return result, removeLockError(ctx, err)
@@ -119,7 +120,7 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	// Both repair and adapter removal take cell locks themselves.
 	if err := removeStopService(ctx, cell, &service); err != nil {
 		result.DirectoryAdvice = service.advice
-		return result, err
+		return result, removeAfterBoot(ctx, cell, first, err)
 	}
 	if ctx.Err() != nil {
 		return result, RemoveCancelled
@@ -148,7 +149,13 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		same = last.Locked && last.Manifest.InstallationID == r.InstallationID
 	}
 	if err == nil && sameOperation && same {
-		err = removeUnregistered(ctx, cell, root, &service)
+		if err = removeUnregistered(ctx, cell, root, &service); err == nil {
+			if blocked := cell.RemovalAllows(ctx); blocked != nil {
+				err = removeLockError(ctx, blocked)
+			}
+		}
+	} else if err == nil && same && last.Interrupted != nil && last.Interrupted.Operation == "update" {
+		err = RemoveUnfinished
 	} else {
 		err = RemoveFailed
 	}
@@ -159,7 +166,8 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		result.DirectoryAdvice = service.advice
 		// Repair, unregister and old-boot reconciliation can already have
 		// removed files. Only a read-only recheck can promise a refusal.
-		if !service.registered && !service.repair && maps.Equal(first.Processes, last.Processes) {
+		if !service.registered && !service.repair && maps.Equal(first.Processes, last.Processes) &&
+			(err != RemoveUnfinished || pending == nil) {
 			return result, err
 		}
 		return result, RemoveFailed
@@ -204,11 +212,25 @@ func removeLockError(ctx context.Context, err error) error {
 	switch {
 	case ctx.Err() != nil:
 		return RemoveCancelled
+	case errors.Is(err, localcell.ErrRemovalBlocked) && !errors.Is(err, localcell.ErrServiceRemovalFailed):
+		return RemoveUnfinished
 	case errors.Is(err, localcell.ErrLocked), errors.Is(err, localcell.ErrCellNotStopped), errors.Is(err, trust.ReasonInstallationBusy):
 		return RemoveBusy
 	default:
 		return RemoveFailed
 	}
+}
+
+// Boot reconciliation can already have removed a process record before a
+// later admission refuses. Only a read-only refusal can promise no change.
+func removeAfterBoot(ctx context.Context, cell *localcell.Cell, first localcell.Inspection, reason error) error {
+	if reason == RemoveUnfinished {
+		after, err := cell.Inspect(ctx)
+		if ctx.Err() != nil || err != nil || !maps.Equal(first.Processes, after.Processes) {
+			return removeLockError(ctx, RemoveFailed)
+		}
+	}
+	return reason
 }
 
 type removeService struct {
@@ -448,8 +470,9 @@ func removeStopService(ctx context.Context, cell *localcell.Cell, s *removeServi
 		}
 		if err := s.adapter.Remove(ctx, fresh); err != nil {
 			reason := removeServiceError(ctx, cell, s.descriptor.Root, err)
-			if reason == RemoveFailed {
+			if reason == RemoveFailed || (reason == RemoveUnfinished && s.repair) {
 				s.advice = localcell.ServiceDirectoryFailure(err)
+				return RemoveFailed
 			}
 			return reason
 		}
@@ -460,6 +483,9 @@ func removeStopService(ctx context.Context, cell *localcell.Cell, s *removeServi
 func removeServiceError(ctx context.Context, cell *localcell.Cell, root string, err error) error {
 	if ctx.Err() != nil {
 		return RemoveCancelled
+	}
+	if errors.Is(err, localcell.ErrRemovalBlocked) {
+		return removeLockError(ctx, err)
 	}
 	if errors.Is(err, localcell.ErrLocked) || errors.Is(err, localcell.ErrServiceHostActive) {
 		return RemoveBusy

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -139,6 +140,70 @@ func hostExitHealthyResponder(t *testing.T, commands <-chan serviceCommand) *ato
 	}()
 	t.Cleanup(func() { cancel(); <-done })
 	return &deliveries
+}
+
+func TestRemovalHostRequestAdmissionUnix(t *testing.T) {
+	for _, row := range []struct {
+		name       string
+		priorStops int
+		deferFirst bool
+	}{
+		{name: "stop"},
+		{name: "retry", priorStops: 1, deferFirst: true},
+		{name: "exit", priorStops: 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, blocker := range []string{"line", "fence"} {
+				t.Run(blocker, func(t *testing.T) {
+					c, commands := hostExitSocketFixture(t)
+					ctx, cancel := context.WithTimeout(t.Context(), c.cfg.Timeout)
+					var issued []string
+					finished := make(chan struct{})
+					go func() {
+						defer close(finished)
+						for {
+							select {
+							case cmd := <-commands:
+								issued = append(issued, cmd.action)
+								switch {
+								case cmd.action == "exit-host":
+									cmd.reply <- serviceReply{err: ErrServiceControlRefused}
+								case row.deferFirst && len(issued) == 1:
+									cmd.reply <- serviceReply{err: errServiceControlDeferred}
+								default:
+									cmd.reply <- serviceReply{}
+								}
+							case <-ctx.Done():
+								return
+							}
+						}
+					}()
+					defer func() { cancel(); <-finished }()
+					var want error
+					arrivals := 0
+					guarded := removalAdmissionTestContext{Context: WithGuardedRemoval(ctx), beforeLook: func() {
+						arrivals++
+						if arrivals == row.priorStops+1 {
+							want = placeRemovalHostBlocker(t, c, blocker)
+						}
+					}}
+					err := c.exitServiceHostForRemoval(guarded)
+					cancel()
+					<-finished
+					expected := slices.Repeat([]string{"stop"}, row.priorStops)
+					if !slices.Equal(issued, expected) {
+						t.Fatalf("host request crossed the %s admission: got %v, want %v", row.name, issued, expected)
+					}
+					if want == nil || !errors.Is(err, want) || !errors.Is(err, ErrRemovalBlocked) {
+						t.Fatalf("host %s admission returned %v, want %v", row.name, err, want)
+					}
+					if errors.Is(err, ErrServiceRemovalFailed) != (row.priorStops != 0) {
+						t.Fatalf("host %s admission misclassified an earlier stop request", row.name)
+					}
+				})
+			}
+		})
+	}
 }
 
 func TestServiceHostExitEnvelopeUnix(t *testing.T) {

@@ -579,7 +579,7 @@ func (c *Cell) exitServiceHostForRemoval(ctx context.Context) error {
 		return err
 	}
 	if !held {
-		if err := c.SetServiceDesiredState(ctx, "stopped"); err != nil {
+		if err := c.setServiceDesiredStateForRemoval(ctx); err != nil {
 			return err
 		}
 		// A crashed host can release its lease while children survive. Stopped
@@ -629,7 +629,16 @@ func (c *Cell) exitServiceHostForRemoval(ctx context.Context) error {
 		return nil
 	}
 	// Persist stopped intent through the authenticated host before requesting exit.
-	for {
+	for repeated := false; ; repeated = true {
+		if guardedRemoval(ctx) {
+			if err := c.RemovalAllows(ctx); err != nil {
+				if repeated {
+					// A deferred reply can also follow a stop that expired after acting.
+					return errors.Join(ErrServiceRemovalFailed, err)
+				}
+				return err
+			}
+		}
 		_, err := c.Control(ctx, "stop")
 		if err == nil {
 			break
@@ -653,6 +662,11 @@ func (c *Cell) exitServiceHostForRemoval(ctx context.Context) error {
 		return err
 	}
 	defer observer.close()
+	if guardedRemoval(ctx) {
+		if err := c.RemovalAllows(ctx); err != nil {
+			return errors.Join(ErrServiceRemovalFailed, err)
+		}
+	}
 	session, err := c.startHostExitRequest(ctx, envelope)
 	if err != nil {
 		return err

@@ -26,6 +26,8 @@ if state == "running" {
 d.DesiredState, d.Revision = state, d.Revision+1
 return c.writeServiceDescriptor(d)`
 
+const removalStoppedGuard = `if err := c.RemovalAllows(ctx); err != nil { return err }`
+
 var maintenanceTransitionCallerPrefixes = map[string]string{
 	"SetServiceDesiredState": `if !validServiceDesiredState(state) { return ErrServiceDesiredState }
 if err := ctx.Err(); err != nil { return err }
@@ -33,6 +35,13 @@ lock, err := c.own(ctx, false)
 if err != nil { return err }
 defer func() { _ = lock.Close() }()
 return c.setServiceDesiredStateLocked(ctx, state)`,
+	"setServiceDesiredStateForRemoval": `if !guardedRemoval(ctx) || ctx.Err() != nil { return c.SetServiceDesiredState(ctx, "stopped") }
+lock, err := c.own(ctx, false)
+if err != nil { return err }
+defer func() { _ = lock.Close() }()
+c.serviceDescriptorBoundary("removal_stopped", ServiceDescriptor{})
+` + removalStoppedGuard + `
+return c.setServiceDesiredStateLocked(ctx, "stopped")`,
 	"stopWithServiceFence": `ctx, cancel := c.serviceShutdownDeadline(ctx)
 defer cancel()
 lock, err := c.own(context.Background(), false)
@@ -420,10 +429,11 @@ func maintenanceTransitionCallerHold(fn *ast.FuncDecl) bool {
 		return false
 	}
 	parameters := map[string]string{
-		"SetServiceDesiredState":     "ctx context.Context, state string",
-		"stopWithServiceFence":       "ctx context.Context, fence bool",
-		"stopWithServiceFenceLocked": "ctx context.Context, fence bool",
-		"Remove":                     "ctx context.Context, options RemoveOptions",
+		"SetServiceDesiredState":           "ctx context.Context, state string",
+		"setServiceDesiredStateForRemoval": "ctx context.Context",
+		"stopWithServiceFence":             "ctx context.Context, fence bool",
+		"stopWithServiceFenceLocked":       "ctx context.Context, fence bool",
+		"Remove":                           "ctx context.Context, options RemoveOptions",
 	}
 	if admissionNodeText(fn.Type) != "func("+parameters[fn.Name.Name]+") error" {
 		return false
@@ -443,14 +453,15 @@ func maintenanceTransitionCallerHold(fn *ast.FuncDecl) bool {
 	if fn.Name.Name == "stopWithServiceFence" && len(fn.Body.List) != len(statements) {
 		return false
 	}
+	if fn.Name.Name == "SetServiceDesiredState" || fn.Name.Name == "setServiceDesiredStateForRemoval" {
+		return len(fn.Body.List) == len(statements) && maintenanceServiceContinuousHold(fn)
+	}
 	// The two lifecycle callers also defer cancellation. Its exact statement and
 	// position are pinned above; remove only that statement from this shallow
 	// view so the existing lock-identity/one-deferred-close proof is unchanged.
 	copyFn, copyBody := *fn, *fn.Body
 	copyFn.Body = &copyBody
-	if fn.Name.Name != "SetServiceDesiredState" {
-		copyBody.List = append(append([]ast.Stmt{}, fn.Body.List[:1]...), fn.Body.List[2:]...)
-	}
+	copyBody.List = append(append([]ast.Stmt{}, fn.Body.List[:1]...), fn.Body.List[2:]...)
 	return maintenanceServiceContinuousHold(&copyFn)
 }
 
@@ -522,7 +533,8 @@ func maintenanceTransitionContract(sources map[string]string) []string {
 				return true
 			}
 			method := selector.Sel.Name
-			if method != "setServiceDesiredStateLocked" && method != "writeServiceDescriptor" && method != "setServiceFaulted" && method != "commitServiceFault" &&
+			if method != "setServiceDesiredStateLocked" && method != "setServiceDesiredStateForRemoval" &&
+				method != "writeServiceDescriptor" && method != "setServiceFaulted" && method != "commitServiceFault" &&
 				method != "stopWithServiceFenceLocked" && method != "reconcileServiceBootLocked" {
 				return true
 			}
@@ -557,7 +569,7 @@ func maintenanceTransitionContract(sources map[string]string) []string {
 				switch method {
 				case "setServiceDesiredStateLocked":
 					expectedFile := "lifecycle.go"
-					if owner.Name.Name == "SetServiceDesiredState" {
+					if owner.Name.Name == "SetServiceDesiredState" || owner.Name.Name == "setServiceDesiredStateForRemoval" {
 						expectedFile = "service_descriptor.go"
 					}
 					valid = filename == expectedFile && len(call.Args) == 2 && maintenanceTransitionDirectReceiver(owner, selector.X, "c") && maintenanceTransitionCallerHold(owner)
@@ -567,8 +579,16 @@ func maintenanceTransitionContract(sources map[string]string) []string {
 							argument.Obj != nil && argument.Obj == owner.Type.Params.List[1].Names[0].Obj && argument.Name == "state"
 					} else if valid {
 						argument, ok := call.Args[1].(*ast.BasicLit)
-						valid = ok && admissionNodeText(call.Args[0]) == "context.Background()" && argument.Kind == token.STRING && argument.Value == `"stopped"`
+						contextOK := admissionNodeText(call.Args[0]) == "context.Background()"
+						if owner.Name.Name == "setServiceDesiredStateForRemoval" {
+							contextOK = leaseWaitOwnContext(owner, call.Args[0])
+						}
+						valid = ok && contextOK && argument.Kind == token.STRING && argument.Value == `"stopped"`
 					}
+				case "setServiceDesiredStateForRemoval":
+					valid = len(call.Args) == 1 && maintenanceTransitionDirectReceiver(owner, selector.X, "c") && leaseWaitOwnContext(owner, call.Args[0]) &&
+						((filename == "service_descriptor.go" && owner.Name.Name == "RepairService") ||
+							(filename == "service_control_exit.go" && owner.Name.Name == "exitServiceHostForRemoval"))
 				case "writeServiceDescriptor":
 					valid = len(call.Args) == 1 && maintenanceTransitionDirectReceiver(owner, selector.X, "c") &&
 						(filename == "service_descriptor.go" && (owner.Name.Name == "PrepareService" || owner.Name.Name == "setServiceDesiredStateLocked" || owner.Name.Name == "commitServiceFault" || owner.Name.Name == "RepairService") ||
@@ -612,19 +632,23 @@ func maintenanceTransitionContract(sources map[string]string) []string {
 	if setterOwners != 1 {
 		failures = append(failures, "setServiceDesiredStateLocked_owner_count")
 	}
-	for method, expected := range map[string]int{"setServiceDesiredStateLocked": 3, "writeServiceDescriptor": 5, "setServiceFaulted": 1, "commitServiceFault": 2,
+	for method, expected := range map[string]int{"setServiceDesiredStateLocked": 4, "setServiceDesiredStateForRemoval": 2, "writeServiceDescriptor": 5, "setServiceFaulted": 1, "commitServiceFault": 2,
 		"stopWithServiceFenceLocked": 2, "reconcileServiceBootLocked": 2} {
 		if counts[method] != expected {
 			failures = append(failures, method+"_caller_count")
 		}
 	}
 	for method, owners := range map[string][]string{
-		"setServiceDesiredStateLocked": {"service_descriptor.go:SetServiceDesiredState", "lifecycle.go:stopWithServiceFenceLocked", "lifecycle.go:Remove"},
-		"writeServiceDescriptor":       {"service_descriptor.go:PrepareService", "service_descriptor.go:setServiceDesiredStateLocked", "service_descriptor.go:commitServiceFault", "service_descriptor.go:RepairService", serviceRepairFile + ":clearServiceFault"},
-		"setServiceFaulted":            {"service_supervisor.go:fault"},
-		"commitServiceFault":           {"service_descriptor.go:setServiceFaulted", "service_shutdown_supervisor.go:commitShutdownFault"},
-		"stopWithServiceFenceLocked":   {"lifecycle.go:stopWithServiceFence", serviceRepairFile + ":settle"},
-		"reconcileServiceBootLocked":   {"service_boot.go:reconcileServiceBoot", serviceRepairFile + ":settle"},
+		"setServiceDesiredStateLocked": {
+			"service_descriptor.go:SetServiceDesiredState", "service_descriptor.go:setServiceDesiredStateForRemoval",
+			"lifecycle.go:stopWithServiceFenceLocked", "lifecycle.go:Remove",
+		},
+		"setServiceDesiredStateForRemoval": {"service_descriptor.go:RepairService", "service_control_exit.go:exitServiceHostForRemoval"},
+		"writeServiceDescriptor":           {"service_descriptor.go:PrepareService", "service_descriptor.go:setServiceDesiredStateLocked", "service_descriptor.go:commitServiceFault", "service_descriptor.go:RepairService", serviceRepairFile + ":clearServiceFault"},
+		"setServiceFaulted":                {"service_supervisor.go:fault"},
+		"commitServiceFault":               {"service_descriptor.go:setServiceFaulted", "service_shutdown_supervisor.go:commitShutdownFault"},
+		"stopWithServiceFenceLocked":       {"lifecycle.go:stopWithServiceFence", serviceRepairFile + ":settle"},
+		"reconcileServiceBootLocked":       {"service_boot.go:reconcileServiceBoot", serviceRepairFile + ":settle"},
 	} {
 		for _, owner := range owners {
 			if ownerCounts[method+":"+owner] != 1 {
@@ -646,6 +670,9 @@ func TestServiceMaintenanceTransitionContractFixtures(t *testing.T) {
 	}
 	gate := admissionIndent(admissionStatements(maintenanceReleasedAdmissionStatement)[0])
 	nestedGate := admissionIndent(gate)
+	legacyRepairGate := " else " + strings.TrimPrefix(gate, "\t")
+	stoppedGate := admissionIndent(admissionStatements(removalStoppedGuard)[0])
+	repairedGate := admissionIndent(admissionIndent(admissionStatements(`if err := c.RemovalAllows(ctx); err != nil { return errors.Join(ErrServiceRemovalFailed, err) }`)[0]))
 	type fixture struct {
 		name, file, owner, invariant string
 		change                       func(string) string
@@ -685,13 +712,15 @@ func TestServiceMaintenanceTransitionContractFixtures(t *testing.T) {
 		{"SetterCallerEarlyUnlock", "service_descriptor.go", "SetServiceDesiredState", setter + "_caller_shape", replace("return c.setServiceDesiredStateLocked(ctx, state)", "_ = lock.Close(); return c.setServiceDesiredStateLocked(ctx, state)")},
 		{"SetterCallerReceiverAlias", "service_descriptor.go", "SetServiceDesiredState", setter + "_caller_shape", replace("return c.setServiceDesiredStateLocked(ctx, state)", "other := c; return other.setServiceDesiredStateLocked(ctx, state)")},
 		{"SetterCallerStateLiteral", "service_descriptor.go", "SetServiceDesiredState", setter + "_caller_shape", replace("setServiceDesiredStateLocked(ctx, state)", `setServiceDesiredStateLocked(context.Background(), "stopped")`)},
+		{"RemovalStoppedDeleteGate", "service_descriptor.go", "setServiceDesiredStateForRemoval", setter + "_caller_shape", replace(stoppedGate, "")},
+		{"RemovalAcknowledgementDeleteGate", "service_descriptor.go", "RepairService", "RepairService_position", replace(repairedGate, "")},
 		{"W8LiteralOne", "service_descriptor.go", "RepairService", "RepairService_literal_zero_direct_error_return", replace("ctx, 0)", "ctx, 1)")},
-		{"W8DeleteGate", "service_descriptor.go", "RepairService", "RepairService_reference_count", replace(gate, "")},
+		{"W8DeleteGate", "service_descriptor.go", "RepairService", "RepairService_reference_count", replace(legacyRepairGate, "")},
 		{"W8BeforeDescriptorRead", "service_descriptor.go", "RepairService", "RepairService_position", func(source string) string {
-			return serviceAdmissionInsert(strings.Replace(source, gate, "", 1), 6, maintenanceReleasedAdmissionStatement)
+			return serviceAdmissionInsert(strings.Replace(source, legacyRepairGate, "", 1), 6, maintenanceReleasedAdmissionStatement)
 		}},
 		{"W8BeforeOwn", "service_descriptor.go", "RepairService", "RepairService_position", func(source string) string {
-			return serviceAdmissionInsert(strings.Replace(source, gate, "", 1), 3, maintenanceReleasedAdmissionStatement)
+			return serviceAdmissionInsert(strings.Replace(source, legacyRepairGate, "", 1), 3, maintenanceReleasedAdmissionStatement)
 		}},
 		{"W8OuterOwn", "service_descriptor.go", "RepairService", "RepairService_continuous_hold", func(source string) string {
 			return serviceAdmissionInsert(source, 0, "outer, err := c.own(context.Background(), false); if err != nil { return err }; defer func() { _ = outer.Close() }()")
@@ -714,7 +743,7 @@ func TestServiceMaintenanceTransitionContractFixtures(t *testing.T) {
 		{"RefusalReceiptDropped", "service_shutdown_supervisor.go", "commitShutdownFault", "commitServiceFault_caller_shape", replace("&s.shutdownFaultCommit", "nil")},
 	}
 	for _, extra := range []struct{ name, file, text, invariant string }{
-		{"FourthSetterCaller", "service_descriptor.go", `func (c *Cell) fourthSetter() error { return c.setServiceDesiredStateLocked(context.Background(), "stopped") }`, setter + "_caller_count"},
+		{"ExtraSetterCaller", "service_descriptor.go", `func (c *Cell) extraSetter() error { return c.setServiceDesiredStateLocked(context.Background(), "stopped") }`, setter + "_caller_count"},
 		{"SetterMethodValue", "service_descriptor.go", `var setterAlias = (*Cell).setServiceDesiredStateLocked`, setter + "_caller_shape"},
 		{"SetterDuplicateOwner", "duplicate_windows.go", `func (c *Cell) setServiceDesiredStateLocked(ctx context.Context, state string) error { return nil }`, setter + "_owner_count"},
 		{"FifthWriterCaller", "service_descriptor.go", `func (c *Cell) fifthWriter(d ServiceDescriptor) error { return c.writeServiceDescriptor(d) }`, "writeServiceDescriptor_caller_count"},

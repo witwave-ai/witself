@@ -15,6 +15,11 @@ var maintenanceRemovalFiles = map[string]string{
 	"windowsLogonTaskAdapter": "service_windows_task.go",
 }
 
+const systemdRemovalAdmissionStatement = `if err := cell.RemovalAllows(ctx); err != nil {
+ if !guarded && errors.Is(err, errMaintenanceFenceActive) { return errMaintenanceFenceActive }
+ return serviceReadFailure(err, errors.Join(ErrServiceRemovalFailed, err))
+}`
+
 func removalCallName(call *ast.CallExpr) string {
 	switch fun := call.Fun.(type) {
 	case *ast.Ident:
@@ -40,8 +45,8 @@ func removalDestructiveCall(call *ast.CallExpr) bool {
 	return false
 }
 
-// This owner proof is shared with the global fence inventory. Bind the direct
-// fence to the exact Cell returned by the operation-lock factory, and permit
+// This owner proof is shared with the global fence inventory. Bind admission
+// to the exact Cell returned by the operation-lock factory, and permit
 // each release only once as a deferred call after its successful acquisition.
 func maintenanceRemovalAdmissionOwner(filename string, fn *ast.FuncDecl) string {
 	receiver := updateReceiverName(fn)
@@ -49,7 +54,11 @@ func maintenanceRemovalAdmissionOwner(filename string, fn *ast.FuncDecl) string 
 		return "signature"
 	}
 	lockName, fence := "serviceAdapterRemovalAdmission", maintenanceUnixAdapterFence
-	if receiver == "windowsLogonTaskAdapter" {
+	inspection, argumentCount := "maintenanceFenceAllows", 2
+	switch receiver {
+	case "systemdUserAdapter":
+		inspection, argumentCount, fence = "RemovalAllows", 1, systemdRemovalAdmissionStatement
+	case "windowsLogonTaskAdapter":
 		lockName, fence = "mutationLock", maintenanceAdapterAdmissionStatement
 	}
 	var cell, unlock, hostUnlock *ast.Ident
@@ -136,11 +145,12 @@ func maintenanceRemovalAdmissionOwner(filename string, fn *ast.FuncDecl) string 
 				if node.Pos() >= operationPosition {
 					invalid = true
 				}
-			case "maintenanceFenceAllows":
+			case inspection:
 				fenceCalls++
 				fencePosition = node.Pos()
 				selector, ok := node.Fun.(*ast.SelectorExpr)
-				if !ok || len(node.Args) != 2 || !maintenanceFenceContext(fn, node.Args[0]) || admissionNodeText(node.Args[1]) != "0" {
+				if !ok || len(node.Args) != argumentCount || !maintenanceFenceContext(fn, node.Args[0]) ||
+					argumentCount == 2 && admissionNodeText(node.Args[1]) != "0" {
 					invalid = true
 				} else if id, ok := selector.X.(*ast.Ident); !ok || id.Obj != cell.Obj {
 					invalid = true
@@ -167,9 +177,21 @@ func maintenanceRemovalAdmissionOwner(filename string, fn *ast.FuncDecl) string 
 	if drainPosition >= operationPosition || operationPosition >= hostPosition || hostPosition >= fencePosition {
 		return "order"
 	}
+	wantGate := admissionStatements(fence)[0]
+	if receiver == "systemdUserAdapter" {
+		guardedContext := false
+		for i, statement := range fn.Body.List[:len(fn.Body.List)-1] {
+			if admissionNodeText(statement) == "guarded := guardedRemoval(ctx)" && admissionNodeText(fn.Body.List[i+1]) == wantGate {
+				guardedContext = true
+			}
+		}
+		if !guardedContext {
+			return "effect_order"
+		}
+	}
 	gateStatements := 0
 	ast.Inspect(fn.Body, func(node ast.Node) bool {
-		if branch, ok := node.(*ast.IfStmt); ok && admissionNodeText(branch) == admissionStatements(fence)[0] {
+		if branch, ok := node.(*ast.IfStmt); ok && admissionNodeText(branch) == wantGate {
 			gateStatements++
 		}
 		if call, ok := node.(*ast.CallExpr); ok && removalDestructiveCall(call) && call.Pos() < fencePosition {
@@ -272,13 +294,26 @@ func TestServiceAdapterRemovalSourceContract(t *testing.T) {
 	for _, ending := range []string{"LF", "CRLF"} {
 		t.Run(ending, func(t *testing.T) {
 			input := serviceAdmissionClone(sources)
+			useEnding := func(source string) string { return source }
 			if ending == "CRLF" {
-				for filename, source := range input {
-					input[filename] = strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\n", "\r\n")
+				useEnding = func(source string) string {
+					return strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\n", "\r\n")
 				}
+			}
+			for filename, source := range input {
+				input[filename] = useEnding(source)
 			}
 			if failures := maintenanceRemovalSourceContract(input); len(failures) != 0 {
 				t.Fatalf("Removal source contract failed %v", failures)
+			}
+			const systemd = "service_systemd_adapter.go"
+			gate := useEnding(admissionIndent(admissionStatements(systemdRemovalAdmissionStatement)[0]))
+			if strings.Count(input[systemd], gate) != 1 {
+				t.Fatal("could not locate the systemd admission")
+			}
+			input[systemd] = strings.Replace(input[systemd], gate, "", 1)
+			if failures := maintenanceRemovalSourceContract(input); len(failures) != 1 || failures[0] != systemd+"_continuous_hold" {
+				t.Fatalf("Reversing the systemd admission failed %v", failures)
 			}
 		})
 	}

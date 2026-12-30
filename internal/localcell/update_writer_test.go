@@ -288,3 +288,106 @@ func TestUpdateJournalClosureRefusesOtherFileBeforeSync(t *testing.T) {
 		t.Fatal("guard accepted a different file")
 	}
 }
+
+func TestRemovalAllowsFencePrecedesLine(t *testing.T) {
+	c, _ := unitCell(t)
+	plantRemovalHoldBlocker(t, c, "update")
+	plantRemovalHoldBlocker(t, c, "fence")
+	err := c.RemovalAllows(t.Context())
+	if !errors.Is(err, ErrRemovalBlocked) || !errors.Is(err, errMaintenanceFenceActive) || errors.Is(err, ErrUpdateOpen) {
+		t.Fatalf("both blockers answered %v", err)
+	}
+}
+
+func TestRemovalHoldsCheckBeforeEffects(t *testing.T) {
+	for _, boundary := range []string{"before_boot_reconciliation", "before_interrupted_install_stop"} {
+		t.Run(boundary, func(t *testing.T) {
+			for _, blocker := range []string{"update", "fence", "none"} {
+				t.Run(blocker, func(t *testing.T) {
+					c, _ := unitCell(t)
+					lock, err := acquireLock(t.Context(), c.cfg.Root, true)
+					if err != nil || lock.Close() != nil {
+						t.Fatal("cannot prepare removal locks")
+					}
+					path, run := prepareRemovalHold(t, c, boundary)
+					original, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal(err)
+					}
+					calls := 0
+					c.cfg.Failpoint = func(operation, step string) error {
+						if operation != "remove" || step != boundary {
+							return nil
+						}
+						calls++
+						contended, lockErr := acquireLock(t.Context(), c.cfg.Root, false)
+						_ = contended.Close()
+						if !errors.Is(lockErr, ErrLocked) {
+							t.Fatal("the injected blocker must follow operation ownership")
+						}
+						plantRemovalHoldBlocker(t, c, blocker)
+						return nil
+					}
+					err = run()
+					if calls != 1 {
+						t.Fatalf("admission boundary reached %d times", calls)
+					}
+					after, readErr := os.ReadFile(path)
+					if blocker == "none" {
+						if err != nil || !errors.Is(readErr, os.ErrNotExist) {
+							t.Fatalf("unblocked effect = %v, file read = %v", err, readErr)
+						}
+						return
+					}
+					if readErr != nil || string(after) != string(original) {
+						t.Fatal("the process record changed after the removal blocker")
+					}
+					want := map[string]error{"fence": errMaintenanceFenceActive, "update": ErrUpdateOpen}[blocker]
+					if !errors.Is(err, ErrRemovalBlocked) || !errors.Is(err, want) {
+						t.Fatalf("removal blocker answered %v, want %v", err, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func prepareRemovalHold(t *testing.T, c *Cell, boundary string) (string, func() error) {
+	t.Helper()
+	if boundary == "before_boot_reconciliation" {
+		path := c.path("run", "server.json")
+		record := ProcessRecord{PID: os.Getpid(), StartTime: "linux:previous:1", BootID: "linux:previous", Root: c.cfg.Root, Component: "server"}
+		if err := writeAtomic(path, record, nil); err != nil {
+			t.Fatal(err)
+		}
+		return path, func() error {
+			return c.ReconcileRemovalBoot(t.Context(), Inspection{earlierBoot: "linux:previous"})
+		}
+	}
+	path := c.path("pg", "postmaster.pid")
+	if err := privateDir(c.path("pg"), true); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		path:                                  "12\n",
+		c.path(".witself-installation.json"):  "{}",
+		c.path("journal", "operations.jsonl"): journalUpdateTestLine("install", "operation", "started", ""),
+	} {
+		if err := testWriteFile(name, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path, func() error { return c.StopInterruptedInstall(t.Context()) }
+}
+
+func plantRemovalHoldBlocker(t *testing.T, c *Cell, blocker string) {
+	t.Helper()
+	switch blocker {
+	case "update":
+		if err := testWriteFile(c.path("journal", "operations.jsonl"), []byte(journalUpdateTestOpen(journalUpdateTestID)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	case "fence":
+		updateTestFence(t, c)
+	}
+}
