@@ -285,9 +285,9 @@ func (s *supervisor) acceptHostExit(ctx context.Context) (ServiceStatus, error) 
 }
 
 func (s *supervisor) finishHostExitCommand(hostCtx context.Context, command serviceCommand) bool {
-	ctx, cancel := context.WithCancel(command.ctx)
-	stop := context.AfterFunc(hostCtx, cancel)
-	defer func() { stop(); cancel() }()
+	ctx, cancel := context.WithCancelCause(command.ctx)
+	stop := context.AfterFunc(hostCtx, func() { cancel(errServiceHostEnded) })
+	defer func() { stop(); cancel(nil) }()
 	ctx = context.WithValue(ctx, serviceControlHostContextKey{}, hostCtx)
 	ctx = context.WithValue(ctx, serviceControlCommandKey{}, true)
 	return s.finishHostExit(ctx, command.delivered)
@@ -319,7 +319,13 @@ func (s *supervisor) finishHostExit(ctx context.Context, delivered <-chan struct
 			WriteServiceHostFailure(output, lastStop, "unknown")
 		}
 		s.status.HostExit = "refused"
-		_ = s.fault(context.WithoutCancel(ctx), "service_stop_refused")
+		// The end of the host, when it came before the drain's own bound, is no
+		// refusal either: not of a stop that it cut, that was still waiting its
+		// turn, or that had already succeeded.
+		unanswered := s.hostCut || serviceContentionOnly(lastStop) || serviceStopPermitsHostExit(lastStop)
+		if !serviceHostEnded(drainCtx) || !unanswered || s.shutdownBlocked {
+			_ = s.fault(context.WithoutCancel(ctx), "service_stop_refused")
+		}
 		return false
 	}
 	s.running = false

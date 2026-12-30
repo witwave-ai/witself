@@ -21,7 +21,8 @@ func RestoreStopDefaults() error {
 	}
 	// A handler runs with all signals blocked. This call returns after every
 	// thread has taken it, and so after the handlers that were already running.
-	// Only a binary with cgo cannot do this. The released host has none.
+	// This syscall is unavailable with cgo. No released program enables cgo.
+	// RestoreStopDefaults is for a process about to be replaced or to exit.
 	if _, _, errno := syscall.AllThreadsSyscall(unix.SYS_GETPID, 0, 0, 0); errno != 0 && errno != syscall.ENOTSUP {
 		return errno
 	}

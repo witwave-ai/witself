@@ -12,14 +12,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+var syncBindingRoot = syncBindingDir
+
 // prepareBinding is called with the installation's lifetime lock held.
 func prepareBinding(root string, pair localcell.ServiceBindingPair, step func(string) error) error {
 	dir := filepath.Join(root, "service")
-	if err := os.Mkdir(dir, 0700); err == nil {
-		if err := syncBindingDir(root); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, os.ErrExist) {
+	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
 	info, err := os.Lstat(dir)
@@ -28,6 +26,10 @@ func prepareBinding(root string, pair localcell.ServiceBindingPair, step func(st
 	}
 	if info.Mode() != os.ModeDir|0700 || !bindingOwned(info) {
 		return errors.New("localcell: service directory is not private")
+	}
+	// A prior preparation can have created service/ without persisting its name.
+	if err := syncBindingRoot(root); err != nil {
+		return err
 	}
 
 	path := filepath.Join(dir, servicebinding.FileName)
@@ -143,6 +145,10 @@ func syncBindingDir(path string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = dir.Close() }()
-	return dir.Sync()
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }

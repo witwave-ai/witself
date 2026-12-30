@@ -94,7 +94,20 @@ func checkServiceExecEnvironment(t *testing.T, proc, id string) {
 
 func TestServiceExec(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "")
-	if os.Getenv("LC_EXEC_PROBE") == "1" {
+	switch os.Getenv("LC_EXEC_PROBE") {
+	case "failed-start":
+		ctx, stop := signal.NotifyContext(t.Context(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+		defer stop()
+		got, err := Start(ctx, os.Getenv("LC_EXEC_ROOT"))
+		if err != ServiceExecFailed {
+			t.Fatalf("Start with an inert host returned %v, want %v", err, ServiceExecFailed)
+		}
+		if want := os.Getenv("LC_EXEC_DESCRIPTOR_KIND"); strconv.Itoa(int(got.DescriptorKind)) != want {
+			t.Fatalf("Start saw descriptor kind %d, want %s", got.DescriptorKind, want)
+		}
+		checkServiceStopDispositions(t)
+		return
+	case "1":
 		runtime.LockOSThread()
 		signal.Ignore(syscall.SIGINT, syscall.SIGHUP)
 		mask := serviceSignalSet()
@@ -163,11 +176,17 @@ func TestServiceExec(t *testing.T) {
 		}
 	})
 	failExec := func(t *testing.T, kind ServiceDescriptorKind) {
-		r, _ := serviceFixture(t)
-		removeStage(t, r.Root)
-		if kind == ServiceDescriptorCut {
-			removeMust(t, serviceDefaults().prepare(t.Context(), r.Root, r.InstallationID))
+		fixture := func() RemoveRequest {
+			r, _ := serviceFixture(t)
+			removeStage(t, r.Root)
+			if kind == ServiceDescriptorCut {
+				removeMust(t, serviceDefaults().prepare(t.Context(), r.Root, r.InstallationID))
+			}
+			return r
 		}
+		r := fixture()
+		// The injected launch writes a descriptor even when exec fails.
+		childRoot := fixture().Root
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		var saved unix.Sigset_t
@@ -247,8 +266,26 @@ func TestServiceExec(t *testing.T) {
 			t.Fatal("exec return or mask restoration")
 		}
 		serviceGuards(t, r.Root, false, false)
-		if _, err := Start(t.Context(), r.Root); err != ServiceExecFailed {
-			t.Fatal("inert program must fail exec")
+		// A failed public Start leaves the kernel dispositions at defaults.
+		// Keep that change out of the parent test process.
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		self, err := os.Executable()
+		removeMust(t, err)
+		cmd := exec.CommandContext(ctx, self, "-test.run=^TestServiceExec$")
+		cmd.Env = []string{
+			"LC_EXEC_PROBE=failed-start",
+			"LC_EXEC_ROOT=" + childRoot,
+			"LC_EXEC_DESCRIPTOR_KIND=" + strconv.Itoa(int(kind)),
+			"TMPDIR=" + os.TempDir(),
+			"HOME=" + os.Getenv("HOME"),
+			"USER=synthetic",
+			"WITSELF_RUNTIME=local",
+			"WITSELF_HOME=" + os.Getenv("WITSELF_HOME"),
+			"DSH_HOME=" + os.Getenv("DSH_HOME"),
+		}
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("failed-start child: %v\n%s", err, output)
 		}
 	}
 	t.Run("failure", func(t *testing.T) {

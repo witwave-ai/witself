@@ -120,6 +120,9 @@ func serviceStartStopProbe(t *testing.T, mode string, sig unix.Signal, root stri
 			t.Fatalf("returned to Go after sending %v inside the exec stand-in", sig)
 		}
 		checkServiceStopDispositions(t)
+		if serviceBlocked(t) != 0 {
+			t.Fatal("blocked stop on the exec thread")
+		}
 		return unix.ENOEXEC
 	}
 	if err := s.replace(command, "/fixture/host", removeID); err != ServiceExecFailed || execCalls != 1 {
@@ -130,9 +133,9 @@ func serviceStartStopProbe(t *testing.T, mode string, sig unix.Signal, root stri
 func checkServiceStopDispositions(t *testing.T) {
 	t.Helper()
 	found := 0
-	for line := range strings.SplitSeq(string(fixtureBytes(t, "/proc/self/status")), "\n") {
+	for line := range strings.SplitSeq(string(fixtureBytes(t, "/proc/thread-self/status")), "\n") {
 		name, value, ok := strings.Cut(line, ":")
-		if !ok || (name != "SigCgt" && name != "SigIgn" && name != "SigBlk") {
+		if !ok || (name != "SigCgt" && name != "SigIgn") {
 			continue
 		}
 		set, err := strconv.ParseUint(strings.TrimSpace(value), 16, 64)
@@ -142,8 +145,8 @@ func checkServiceStopDispositions(t *testing.T) {
 		}
 		found++
 	}
-	if found != 3 || serviceBlocked(t) != 0 {
-		t.Fatal("missing process dispositions or blocked stop on the exec thread")
+	if found != 2 {
+		t.Fatal("missing stop signal dispositions")
 	}
 }
 

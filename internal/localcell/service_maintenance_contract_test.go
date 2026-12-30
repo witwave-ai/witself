@@ -31,7 +31,8 @@ site = serviceHealthStep(ctx, "health_tree")
 d, err := c.serviceDescriptor(ctx)
 if err != nil || d.DesiredState != "running" || d.Faulted { return serviceContextReadFailure(ctx, err, errServiceHealth) }
 if err := c.serviceStartFence(ctx); err != nil { return serviceContextReadFailure(ctx, err, errServiceHealth) }
-if err := c.serviceLiveTree(ctx); err != nil { return err }
+live, err := c.serviceLiveTree(ctx)
+if err != nil { return err }
 m, err := readManifest(ctx, c.cfg.Root)
 if err != nil || m.AccountID == "" { return serviceContextReadFailure(ctx, err, errServiceHealth) }
 ` + maintenanceReleasedAdmissionStatement + `
@@ -1425,7 +1426,7 @@ var maintenanceHostSupervisorPins = map[string]string{
 			if errors.Is(err, ErrLocked) {
 				return s.busy()
 			}
-			return s.fault(ctx, "service_stop_refused")
+			return s.refuseStop(ctx)
 		}
 		s.running = false
 		return s.failAfterMaintenanceObservation(ctx)
@@ -1475,7 +1476,7 @@ var maintenanceHostSupervisorPins = map[string]string{
 				s.running = true
 				return s.busy()
 			}
-			return s.fault(ctx, "service_stop_refused")
+			return s.refuseStop(ctx)
 		}
 		return s.failAfterMaintenanceObservation(ctx)
 	}
@@ -1500,7 +1501,7 @@ var maintenanceHostSupervisorPins = map[string]string{
 				s.running = true
 				return s.busy()
 			}
-			return s.fault(ctx, "service_stop_refused")
+			return s.refuseStop(ctx)
 		}
 		return s.failAfterMaintenanceObservation(ctx)
 	}

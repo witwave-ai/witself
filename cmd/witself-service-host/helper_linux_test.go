@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -127,10 +126,17 @@ func TestHostPostgresEnvironment(t *testing.T) {
 	}
 }
 
+// Every row gives the permission, so that a helper which goes on becomes the
+// staged program and shows it: the refusal is proven, not only a helper that
+// ends without a permission.
 func TestHostEntryHelperBinding(t *testing.T) {
 	binary := buildHost(t)
 	fixture, alternate := stageHost(t, binary, true)
 	other, _ := stageHost(t, binary, false)
+	member := filepath.Join(filepath.Dir(fixture.server), "zz-other")
+	if os.Chmod(member, 0755) != nil {
+		t.Fatal("could not make the other member executable")
+	}
 	before, otherBefore := fixtureTree(t, fixture.root), fixtureTree(t, other.root)
 	for _, row := range []struct {
 		name, root, role, binary string
@@ -142,7 +148,7 @@ func TestHostEntryHelperBinding(t *testing.T) {
 		{"linux_other_generation", fixture.root, "server", alternate},
 		{"linux_worker_as_server", fixture.root, "server", fixture.worker},
 		{"linux_server_as_worker", fixture.root, "worker", fixture.server},
-		{"linux_other_member", fixture.root, "server", filepath.Join(filepath.Dir(fixture.server), "zz-other")},
+		{"linux_other_member", fixture.root, "server", member},
 		{"linux_unclean_binary", fixture.root, "server", filepath.Dir(fixture.server) + "/./witself-server"},
 		{"linux_unknown_role", fixture.root, "app", fixture.host},
 	} {
@@ -150,7 +156,7 @@ func TestHostEntryHelperBinding(t *testing.T) {
 			assertNoHostRecords(t, fixture.root, other.root)
 			args := []string{"--localcell-internal-exec", row.root, row.role, row.binary}
 			child := startStagedHost(t, fixture.host, "", args, fixture.root, other.root)
-			child.closePermit(t)
+			child.givePermit(t)
 			assertHostResult(t, child.wait(t), 125, "", "")
 			assertNoHostRecords(t, fixture.root, other.root)
 			assertFixtureTree(t, fixture.root, before)
@@ -161,66 +167,39 @@ func TestHostEntryHelperBinding(t *testing.T) {
 
 func TestHostEntryHelperIdentity(t *testing.T) {
 	fixture, _ := stageHost(t, buildHost(t), false)
-	t.Run("linux_symlinked_ancestor", func(t *testing.T) {
-		alias := filepath.Join(t.TempDir(), "ancestor")
-		if os.Symlink(filepath.Dir(fixture.root), alias) != nil {
-			t.Fatal("could not create the fixture ancestor alias")
-		}
-		relative, err := filepath.Rel(filepath.Dir(fixture.root), fixture.host)
-		if err != nil {
-			t.Fatal("could not locate the host beneath the fixture ancestor")
-		}
-		assertNoHostRecords(t, fixture.root)
-		before := fixtureTree(t, fixture.root)
-		args := []string{"--localcell-internal-exec", fixture.root, "server", fixture.server}
-		child := startStagedHost(t, filepath.Join(alias, relative), "", args, fixture.root)
-		var data []byte
-		ticker := time.NewTicker(5 * time.Millisecond)
-		defer ticker.Stop()
-		bound := time.NewTimer(hostHangLimit)
-		defer bound.Stop()
-		expired := false
-		for {
-			data, err = os.ReadFile(filepath.Join(fixture.root, "run", "server.json"))
-			if err == nil {
-				break
+	alias := filepath.Join(t.TempDir(), "ancestor")
+	if os.Symlink(filepath.Dir(fixture.root), alias) != nil {
+		t.Fatal("could not create the fixture ancestor alias")
+	}
+	relative, err := filepath.Rel(filepath.Dir(fixture.root), fixture.host)
+	if err != nil {
+		t.Fatal("could not locate the host beneath the fixture ancestor")
+	}
+	before := fixtureTree(t, fixture.root)
+	for _, row := range []struct {
+		name, host string
+		permit     bool
+		code       int
+		stdout     string
+	}{
+		{"linux_symlinked_ancestor", filepath.Join(alias, relative), true, stagedProgramCode, stagedProgramOutput},
+		{"linux_symlinked_ancestor_without_permission", filepath.Join(alias, relative), false, 125, ""},
+		{"linux_direct", fixture.host, true, stagedProgramCode, stagedProgramOutput},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			args := []string{"--localcell-internal-exec", fixture.root, "server", fixture.server}
+			child := startStagedHost(t, row.host, "", args, fixture.root)
+			if row.permit {
+				child.givePermit(t)
+			} else {
+				child.closePermit(t)
 			}
-			if !errors.Is(err, os.ErrNotExist) || expired || child.exited() {
-				t.Fatal("bound helper did not publish a fresh server record")
-			}
-			select {
-			case <-ticker.C:
-			case <-child.done:
-			case <-bound.C:
-				expired = true
-			}
-		}
-		var record localcell.ProcessRecord
-		if json.Unmarshal(data, &record) != nil {
-			t.Fatal("could not decode the helper's fresh process record")
-		}
-		pid := child.command.Process.Pid
-		if record.PID != pid || record.Root != fixture.root || record.Component != "server" ||
-			record.StartTime != liveProcessIdentity(t, pid) {
-			t.Fatal("fresh server record disagrees with the live helper identity")
-		}
-		child.closePermit(t)
-		assertHostResult(t, child.wait(t), 125, "", "")
-		after := fixtureTree(t, fixture.root)
-		value, present := after[filepath.Join("run", "server.json")]
-		if !present || !value.mode.IsRegular() {
-			t.Fatal("fresh server record disappeared or changed type")
-		}
-		delete(after, filepath.Join("run", "server.json"))
-		for name, expected := range before {
-			if after[name] != expected {
-				t.Fatal("helper changed another fixture entry")
-			}
-		}
-		if len(after) != len(before) {
-			t.Fatal("helper created an unexpected fixture entry")
-		}
-	})
+			assertHostResult(t, child.wait(t), row.code, row.stdout, "")
+			// The start that launches a helper writes the record, never the helper.
+			assertNoHostRecords(t, fixture.root)
+			assertFixtureTree(t, fixture.root, before)
+		})
+	}
 }
 
 func liveProcessIdentity(t *testing.T, pid int) string {
@@ -319,6 +298,16 @@ func (child *stagedProcess) exited() bool {
 	default:
 		return false
 	}
+}
+
+// givePermit is the byte that lets a helper become its program. A helper that
+// has refused by then reads nothing any more.
+func (child *stagedProcess) givePermit(t *testing.T) {
+	t.Helper()
+	if _, err := child.permit.Write([]byte{1}); err != nil && !errors.Is(err, syscall.EPIPE) {
+		t.Fatal("could not give the staged helper its permission")
+	}
+	child.closePermit(t)
 }
 
 func (child *stagedProcess) closePermit(t *testing.T) {

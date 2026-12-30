@@ -2,9 +2,11 @@ package localcell
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -183,6 +185,7 @@ func TestStatusRechecksProcessAfterReadyProbe(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
+		w.Header().Set("X-Witself-Process-ID", strconv.Itoa(os.Getpid()))
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
@@ -197,6 +200,104 @@ func TestStatusRechecksProcessAfterReadyProbe(t *testing.T) {
 	status, err := c.Status(t.Context())
 	if err != nil || status.ServerReady {
 		t.Fatal("readiness survived its process fence disappearing during the probe")
+	}
+}
+
+// One answer counts: 200 with exactly one ID, the decimal number of the program
+// that the caller asked for.
+func TestReadyCountsOnlyTheExpectedProgramsAnswer(t *testing.T) {
+	const pid = 4711
+	for _, tc := range []struct {
+		name   string
+		status int
+		named  []string
+		want   bool
+	}{
+		{"own", http.StatusOK, []string{"4711"}, true},
+		{"own_unready", http.StatusServiceUnavailable, []string{"4711"}, false},
+		{"own_redirect", http.StatusFound, []string{"4711"}, false},
+		{"unnamed", http.StatusOK, nil, false},
+		{"empty", http.StatusOK, []string{""}, false},
+		{"foreign", http.StatusOK, []string{"4712"}, false},
+		{"twice", http.StatusOK, []string{"4711", "4711"}, false},
+		{"own_then_foreign", http.StatusOK, []string{"4711", "4712"}, false},
+		{"foreign_then_own", http.StatusOK, []string{"4712", "4711"}, false},
+		{"list", http.StatusOK, []string{"4711, 4711"}, false},
+		{"sign", http.StatusOK, []string{"+4711"}, false},
+		{"leading_zero", http.StatusOK, []string{"04711"}, false},
+		{"hexadecimal", http.StatusOK, []string{"0x1267"}, false},
+		{"prefix", http.StatusOK, []string{"47110"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/readyz" {
+					t.Error("readiness asked another path")
+				}
+				for _, value := range tc.named {
+					w.Header().Add("X-Witself-Process-ID", value)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+			client := localHTTPClient()
+			defer client.CloseIdleConnections()
+			if ready(t.Context(), client, server.Listener.Addr().(*net.TCPAddr).Port, pid) != tc.want {
+				t.Fatal("readiness counted a wrong answer or refused the right one")
+			}
+		})
+	}
+}
+
+// The programs and the starter write the header's name in their own packages,
+// and the stand-in in a third one. A difference would stop every local start.
+func TestProcessIDHeaderHasOneName(t *testing.T) {
+	for _, path := range []string{"../server/server.go", "../worker/runtime.go", "testdata/lifecyclefixture/main.go"} {
+		source, err := os.ReadFile(filepath.FromSlash(path))
+		if err != nil || strings.Count(string(source), strconv.Quote(processIDHeader)) != 1 {
+			t.Errorf("%s does not name the process ID header of this package once", path)
+		}
+	}
+}
+
+// Status asks at the saved port. Another program can answer there while this
+// cell's own one is alive and has not bound it: only the recorded ID counts.
+func TestStatusCountsOnlyTheRecordedProgramsAnswer(t *testing.T) {
+	c, m := unitCell(t)
+	identity, alive, err := processIdentity(os.Getpid())
+	if err != nil || !alive {
+		t.Fatal("cannot identify test process")
+	}
+	for _, component := range []string{"server", "worker"} {
+		record := ProcessRecord{PID: os.Getpid(), StartTime: identity, Root: c.cfg.Root, Component: component}
+		if err := writeAtomic(c.path("run", component+".json"), &record, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Each row has its own listeners, whose answers never change.
+	health := func(t *testing.T, named string) int {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if named != "" {
+				w.Header().Set("X-Witself-Process-ID", named)
+			}
+		}))
+		t.Cleanup(server.Close)
+		return server.Listener.Addr().(*net.TCPAddr).Port
+	}
+	own, foreign := strconv.Itoa(os.Getpid()), strconv.Itoa(os.Getpid()+1)
+	for _, tc := range []struct{ name, server, worker string }{
+		{"own", own, own}, {"foreign_server", foreign, own}, {"foreign_worker", own, foreign},
+		{"unnamed_server", "", own}, {"unnamed_worker", own, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m.Ports.ServerHealth, m.Ports.WorkerHealth = health(t, tc.server), health(t, tc.worker)
+			if err := writeAtomic(c.path("manifest.json"), m, nil); err != nil {
+				t.Fatal(err)
+			}
+			status, err := c.Status(t.Context())
+			if err != nil || status.ServerReady != (tc.server == own) || status.WorkerReady != (tc.worker == own) {
+				t.Fatal("status took another program's ready answer for its own, or lost its own one")
+			}
+		})
 	}
 }
 

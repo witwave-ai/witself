@@ -151,6 +151,110 @@ func TestPrepareBinding(t *testing.T) {
 	}
 }
 
+func TestPrepareBindingSyncsRoot(t *testing.T) {
+	failedSync := errors.New("fixture root sync failure")
+	for _, row := range []struct {
+		name    string
+		planted bool
+		wantErr error
+	}{
+		{name: "new"},
+		{name: "retry", planted: true},
+		{name: "sync_failure", planted: true, wantErr: failedSync},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, a, want := bindingFixture(t, true)
+			dir := filepath.Join(root, "service")
+			if row.planted {
+				requireFixtureOK(t, os.Mkdir(dir, 0700))
+			}
+			syncs := 0
+			original := syncBindingRoot
+			t.Cleanup(func() { syncBindingRoot = original })
+			syncBindingRoot = func(path string) error {
+				syncs++
+				if path != root {
+					t.Fatal("preparation synced a directory other than the root")
+				}
+				entries, err := os.ReadDir(dir)
+				if err != nil || len(entries) != 0 {
+					t.Fatal("root sync did not come after service directory creation and before binding publication")
+				}
+				if row.wantErr != nil {
+					return row.wantErr
+				}
+				return original(path)
+			}
+			err := Prepare(t.Context(), root, a.InstallationID)
+			if syncs != 1 {
+				t.Fatalf("preparation synced the installation root %d times, want 1", syncs)
+			}
+			if !errors.Is(err, row.wantErr) {
+				t.Fatalf("preparation returned %v, want %v", err, row.wantErr)
+			}
+			if row.wantErr != nil {
+				if _, err := os.Lstat(filepath.Join(dir, servicebinding.FileName)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("preparation published a binding after the root sync failed")
+				}
+				return
+			}
+			if bindingAt(t, dir) != want {
+				t.Fatal("preparation did not publish the expected binding after the root sync")
+			}
+		})
+	}
+}
+
+func TestPrepareBindingSyncsRootBeforeReadingBinding(t *testing.T) {
+	failedSync := errors.New("fixture root sync failure")
+	for _, name := range []string{"matching", "invalid_record", "invalid_folder"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "service")
+			path := filepath.Join(dir, servicebinding.FileName)
+			requireFixtureOK(t, os.Mkdir(dir, 0700))
+			pair := localcell.ServiceBindingPair{Generation: otherBindingGeneration, ActivationRevision: 1}
+			want := servicebinding.Record{Generation: pair.Generation, ActivationRevision: pair.ActivationRevision, Revision: 7}
+			switch name {
+			case "matching":
+				writePreparationFixture(t, path, want)
+			case "invalid_record":
+				requireFixtureOK(t, os.WriteFile(path, []byte("{"), 0600))
+			case "invalid_folder":
+				requireFixtureOK(t, os.Mkdir(path, 0700))
+			}
+			before := startTree(t, root)
+			original := syncBindingRoot
+			t.Cleanup(func() { syncBindingRoot = original })
+			syncBindingRoot = func(p string) error {
+				if p != root {
+					t.Fatal("preparation synced a directory other than the root")
+				}
+				if name == "invalid_record" {
+					// A read before the flush would use the damaged record and lose revision 7.
+					writePreparationFixture(t, path, want)
+					return original(p)
+				}
+				return failedSync
+			}
+			err := prepareBinding(root, pair, nil)
+			if name == "invalid_record" {
+				requireFixtureOK(t, err)
+				if got := bindingAt(t, dir); got != want {
+					t.Fatalf("preparation read the binding before syncing the root: revision %d, want %d", got.Revision, want.Revision)
+				}
+				return
+			}
+			if !errors.Is(err, failedSync) {
+				t.Fatalf("preparation bypassed the root sync: got %v, want %v", err, failedSync)
+			}
+			if !maps.Equal(before, startTree(t, root)) {
+				t.Fatal("preparation changed the tree after the root sync failed")
+			}
+		})
+	}
+}
+
 func TestPrepareBindingForeign(t *testing.T) {
 	for _, name := range []string{"folder", "link", "dangling", "fifo", "mode", "public_dir", "service_file", "service_link"} {
 		t.Run(name, func(t *testing.T) {

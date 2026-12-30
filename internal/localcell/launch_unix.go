@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"syscall"
-	"time"
 )
 
 const childLaunchArgument = "--localcell-internal-exec"
@@ -17,8 +16,9 @@ const childLaunchArgument = "--localcell-internal-exec"
 // DispatchProcessHelper must be called from an executable initializer so exec
 // stays on the initial OS thread. The harness and its test binary opt in.
 // Importing localcell must never dispatch process arguments in hosted commands.
-// Re-exec publishes the child PID fence before exec replaces it with the real
-// component, closing the parent's spawn-before-record crash window.
+// The helper writes nothing: the start that created it holds the operation lock
+// and publishes its process record. A helper that outlives that start therefore
+// never replaces the record of a later one.
 func DispatchProcessHelper() {
 	if len(os.Args) != 5 || os.Args[1] != childLaunchArgument {
 		return
@@ -29,14 +29,6 @@ func DispatchProcessHelper() {
 	}
 	c, err := New(Config{Root: root})
 	if err != nil || c.validateRoot(false) != nil {
-		os.Exit(125)
-	}
-	identity, alive, err := processIdentity(os.Getpid())
-	if err != nil || !alive {
-		os.Exit(125)
-	}
-	record := ProcessRecord{PID: os.Getpid(), StartTime: identity, Root: c.cfg.Root, Component: component}
-	if writeAtomic(c.path("run", component+".json"), record, nil) != nil {
 		os.Exit(125)
 	}
 	// A crashed parent closes the pipe: the helper then exits without ever
@@ -76,34 +68,29 @@ func (c *Cell) launchChild(ctx context.Context, binary, component string, enviro
 	if err := cmd.Start(); err != nil {
 		return errors.New("cannot launch local cell component")
 	}
+	// Read before the observer can reap the child: until then its PID can name
+	// no other process, neither in the record nor at the deadline.
+	identity, alive, err := processIdentity(cmd.Process.Pid)
 	_ = c.observeChildExit(component, cmd.Process.Pid, func() (*os.ProcessState, error) {
 		err := cmd.Wait()
 		return cmd.ProcessState, err
 	})
-	identity, alive, err := processIdentity(cmd.Process.Pid)
 	if err != nil || !alive {
 		return errors.New("cannot identify launched local cell component")
 	}
 	launchCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer ticker.Stop()
-	for launchCtx.Err() == nil {
-		state, stateErr := c.processState(context.Background(), component)
-		if stateErr == nil && state.PID == cmd.Process.Pid && state.Alive && state.Matches {
-			if _, err := permit.Write([]byte{1}); err != nil {
-				return errors.New("cannot authorize local cell component launch")
-			}
-			return nil
-		}
-		current, alive, identityErr := processIdentity(cmd.Process.Pid)
-		if identityErr != nil || !alive || current != identity {
+	record := ProcessRecord{PID: cmd.Process.Pid, StartTime: identity, Root: c.cfg.Root, Component: component}
+	if err := writeAtomic(c.path("run", component+".json"), record, nil); err != nil {
+		return err
+	}
+	if launchCtx.Err() == nil {
+		// Only the helper reads the pipe, so a refused write is its early end.
+		// One that ends after the write is reported by the readiness wait.
+		if _, err := permit.Write([]byte{1}); err != nil {
 			return errors.New("local cell launch helper exited before publishing ownership")
 		}
-		select {
-		case <-launchCtx.Done():
-		case <-ticker.C:
-		}
+		return nil
 	}
 	current, alive, identityErr := processIdentity(cmd.Process.Pid)
 	if identityErr == nil && alive && current == identity {

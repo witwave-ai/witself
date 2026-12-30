@@ -88,6 +88,7 @@ func TestStatus(t *testing.T) {
 			case "running", "unready", "server-down", "mismatch":
 				health := func(ready bool) int {
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						w.Header().Set("X-Witself-Process-ID", strconv.Itoa(os.Getpid()))
 						if !ready {
 							w.WriteHeader(http.StatusServiceUnavailable)
 						}
@@ -196,6 +197,7 @@ func testStatusServiceHost(t *testing.T, predecessor bool) {
 			var answered atomic.Int32
 			health := func(component string) int {
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("X-Witself-Process-ID", strconv.Itoa(os.Getpid()))
 					if component == "server" {
 						if change := during.Load(); change != nil && (*change)() != nil {
 							t.Error("the change during the probe failed")

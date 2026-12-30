@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -246,6 +249,160 @@ func (s *managedService) repairRegisteredDirect(desired string) {
 	s.reregistered()
 }
 
+func (s *managedService) stopDuringHealth() {
+	t := s.t
+	ctx := t.Context()
+	const cycles, extraCycles = 20, 10
+	s.local(0, "register")
+	pid, _, _ := s.registered(false)
+	witnessed := 0
+	for attempt := 1; attempt <= cycles+extraCycles && witnessed < cycles; attempt++ {
+		t.Logf("manager stop during health check %d/%d (attempt %d)", witnessed+1, cycles, attempt)
+		state, err := s.cell.Inspect(ctx)
+		removeMust(t, err)
+		if state.Manifest == nil {
+			t.Fatal("running fixture manifest is absent")
+		}
+		// recordChildren orders the tracked handles as postgres, server, worker.
+		if s.stopHealthProbe(pid, s.currentChildren[1], state.Manifest.Ports) {
+			witnessed++
+		} else {
+			t.Log("no shutdown receipt within the health probe deadline; repeating the cycle")
+		}
+		after := serviceDescriptor(t, s.root)
+		if after.Faulted || !reflect.DeepEqual(after, s.descriptor) {
+			t.Fatal("stopping during health changed the service record")
+		}
+		s.idle()
+		s.childrenLive(false)
+		_, err = s.managerCommand(ctx, "reset-failed", filepath.Base(s.unit))
+		removeMust(t, err)
+		s.manager(ctx, "start")
+		s.waitHealthy(ctx, "authenticated health after the manager restart", time.Minute)
+		pid, _, _ = s.registered(true)
+		s.recordChildren(ctx)
+	}
+	if witnessed != cycles {
+		t.Fatalf("witnessed %d of %d health probe stops after %d attempts", witnessed, cycles, cycles+extraCycles)
+	}
+	s.remove()
+}
+
+// Pausing the fixture server holds its real HTTP health probe in progress.
+// The pidfd refers to the tracked executable, even if its PID is reused.
+func (s *managedService) stopHealthProbe(hostPID, serverFD int, ports localcell.Ports) bool {
+	t := s.t
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	raw, err := s.managerShow(ctx, "InvocationID")
+	removeMust(t, err)
+	invocation, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "InvocationID=")
+	if !ok || len(invocation) != 32 {
+		t.Fatal("systemd did not identify the running invocation")
+	}
+	show := unitShow(ctx, s.id, "LoadState")
+	if show == nil {
+		t.Fatal("no manager tool")
+	}
+	var idle time.Time
+	observeIdle := func() bool {
+		// Start timing before the request so the idle sample can only shorten the proof window.
+		before := time.Now()
+		h, err := s.cell.Control(ctx, "observe")
+		if err != nil || h.WorkInFlight || h.State != "running" {
+			return false
+		}
+		idle = before
+		return true
+	}
+	serviceWait(ctx, t, "an idle running host before pausing the server", observeIdle)
+
+	removeMust(t, unix.PidfdSendSignal(serverFD, unix.SIGSTOP, nil, 0))
+	resumed := false
+	defer func() {
+		if !resumed {
+			_ = unix.PidfdSendSignal(serverFD, unix.SIGCONT, nil, 0)
+		}
+	}()
+	var probe string
+	serviceWait(ctx, t, "a pending health connection to the paused server", func() bool {
+		current := managedHealthProbeSocket(hostPID, ports)
+		if current == "" {
+			observeIdle()
+		}
+		pending := current != "" && current == probe
+		probe = current
+		return pending
+	})
+	_, err = s.managerCommand(ctx, "--no-block", "stop", filepath.Base(s.unit))
+	removeMust(t, err)
+	// Match the HTTP timeout in localHTTPClient. Reading the receipt inside
+	// this window proves the probe could not have timed out on its own.
+	const probeTimeout = time.Second
+	window, endWindow := context.WithDeadline(ctx, idle.Add(probeTimeout))
+	defer endWindow()
+	witnessed := false
+	serviceWait(ctx, t, "a timely health shutdown receipt or the probe deadline", func() bool {
+		if window.Err() != nil {
+			return true
+		}
+		log := exec.CommandContext(window, "journalctl", "--no-pager", "-o", "cat", "_SYSTEMD_INVOCATION_ID="+invocation)
+		log.Env = show.Env
+		raw, err := log.Output()
+		if err != nil {
+			return false
+		}
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			if strings.HasPrefix(line, "service_shutdown phase=tick operation=health site=health_probe ") ||
+				strings.HasPrefix(line, "service_shutdown phase=tick operation=health site=health_ready ") {
+				witnessed = time.Since(idle) < probeTimeout
+				return true
+			}
+		}
+		return false
+	})
+	removeMust(t, unix.PidfdSendSignal(serverFD, unix.SIGCONT, nil, 0))
+	resumed = true
+
+	serviceWait(ctx, t, "a normal exit of the stopped unit", func() bool {
+		raw, err := s.managerShow(ctx, "ActiveState,MainPID,ExecMainCode,ExecMainStatus")
+		lines := strings.Split(string(raw), "\n")
+		return err == nil && slices.Contains(lines, "ActiveState=inactive") && slices.Contains(lines, "MainPID=0") &&
+			slices.Contains(lines, "ExecMainCode=1") && slices.Contains(lines, "ExecMainStatus=0")
+	})
+	return witnessed
+}
+
+// Match the fixture's loopback endpoint and the service host's socket inode.
+func managedHealthProbeSocket(pid int, ports localcell.Ports) string {
+	proc := filepath.Join("/proc", strconv.Itoa(pid))
+	table, err := os.ReadFile(filepath.Join(proc, "net", "tcp"))
+	if err != nil {
+		return ""
+	}
+	entries, err := os.ReadDir(filepath.Join(proc, "fd"))
+	if err != nil {
+		return ""
+	}
+	sockets := make(map[string]bool)
+	for _, entry := range entries {
+		if link, err := os.Readlink(filepath.Join(proc, "fd", entry.Name())); err == nil {
+			sockets[link] = true
+		}
+	}
+	api := fmt.Sprintf("0100007F:%04X", ports.ServerAPI)
+	ready := fmt.Sprintf("0100007F:%04X", ports.ServerHealth)
+	for line := range strings.SplitSeq(string(table), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 10 && fields[3] == "01" && (fields[2] == api || fields[2] == ready) &&
+			sockets["socket:["+fields[9]+"]"] {
+			return fields[9]
+		}
+	}
+	return ""
+}
+
 // repairInterrupted cuts a start after the postmaster is up and before its
 // process record is written.
 func (s *managedService) repairInterrupted() {
@@ -366,6 +523,7 @@ func TestRepairNative(t *testing.T) {
 	}{
 		{"interrupted_postgres", (*managedService).repairInterrupted},
 		{"registered_running", func(s *managedService) { s.repairRegistered("running") }},
+		{"registered_stop_inside_health", (*managedService).stopDuringHealth},
 		{"registered_stopped", func(s *managedService) { s.repairRegistered("stopped") }},
 		{"registered_direct_running", func(s *managedService) { s.repairRegisteredDirect("running") }},
 		{"registered_direct_stopped", func(s *managedService) { s.repairRegisteredDirect("stopped") }},

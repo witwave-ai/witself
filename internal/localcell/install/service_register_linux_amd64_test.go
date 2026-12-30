@@ -54,6 +54,7 @@ func TestServiceRegisterStatus(t *testing.T) {
 			health := func(count *atomic.Int32) int {
 				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 					count.Add(1)
+					w.Header().Set("X-Witself-Process-ID", strconv.Itoa(os.Getpid()))
 					w.WriteHeader(http.StatusOK)
 				}))
 				t.Cleanup(server.Close)

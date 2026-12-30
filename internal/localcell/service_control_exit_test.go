@@ -67,22 +67,54 @@ func TestServiceHostExitDrainDoesNotCancelBeforeStop(t *testing.T) {
 }
 
 func TestServiceHostExitDrainRefusalFaults(t *testing.T) {
-	c, _ := unitCell(t)
-	d := prepareSupervisorTest(t, c)
-	h, _, starts, _, _ := supervisorTestHooks()
-	h.stop = func(context.Context) error { return errors.New("fixture unknown stop") }
-	s := newSupervisor(c, SupervisorPolicy{hooks: &h})
-	if s.load(t.Context(), d) != nil {
-		t.Fatal("cannot load exit refusal fixture")
-	}
-	delivered := make(chan struct{})
-	close(delivered)
-	if s.finishHostExit(t.Context(), delivered) || s.exitDrained {
-		t.Fatal("failed drain authorized exit")
-	}
-	after, err := c.ServiceDescriptor()
-	if err != nil || !after.Faulted || s.status.HostExit != "refused" || *starts != 0 {
-		t.Fatal("unknown drain did not fault without replacement")
+	for _, name := range []string{"refusal", "windows_latch_after_host_end"} {
+		t.Run(name, func(t *testing.T) {
+			windowsLatch := name == "windows_latch_after_host_end"
+			c, _ := unitCell(t)
+			initial := prepareSupervisorTest(t, c)
+			host, end := context.WithCancel(t.Context())
+			defer end()
+			h, _, starts, _, _ := supervisorTestHooks()
+			h.windowsShutdownPolicy = windowsLatch
+			s := newSupervisor(c, SupervisorPolicy{hooks: &h})
+			if s.load(t.Context(), initial) != nil {
+				t.Fatal("cannot load exit refusal fixture")
+			}
+			refusal := errTestHostEndFailure
+			if windowsLatch {
+				lock, err := c.own(t.Context(), false)
+				if err != nil {
+					t.Fatal("cannot contend the first latch write")
+				}
+				defer func() { _ = lock.Close() }()
+				refusal = serviceHostEndCheckError{target: ErrLocked, onMatch: func() {
+					// The drain checks contention again after call has attempted the latch.
+					if !s.shutdownFaultPending || host.Err() != nil {
+						return
+					}
+					before, err := c.ServiceDescriptor()
+					if err != nil || before.Faulted || before.Revision != initial.Revision || lock.Close() != nil {
+						t.Fatal("the contended latch did not leave the original descriptor")
+					}
+					end()
+				}}
+			}
+			stops := 0
+			s.hooks.stop = func(context.Context) error { stops++; return refusal }
+			delivered := make(chan struct{})
+			close(delivered)
+			s.status.HostExit = "accepted"
+			if s.finishHostExitCommand(host, serviceCommand{ctx: t.Context(), delivered: delivered}) || s.exitDrained {
+				t.Fatal("failed drain authorized exit")
+			}
+			after, err := c.ServiceDescriptor()
+			if err != nil || !after.Faulted || after.Revision != initial.Revision+1 || s.status.HostExit != "refused" || stops != 1 || *starts != 0 {
+				t.Fatal("unknown drain did not fault once without replacement")
+			}
+			if windowsLatch && (host.Err() == nil || !s.shutdownBlocked || s.shutdownFaultPending) {
+				t.Fatal("the detached latch did not settle after the host ended")
+			}
+		})
 	}
 }
 
@@ -296,7 +328,7 @@ func serviceHostExitBudgetContract(source []byte) bool {
 		}
 	}
 	command := body("func (s *supervisor) finishHostExitCommand(")
-	if !strings.Contains(command, "context.WithCancel(command.ctx)") || strings.Contains(command, "WithoutCancel") {
+	if !strings.Contains(command, "context.WithCancelCause(command.ctx)") || strings.Contains(command, "WithoutCancel") {
 		return false
 	}
 	drain := body("func (s *supervisor) finishHostExit(")
@@ -332,7 +364,7 @@ func TestServiceHostExitProductionBudgetContract(t *testing.T) {
 		{"fixed_ack_timer", "admission := serviceHostExitPhaseBudget(requestCtx, budgets.admission)", "admission := 30 * time.Second"},
 		{"unbounded_ack_body", "stopACK := context.AfterFunc(ackCtx, cancel)", "stopACK := func() bool { return true }"},
 		{"fixed_header_timeout", "ResponseHeaderTimeout: admission", "ResponseHeaderTimeout: 30 * time.Second"},
-		{"detached_drain", "context.WithCancel(command.ctx)", "context.WithCancel(context.WithoutCancel(command.ctx))"},
+		{"detached_drain", "context.WithCancelCause(command.ctx)", "context.WithCancelCause(context.WithoutCancel(command.ctx))"},
 		{"unshared_observation", "c.waitServiceHostExit(session.ctx, lease, observer)", "c.waitServiceHostExit(ctx, lease, observer)"},
 		{"unpublished_admission_error", "serviceHostExitAdmissionCause(ackCtx, ctx, time.Now())", "ackCtx.Err()"},
 		{"silent_server_timeout", "http.Error(w, serviceHostExitAdmissionTimeout, http.StatusRequestTimeout)", "return"},

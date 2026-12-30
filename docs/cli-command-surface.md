@@ -7402,9 +7402,15 @@ Run `witself local register --root PATH` on Linux amd64 to enable and start
 the verified host under the current login’s systemd user manager. End a
 foreground host first. Registration persists until `witself local remove`
 stops and unregisters the unit and deletes the installation. Use the same
-machine and login for removal. Registration never enables lingering. Operation
-after logout or reboot is not guaranteed. Witself has no separate stop or
-unregister command.
+machine and login for removal. Witself has no separate stop or unregister
+command.
+
+The unit belongs to the login's user manager. After a restart of the machine it
+starts at the first session of that login, and without a session only if
+lingering is enabled for the login. Registration never enables lingering.
+Without it the cell also ends with the last session. To see whether a cell comes
+back after a restart, log in and wait for `witself local status` to report
+`running` and `ready` before you run `start`, `register` or `repair`.
 
 | Flag | Description |
 |---|---|

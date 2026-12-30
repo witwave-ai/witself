@@ -55,7 +55,7 @@ github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHold github.c
 openPrivateFile openPrivateReader openPrivateWriter openPlainReader openPostgresReader readPrivateFile readPostgresFile createPrivateTemp
 openLockFile openRegular openRegularBy openRegularWriter readRegular openServiceRecord openAdmissionRecord openWindowsServiceSnapshot readServiceRecordJSON readManifestJSON readManifestBy readWindowsTaskRecord readJSON readMaintenanceFenceJSON
 (*Cell).observePostmaster (*Cell).postmaster (*Cell).checkOldPostmaster
-syncDirectory (*Cell).openCheckpointSource (*Cell).holdCheckpoint (*Cell).holdRecovery
+syncDirectory installPostgresSyncForTest (*Cell).openCheckpointSource (*Cell).holdCheckpoint (*Cell).holdRecovery
 (reflect.Value).Call (reflect.Value).CallSlice (reflect.Value).Method (reflect.Value).MethodByName (reflect.Type).Method (reflect.Type).MethodByName
 unsafe.Pointer unsafe.Add unsafe.Slice unsafe.String unsafe.StringData unsafe.SliceData
 golang.org/x/sys/windows.NewLazySystemDLL golang.org/x/sys/windows.NewLazyDLL golang.org/x/sys/windows.LoadDLL golang.org/x/sys/windows.MustLoadDLL
@@ -429,9 +429,9 @@ installer_principals.go
 	import context github.com/jackc/pgx/v5 github.com/jackc/pgx/v5/pgconn github.com/witwave-ai/witself/internal/runtimeconfig github.com/witwave-ai/witself/internal/store io slices strings time
 	(*Cell).prepareSelectedHealthCredential privateDir
 launch_unix.go
-	import context errors io os os/exec syscall time
-	(*Cell).launchChild (*net.UnixListener).Close (*os.File).Write x3
-	DispatchProcessHelper syscall.Exec writeAtomic
+	import context errors io os os/exec syscall
+	(*Cell).launchChild (*net.UnixListener).Close (*os.File).Write x3 writeAtomic
+	DispatchProcessHelper syscall.Exec
 launch_windows.go
 	import context errors golang.org/x/sys/windows os path/filepath runtime slices strings unicode/utf16 unsafe
 	(*Cell).launchChild (*Cell).launchWindows
@@ -443,7 +443,7 @@ initdb_unix.go
 lifecycle.go
 	import context errors fmt os path/filepath runtime strconv time
 	(*Cell).Inspect (*Cell).observePostmaster acquireLock
-	(*Cell).Install (*Cell).journal (*Cell).preparePostgresDirectory os.ReadDir x2 writeAtomic x2
+	(*Cell).Install (*Cell).journal (*Cell).preparePostgresDirectory installPostgresSyncForTest os.ReadDir x2 syncDirectory writeAtomic x2
 	(*Cell).Remove (*Cell).finishRemoval x2 (*Cell).journal os.RemoveAll x2 writeAtomic x2
 	(*Cell).Repair (*Cell).discardJournalTail (*Cell).finishRemoval (*Cell).journal writeAtomic
 	(*Cell).Start (*Cell).bindServiceProcessBoot (*Cell).startChildPrepared x3 (*Cell).waitReadyWithPortRecovery x2
@@ -667,7 +667,7 @@ service_foreground.go
 	(*Cell).recordServiceLease (*Cell).publishServiceLease
 	(*heldServiceLease).admit openPrivateReader
 service_health.go
-	import context crypto/rand encoding/base64 encoding/json errors github.com/witwave-ai/witself/internal/runtimeconfig github.com/witwave-ai/witself/internal/store io net/http os time
+	import context crypto/rand encoding/base64 encoding/json errors github.com/witwave-ai/witself/internal/runtimeconfig github.com/witwave-ai/witself/internal/store io maps net/http os time
 	(*Cell).serviceAPICredential readJSON writeAtomic
 	serviceAuthenticatedProbe (*net.UnixListener).Close
 service_launchd.go
@@ -737,13 +737,14 @@ service_supervisor.go
 service_systemd.go
 	import context path/filepath strconv strings unicode
 service_systemd_adapter.go
-	import bytes context encoding/json errors fmt io os path/filepath reflect strings time
+	import bytes context encoding/json errors fmt io os path/filepath reflect strings syscall time
 	(*systemdUserAdapter).Apply (*os.File).Write (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit x3 os.Link os.OpenFile os.Remove x2
 	(*systemdUserAdapter).Remove os.Remove
 	(*systemdUserAdapter).RepairEnablement os.Mkdir os.Symlink
 	(*systemdUserAdapter).capabilityForRoot (*systemdUserAdapter).inspectDirectories
 	(*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).removeCreatedUnit
 	(*systemdUserAdapter).inspectDirectories os.Mkdir
+	(*systemdUserAdapter).openSyncDirectory os.Open
 	(*systemdUserAdapter).ownedUnit (*systemdUserAdapter).inspectDirectories openPlainReader
 	(*systemdUserAdapter).removeCreatedUnit os.Remove
 	(*systemdUserAdapter).sync syncDirectory

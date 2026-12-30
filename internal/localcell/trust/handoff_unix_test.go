@@ -211,6 +211,8 @@ func startHandoffFixtureHost(t *testing.T, payload ServicePayload) *exec.Cmd {
 	scanner := bufio.NewScanner(stdout)
 	readyConfirmed := false
 	t.Cleanup(func() {
+		watchdog := time.AfterFunc(30*time.Second, func() { _ = child.Process.Kill() })
+		defer watchdog.Stop()
 		closeErr := input.Close()
 		if !readyConfirmed {
 			_ = child.Process.Kill()
