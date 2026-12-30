@@ -94,6 +94,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["withUpdatePublication"] = true
 	helpers["checkPublicationEffect"] = true
 	helpers["ValidOperationIdentifier"] = true
+	// The source's host session is a private interface, with no shipped selector.
+	helpers["RevalidateHostSession"] = true
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
@@ -361,6 +363,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_publication_author", `func shipped(h *UpdateHold) { h.MarkPublicationAttempted() }`, "", true},
 		{"shipped_publication_query", `var result = (*UpdateHold).PublicationAttempted`, "", true},
 		{"shipped_update_identifier", `var result = update.ValidOperationIdentifier`, "", true},
+		{"shipped_cold_host_revalidation", `func shipped(s any) { _ = s.RevalidateHostSession(nil, "") }`, "", true},
 		{"foundation_init", "", `func init() {}`, true},
 		{"foundation_initializer_call", "", `var ran = (&Cell{}).maintenanceFenceAllows(0)`, true},
 		{"foundation_initializer_invoked_literal", "", `var ran = func() error { return nil }()`, true},

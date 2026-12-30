@@ -52,7 +52,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/update_session_linux.go":      {2, 0}, // Linux binds the settled name to the synced file and the publication root to the held installation root.
 	"trust/writer_session_unix.go":       {1, 0}, // Linux and Darwin compare the open marker with its current name.
 	"update_cold_linux.go":               {1, 0}, // Linux compares run directory identities before and after reading launch records.
-	"update_hold_linux.go":               {3, 0}, // Linux compares the pinned directories and each lock against its before-open and current name.
+	"update_hold_linux.go":               {4, 0}, // Linux compares the pinned directories during partial acquisition and revalidation, and each lock against its before-open and current name.
 	"update_log.go":                      {5, 0}, // Linux-only journal file and directory checks, including terminal closure settlement.
 	"update_reap.go":                     {4, 0}, // Linux pins the updates parent and the operation directory and rechecks them before removing names.
 	"update_record.go":                   {2, 1},

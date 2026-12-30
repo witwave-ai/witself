@@ -52,6 +52,10 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_barrier.go:(*Cell).readUpdateBarrierBoot:openPrivateReader"}},
 	{"update_process_pidfd_lookup", [][4]string{{"update_process_linux.go", "after", "p.PID = cmd.Process.Pid\n", "\t_, _ = unix.PidfdOpen(p.PID, 0)\n"}},
 		[]string{"ref:update_process_linux.go:launchUpdateProcess:golang.org/x/sys/unix.PidfdOpen"}},
+	{"update_cold_pair_as_host", [][4]string{{"update_cold_linux.go", "append", "", "\nvar _ = updateColdSource{hostSession: updateColdPairHold(nil)}\n"}},
+		[]string{"types:linux:update_cold_linux.go"}},
+	{"update_cold_host_as_pair", [][4]string{{"update_cold_linux.go", "append", "", "\nvar _ = updateColdSource{hold: updateColdHostSession(nil)}\n"}},
+		[]string{"types:linux:update_cold_linux.go"}},
 	{"same_file_wrapper", [][4]string{{"files.go", "after", referencesAtJournal, "\t_ = f.Close()\n\tif f, err = reopenJournal(path); err != nil {\n\t\treturn err\n\t}\n"},
 		{"files.go", "before", referencesAtProgress, "func reopenJournal(path string) (*os.File, error) {\n\treturn os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)\n}\n\n"}}, []string{"ref:files.go:reopenJournal:os.OpenFile"}},
 	{"package_alias", [][4]string{{"files.go", "before", referencesAtProgress, "var journalOpener = openPrivateFile\n\n"},
@@ -389,7 +393,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "RevalidatePair":
 						ownerReader := path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner"
 						progressWriter := path == progress && owner == "(updateStore).appendUpdateProgress"
-						coldReader := path == cold && owner == "(updateColdSource).checkUpdateColdHolds"
+						coldReader := path == cold && (owner == "updateColdPairHold" || owner == "(updateColdSource).checkUpdateColdHolds")
 						trustEntry := path == session && (owner == "revalidateUpdateOperationPair" || owner == "UpdateOperationPair")
 						processLauncher := path == process && owner == "updateProcessHolds"
 						referenced = !ownerReader && !progressWriter && !coldReader && !trustEntry && !processLauncher
@@ -402,7 +406,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != session || owner != id.Name && owner != "WithUpdateSession") &&
 							(path != host || owner != "WithUpdateHost")
 					case "UpdateHostSession", "HostSession", "RevalidateHostSession":
-						referenced = path != session || !slices.Contains([]string{"UpdateHostSession", "UpdateSession", "WithUpdateSession", "(*updateSession).RevalidateHostSession"}, owner)
+						coldHost := id.Name == "RevalidateHostSession" && path == cold && (owner == "updateColdHostSession" || owner == "(updateColdSource).checkUpdateColdHolds")
+						referenced = !coldHost && (path != session || !slices.Contains([]string{"UpdateHostSession", "UpdateSession", "WithUpdateSession", "(*updateSession).RevalidateHostSession"}, owner))
 					case "RevalidateAt":
 						referenced = path != host || owner != "WithUpdateHost"
 					case "updateSettled":
@@ -415,7 +420,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "RevalidateInstallation":
 						referenced = (path != record || owner != "HoldInstallation") && (path != session || owner != "WithUpdateSession")
 					case "UpdateHold":
-						referenced = path != pair && id != retainedHoldType && (path != cold || owner != "updateColdSource")
+						referenced = path != pair && id != retainedHoldType
 					case "InstallationHold":
 						referenced = path != record && id != retainedHoldType
 					case "UpdateSession":

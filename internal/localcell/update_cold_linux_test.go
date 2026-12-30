@@ -8,6 +8,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -234,10 +235,23 @@ func holdUpdateColdSource(t *testing.T, c *Cell) (updateColdSource, *lockfile.Gu
 	host, err := lockfile.AcquireExisting(t.Context(), c.cfg.Root, updateHoldHostFile)
 	updateHoldCheck(t, err)
 	t.Cleanup(func() { updateHoldCheck(t, host.Close()) })
-	return updateColdSource{cell: c, hold: hold, installationID: updateStoppedInstallation, revalidateHost: func(ctx context.Context, root string) error {
+	return updateColdSource{cell: c, hold: hold, installationID: updateStoppedInstallation, hostSession: updateColdTestHost(func(ctx context.Context, root string) error {
 		return host.RevalidateAt(ctx, root, updateHoldHostFile)
-	}}, host
+	})}, host
 }
+
+type updateColdTestHost func(context.Context, string) error
+
+func (f updateColdTestHost) RevalidateHostSession(ctx context.Context, root string) error {
+	if f == nil {
+		return nil
+	}
+	return f(ctx, root)
+}
+
+type updateColdTestNilPair struct{}
+
+func (*updateColdTestNilPair) RevalidatePair(context.Context, string) error { return nil }
 
 func TestUpdateStoppedRunDirectoryReplacement(t *testing.T) {
 	cell, _ := unitCell(t)
@@ -260,15 +274,29 @@ func TestUpdateColdRequiresHolds(t *testing.T) {
 		cut  func(*testing.T, *updateColdSource, *lockfile.Guard)
 	}{
 		{"unheld_pair", func(t *testing.T, s *updateColdSource, _ *lockfile.Guard) {
-			updateHoldCheck(t, s.hold.Close())
+			updateHoldCheck(t, s.hold.(*UpdateHold).Close())
 		}},
 		{"other_root", func(t *testing.T, s *updateColdSource, _ *lockfile.Guard) {
 			other, _ := unitCell(t)
 			proof, _ := holdUpdateColdSource(t, other)
-			s.cell, s.revalidateHost = other, proof.revalidateHost
+			s.cell, s.hostSession = other, proof.hostSession
+		}},
+		{"missing_pair", func(_ *testing.T, s *updateColdSource, _ *lockfile.Guard) {
+			s.hold = nil
+		}},
+		{"typed_nil_pair", func(_ *testing.T, s *updateColdSource, _ *lockfile.Guard) {
+			s.hold = (*updateColdTestNilPair)(nil)
 		}},
 		{"missing_host_proof", func(_ *testing.T, s *updateColdSource, _ *lockfile.Guard) {
-			s.revalidateHost = nil
+			s.hostSession = nil
+		}},
+		{"typed_nil_host", func(_ *testing.T, s *updateColdSource, _ *lockfile.Guard) {
+			s.hostSession = updateColdTestHost(nil)
+		}},
+		{"other_host_root", func(t *testing.T, s *updateColdSource, _ *lockfile.Guard) {
+			other, _ := unitCell(t)
+			proof, _ := holdUpdateColdSource(t, other)
+			s.hostSession = proof.hostSession
 		}},
 		{"released_host", func(t *testing.T, _ *updateColdSource, h *lockfile.Guard) {
 			updateHoldCheck(t, h.Close())
@@ -291,11 +319,39 @@ func TestUpdateColdRequiresHolds(t *testing.T) {
 func TestUpdateColdHoldRefusalIsValueFree(t *testing.T) {
 	cell, _ := unitCell(t)
 	source, _ := holdUpdateColdSource(t, cell)
-	source.revalidateHost = func(context.Context, string) error {
+	source.hostSession = updateColdTestHost(func(context.Context, string) error {
 		return &os.PathError{Op: "stat", Path: cell.path(updateHoldHostFile), Err: os.ErrNotExist}
-	}
+	})
 	if err := source.checkUpdateColdHolds(t.Context()); err != errUpdateColdHold {
 		t.Fatal("hold refusal exposed the underlying filesystem error")
+	}
+}
+
+func TestUpdateColdRecheckRejectsDurablyEquivalentReplacement(t *testing.T) {
+	cell, _ := unitCell(t)
+	writeUpdateBarrierPG(t, cell)
+	source, _ := holdUpdateColdSource(t, cell)
+	before, err := source.observeUpdateCold(t.Context(), nil)
+	updateHoldCheck(t, err)
+
+	relation := cell.path("pg", "base", "100")
+	replacement := cell.path("replacement")
+	info, err := os.Stat(relation)
+	updateHoldCheck(t, err)
+	parent, err := os.Stat(filepath.Dir(relation))
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(replacement, []byte("relation"), info.Mode().Perm()))
+	updateHoldCheck(t, os.Chtimes(replacement, info.ModTime(), info.ModTime()))
+	updateHoldCheck(t, os.Rename(replacement, relation))
+	updateHoldCheck(t, os.Chtimes(filepath.Dir(relation), parent.ModTime(), parent.ModTime()))
+
+	after, err := source.observeUpdateCold(t.Context(), nil)
+	updateHoldCheck(t, err)
+	if before.pg.updateColdDurableDigest() != after.pg.updateColdDurableDigest() {
+		t.Fatal("fixture replacement changed the durable identity")
+	}
+	if err := before.recheckUpdateCold(t.Context(), nil); err != errUpdateColdChanged {
+		t.Fatalf("in-run recheck accepted a replacement with matching durable identity: %v", err)
 	}
 }
 
@@ -365,7 +421,7 @@ func TestUpdateColdSourceContinuity(t *testing.T) {
 				return
 			}
 			updateHoldCheck(t, err)
-			if witness.barrier.Method != updateBarrierEarlierBoot || witness.barrier.SourceDigest != observation.pg.updateColdDigest() {
+			if witness.barrier.Method != updateBarrierEarlierBoot || witness.barrier.SourceDigest != observation.pg.updateColdDurableDigest() {
 				t.Fatal("synced source witness did not bind the admitted barrier and inventory")
 			}
 			updateHoldCheck(t, writeAtomic(cell.path("journal", "maintenance.json"), fence, nil))

@@ -5,10 +5,16 @@ package localcell
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/update"
@@ -35,7 +41,7 @@ func newUpdateBarrierFixture(t *testing.T) updateBarrierFixture {
 	}
 	fixture := updateBarrierFixture{
 		observation: updateColdObservation{source: source, host: updateHostLeaseAbsent, pg: updateColdPG{
-			root: cell.cfg.Root, directory: 1, tree: [32]byte{1}, controlDigest: [32]byte{2},
+			root: cell.cfg.Root, directory: 1, inventory: [32]byte{1}, controlDigest: [32]byte{2},
 			control: updateColdControl{version: "1300", catalog: "202307071", system: "7161146583039329445", state: "shut down", checkpoint: "0/12000"},
 		}},
 		host: host, boot: boot, earlierBoot: earlier, readBoot: serviceBootID, bootStamped: true,
@@ -178,9 +184,9 @@ func TestUpdateBarrierChecksHolds(t *testing.T) {
 		pass int
 		cut  func(updateBarrierFixture) error
 	}{
-		{"before_first_pair", 0, func(f updateBarrierFixture) error { return f.observation.source.hold.Close() }},
+		{"before_first_pair", 0, func(f updateBarrierFixture) error { return f.observation.source.hold.(*UpdateHold).Close() }},
 		{"between_first_second_host", 1, func(f updateBarrierFixture) error { return f.host.Close() }},
-		{"between_second_third_pair", 2, func(f updateBarrierFixture) error { return f.observation.source.hold.Close() }},
+		{"between_second_third_pair", 2, func(f updateBarrierFixture) error { return f.observation.source.hold.(*UpdateHold).Close() }},
 		{"after_last_host", 3, func(f updateBarrierFixture) error { return f.host.Close() }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -280,15 +286,21 @@ func TestUpdateBarrierRecovery(t *testing.T) {
 		{"invalid_record", func(record *updateBarrierRecord, _ *updateBarrierObservation) { record.Version++ }},
 		{"foreign_installation", func(_ *updateBarrierRecord, current *updateBarrierObservation) { current.installationID += "-foreign" }},
 		{"unverified_boot", func(_ *updateBarrierRecord, current *updateBarrierObservation) { current.bootID = "" }},
-		{"changed_cold_source", func(_ *updateBarrierRecord, current *updateBarrierObservation) {
-			current.sourceDigest = strings.Repeat("cd", 32)
-		}},
+		{"unread_source", func(_ *updateBarrierRecord, current *updateBarrierObservation) { current.pg.directory = 0 }},
 		{"unverified_exclusion", func(_ *updateBarrierRecord, current *updateBarrierObservation) { current.excluded = false }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
+			fixture := newUpdateBarrierFixture(t)
+			cell := fixture.observation.source.cell
+			writeUpdateBarrierPG(t, cell)
+			original, err := cell.readUpdateColdPG(t.Context())
+			updateHoldCheck(t, err)
 			for _, method := range []updateBarrierAnswer{updateBarrierCensus, updateBarrierEarlierBoot} {
 				record := updateBarrierWireFixture(method)
-				current := updateBarrierObservation{installationID: record.InstallationID, bootID: record.BootID, sourceDigest: record.SourceDigest, excluded: true}
+				record.SourceDigest = original.updateColdDurableDigest()
+				fresh, err := cell.readUpdateColdPG(t.Context())
+				updateHoldCheck(t, err)
+				current := updateBarrierObservation{installationID: record.InstallationID, bootID: record.BootID, pg: fresh, excluded: true}
 				if got := recoverUpdateBarrier(record, current); got != method {
 					t.Fatal("recovery did not accept the recorded proof with fresh exclusion and a matching source")
 				}
@@ -303,6 +315,11 @@ func TestUpdateBarrierRecovery(t *testing.T) {
 
 func TestUpdateBarrierRecoveryWithLaterBootStamp(t *testing.T) {
 	fixture := newUpdateBarrierFixture(t)
+	cell := fixture.observation.source.cell
+	writeUpdateBarrierPG(t, cell)
+	var err error
+	fixture.observation.pg, err = cell.readUpdateColdPG(t.Context())
+	updateHoldCheck(t, err)
 	proc := newCensusFake()
 	proc.namespace = "pid:[42]"
 	got, err := fixture.proof(t.Context(), proc)
@@ -311,8 +328,170 @@ func TestUpdateBarrierRecoveryWithLaterBootStamp(t *testing.T) {
 		t.Fatal("the earlier-boot proof was not established")
 	}
 	fixture.writeBoot(t, updateStoppedInstallation, fixture.boot)
-	current := updateBarrierObservation{installationID: updateStoppedInstallation, bootID: fixture.boot, sourceDigest: got.record.SourceDigest, excluded: true}
+	fresh, err := cell.readUpdateColdPG(t.Context())
+	updateHoldCheck(t, err)
+	current := updateBarrierObservation{installationID: updateStoppedInstallation, bootID: fixture.boot, pg: fresh, excluded: true}
 	if recoverUpdateBarrier(got.record, current) != updateBarrierEarlierBoot {
 		t.Fatal("the installation's later boot stamp invalidated the recorded proof")
+	}
+}
+
+func writeUpdateBarrierPG(t *testing.T, cell *Cell) {
+	t.Helper()
+	cell.cfg.Binaries.PostgresDir = t.TempDir()
+	tools := map[string]string{
+		"postgres": "#!/bin/sh\nprintf '0\\n'\n",
+		"pg_controldata": `#!/bin/sh
+printf '%s\n' \
+ 'pg_control version number: 1300' \
+ 'Catalog version number: 202307071' \
+ 'Database system identifier: 7161146583039329445' \
+ 'Database cluster state: shut down' \
+ 'Latest checkpoint location: 0/12000'
+`,
+	}
+	for name, script := range tools {
+		updateHoldCheck(t, os.WriteFile(filepath.Join(cell.cfg.Binaries.PostgresDir, name), []byte(script), 0o700))
+	}
+	for _, name := range []string{"global", "pg_twophase", "pg_tblspc", "base"} {
+		updateHoldCheck(t, os.MkdirAll(cell.path("pg", name), 0o700))
+	}
+	for name, contents := range map[string][]byte{
+		"PG_VERSION": []byte("16\n"), "postgresql.conf": []byte("# a\n"), "postgresql.auto.conf": nil,
+		"pg_hba.conf": nil, "pg_ident.conf": nil, "global/pg_control": make([]byte, 8192), "base/100": []byte("relation"),
+	} {
+		updateHoldCheck(t, os.WriteFile(cell.path("pg", name), contents, 0o600))
+	}
+}
+
+func copyUpdateBarrierPG(t *testing.T, source *Cell) *Cell {
+	t.Helper()
+	target, _ := unitCell(t)
+	target.cfg.Binaries.PostgresDir = source.cfg.Binaries.PostgresDir
+	updateHoldCheck(t, os.CopyFS(target.path("pg"), os.DirFS(source.path("pg"))))
+	updateHoldCheck(t, fs.WalkDir(os.DirFS(source.path("pg")), ".", func(name string, entry fs.DirEntry, err error) error {
+		updateHoldCheck(t, err)
+		info, err := entry.Info()
+		updateHoldCheck(t, err)
+		path := target.path("pg", name)
+		updateHoldCheck(t, os.Chmod(path, info.Mode().Perm()))
+		return os.Chtimes(path, info.ModTime(), info.ModTime())
+	}))
+	return target
+}
+
+func TestUpdateBarrierDurableSource(t *testing.T) {
+	for _, row := range []string{"copied_tree", "device", "inode", "change_time", "size", "mode_and_kind", "mtime", "name",
+		"configuration_byte", "control_byte", "relation_byte", "control_value", "old_domain", "old_continuity_digest"} {
+		t.Run(row, func(t *testing.T) {
+			fixture := newUpdateBarrierFixture(t)
+			cell := fixture.observation.source.cell
+			writeUpdateBarrierPG(t, cell)
+			relation := cell.path("pg", "base", "100")
+			info, err := os.Stat(relation)
+			updateHoldCheck(t, err)
+			original, err := cell.readUpdateColdPG(t.Context())
+			updateHoldCheck(t, err)
+			fixture.observation.pg = original
+			proc := newCensusFake()
+			proc.namespace = "nested"
+			proof, err := fixture.proof(t.Context(), proc)
+			updateHoldCheck(t, err)
+			if proof.answer != updateBarrierEarlierBoot {
+				t.Fatal("test did not establish the stopped-source barrier")
+			}
+			current := updateBarrierObservation{installationID: updateStoppedInstallation, bootID: fixture.boot, excluded: true}
+			want := updateBarrierUnknown
+			switch row {
+			case "copied_tree", "device", "inode", "change_time", "relation_byte":
+				want = updateBarrierEarlierBoot
+			}
+			body := func(path string, data []byte) {
+				info, err := os.Stat(path)
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(path, data, 0o600))
+				updateHoldCheck(t, os.Chtimes(path, info.ModTime(), info.ModTime()))
+			}
+			var replacementInode uint64
+			switch row {
+			case "copied_tree":
+				cell = copyUpdateBarrierPG(t, cell)
+				current.bootID = "linux:146ec105-b53c-4c08-9e01-d6c571254740"
+				if current.bootID == fixture.boot {
+					current.bootID = "linux:146ec105-b53c-4c08-9e01-d6c571254741"
+				}
+			case "size":
+				body(relation, []byte("relation+"))
+			case "mode_and_kind", "name":
+				parent := filepath.Dir(relation)
+				dir, err := os.Stat(parent)
+				updateHoldCheck(t, err)
+				if row == "mode_and_kind" {
+					updateHoldCheck(t, os.Remove(relation))
+					updateHoldCheck(t, os.Mkdir(relation, 0o700))
+					updateHoldCheck(t, os.Chtimes(relation, info.ModTime(), info.ModTime()))
+					var stat syscall.Stat_t
+					updateHoldCheck(t, syscall.Stat(relation, &stat))
+					replacementInode = stat.Ino
+				} else {
+					updateHoldCheck(t, os.Rename(relation, filepath.Join(parent, "101")))
+				}
+				updateHoldCheck(t, os.Chtimes(parent, dir.ModTime(), dir.ModTime()))
+			case "mtime":
+				changed := info.ModTime().Add(time.Nanosecond)
+				updateHoldCheck(t, os.Chtimes(relation, changed, changed))
+			case "configuration_byte":
+				body(cell.path("pg", "postgresql.conf"), []byte("# b\n"))
+			case "control_byte":
+				data := make([]byte, 8192)
+				data[0] = 1
+				body(cell.path("pg", "global", "pg_control"), data)
+			case "relation_byte":
+				body(relation, []byte("Relation"))
+			case "old_domain", "old_continuity_digest":
+				control := original.control
+				fields := fmt.Sprintf("%q %q %q %q %q\n", control.version, control.catalog, control.system, control.state, control.checkpoint)
+				old := fmt.Sprintf("witself-localcell-update-cold-v1\n%x\n%s", original.inventory, fields)
+				if row == "old_continuity_digest" {
+					old = fmt.Sprintf("witself-localcell-update-cold-v1\n%x\n%x\n%s", original.tree, original.controlDigest, fields)
+				}
+				proof.record.SourceDigest = fmt.Sprintf("%x", sha256.Sum256([]byte(old)))
+			}
+			current.pg, err = cell.readUpdateColdPGWithStat(t.Context(), func(fd int, st *syscall.Stat_t) error {
+				err := syscall.Fstat(fd, st)
+				switch row {
+				case "copied_tree", "device":
+					st.Dev++
+				case "inode":
+					st.Ino++
+				case "change_time":
+					st.Ctim.Sec++
+				case "mode_and_kind":
+					// Isolate mode and kind from the replacement directory's size.
+					if st.Ino == replacementInode {
+						st.Size = info.Size()
+					}
+				}
+				return err
+			})
+			updateHoldCheck(t, err)
+			if row == "control_value" {
+				current.pg.control.checkpoint = "0/13000"
+			}
+			if got := recoverUpdateBarrier(proof.record, current); got != want {
+				t.Fatalf("fresh source recovery = %s, want %s", got, want)
+			}
+			switch row {
+			case "copied_tree":
+				if original.root == current.pg.root || original.directory == current.pg.directory {
+					t.Fatal("test did not move the PGDATA path and inode")
+				}
+				fallthrough
+			case "device", "inode", "change_time":
+				if original.tree == current.pg.tree {
+					t.Fatal("in-run continuity missed a change of filesystem identity")
+				}
+			}
+		})
 	}
 }

@@ -130,7 +130,7 @@ func (o updateColdObservation) proveUpdateBarrier(ctx context.Context, survey *p
 	if err != nil || !validUpdateBarrierBoot(boot) || o.host == updateHostLeaseUnproven || o.pg.directory == 0 {
 		return unknown, nil
 	}
-	record := updateBarrierRecord{Version: 1, InstallationID: o.source.installationID, BootID: boot, SourceDigest: o.pg.updateColdDigest()}
+	record := updateBarrierRecord{Version: 1, InstallationID: o.source.installationID, BootID: boot, SourceDigest: o.pg.updateColdDurableDigest()}
 	switch seen.Answer {
 	case censusEmpty:
 		birth, live, err := survey.proc.identity(survey.self)
@@ -177,13 +177,15 @@ func (o updateColdObservation) proveUpdateBarrier(ctx context.Context, survey *p
 // Recovery supplies new exclusion of ordinary writers and the independently
 // observed source. Authenticated operation records supply the original barrier.
 type updateBarrierObservation struct {
-	installationID, bootID, sourceDigest string
-	excluded                             bool
+	installationID, bootID string
+	pg                     updateColdPG
+	excluded               bool
 }
 
 func recoverUpdateBarrier(record updateBarrierRecord, present updateBarrierObservation) updateBarrierAnswer {
 	if !record.validUpdateBarrier() || !present.excluded || !validUpdateBarrierBoot(present.bootID) ||
-		present.installationID != record.InstallationID || present.sourceDigest != record.SourceDigest {
+		present.installationID != record.InstallationID || present.pg.directory == 0 ||
+		present.pg.updateColdDurableDigest() != record.SourceDigest {
 		return updateBarrierUnknown
 	}
 	return record.Method

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -24,12 +25,19 @@ const (
 	errUpdateColdMaintenance fixedCause = "localcell: update source maintenance fence differs"
 )
 
-// revalidateHost proves that the caller's session still owns H for this root.
+type updateColdPairHold interface {
+	RevalidatePair(context.Context, string) error
+}
+
+type updateColdHostSession interface {
+	RevalidateHostSession(context.Context, string) error
+}
+
 type updateColdSource struct {
 	cell           *Cell
-	hold           *UpdateHold
+	hold           updateColdPairHold
 	installationID string
-	revalidateHost func(context.Context, string) error
+	hostSession    updateColdHostSession
 }
 
 type updateColdObservation struct {
@@ -46,11 +54,11 @@ type updateColdWitness struct {
 }
 
 func (s updateColdSource) checkUpdateColdHolds(ctx context.Context) error {
-	if s.cell == nil || s.hold == nil || s.revalidateHost == nil || s.installationID == "" {
+	if s.cell == nil || missingUpdateColdHold(s.hold) || missingUpdateColdHold(s.hostSession) || s.installationID == "" {
 		return errUpdateColdHold
 	}
 	pairErr := s.hold.RevalidatePair(ctx, s.cell.cfg.Root)
-	hostErr := s.revalidateHost(ctx, s.cell.cfg.Root)
+	hostErr := s.hostSession.RevalidateHostSession(ctx, s.cell.cfg.Root)
 	if err := ctx.Err(); err != nil {
 		return errors.Join(errUpdateColdHold, err)
 	}
@@ -58,6 +66,18 @@ func (s updateColdSource) checkUpdateColdHolds(ctx context.Context) error {
 		return errUpdateColdHold
 	}
 	return nil
+}
+
+func missingUpdateColdHold(hold any) bool {
+	if hold == nil {
+		return true
+	}
+	value := reflect.ValueOf(hold)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	}
+	return false
 }
 
 func (s updateColdSource) observeUpdateCold(ctx context.Context, expected *maintenanceFence) (updateColdObservation, error) {
@@ -274,22 +294,24 @@ const (
 )
 
 type updateColdPG struct {
-	root                string
-	directory           uint64
-	tree, controlDigest [sha256.Size]byte
-	control             updateColdControl
+	root                           string
+	directory                      uint64
+	tree, inventory, controlDigest [sha256.Size]byte
+	control                        updateColdControl
 }
 
-func (p updateColdPG) updateColdDigest() string {
+// This inventory reads metadata for relations. The copy hashes their contents,
+// and its inventory verifies the retained source after the switch.
+func (p updateColdPG) updateColdDurableDigest() string {
 	c := p.control
-	evidence := fmt.Appendf(nil, "witself-localcell-update-cold-v1\n%x\n%x\n%q %q %q %q %q\n",
-		p.tree, p.controlDigest, c.version, c.catalog, c.system, c.state, c.checkpoint)
+	evidence := fmt.Appendf(nil, "witself-localcell-update-cold-v2\n%x\n%q %q %q %q %q\n",
+		p.inventory, c.version, c.catalog, c.system, c.state, c.checkpoint)
 	return fmt.Sprintf("%x", sha256.Sum256(evidence))
 }
 
 // Visit the root first and flush children before their parent. Openat2 also
 // excludes bind mounts, symlink ancestors and escaping the opened cell root.
-func walkUpdateColdPG(ctx context.Context, root string, visit func(*os.File, *syscall.Stat_t) error, flush func(*os.File) error) error {
+func walkUpdateColdPG(ctx context.Context, root string, statFile func(int, *syscall.Stat_t) error, visit func(*os.File, *syscall.Stat_t) error, flush func(*os.File) error) error {
 	held, err := openUpdateColdReader(ctx, root)
 	if err != nil {
 		return errUpdatePGLayout
@@ -310,7 +332,7 @@ func walkUpdateColdPG(ctx context.Context, root string, visit func(*os.File, *sy
 		f := os.NewFile(uintptr(fd), name)
 		defer func() { _ = f.Close() }()
 		var stat syscall.Stat_t
-		if syscall.Fstat(fd, &stat) != nil || stat.Uid != uint32(os.Geteuid()) ||
+		if statFile(fd, &stat) != nil || stat.Uid != uint32(os.Geteuid()) ||
 			(stat.Mode != syscall.S_IFDIR|0o700 && (stat.Mode != syscall.S_IFREG|0o600 || stat.Nlink != 1)) {
 			return errUpdatePGLayout
 		}
@@ -341,7 +363,7 @@ func walkUpdateColdPG(ctx context.Context, root string, visit func(*os.File, *sy
 }
 
 func (p updateColdPG) syncUpdateColdPG(ctx context.Context) error {
-	return walkUpdateColdPG(ctx, p.root, func(f *os.File, stat *syscall.Stat_t) error {
+	return walkUpdateColdPG(ctx, p.root, syscall.Fstat, func(f *os.File, stat *syscall.Stat_t) error {
 		if f.Name() == "pg" && stat.Ino != p.directory {
 			return errUpdateColdChanged
 		}
@@ -350,6 +372,10 @@ func (p updateColdPG) syncUpdateColdPG(ctx context.Context) error {
 }
 
 func (c *Cell) readUpdateColdPG(ctx context.Context) (updateColdPG, error) {
+	return c.readUpdateColdPGWithStat(ctx, syscall.Fstat)
+}
+
+func (c *Cell) readUpdateColdPGWithStat(ctx context.Context, statFile func(int, *syscall.Stat_t) error) (updateColdPG, error) {
 	p := updateColdPG{root: c.cfg.Root}
 	if _, err := os.Lstat(c.path("pg", "postmaster.pid")); !errors.Is(err, os.ErrNotExist) {
 		return p, errUpdatePGPID
@@ -379,13 +405,14 @@ func (c *Cell) readUpdateColdPG(ctx context.Context) (updateColdPG, error) {
 		"pg/PG_VERSION": false, "pg/global/pg_control": false,
 		"pg/postgresql.conf": false, "pg/pg_hba.conf": false, "pg/pg_ident.conf": false,
 	}
-	tree := sha256.New()
-	err = walkUpdateColdPG(ctx, p.root, func(f *os.File, stat *syscall.Stat_t) error {
+	tree, inventory := sha256.New(), sha256.New()
+	err = walkUpdateColdPG(ctx, p.root, statFile, func(f *os.File, stat *syscall.Stat_t) error {
 		name := f.Name()
 		if !utf8.ValidString(name) || strings.HasPrefix(filepath.Base(name), ".pending-") || strings.Count(name, "/") == 1 && drillStartupLeaf(filepath.Base(name)) != "" {
 			return errUpdatePGLayout
 		}
 		_, _ = fmt.Fprintf(tree, "%q %d %d %d %d %v %v\n", name, stat.Dev, stat.Ino, stat.Mode, stat.Size, stat.Mtim, stat.Ctim)
+		_, _ = fmt.Fprintf(inventory, "%q %d %d %d %d\n", name, stat.Mode, stat.Size, stat.Mtim.Sec, stat.Mtim.Nsec)
 		directory, required := needed[name]
 		delete(needed, name)
 		if name == "pg" {
@@ -414,6 +441,7 @@ func (c *Cell) readUpdateColdPG(ctx context.Context) (updateColdPG, error) {
 			return errUpdatePGConfig
 		}
 		_, _ = tree.Write(digest[:])
+		_, _ = inventory.Write(digest[:])
 		return os.WriteFile(filepath.Join(dir, strings.TrimPrefix(name, "pg/")), data, 0o600)
 	}, nil)
 	if err != nil {
@@ -423,6 +451,7 @@ func (c *Cell) readUpdateColdPG(ctx context.Context) (updateColdPG, error) {
 		return p, errUpdatePGLayout
 	}
 	copy(p.tree[:], tree.Sum(nil))
+	copy(p.inventory[:], inventory.Sum(nil))
 	p.control, err = (updateColdProbe{c}).measureUpdateColdPostgres(ctx, dir)
 	return p, err
 }

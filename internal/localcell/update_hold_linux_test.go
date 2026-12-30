@@ -170,6 +170,24 @@ func TestUpdateHoldDanglingRunOnOpenIsInvalid(t *testing.T) {
 	}
 }
 
+func TestUpdateHoldReplacedRunOnOpenIsChanged(t *testing.T) {
+	cell := updateHoldPairFixture(t)
+	lease := checkpointLease(t, cell, updateHoldRunFile)
+	run := cell.path("run")
+	pause := &updateHoldPauseContext{Context: t.Context(), onPause: func() {
+		updateHoldCheck(t, os.Rename(run, run+".parked"))
+		updateHoldCheck(t, os.Mkdir(run, 0o700))
+		updateHoldCheck(t, lease.Close())
+	}}
+	hold, err := cell.HoldUpdate(pause)
+	if hold != nil {
+		updateHoldCheck(t, hold.Close())
+	}
+	if hold != nil || err != errUpdateHoldChanged {
+		t.Fatalf("replaced run parent returned hold=%t error=%v, want an identity refusal", hold != nil, err)
+	}
+}
+
 func TestUpdateHoldUnsafeDoesNotWrite(t *testing.T) {
 	for _, name := range []string{updateHoldOwnerFile, updateHoldRunFile} {
 		for _, row := range []struct {

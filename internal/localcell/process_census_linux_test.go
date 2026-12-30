@@ -245,6 +245,11 @@ func TestProcessCensusAnswers(t *testing.T) {
 			censusFakeAtIdentity(f, 2, func() { refuse("identity", syscall.EIO)(f.processesByID[200]) })
 		}, unknown(200, censusReasonProcess)},
 		{"unreadable_folder", with(elsewhere(), refuse("cwd", syscall.EIO)), unknown(200, censusReasonProcess)},
+		{"unreadable_folder_readable_program", with(censusFakeOwn("/", censusFakeRoot+"/g/bin/host", "host"), refuse("cwd", syscall.EACCES)),
+			found(200, "s", censusFactProgram)},
+		{"unreadable_links_readable_argument", with(censusFakeOwn("/", "/usr/bin/postgres", "postgres", "-D", pg), func(p *censusFakeProcess) {
+			p.refused = 100
+		}), found(200, "s", censusFactArgument)},
 		{"unreadable_command", with(elsewhere(), refuse("cmdline", syscall.EIO)), unknown(200, censusReasonProcess)},
 		{"status_without_user", with(elsewhere(), func(p *censusFakeProcess) { p.status = "Name:\tx\nPPid:\t1\n" }), unknown(200, censusReasonProcess)},
 		{"status_name_escaped", with(member(), func(p *censusFakeProcess) {

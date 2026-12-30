@@ -257,9 +257,6 @@ func (s *processSurvey) facts(dir string, status []byte) (fact, reason string) {
 	for _, link := range []struct{ name, fact string }{{"/cwd", censusFactFolder}, {"/exe", censusFactProgram}} {
 		// The kernel marks a deleted name at its end, which leaves it in the root.
 		text, judged := s.link(dir + link.name)
-		if !judged && !s.privileged(status) {
-			return "", censusReasonProcess
-		}
 		if s.inside(text) {
 			return link.fact, ""
 		}
@@ -271,6 +268,8 @@ func (s *processSurvey) facts(dir string, status []byte) (fact, reason string) {
 	switch {
 	case s.named(command):
 		return censusFactArgument, ""
+	case closed && !s.privileged(status):
+		return "", censusReasonProcess
 	case closed && (!complete || !s.foreign(command)):
 		return "", censusReasonPrivileged
 	case !complete && !processGone(err):

@@ -31,7 +31,8 @@ type UpdateHold struct {
 }
 
 // HoldUpdate makes one attempt to take the complete, existing operation lock
-// pair. It returns os.ErrNotExist when any required name is missing.
+// pair. It returns os.ErrNotExist for a missing name and checks for directory
+// replacement if acquisition is incomplete.
 func (c *Cell) HoldUpdate(ctx context.Context) (*UpdateHold, error) {
 	return c.holdUpdate(ctx)
 }
@@ -57,6 +58,7 @@ func (c *Cell) holdUpdate(ctx context.Context) (_ *UpdateHold, err error) {
 			_ = hold.Close()
 		}
 	}()
+	var heldDirectories [2]os.FileInfo
 	for i, name := range [2]string{hold.root, c.path("run")} {
 		directory, err := os.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 		if err != nil {
@@ -67,6 +69,7 @@ func (c *Cell) holdUpdate(ctx context.Context) (_ *UpdateHold, err error) {
 		if err != nil || !privateOwnedDir(name, info) {
 			return nil, errLocalDirectoryPrivate
 		}
+		heldDirectories[i] = info
 	}
 	if err := c.validateRoot(false); err != nil {
 		return nil, hold.layoutError(err)
@@ -87,9 +90,13 @@ func (c *Cell) holdUpdate(ctx context.Context) (_ *UpdateHold, err error) {
 	if lock == nil || len(lock.files) != len(hold.files) {
 		// A lock whose folder was replaced while its lease was waited out looks
 		// absent; the folder itself says that it is not the admitted one.
-		for _, directory := range hold.directories {
-			if _, err := updateLockDirectory(directory.Name()); err != nil {
+		for i, directory := range hold.directories {
+			current, err := updateLockDirectory(directory.Name())
+			if err != nil {
 				return nil, hold.admissionError(err)
+			}
+			if !os.SameFile(heldDirectories[i], current) {
+				return nil, errUpdateHoldChanged
 			}
 		}
 		return nil, hold.admissionError(os.ErrNotExist)
