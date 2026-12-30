@@ -155,6 +155,7 @@ openUpdateProcessLog openUpdatePGDir (*Cell).readUpdatePGControl
 (*updateReserveSession).allocateReserveFile (*updateReserveSession).pinReserveFile (*updateReserveSession).removeReserveFile (*updateReserveSession).reserveFileBytes (*updateReserveSession).syncReserveWorking
 openUpdateCapacityEntry publishUpdateReserveRecord publishUpdatePrivateRecord
 github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation
+github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep
 (updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).removeUpdateCopy (updateStore).withUpdateCopy (*updateCopySession).admitCopyEffects
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
 openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData

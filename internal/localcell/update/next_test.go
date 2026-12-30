@@ -1,0 +1,819 @@
+package update
+
+import (
+	"fmt"
+	"reflect"
+	"testing"
+)
+
+// The cut ID is the row in CUTBOOK2 §1.4. Multiple rows may have the same
+// classified facts when the difference concerns the interrupted coordinator.
+type nextCut struct {
+	id    string
+	facts NextFacts
+	step  NextStep
+}
+
+func nextCuts() []nextCut {
+	var rows []nextCut
+	rows = append(rows, nextAdmissionCuts()...)
+	rows = append(rows, nextForwardCuts()...)
+	rows = append(rows, nextAbortCuts()...)
+	return append(rows, nextExceptionCuts()...)
+}
+
+func TestNextUpdateCuts(t *testing.T) {
+	for _, row := range nextCuts() {
+		t.Run(row.id, func(t *testing.T) {
+			if got, reason := NextUpdateStep(row.facts); got != row.step {
+				t.Fatalf("step = %v (%v), want %v", got, reason, row.step)
+			}
+		})
+	}
+}
+
+func TestNextUpdateUnobservedFacts(t *testing.T) {
+	for _, row := range nextCuts() {
+		t.Run(row.id, func(t *testing.T) {
+			wantStep, wantReason := NextUpdateStep(row.facts)
+			known := reflect.TypeOf(row.facts)
+			for i := range known.NumField() {
+				facts := row.facts
+				reflect.ValueOf(&facts).Elem().Field(i).SetZero()
+				gotStep, gotReason := NextUpdateStep(facts)
+				if gotStep != NextUnfinished && (gotStep != wantStep || gotReason != wantReason) {
+					t.Errorf("missing %s gave %v (%v), want %v (%v) or unfinished", known.Field(i).Name, gotStep, gotReason, wantStep, wantReason)
+				}
+			}
+		})
+	}
+}
+
+// nextWalk records the input before each effect. Comparing inputs also catches
+// loops that alternate between different effects.
+func nextWalk(t *testing.T, input NextFacts) ([]NextFacts, NextFacts, NextStep) {
+	t.Helper()
+	var path []NextFacts
+	seen := make(map[NextFacts]bool)
+	for {
+		step, reason := NextUpdateStep(input)
+		if seen[input] {
+			t.Fatalf("walk repeated %+v at %v (%v)", input, step, reason)
+		}
+		seen[input] = true
+		switch step {
+		case NextDone, NextHold, NextUnfinished, NextNotOurs:
+			return path, input, step
+		}
+		path = append(path, input)
+		input = nextEffect(t, input, step)
+	}
+}
+
+func appendNextCuts(rows []nextCut, facts NextFacts, step NextStep, ids ...string) []nextCut {
+	for _, id := range ids {
+		rows = append(rows, nextCut{id, facts, step})
+	}
+	return rows
+}
+
+// 04a, 12d–12f, 13a, 23a, 24a and 24c belong to a continuous command.
+// 24b belongs to exact discard consent, which the classifier cannot grant.
+func nextAdmissionCuts() []nextCut {
+	idle := nextOldInput()
+	idle.Operation, idle.Fence = NextNoOperation, NextFenceAbsent
+	tornOpener := idle
+	tornOpener.Operation = NextTornOpener
+	rows := []nextCut{{"00", idle, NextDone}, {"05", tornOpener, NextHold}}
+
+	open := nextOldInput()
+	unsynced := open
+	unsynced.Prefix, unsynced.Fence = NextPending, NextFenceAbsent
+	rows = append(rows, nextCut{"05a", unsynced, NextSyncPrefix})
+	unfenced := open
+	unfenced.Fence = NextFenceAbsent
+	rows = append(rows, nextCut{"06", unfenced, NextReplayFence}, nextCut{"07", open, NextRecordAbort})
+
+	open.Events = 2 // One complete event.
+	rows = appendNextCuts(rows, open, NextRecordAbort, "08", "08a", "08b")
+	open.Events = 10
+	rows = append(rows, nextCut{"09/absent", open, NextRecordAbort})
+	open.Candidate = NextPartial
+	rows = appendNextCuts(rows, open, NextRecordAbort, "09/partial", "09a")
+	open.Candidate = NextWhole
+	rows = appendNextCuts(rows, open, NextRecordAbort,
+		"10", "11", "12", "12a", "12b", "12c", "13", "14", "15", "16", "17", "18")
+	introduction := open
+	introduction.Claims = NextUnsynced
+	rows = appendNextCuts(rows, introduction, NextSyncClaims, "17a", "18a")
+
+	open.Selection, open.Claims = NextStaged, NextPending
+	rows = appendNextCuts(rows, open, NextRecordAbort, "19", "19a")
+	open.Events = 11
+	rows = append(rows, nextCut{"20", open, NextRecordAbort})
+	open.Events = 12
+	rows = append(rows, nextCut{"20a", open, NextRecordAbort})
+	open.Candidate, open.Programs = NextDirty, NextRestricted
+	rows = appendNextCuts(rows, open, NextRecordAbort, "21", "21a", "21b", "21c")
+	open.Events = 13
+	rows = appendNextCuts(rows, open, NextRecordAbort, "22", "22a")
+	open.Events = 17
+	rows = append(rows, nextCut{"23", open, NextRecordAbort})
+	open.Selection = NextIntent
+	rows = append(rows, nextCut{"24", open, NextHold})
+	open.Selection = NextDiscarded
+	return appendNextCuts(rows, open, NextRecordAbort, "25", "25a")
+}
+
+func nextOldInput() NextFacts {
+	return NextFacts{
+		Mark: NextAbsent, Operation: NextOpen, Prefix: NextExact, Suffix: NextAbsent,
+		Fence: NextFenceExact, Selection: NextUntouched, Events: 1,
+		Admission: NextExact, Reserve: NextAbsent, Abort: NextAbsent,
+		TerminalAbort: NextAbsent, TerminalForward: NextAbsent,
+		Programs: NextNever, Candidate: NextNoCandidate, SQL: NextAbsent,
+		Settings: NextPending, Ticket: NextAbsent, Layout: NextSourceLayout,
+		LayoutDurable: NextExact, Manifest: NextOriginal, Reference: NextOriginal,
+		ReferenceDurable: NextExact, Disposal: NextNoDisposal, Claims: NextExact,
+		Entry: NextOriginal, Binding: NextOriginal, Asker: NextCommand,
+	}
+}
+
+func nextCommitInput() NextFacts {
+	facts := nextOldInput()
+	facts.Selection, facts.Events = NextCommit, 17
+	facts.Programs, facts.Candidate = NextRestricted, NextDirty
+	return facts
+}
+
+func nextForwardCuts() []nextCut {
+	facts := nextCommitInput()
+	rows := appendNextCuts(nil, facts, NextAppendCommit, "26", "26a/proposed")
+	tornCommit := facts
+	tornCommit.Suffix = NextExact
+	rows = append(rows, nextCut{"26a/torn", tornCommit, NextTrimSuffix})
+
+	facts.Events = 18
+	rows = appendNextCuts(rows, facts, NextEndRestricted, "27", "28")
+	facts.Programs = NextPrivatePG
+	rows = append(rows, nextCut{"28a", facts, NextPersistSQL})
+	facts.SQL = NextExact
+	rows = appendNextCuts(rows, facts, NextEndPrivatePG, "28b", "28c")
+	facts.Programs = NextDeparted
+	rows = append(rows, nextCut{"28d", facts, NextRecoverCandidate})
+	facts.Programs = NextRecoveryPending
+	rows = append(rows, nextCut{"28e", facts, NextRecoverCandidate})
+	facts.Programs, facts.Candidate = NextDeparted, NextClean
+	rows = append(rows, nextCut{"28f", facts, NextRestoreSettings})
+	missingSQL := facts
+	missingSQL.SQL = NextAbsent
+	rows = append(rows, nextCut{"28g", missingSQL, NextHold})
+	facts.Settings = NextExact
+	rows = append(rows, nextCut{"28h", facts, NextPublishTicket})
+
+	facts.Ticket = NextExact
+	rows = appendNextCuts(rows, facts, NextMoveSource, "29", "29a")
+	facts.Layout, facts.LayoutDurable = NextFirstMove, NextPending
+	rows = appendNextCuts(rows, facts, NextSyncSource, "30", "30a")
+	facts.LayoutDurable = NextExact
+	rows = append(rows, nextCut{"30b", facts, NextMoveCandidate})
+	facts.Layout, facts.LayoutDurable = NextSecondMove, NextPending
+	facts.Candidate = NextNoCandidate
+	rows = appendNextCuts(rows, facts, NextSyncCandidate, "31", "31a")
+	equal := facts
+	equal.Manifest = NextEqual
+	rows = append(rows, nextCut{"31/equal", equal, NextSyncCandidate})
+	facts.LayoutDurable = NextExact
+	rows = append(rows, nextCut{"31b", facts, NextPublishManifest})
+	equal.LayoutDurable = NextExact
+	rows = append(rows, nextCut{"31b/equal", equal, NextAdvanceReference})
+	facts.Manifest = NextResult
+	rows = appendNextCuts(rows, facts, NextAdvanceReference, "32", "32a")
+	facts.Reference, facts.ReferenceDurable = NextResult, NextPending
+	rows = append(rows, nextCut{"32b", facts, NextSyncReference})
+	facts.ReferenceDurable = NextExact
+	rows = append(rows, nextCut{"32c", facts, NextAppendLanding})
+	facts.Events = 19
+	return append(rows, nextForwardTerminalCuts(facts)...)
+}
+
+func nextForwardTerminalCuts(facts NextFacts) []nextCut {
+	rows := []nextCut{{"33", facts, NextWriteEntry}}
+	host := facts
+	host.Asker = NextHost
+	rows = appendNextCuts(rows, host, NextPublishForwardTerminal, "33a", "35a")
+	facts.Entry = NextResult
+	rows = append(rows, nextCut{"34", facts, NextWriteBinding})
+	facts.Binding = NextResult
+	rows = append(rows, nextCut{"35", facts, NextPublishForwardTerminal})
+	optional := facts
+	optional.Binding = NextNotApplicable
+	rows = append(rows, nextCut{"35/no-binding", optional, NextPublishForwardTerminal})
+
+	host.TerminalForward = NextExact
+	rows = append(rows, nextCut{"36c", host, NextRemoveFence})
+	command := host
+	command.Asker = NextCommand
+	rows = append(rows, nextCut{"36", command, NextWriteEntry})
+	command.Entry = NextResult
+	rows = append(rows, nextCut{"36a", command, NextWriteBinding})
+	command.Binding = NextResult
+	rows = append(rows, nextCut{"36b", command, NextRemoveFence})
+
+	command.Fence = NextFenceAbsent
+	rows = append(rows, nextCut{"37", command, NextReplayFence})
+	command.Fence = NextUnlinkUnsynced
+	rows = append(rows, nextCut{"37a", command, NextSyncFenceRemoval})
+	command.Fence = NextUnlinked
+	rows = append(rows, nextCut{"37b", command, NextCloseOperation})
+	command.Operation, command.Fence = NextClosedForward, NextFenceAbsent
+	rows = append(rows, nextCut{"38", command, NextDone})
+	host.Operation, host.Fence = NextClosedForward, NextFenceAbsent
+	rows = append(rows, nextCut{"38/host", host, NextDone})
+	host.Asker = NextCommand
+	rows = append(rows, nextCut{"38/command-after-host", host, NextWriteEntry})
+	command.Prefix = NextPending
+	return append(rows, nextCut{"38a", command, NextSyncPrefix})
+}
+
+func nextAbortCuts() []nextCut {
+	facts := nextOldInput()
+	facts.Selection, facts.Events, facts.Abort = NextDiscarded, 17, NextExact
+	facts.Programs, facts.Candidate, facts.Claims = NextRestricted, NextDirty, NextPending
+	rows := appendNextCuts(nil, facts, NextEndRestricted, "39", "39a", "39b")
+	facts.Programs = NextPrivatePG
+	rows = append(rows, nextCut{"39b/private", facts, NextEndPrivatePG})
+	facts.Programs = NextDeparted
+	rows = append(rows, nextCut{"39c", facts, NextPublishDisposal})
+	empty := nextOldInput()
+	empty.Abort = NextExact
+	rows = append(rows, nextCut{"39d", empty, NextCompleteDisposal})
+
+	facts.Disposal = NextDisposalTicket
+	rows = append(rows, nextCut{"40", facts, NextRemoveCandidate})
+	facts.Disposal, facts.Candidate = NextDisposalRemoved, NextNoCandidate
+	rows = append(rows, nextCut{"40a", facts, NextSyncDisposal})
+	facts.Disposal = NextDisposalDurable
+	rows = append(rows, nextCut{"40b", facts, NextCompleteDisposal})
+	facts.Disposal = NextDisposalRemainder
+	rows = append(rows, nextCut{"40c", facts, NextSettleRemainder})
+	facts.Disposal = NextDisposalComplete
+	rows = appendNextCuts(rows, facts, NextSettleClaims, "41", "41a")
+	facts.Claims = NextExact
+	facts.Entry, facts.Binding = NextResult, NextResult
+	return append(rows, nextAbortTerminalCuts(facts)...)
+}
+
+func nextAbortTerminalCuts(facts NextFacts) []nextCut {
+	rows := []nextCut{{"41b", facts, NextWriteEntry}}
+	host := facts
+	host.Asker = NextHost
+	rows = appendNextCuts(rows, host, NextPublishAbortTerminal, "41c", "43a")
+	facts.Entry = NextOriginal
+	rows = append(rows, nextCut{"42", facts, NextWriteBinding})
+	facts.Binding = NextOriginal
+	rows = append(rows, nextCut{"43", facts, NextPublishAbortTerminal})
+
+	host.TerminalAbort = NextExact
+	rows = append(rows, nextCut{"44c", host, NextRemoveFence})
+	command := host
+	command.Asker = NextCommand
+	rows = append(rows, nextCut{"44", command, NextWriteEntry})
+	command.Entry = NextOriginal
+	rows = append(rows, nextCut{"44a", command, NextWriteBinding})
+	command.Binding = NextOriginal
+	rows = append(rows, nextCut{"44b", command, NextRemoveFence})
+
+	command.Fence = NextFenceAbsent
+	rows = append(rows, nextCut{"45", command, NextReplayFence})
+	command.Fence = NextUnlinkUnsynced
+	rows = append(rows, nextCut{"45a", command, NextSyncFenceRemoval})
+	command.Fence = NextUnlinked
+	rows = append(rows, nextCut{"45b", command, NextCloseOperation})
+	command.Operation, command.Fence = NextClosedAbort, NextFenceAbsent
+	rows = append(rows, nextCut{"46", command, NextDone})
+	host.Operation, host.Fence = NextClosedAbort, NextFenceAbsent
+	rows = append(rows, nextCut{"46/host", host, NextDone})
+	host.Asker = NextCommand
+	rows = append(rows, nextCut{"46/command-after-host", host, NextWriteEntry})
+	command.Prefix = NextPending
+	return append(rows, nextCut{"46a", command, NextSyncPrefix})
+}
+
+func nextExceptionCuts() []nextCut {
+	facts := nextOldInput()
+	marked := NextFacts{Mark: NextExact, Operation: NextForeign}
+	rows := appendNextCuts(nil, marked, NextNotOurs, "38c", "38d", "38e", "38f")
+	preMark := facts
+	preMark.Abort, preMark.TerminalAbort = NextExact, NextExact
+	preMark.Entry, preMark.Disposal = NextMissingVersion, NextDisposalComplete
+	rows = append(rows, nextCut{"38b", preMark, NextHold})
+
+	facts.Suffix = NextExact
+	rows = append(rows, nextCut{"47", facts, NextTrimSuffix})
+	facts.Prefix = NextPending
+	rows = append(rows, nextCut{"47a/still-torn", facts, NextSyncPrefix})
+	facts.Suffix = NextAbsent
+	rows = appendNextCuts(rows, facts, NextSyncPrefix, "47a/shortened", "47b")
+	facts = preMark
+	facts.Entry, facts.Suffix, facts.Fence = NextOriginal, NextExact, NextFenceAbsent
+	rows = append(rows, nextCut{"47c", facts, NextTrimSuffix})
+
+	facts = nextOldInput()
+	facts.Fence = NextFenceAbsent
+	rows = append(rows, nextCut{"48", facts, NextReplayFence})
+	facts.Fence = NextFenceUnsynced
+	rows = append(rows, nextCut{"48a", facts, NextSyncFence})
+	facts.Fence = NextFenceExact
+	rows = append(rows, nextCut{"48b", facts, NextRecordAbort})
+
+	lost := facts
+	lost.Admission = NextOther
+	rows = append(rows, nextCut{"49", lost, NextHold})
+	lost = facts
+	lost.Layout = NextOtherLayout
+	rows = append(rows, nextCut{"49a", lost, NextHold})
+	lost.Selection, lost.Events, lost.Layout = NextStaged, 11, NextSourceLayout
+	rows = append(rows, nextCut{"49b", lost, NextRecordAbort})
+	lost.Selection, lost.Events = NextIntent, 17
+	rows = append(rows, nextCut{"49c", lost, NextHold})
+	lost = nextCommitInput()
+	lost.Events, lost.Layout = 18, NextOtherLayout
+	rows = append(rows, nextCut{"49d", lost, NextHold})
+	lost.Layout, lost.Programs = NextSourceLayout, NextDepartureUnproved
+	rows = append(rows, nextCut{"49e", lost, NextUnfinished})
+	facts.Reserve = NextPending
+	rows = append(rows, nextCut{"49f", facts, NextReleaseReserve})
+	facts.Operation = NextNoOperation
+	rows = append(rows, nextCut{"50", facts, NextUnfinished})
+	facts = nextOldInput()
+	facts.Selection = ""
+	return append(rows, nextCut{"51", facts, NextUnfinished})
+}
+
+func TestNextUpdateProgressProduct(t *testing.T) {
+	windows := []struct {
+		selection NextSelection
+		first     int
+		last      int
+	}{
+		{NextUntouched, 0, 9}, {NextPrestaged, 0, 16}, {NextStaged, 9, 16},
+		{NextIntent, 16, 16}, {NextDiscarded, 16, 16}, {NextCommit, 16, 18},
+	}
+	suffixes := []struct {
+		name  string
+		proof NextProof
+	}{
+		{"unread", 0}, {"observed absent", NextAbsent}, {"admissible", NextExact}, {"foreign", NextOther},
+	}
+	admitted := 0
+	for _, window := range windows {
+		for count := range 19 {
+			valid := count >= window.first && count <= window.last
+			if valid {
+				admitted++
+			}
+			for _, suffix := range suffixes {
+				name := fmt.Sprintf("%s/%02d/%s", window.selection, count, suffix.name)
+				t.Run(name, func(t *testing.T) {
+					facts, want, reason := nextProgressFixture(window.selection, count, valid)
+					facts.Suffix = suffix.proof
+					switch suffix.proof {
+					case 0:
+						want, reason = NextUnfinished, nextSuffix
+					case NextExact:
+						// An independently authenticated suffix is normalized before the image is compared.
+						want, reason = NextTrimSuffix, nextSuffix
+					case NextOther:
+						want, reason = NextHold, nextSuffix
+					}
+					if got, why := NextUpdateStep(facts); got != want || why != reason {
+						t.Fatalf("step = %v (%v), want %v (%v)", got, why, want, reason)
+					}
+				})
+			}
+		}
+	}
+	if admitted != 40 {
+		t.Fatalf("progress table admits %d pairs, want 40", admitted)
+	}
+}
+
+func nextProgressFixture(selection NextSelection, count int, valid bool) (NextFacts, NextStep, NextReason) {
+	facts := nextOldInput()
+	if selection == NextCommit {
+		facts = nextCommitInput()
+	}
+	facts.Selection, facts.Events = selection, NextCount(count+1)
+	switch {
+	case !valid:
+		return facts, NextHold, nextProgress
+	case selection == NextIntent:
+		return facts, NextHold, nextSelection
+	case selection != NextCommit:
+		return facts, NextRecordAbort, nextAbort
+	case count == 16:
+		return facts, NextAppendCommit, nextProgress
+	case count == 17:
+		return facts, NextEndRestricted, nextPrograms
+	default:
+		facts.Programs, facts.Candidate = NextDeparted, NextNoCandidate
+		facts.SQL, facts.Settings, facts.Ticket = NextExact, NextExact, NextExact
+		facts.Layout, facts.Manifest, facts.Reference = NextSecondMove, NextResult, NextResult
+		return facts, NextWriteEntry, nextEntry
+	}
+}
+
+func nextEffect(t *testing.T, facts NextFacts, step NextStep) NextFacts {
+	t.Helper()
+	switch step {
+	case NextSyncPrefix:
+		facts.Prefix = NextExact
+	case NextTrimSuffix:
+		facts.Suffix = NextAbsent
+	case NextReplayFence, NextSyncFence:
+		facts.Fence = NextFenceExact
+	case NextReleaseReserve:
+		facts.Reserve = NextAbsent
+	case NextRecordAbort:
+		facts.Abort = NextExact
+	case NextEndRestricted:
+		facts.Programs = NextPrivatePG
+	case NextEndPrivatePG:
+		facts.Programs = NextDeparted
+		if facts.Selection == NextCommit {
+			facts.Candidate = NextClean
+		}
+	case NextPersistSQL:
+		facts.SQL = NextExact
+	case NextRecoverCandidate:
+		facts.Programs, facts.SQL = NextPrivatePG, NextAbsent
+	case NextRestoreSettings:
+		facts.Settings = NextExact
+	case NextPublishTicket:
+		facts.Ticket = NextExact
+	case NextMoveSource:
+		facts.Layout, facts.LayoutDurable = NextFirstMove, NextPending
+	case NextSyncSource, NextSyncCandidate:
+		facts.LayoutDurable = NextExact
+	case NextMoveCandidate:
+		facts.Layout, facts.LayoutDurable = NextSecondMove, NextPending
+		facts.Candidate = NextNoCandidate
+	case NextPublishManifest:
+		facts.Manifest = NextResult
+	case NextAdvanceReference:
+		facts.Reference, facts.ReferenceDurable = NextResult, NextPending
+	case NextSyncReference:
+		facts.ReferenceDurable = NextExact
+	case NextAppendCommit, NextAppendLanding:
+		facts.Events++
+	case NextPublishDisposal:
+		facts.Disposal = NextDisposalTicket
+	case NextRemoveCandidate:
+		facts.Candidate, facts.Disposal = NextNoCandidate, NextDisposalRemoved
+	case NextSyncDisposal:
+		facts.Disposal = NextDisposalDurable
+	case NextCompleteDisposal, NextSettleRemainder:
+		facts.Disposal = NextDisposalComplete
+	case NextSyncClaims:
+		facts.Claims = NextPending
+	case NextSettleClaims:
+		facts.Claims = NextExact
+	case NextWriteEntry:
+		facts.Entry = nextSelectedVersion(facts.Selection)
+	case NextWriteBinding:
+		facts.Binding = nextSelectedVersion(facts.Selection)
+	case NextPublishAbortTerminal:
+		facts.TerminalAbort = NextExact
+	case NextPublishForwardTerminal:
+		facts.TerminalForward = NextExact
+	case NextRemoveFence:
+		facts.Fence = NextUnlinkUnsynced
+	case NextSyncFenceRemoval:
+		facts.Fence = NextUnlinked
+	case NextCloseOperation:
+		facts.Operation = NextClosedAbort
+		if facts.Selection == NextCommit {
+			facts.Operation = NextClosedForward
+		}
+		facts.Fence = NextFenceAbsent
+	default:
+		t.Fatalf("effect model does not cover step %v", step)
+	}
+	return facts
+}
+
+func nextSelectedVersion(selection NextSelection) NextVersion {
+	if selection == NextCommit {
+		return NextResult
+	}
+	return NextOriginal
+}
+
+func TestNextUpdateWalk(t *testing.T) {
+	for _, row := range nextCuts() {
+		t.Run(row.id, func(t *testing.T) {
+			path, end, endStep := nextWalk(t, row.facts)
+			if len(path) == 0 {
+				if endStep != row.step {
+					t.Fatalf("walk ended at %v, want %v", endStep, row.step)
+				}
+				return
+			}
+			if endStep != NextDone {
+				t.Fatalf("walk ended at %v with %+v", endStep, end)
+			}
+			wantClose := NextClosedAbort
+			if row.facts.Selection == NextCommit {
+				wantClose = NextClosedForward
+			}
+			if end.Selection != row.facts.Selection || end.Operation != wantClose || end.Fence != NextFenceAbsent {
+				t.Fatalf("walk changed direction or failed to close: %+v", end)
+			}
+			if wantClose == NextClosedAbort {
+				for _, facts := range append(path, end) {
+					if facts.Layout != NextSourceLayout || facts.Manifest != NextOriginal || facts.Reference != NextOriginal {
+						t.Fatalf("abort changed source data: %+v", facts)
+					}
+				}
+			}
+			for _, before := range path {
+				step, _ := NextUpdateStep(before)
+				after := nextEffect(t, before, step)
+				for _, cut := range nextInterruptions(before, after, step) {
+					_, restarted, restartStep := nextWalk(t, cut)
+					if restarted != end || restartStep != NextDone {
+						t.Fatalf("second cut at %v with %+v ended at %v with %+v, want %+v", step, cut, restartStep, restarted, end)
+					}
+				}
+			}
+		})
+	}
+}
+
+// The before and after snapshots include a successor holder. In particular,
+// a cut loses a same-holder receipt for the maintenance-fence unlink.
+func nextInterruptions(before, after NextFacts, step NextStep) []NextFacts {
+	cuts := []NextFacts{before, after}
+	visible := after
+	switch step {
+	case NextTrimSuffix:
+		visible.Prefix = NextPending
+		cuts = append(cuts, visible)
+	case NextReplayFence:
+		visible.Fence = NextFenceUnsynced
+		cuts = append(cuts, visible)
+	case NextAppendCommit, NextAppendLanding, NextCloseOperation:
+		visible.Prefix = NextPending
+		torn := before
+		torn.Suffix = NextExact
+		cuts = append(cuts, visible, torn)
+	case NextRecoverCandidate:
+		visible.Programs = NextRecoveryPending
+		cuts = append(cuts, visible)
+	}
+	for i := range cuts {
+		switch cuts[i].Fence {
+		case NextUnlinkUnsynced, NextUnlinked:
+			cuts[i].Fence = NextFenceAbsent
+		}
+	}
+	return cuts
+}
+
+func TestNextUpdateStartingCarriers(t *testing.T) {
+	for _, row := range nextCuts() {
+		for _, asker := range []NextAsker{NextHost, NextDirect} {
+			t.Run(row.id+"/"+string(asker), func(t *testing.T) {
+				facts := row.facts
+				facts.Asker = asker
+				path, end, _ := nextWalk(t, facts)
+				for _, state := range append(path, end) {
+					step, _ := NextUpdateStep(state)
+					if step == NextWriteEntry || step == NextWriteBinding || state.Entry != facts.Entry || state.Binding != facts.Binding {
+						t.Fatalf("starting carrier could change a projection at %v with %+v", step, state)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestNextUpdateRuleOrder(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(*NextFacts)
+		step   NextStep
+		reason NextReason
+	}{
+		{"mark first", func(f *NextFacts) {
+			f.Mark, f.Operation, f.Prefix = NextExact, NextForeign, NextPending
+		}, NextNotOurs, nextMark},
+		{"unclassifiable removal mark", func(f *NextFacts) {
+			f.Mark = NextOther
+		}, NextHold, nextMark},
+		{"foreign operation before sync", func(f *NextFacts) {
+			f.Operation, f.Prefix, f.Suffix = NextForeign, NextPending, NextExact
+		}, NextHold, nextOperation},
+		{"prefix before truncation", func(f *NextFacts) {
+			f.Prefix, f.Suffix, f.Fence = NextPending, NextExact, NextFenceAbsent
+		}, NextSyncPrefix, nextPrefix},
+		{"bad observed prefix", func(f *NextFacts) {
+			f.Prefix = NextOther
+		}, NextHold, nextPrefix},
+		{"truncation before fence", func(f *NextFacts) {
+			f.Suffix, f.Fence, f.Selection = NextExact, NextFenceAbsent, NextIntent
+		}, NextTrimSuffix, nextSuffix},
+		{"foreign suffix before fence", func(f *NextFacts) {
+			f.Suffix, f.Fence = NextOther, NextFenceAbsent
+		}, NextHold, nextSuffix},
+		{"fence before selection", func(f *NextFacts) {
+			f.Fence, f.Selection = NextFenceAbsent, NextIntent
+		}, NextReplayFence, nextFence},
+		{"foreign fence before selection", func(f *NextFacts) {
+			f.Fence, f.Selection = NextFenceForeign, NextCommit
+		}, NextHold, nextFence},
+		{"selection before reserve", func(f *NextFacts) {
+			f.Selection, f.Events, f.Reserve = NextIntent, 17, NextPending
+		}, NextHold, nextSelection},
+		{"unowned reserve", func(f *NextFacts) {
+			f.Reserve = NextOther
+		}, NextHold, nextReserve},
+		{"closed journal with orphan fence", func(f *NextFacts) {
+			f.Operation = NextClosedAbort
+		}, NextUnfinished, nextFence},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := nextOldInput()
+			tc.change(&facts)
+			if got, why := NextUpdateStep(facts); got != tc.step || why != tc.reason {
+				t.Fatalf("step = %v (%v), want %v (%v)", got, why, tc.step, tc.reason)
+			}
+		})
+	}
+}
+
+func TestNextUpdateDirectionConflicts(t *testing.T) {
+	cases := []struct {
+		name   string
+		base   NextFacts
+		change func(*NextFacts)
+		reason NextReason
+	}{
+		{"close forward beside source", nextOldInput(), func(f *NextFacts) {
+			f.Operation, f.Fence = NextClosedForward, NextFenceAbsent
+		}, nextDirection},
+		{"close abort beside commitment", nextCommitInput(), func(f *NextFacts) {
+			f.Operation, f.Fence = NextClosedAbort, NextFenceAbsent
+		}, nextDirection},
+		{"forward terminal beside source", nextOldInput(), func(f *NextFacts) {
+			f.TerminalForward = NextExact
+		}, nextDirection},
+		{"abort terminal beside commitment", nextCommitInput(), func(f *NextFacts) {
+			f.TerminalAbort = NextExact
+		}, nextDirection},
+		{"abort decision beside commitment", nextCommitInput(), func(f *NextFacts) {
+			f.Abort = NextExact
+		}, nextDirection},
+		{"disposal beside commitment", nextCommitInput(), func(f *NextFacts) {
+			f.Disposal = NextDisposalTicket
+		}, nextDirection},
+		{"abort terminal without decision", nextOldInput(), func(f *NextFacts) {
+			f.TerminalAbort = NextExact
+		}, nextDirection},
+		{"abort disposal without decision", nextOldInput(), func(f *NextFacts) {
+			f.Disposal = NextDisposalTicket
+		}, nextDirection},
+		{"forward terminal before landing event", nextCommitInput(), func(f *NextFacts) {
+			f.TerminalForward = NextExact
+		}, nextTerminal},
+		{"commitment with nineteen events", nextCommitInput(), func(f *NextFacts) {
+			f.Events = 20 // Event counts are encoded plus one.
+		}, nextProgress},
+		{"closed operation without terminal", nextOldInput(), func(f *NextFacts) {
+			f.Operation, f.Fence = NextClosedAbort, NextFenceAbsent
+		}, nextTerminal},
+		{"unlinked fence without terminal", nextOldInput(), func(f *NextFacts) {
+			f.Fence = NextUnlinked
+		}, nextTerminal},
+		{"unknown carrier at terminal", nextOldInput(), func(f *NextFacts) {
+			f.Abort, f.TerminalAbort, f.Disposal = NextExact, NextExact, NextDisposalComplete
+			f.Asker = NextAsker("unknown carrier")
+		}, nextAsker},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := tc.base
+			tc.change(&facts)
+			if got, why := NextUpdateStep(facts); got != NextHold || why != tc.reason {
+				t.Fatalf("step = %v (%v), want hold (%v)", got, why, tc.reason)
+			}
+		})
+	}
+}
+
+func TestNextUpdateDataConflicts(t *testing.T) {
+	abort := nextOldInput()
+	abort.Abort, abort.Programs = NextExact, NextDeparted
+	private := nextCommitInput()
+	settling := private
+	settling.Events, settling.Programs, settling.Candidate = 18, NextDeparted, NextClean
+	settling.SQL, settling.Settings, settling.Ticket = NextExact, NextExact, NextExact
+	landed := settling
+	landed.Layout, landed.Candidate = NextSecondMove, NextNoCandidate
+	cases := []struct {
+		name   string
+		base   NextFacts
+		change func(*NextFacts)
+		reason NextReason
+	}{
+		{"abort with changed manifest", abort, func(f *NextFacts) {
+			f.Manifest = NextResult
+		}, nextLayout},
+		{"abort with successor reference", abort, func(f *NextFacts) {
+			f.Reference = NextResult
+		}, nextReference},
+		{"abort with foreign staging claims", abort, func(f *NextFacts) {
+			f.Claims = NextOther
+		}, nextClaims},
+		{"never launched after restricted execution", abort, func(f *NextFacts) {
+			f.Selection, f.Events, f.Programs = NextStaged, 13, NextNever
+		}, nextPrograms},
+		{"candidate present despite durable disposal", abort, func(f *NextFacts) {
+			f.Disposal, f.Candidate = NextDisposalDurable, NextDirty
+		}, nextCandidate},
+		{"abort with foreign candidate", abort, func(f *NextFacts) {
+			f.Candidate = NextCandidate("foreign")
+		}, nextCandidate},
+		{"abort with foreign disposal", abort, func(f *NextFacts) {
+			f.Disposal = NextDisposal("foreign")
+		}, nextDisposal},
+		{"committed candidate lost before event 17", private, func(f *NextFacts) {
+			f.Candidate = NextNoCandidate
+		}, nextCandidate},
+		{"committed layout changed before event 17", private, func(f *NextFacts) {
+			f.Layout = NextFirstMove
+		}, nextLayout},
+		{"committed candidate partial", private, func(f *NextFacts) {
+			f.Candidate = NextPartial
+		}, nextCandidate},
+		{"committed layout foreign", settling, func(f *NextFacts) {
+			f.Layout = NextLayout("foreign")
+		}, nextLayout},
+		{"candidate still private after both moves", landed, func(f *NextFacts) {
+			f.Candidate = NextClean
+		}, nextCandidate},
+		{"live private PostgreSQL after rename", settling, func(f *NextFacts) {
+			f.Layout, f.Programs = NextFirstMove, NextPrivatePG
+		}, nextPrograms},
+		{"no permits after commitment", settling, func(f *NextFacts) {
+			f.Programs = NextNever
+		}, nextPrograms},
+		{"foreign final SQL evidence", settling, func(f *NextFacts) {
+			f.SQL = NextOther
+		}, nextSQL},
+		{"foreign settings", settling, func(f *NextFacts) {
+			f.Settings = NextOther
+		}, nextSettings},
+		{"move ticket missing after rename", settling, func(f *NextFacts) {
+			f.Layout, f.Ticket = NextFirstMove, NextAbsent
+		}, nextTicket},
+		{"unexplained manifest", settling, func(f *NextFacts) {
+			f.Manifest = NextOtherVersion
+		}, nextManifest},
+		{"early result manifest", settling, func(f *NextFacts) {
+			f.Manifest = NextResult
+		}, nextLayout},
+		{"early original reference loses durability", settling, func(f *NextFacts) {
+			f.ReferenceDurable = NextPending
+		}, nextReference},
+		{"contradictory rename durability", settling, func(f *NextFacts) {
+			f.Layout, f.LayoutDurable = NextFirstMove, NextOther
+		}, nextLayout},
+		{"reference advanced ahead of manifest", landed, func(f *NextFacts) {
+			f.Reference = NextResult
+		}, nextReference},
+		{"unexplained retained reference", landed, func(f *NextFacts) {
+			f.Manifest, f.Reference = NextResult, NextOtherVersion
+		}, nextReference},
+		{"landing event without manifest publication", landed, func(f *NextFacts) {
+			f.Events = 19
+		}, nextManifest},
+		{"terminal abort with candidate still present", abort, func(f *NextFacts) {
+			f.TerminalAbort, f.Candidate = NextExact, NextDirty
+		}, nextDisposal},
+		{"foreign binding despite correct entry", abort, func(f *NextFacts) {
+			f.Binding = NextOtherVersion
+		}, nextBinding},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			facts := tc.base
+			tc.change(&facts)
+			if got, why := NextUpdateStep(facts); got != NextHold || why != tc.reason {
+				t.Fatalf("step = %v (%v), want hold (%v)", got, why, tc.reason)
+			}
+		})
+	}
+}

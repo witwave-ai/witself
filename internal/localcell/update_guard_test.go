@@ -126,6 +126,10 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["SQLEvidence"] = true
 	helpers["SQLReading"] = true
 	helpers["SQLStart"] = true
+	nextNames, err := updateNextDeclarations()
+	if err != nil {
+		violations = append(violations, "update/next.go: cannot read classifier declarations")
+	}
 	// The source's host session is a private interface, with no shipped selector.
 	helpers["RevalidateHostSession"] = true
 	helpers["RevalidateInstallation"] = true
@@ -201,6 +205,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	}
 	transitionClosureValid := len(maintenanceTransitionContract(sourceText)) == 0
 	for name, file := range sources {
+		nextRefs := updateNextReferences(name, file, nextNames)
 		// The parser resolves lexical bindings even for snippets without imports
 		// or complete package types. Register declarations inside functions only;
 		// a package variable alias is never mistaken for a permitted local.
@@ -284,7 +289,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 					if child.Obj != nil {
 						declaration, _ = child.Obj.Decl.(ast.Node)
 					}
-					if helpers[child.Name] && !locals[declaration] {
+					if (helpers[child.Name] || nextRefs[child]) && !locals[declaration] {
 						violations = append(violations, fmt.Sprintf("%s: %s references update helper %s", name, owner, child.Name))
 					}
 				}
@@ -475,6 +480,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_set_validator", `var result = update.ValidSet`, "", true},
 		{"shipped_update_binding_commitment", `var result = update.BindingCommitment`, "", true},
 		{"shipped_migration_measurement", `var result = update.MeasureMigration`, "", true},
+		{"shipped_next_update_step", `import candidate "` + updateNextImport + `"; var result = candidate.NextUpdateStep`, "", true},
+		{"unrelated_next_command", `import "` + updateNextImport + `"; var result = receipt.NextCommand`, "", false},
 		{"shipped_cold_host_revalidation", `func shipped(s any) { _ = s.RevalidateHostSession(nil, "") }`, "", true},
 		{"foundation_init", "", `func init() {}`, true},
 		{"foundation_other_exported_writer", "", `type otherUpdateWriter struct{}; func (otherUpdateWriter) Write() {}`, true},

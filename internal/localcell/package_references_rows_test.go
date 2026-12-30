@@ -49,6 +49,8 @@ var packageReferencesRows = []struct {
 	edits [][4]string
 	keys  []string
 }{
+	{"update_next_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryNext() { _ = update.NextUpdateStep }\n"}},
+		[]string{"ref:update_selector.go:ordinaryNext:github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep"}},
 	{"update_binding_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryBinding() { _ = update.BindingCommitment }\n"}},
 		[]string{"ref:update_selector.go:ordinaryBinding:github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment"}},
 	{"update_set_ordinary_reference", [][4]string{{"update_record.go", "append", "", "\nfunc ordinarySet() { _ = update.ValidSet }\n"}},
@@ -342,10 +344,126 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 	}
 }
 
+const (
+	updateNextSource  = "update/next.go"
+	updateNextPackage = "internal/localcell/update"
+	updateNextFile    = updateNextPackage + "/next.go"
+	updateNextImport  = "github.com/witwave-ai/witself/" + updateNextPackage
+)
+
+// Reserve the classifier's declarations in both source guards.
+var updateNextDeclarations = sync.OnceValues(func() (map[string]bool, error) {
+	file, err := parser.ParseFile(token.NewFileSet(), updateNextSource, nil, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]bool)
+	for _, declaration := range file.Decls {
+		if function, ok := declaration.(*ast.FuncDecl); ok && function.Recv == nil && function.Name.Name == "init" {
+			return nil, errors.New("update classifier declares init")
+		}
+		if general, ok := declaration.(*ast.GenDecl); ok && general.Tok == token.VAR {
+			for _, spec := range general.Specs {
+				if updateSweepInitialization(spec) != "" {
+					return nil, errors.New("update classifier calls code at package initialization")
+				}
+			}
+		}
+		referencesDeclarations(declaration, func(_ string, node ast.Node) {
+			switch declaration := node.(type) {
+			case *ast.FuncDecl:
+				names[declaration.Name.Name] = true
+			case *ast.TypeSpec:
+				names[declaration.Name.Name] = true
+			case *ast.ValueSpec:
+				for _, name := range declaration.Names {
+					if name.Name != "_" {
+						names[name.Name] = true
+					}
+				}
+			}
+		})
+	}
+	return names, nil
+})
+
+// Reserve private helpers within update and match exported names through
+// actual update imports. Other packages may have fields of the same spelling.
+func updateNextReferences(path string, file *ast.File, names map[string]bool) map[*ast.Ident]bool {
+	if path == updateNextFile {
+		return nil
+	}
+	sibling := filepath.ToSlash(filepath.Dir(path)) == updateNextPackage
+	qualifiers := map[string]bool{}
+	for _, imported := range file.Imports {
+		if path, _ := strconv.Unquote(imported.Path.Value); path == updateNextImport {
+			qualifier := "update"
+			if imported.Name != nil {
+				qualifier = imported.Name.Name
+			}
+			qualifiers[qualifier] = true
+		}
+	}
+	if !sibling && len(qualifiers) == 0 {
+		return nil
+	}
+	refs := make(map[*ast.Ident]bool)
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch node := node.(type) {
+		case *ast.SelectorExpr:
+			if prefix, ok := node.X.(*ast.Ident); ok && qualifiers[prefix.Name] && node.Sel.IsExported() && names[node.Sel.Name] {
+				refs[node.Sel] = true
+			}
+		case *ast.Ident:
+			if names[node.Name] && (sibling || qualifiers["."] && node.IsExported()) {
+				refs[node] = true
+			}
+		}
+		return true
+	})
+	return refs
+}
+
+func TestUpdateNextReferenceFixtures(t *testing.T) {
+	names, err := updateNextDeclarations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		name, path, source string
+		want               []string
+	}{
+		{"private_sibling", updateNextPackage + "/pair.go", "package update\nfunc shipped(f NextFacts) { _, _ = nextFirst(); _ = f.nextForward }\n", []string{"NextFacts", "nextFirst", "nextForward"}},
+		{"classifier_owner", updateNextFile, "package update\nfunc own() { _, _ = nextFirst() }\n", nil},
+		{"trust_alias", "internal/localcell/trust/update_session_linux.go", "package trust\nimport classifier " + strconv.Quote(updateNextImport) + "\nvar shipped = classifier.NextUpdateStep\n", []string{"NextUpdateStep"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				file, err := parser.ParseFile(token.NewFileSet(), row.path, strings.ReplaceAll(row.source, "\n", ending), parser.SkipObjectResolution)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for ref := range updateNextReferences(row.path, file, names) {
+					got = append(got, ref.Name)
+				}
+				slices.Sort(got)
+				if !slices.Equal(got, row.want) {
+					t.Errorf("line ending %q: references = %v, want %v", ending, got, row.want)
+				}
+			}
+		})
+	}
+}
+
 // Catch production references to the update entry points. The named files of
 // the unwired update may keep, borrow and check a hold which their caller took.
 // Only the server and worker main calls supply the restricted order readers.
 func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
+	nextNames, err := updateNextDeclarations()
+	if err != nil {
+		t.Fatal(err)
+	}
 	const pair = "internal/localcell/update_hold_linux.go"
 	const record = "internal/localcell/trust/installation_hold_linux.go"
 	const session = "internal/localcell/trust/update_session_linux.go"
@@ -385,7 +503,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const process = "internal/localcell/update_process_linux.go"
 	repo := os.DirFS(filepath.Join("..", ".."))
 	fset := token.NewFileSet()
-	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
+	err = fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -407,6 +525,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 			return err
 		}
 		checkUpdateProbeBoundary(t.Errorf, fset, path, file)
+		nextRefs := updateNextReferences(path, file, nextNames)
 		for _, declaration := range file.Decls {
 			referencesDeclarations(declaration, func(owner string, node ast.Node) {
 				checkUpdateProbeReferences(t.Errorf, fset, path, owner, node)
@@ -650,7 +769,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != bindingWriter || owner != "writeServiceBindingRecord" &&
 							owner != "projectedBindingOps" && owner != "(projectedBindingOps).complete"
 					default:
-						referenced = updateSweepProductionReference(path, owner, id.Name)
+						referenced = nextRefs[id] || updateSweepProductionReference(path, owner, id.Name)
 					}
 					if referenced {
 						t.Errorf("%s: production reference to %s in %s", fset.PositionFor(id.Pos(), false), id.Name, owner)

@@ -487,6 +487,7 @@ func TestPairImports(t *testing.T) {
 		"discard.go":      nil,
 		"identifier.go":   {"math", "strings"},
 		"land.go":         {"bytes", "encoding/json", "path", "strings", "unicode/utf8"},
+		"next.go":         nil,
 		"owner.go":        {"strconv", "strings"},
 		"pair.go":         {"slices", "strconv", "strings"},
 		"projection.go":   nil,
