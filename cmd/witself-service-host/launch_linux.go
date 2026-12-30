@@ -59,7 +59,7 @@ func launch(stderr io.Writer, marked bool) int {
 	if err != nil {
 		return finish(ctx, stderr, false, err)
 	}
-	admitted, err := cell.RunAdmitted(ctx, start.Guard, start.Admission, start.Entry, start.Pair)
+	admitted, err := cell.RunAdmitted(ctx, start.Guard, start.Admission, start.Entry, start.Pair, start.Predecessor)
 	return finish(ctx, stderr, admitted, err)
 }
 
@@ -95,7 +95,11 @@ func finish(ctx context.Context, stderr io.Writer, admitted bool, err error) int
 		_, _ = fmt.Fprintln(stderr, "witself-service-host: installation is busy")
 		return 7
 	default:
-		_, _ = fmt.Fprintln(stderr, "witself-service-host: start refused:", refusalWord(err))
+		word := refusalWord(err)
+		_, _ = fmt.Fprintln(stderr, "witself-service-host: start refused:", word)
+		if word == string(trust.ReasonEntryInvalid) {
+			_, _ = fmt.Fprintln(stderr, "witself-service-host: run witself local repair with the same root while stopped")
+		}
 		return 6
 	}
 }

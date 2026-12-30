@@ -106,14 +106,15 @@ type heldServiceLease struct {
 	admission     ServiceHostAdmission
 	entry         string
 	pair          ServiceBindingPair
+	predecessor   ServiceBindingPair
 	bindingOpener func(context.Context, string) (*os.File, error)
 	admitted      bool
 }
 
 // RunAdmitted runs the supervisor under a lifetime lock held by the caller
 // until this method returns. Admission precedes publication of the lease.
-func (c *Cell) RunAdmitted(ctx context.Context, lock ServiceHostLock, admission ServiceHostAdmission, entry string, pair ServiceBindingPair) (admitted bool, err error) {
-	held := &heldServiceLease{cell: c, lock: lock, admission: admission, entry: entry, pair: pair}
+func (c *Cell) RunAdmitted(ctx context.Context, lock ServiceHostLock, admission ServiceHostAdmission, entry string, pair, predecessor ServiceBindingPair) (admitted bool, err error) {
+	held := &heldServiceLease{cell: c, lock: lock, admission: admission, entry: entry, pair: pair, predecessor: predecessor}
 	err = c.Run(ctx, SupervisorPolicy{held: held})
 	return held.admitted, err
 }
@@ -130,7 +131,7 @@ func (h *heldServiceLease) admit(ctx context.Context, d ServiceDescriptor) (*ope
 	if err != nil {
 		return nil, err
 	}
-	if pair != h.pair {
+	if h.pair.Generation != h.admission.Generation || !ServiceBindingMatches(pair, h.pair, h.predecessor) {
 		return nil, ErrServiceOwnershipConflict
 	}
 	if err := h.lock.Revalidate(ctx); err != nil {

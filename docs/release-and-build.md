@@ -844,8 +844,8 @@ requires a stable release with no set files. Replace the example tag and branch
 below with the release and branch you want to use.
 
 - To rehearse, run `gh workflow run component-set.yml --ref my-branch -f tag=v1.2.3`.
-  Use the first stable tag containing LC-HOST-HANDOVER1 or a later tag containing it.
-  Check that the tag's commit contains the handover before dispatch.
+  Before dispatch, check that the stable tag's host can hand over when the
+  entry and binding both still name the previous generation.
   The branch supplies the tools, installation code, handover tests, PostgreSQL
   build and signing identity. The tag supplies the ordinary programs, service
   host source and license. The publish job stays off.
@@ -856,8 +856,9 @@ below with the release and branch you want to use.
   `component-set.sbom.json`, `component-set-licenses.txt`,
   `component-set-checksums.txt` and `component-set-checksums.txt.sigstore.json`.
 
-Every `pack` installs its five archives with a test root and requires all seven
-direct host handover rows to pass on Linux amd64. It uses the packaged host,
+Every `pack` installs its five archives with a test root and requires all direct
+host handover rows to pass on Linux amd64, including a start with both the entry
+and binding still naming the previous generation. It uses the packaged host,
 server, worker and PostgreSQL. On a tag run the installation code comes from
 the same commit. The first installation from the public set checks the rest.
 
@@ -911,10 +912,12 @@ WITSELF_HANDOVER_TREE="$tree" WITSELF_HANDOVER_PACK="$pack" WITSELF_HANDOVER_SYS
 ```
 
 4. The assembler recreates the discarded trial document. Do not rebuild,
-   replace or repack any of the five components. Require an actual PASS for
-   `TestHostHandoverReleaseSystemd` and the same main PID reported for T and S.
-   Keep the result, the two observations, the archive measurements and the
-   run identity with the release evidence. A skip or a missed T is no proof.
+   replace or repack any of the five components. Require a PASS for
+   `TestHostHandoverReleaseSystemd` and both subtests,
+   `previous_binding_and_entry` and `previous_entry`. In each subtest, require
+   the same main PID for T and S. Keep both pairs of observations, the test
+   result, the archive measurements and the run identity with the release
+   evidence. A skip or a missed T is no proof.
 5. Check that the test stopped the host and children and removed the unit,
    enablement link and cell. Investigate any failure before discarding the
    private work directory. Repeat a missed observation in a fresh directory.

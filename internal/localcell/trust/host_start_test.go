@@ -182,7 +182,7 @@ func TestObserveHostStart(t *testing.T) {
 		t.Fatal("fixture does not distinguish the row and journal revisions")
 	}
 	got, err := ObserveHostStart(t.Context(), f.root, f.generation.Name, f.host)
-	if err != nil || got.InstallationID != "lc_abcdefghijklmnop" || !reflect.DeepEqual(got.Generation, f.generation) || got.Revision != wantRevision {
+	if err != nil || got.InstallationID != "lc_abcdefghijklmnop" || !reflect.DeepEqual(got.Generation, f.generation) || got.Revision != wantRevision || got.Predecessor != (HandoffPredecessor{}) {
 		t.Fatal("host start lost the installation or generation")
 	}
 	got, err = ObserveHostStart(t.Context(), f.root, f.generation.Name, f.host+".other")
@@ -442,7 +442,7 @@ func TestHostStartObservation(t *testing.T) {
 					}
 				}
 				return receipt, err
-			})
+			}, nil)
 		assertHostStartRefused(t, "changed channel revision", got, err, ReasonStateInvalid)
 		if len(revisions) != 2 || revisions[0] != first.Revision || revisions[1] != next.Revision {
 			t.Fatal("observation did not sample the two channel revisions in order")
@@ -518,7 +518,7 @@ func TestHostStartObservation(t *testing.T) {
 					t.Fatal("R6 could not advance journal revision")
 				}
 				return receipt, err
-			})
+			}, nil)
 		assertHostStartRefused(t, "R6 changed journal revision", got, err, ReasonStateInvalid)
 		if reads != 2 || journal.Revision != initialRevision+1 {
 			t.Fatal("R6 did not advance the journal on the second read")

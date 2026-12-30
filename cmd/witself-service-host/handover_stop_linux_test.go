@@ -843,7 +843,7 @@ func TestHostHandoverTree(t *testing.T) {
 			assertFixtureTree(t, f.root, before)
 			requireHostLockFree(t, f.root)
 			permitProbe(t, child)
-			if name == "active_binding" {
+			if name != "binding_absent" {
 				requireStoppedImage(t, f.stagedHost, child, f.next.Host, f.entry)
 				stopHandoverHost(t, f.root, child, syscall.SIGTERM)
 			} else {
@@ -853,6 +853,28 @@ func TestHostHandoverTree(t *testing.T) {
 			}
 			assertHandoverFileIdentities(t, f, identities)
 			checkProbeOutputEnd(t, acks)
+		})
+	}
+}
+
+func TestHostHandoverBadEntry(t *testing.T) {
+	t.Setenv("WITSELF_RUNTIME", "local")
+	probe := copyStopProbe(t)
+	for _, name := range []string{"absent", "foreign"} {
+		t.Run(name, func(t *testing.T) {
+			f := activateHostHandover(t, probe)
+			setHandoverBinding(t, f, "binding_absent")
+			child, acks, identity := startImageBarriers(t, f, nil)
+			setTestHostEntry(t, f, name)
+			before := fixtureTree(t, f.root)
+			reachActivatedBarrier(t, f, child, acks, identity)
+			assertFixtureTree(t, f.root, before)
+			requireHostLockFree(t, f.root)
+			permitProbe(t, child)
+			assertHostResult(t, child.wait(t), 6, "", entryRefused)
+			checkProbeOutputEnd(t, acks)
+			assertFixtureTree(t, f.root, before)
+			requireHostLockFree(t, f.root)
 		})
 	}
 }

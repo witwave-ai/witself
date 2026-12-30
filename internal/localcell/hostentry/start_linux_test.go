@@ -52,7 +52,7 @@ func TestOpenHost(t *testing.T) {
 	}
 	start, err := open()
 	if err != nil || start.Config.Root != root || start.Config.Timeout != 60*time.Second || start.Admission != want ||
-		start.Entry != EntryPath(root) || start.Pair != wantPair {
+		start.Entry != EntryPath(root) || start.Pair != wantPair || start.Predecessor != (localcell.ServiceBindingPair{}) {
 		t.Fatal("open did not return the verified host and timeout")
 	}
 	defer func() { _ = start.Close() }()
@@ -218,7 +218,8 @@ func TestOpenHostRowRevision(t *testing.T) {
 		t.Fatal("open refused the fixture")
 	}
 	defer func() { _ = start.Close() }()
-	if start.Pair != (localcell.ServiceBindingPair{Generation: a.Generation, ActivationRevision: 7}) {
+	if start.Pair != (localcell.ServiceBindingPair{Generation: a.Generation, ActivationRevision: 7}) ||
+		start.Predecessor != (localcell.ServiceBindingPair{}) {
 		t.Fatal("open did not report the activation revision of its own row")
 	}
 }

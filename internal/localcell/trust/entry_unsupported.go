@@ -4,6 +4,10 @@ package trust
 
 import "context"
 
+func readRunningHostEntry(string) (installationEntryFound, error) {
+	return installationEntryFound{}, ReasonWrongPlatform
+}
+
 // Republish refuses targets without installation sessions.
 func Republish(context.Context, string, string) (RepublishResult, error) {
 	return RepublishResult{}, ReasonWrongPlatform

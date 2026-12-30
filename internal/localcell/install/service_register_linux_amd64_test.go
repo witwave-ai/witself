@@ -254,11 +254,16 @@ func TestServiceRegisterBindingRepeat(t *testing.T) {
 		prepare, changed    bool
 	}{
 		{"healthy", "right", "healthy", nil, false, false},
-		{"old_revision", "revision", "healthy", nil, false, false},
+		{"predecessor", "predecessor", "healthy", nil, false, false},
+		{"pred_rev", "predecessor_revision", "healthy", ServiceConflict, false, false},
+		{"reported_t", "predecessor", "old_busy", ServiceBusy, false, false},
+		{"old_revision", "revision", "healthy", ServiceConflict, false, false},
+		{"older", "older", "healthy", ServiceConflict, false, false},
 		{"no_binding", "absent", "healthy", ServiceConflict, false, false},
 		{"damaged", "damaged", "healthy", ServiceConflict, false, false},
 		{"foreign", "link", "healthy", ServiceConflict, false, false},
-		{"other", "generation", "healthy", ServiceBusy, true, false},
+		{"other", "generation", "healthy", ServiceConflict, false, false},
+		{"other_busy", "generation", "live_busy", ServiceConflict, false, false},
 		{"edited", "right", "edited", nil, false, false},
 		{"dead", "right", "dead", ServiceRegisteredUnhealthy, true, true},
 		{"dead_absent", "absent", "dead", ServiceConflict, false, false},
@@ -269,11 +274,13 @@ func TestServiceRegisterBindingRepeat(t *testing.T) {
 		{"manager_down", "absent", "unavailable", ServiceManagerUnavailable, false, false},
 		{"busy", "absent", "busy", ServiceBusy, false, false},
 		{"fault", "right", "fault", ServiceStateRefused, false, false},
+		{"pred_fault", "predecessor", "fault", ServiceStateRefused, false, false},
 		{"lost_fault", "absent", "fault", ServiceConflict, false, false},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			r, _ := serviceFixture(t)
-			payload := removeStage(t, r.Root)
+			first, activateNext := removeStageWithSuccessor(t, r.Root, nil)
+			payload := first
 			removeLogin(t, r.Root)
 			c := serviceDefaults()
 			removeMust(t, c.prepare(t.Context(), r.Root, r.InstallationID))
@@ -283,9 +290,22 @@ func TestServiceRegisterBindingRepeat(t *testing.T) {
 				d.Payload.Generation = "edited-placeholder"
 			}
 			removeJSON(t, r.Root, removeDescriptor, d)
-			changeServiceBinding(t, r.Root, row.binding)
+			switch row.binding {
+			case "predecessor", "predecessor_revision":
+				previous := serviceActiveRecord(t, r.Root)
+				payload = activateNext()
+				if row.binding == "predecessor_revision" {
+					previous.ActivationRevision++
+					serviceWriteBinding(t, r.Root, previous)
+				}
+			case "older":
+				activateNext()
+				payload = activateNext()
+			default:
+				changeServiceBinding(t, r.Root, row.binding)
+			}
 			var prepares, plans, applies, controls int
-			if row.host == "healthy" || row.host == "fault" {
+			if row.host == "healthy" || row.host == "fault" || row.host == "old_busy" || row.host == "live_busy" {
 				removeHeld(t, r.Root, ".service-host.lock")
 			}
 			manager := testServiceManager{
@@ -316,7 +336,7 @@ func TestServiceRegisterBindingRepeat(t *testing.T) {
 			c.pause = func(context.Context, time.Duration) {}
 			c.status = func(context.Context, string) (StatusResult, error) {
 				state := "running"
-				if row.host == "busy" {
+				if controls == 0 && (row.host == "busy" || row.host == "old_busy" || row.host == "live_busy") {
 					state = "busy"
 				}
 				return StatusResult{InstallationID: r.InstallationID, State: state, Ready: true, Endpoint: "ready"}, nil
@@ -340,11 +360,15 @@ func TestServiceRegisterBindingRepeat(t *testing.T) {
 				if row.host == "fault" {
 					state = "faulted"
 				}
-				return localcell.ServiceStatus{State: state, DesiredState: "running", Healthy: state == "running", Generation: payload.Generation}, nil
+				reported := payload.Generation
+				if row.host == "old_busy" {
+					reported = first.Generation
+				}
+				return localcell.ServiceStatus{State: state, DesiredState: "running", Healthy: state == "running", Generation: reported}, nil
 			}
 			got, err := c.run(t.Context(), r.Root, true)
 			if err != row.want || (prepares != 0) != row.prepare || got.MayHaveChanged != row.changed ||
-				got.DescriptorKind != ServiceDescriptorCut || got.AlreadyHealthy != (row.want == nil) || got.Faulted != (row.name == "fault") {
+				got.DescriptorKind != ServiceDescriptorCut || got.AlreadyHealthy != (row.want == nil) || got.Faulted != (row.want == ServiceStateRefused) {
 				t.Fatalf("repeat got %+v, %v after %d observations", got, err, controls)
 			}
 			if row.name == "edited" && controls != 1 {
@@ -510,6 +534,184 @@ func TestServiceRegisterEnablement(t *testing.T) {
 				if record, err := readRegistration(r.Root, r.InstallationID); err != nil || record != paths {
 					t.Fatal("repair did not preserve the published registration record")
 				}
+			}
+		})
+	}
+}
+
+func TestRegisterSelectionChanges(t *testing.T) {
+	for _, row := range []struct {
+		name             string
+		applied          bool
+		want             error
+		controls, pauses int
+	}{
+		{"binding_revision", false, nil, 2, 1},
+		{"binding_restored", false, nil, 2, 1},
+		{"journal_revision", false, nil, 2, 1},
+		{"binding_foreign", false, ServiceConflict, 2, 1},
+		{"journal_intent", false, ServiceConflict, 2, 1},
+		{"installation", false, ServiceConflict, 2, 1},
+		{"repeat_limit", false, ServiceBusy, 2, 2},
+		{"pid", true, ServiceRegisteredUnhealthy, 1, 1},
+		{"peer", true, ServiceRegisteredUnhealthy, 1, 1},
+		{"switched", true, ServiceRegisteredUnhealthy, 1, 0},
+		{"changed_pair", true, ServiceRegisteredUnhealthy, 1, 0},
+		{"fault_fallback", true, ServiceRegisteredUnhealthy, 4, 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r, _ := serviceFixture(t)
+			root, ctx := r.Root, t.Context()
+			first, activateNext := removeStageWithSuccessor(t, root, nil)
+			removeLogin(t, root)
+			c := serviceDefaults()
+			removeMust(t, c.prepare(ctx, root, r.InstallationID))
+			prepares, plans, applies, controls, pauses, pids := 0, 0, 0, 0, 0, 0
+			m := testServiceManager{
+				inspect: func(localcell.ServiceDescriptor) (localcell.ServiceObservation, error) {
+					registered := !row.applied || applies > 0
+					return localcell.ServiceObservation{Available: true, Registered: registered, Owned: registered}, nil
+				},
+				plan: func(d localcell.ServiceDescriptor) (localcell.ServicePlan, error) {
+					plans++
+					return localcell.ServicePlan{Spec: d, RequiredPrivilege: "user", Observation: localcell.ServiceObservation{Available: true}}, nil
+				},
+				apply: func(localcell.ServicePlan) error { applies++; return nil },
+			}
+			if !row.applied {
+				d := serviceDescriptor(t, root)
+				d.DesiredState, d.Revision = "running", d.Revision+1
+				removeJSON(t, root, removeDescriptor, d)
+				removeWrite(t, root, registrationRecord, []byte(plannedPaths(m, d).encode()))
+				removeHeld(t, root, ".service-host.lock")
+			}
+			lastTree := serviceTree(t, root)
+			c.manager = func() localcell.ServiceAdapter { return m }
+			prepare := c.prepare
+			c.prepare = func(ctx context.Context, path, id string) error {
+				prepares++
+				if !row.applied {
+					t.Fatal("unstable repeat reached fresh preparation")
+				}
+				return prepare(ctx, path, id)
+			}
+			c.status = func(context.Context, string) (StatusResult, error) {
+				return StatusResult{InstallationID: r.InstallationID, State: "running", Ready: true, Endpoint: "ready"}, nil
+			}
+			var expire context.CancelFunc
+			c.timeout = func(parent context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+				if limit != 5*time.Minute || parent != ctx || expire != nil {
+					t.Fatal("registration changed its confirmation budget")
+				}
+				child, cancel := context.WithCancel(parent)
+				expire = cancel
+				return child, cancel
+			}
+			c.pause = func(_ context.Context, d time.Duration) {
+				pauses++
+				if d != 250*time.Millisecond || pauses > row.pauses {
+					t.Fatal("different evidence did not use the confirmation retry budget")
+				}
+				if row.name == "pid" || row.name == "peer" || row.name == "repeat_limit" && pauses == row.pauses {
+					expire()
+				}
+			}
+			reported := first.Generation
+			const journal = "payload/handoff.json"
+			advanceRevision := func(record map[string]any, field string) uint64 {
+				t.Helper()
+				n, err := strconv.ParseUint(string(record[field].(json.Number)), 10, 64)
+				removeMust(t, err)
+				record[field] = n + 1
+				return n + 1
+			}
+			c.mainPID = func(context.Context, string) int {
+				pids++
+				if pids == 1 {
+					switch row.name {
+					case "binding_restored":
+						changeServiceBinding(t, root, "revision")
+					case "switched":
+						reported = activateNext().Generation
+					case "changed_pair":
+						binding := serviceActiveRecord(t, root)
+						repairEntryEdit(t, root, journal, func(j map[string]any) {
+							advanceRevision(j, "revision")
+							active := j["generations"].(map[string]any)[binding.Generation].(map[string]any)
+							binding.ActivationRevision = advanceRevision(active, "activation_revision")
+						})
+						serviceWriteBinding(t, root, binding)
+					}
+				}
+				if row.name == "pid" && pids == 2 {
+					return 43
+				}
+				return 42
+			}
+			c.peer = func(context.Context, string) int {
+				if pids == 2 && (row.name == "peer" || row.name == "pid") {
+					return 43
+				}
+				return 42
+			}
+			c.control = func(_ *localcell.Cell, _ context.Context, action string) (localcell.ServiceStatus, error) {
+				controls++
+				faulted := row.name == "binding_foreign" || row.name == "journal_intent" || row.name == "installation" || row.name == "fault_fallback"
+				if row.name == "fault_fallback" && action == "health" {
+					if controls == 1 {
+						d := serviceDescriptor(t, root)
+						d.Faulted, d.Revision = true, d.Revision+1
+						removeJSON(t, root, removeDescriptor, d)
+					}
+					return localcell.ServiceStatus{}, errors.New("health refused")
+				}
+				if controls == 1 || row.name == "repeat_limit" || row.name == "fault_fallback" && controls == 2 {
+					switch row.name {
+					case "binding_revision", "repeat_limit":
+						binding, kind, err := readServiceBinding(root)
+						removeMust(t, err)
+						if kind != bindingRecord {
+							t.Fatal("repeat lost its binding before the control response")
+						}
+						binding.Revision++
+						serviceWriteBinding(t, root, binding)
+					case "journal_revision":
+						repairEntryEdit(t, root, journal, func(j map[string]any) { advanceRevision(j, "revision") })
+					case "binding_restored":
+						serviceWriteBinding(t, root, serviceActiveRecord(t, root))
+					case "binding_foreign", "fault_fallback":
+						changeServiceBinding(t, root, "link")
+					case "journal_intent":
+						repairEntryJournal(t, root, func(active string, rows map[string]any) {
+							record := rows[active].(map[string]any)
+							record["state"], record["receipt"], record["activation_revision"] = "activating", nil, 0
+						})
+					case "installation":
+						record, err := lockfile.EncodeInstallationRecord(root, strconv.Itoa(os.Geteuid()), "lc_bbcdefghijklmnop")
+						removeMust(t, err)
+						removeWrite(t, root, removeMarker, record)
+					}
+					if !row.applied {
+						lastTree = serviceTree(t, root)
+					}
+				}
+				state := "running"
+				if faulted {
+					state = "faulted"
+				}
+				return localcell.ServiceStatus{State: state, DesiredState: "running", Healthy: !faulted, Generation: reported}, nil
+			}
+			got, err := c.run(ctx, root, true)
+			if err != row.want || got.Faulted || got.AlreadyHealthy != (row.want == nil && !row.applied) ||
+				controls != row.controls || pauses != row.pauses {
+				t.Fatalf("confirmation returned %+v, %v after %d controls and %d pauses, want %v after %d controls and %d pauses",
+					got, err, controls, pauses, row.want, row.controls, row.pauses)
+			}
+			if row.applied && (prepares != 1 || plans != 1 || applies != 1) {
+				t.Fatal("the selection check replayed or skipped registration")
+			}
+			if !row.applied && (prepares+plans+applies != 0 || !maps.Equal(lastTree, serviceTree(t, root))) {
+				t.Fatal("repeat altered the registration or requested state")
 			}
 		})
 	}

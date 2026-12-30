@@ -183,6 +183,7 @@ func TestObserveRunningHostProcess(t *testing.T) {
 	other := append(bytes.Clone(data), 1)
 	data = append(data, 0)
 	previous, active := runningHostProcessFixtures(t, data)
+	entryTestLink(t, active.root, installationEntryName, filepath.Join("payload", active.generation.Name, active.generation.Host))
 	before, err := readHostIdentity(previous.host)
 	now, activeErr := readHostIdentity(active.host)
 	if err != nil || activeErr != nil || previous.host == active.host ||

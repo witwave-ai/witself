@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestLoadedHostReader(t *testing.T) {
@@ -270,6 +271,13 @@ func hostDecisionFixture(t *testing.T) (string, runningHostClaim, runningHostCla
 	return root, own, prior, foreign
 }
 
+func runningHostMember(t *testing.T, root string, claim runningHostClaim) string {
+	t.Helper()
+	text, err := filepath.Rel(root, claim.executable)
+	requireInstallationPublishFixture(t, err)
+	return text
+}
+
 func TestHostDecisionOrder(t *testing.T) {
 	for _, row := range []struct {
 		name string
@@ -510,7 +518,8 @@ func damageHostStructure(t *testing.T, path, fault string, mode, badMode os.File
 }
 
 func TestHostDecisionAccepts(t *testing.T) {
-	root, own, _, _ := hostDecisionFixture(t)
+	root, own, prior, _ := hostDecisionFixture(t)
+	entryTestLink(t, root, installationEntryName, runningHostMember(t, root, own))
 	own.image.Device++
 	own.image.Inode++
 	before := installationSnapshot(t, root)
@@ -519,7 +528,9 @@ func TestHostDecisionAccepts(t *testing.T) {
 		t.Fatalf("D4 full observation control refused: %s", reasonOf(err))
 	}
 	got, err := own.observe(t.Context(), root)
-	if err != nil || !reflect.DeepEqual(got, want) {
+	journal := handoverJournalFixture(t, root).journal
+	predecessor := HandoffPredecessor{Generation: prior.generation, Revision: journal.Generations[prior.generation].Revision}
+	if err != nil || !reflect.DeepEqual(got, want) || got.Predecessor != predecessor {
 		t.Fatalf("D4 running observation differs from the full observation: %s", reasonOf(err))
 	}
 	requireUnchangedInstallation(t, root, before)
@@ -559,7 +570,8 @@ func TestHostDecisionAcrossFullObservation(t *testing.T) {
 		{name: "different_size", changeLoadedSize: true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			root, own, _, _ := hostDecisionFixture(t)
+			root, own, prior, _ := hostDecisionFixture(t)
+			entryTestLink(t, root, installationEntryName, runningHostMember(t, root, own))
 			want, err := ObserveHostStart(t.Context(), root, own.generation, own.executable)
 			if err != nil {
 				t.Fatalf("P1 full observation control refused: %s", reasonOf(err))
@@ -586,6 +598,9 @@ func TestHostDecisionAcrossFullObservation(t *testing.T) {
 				own.image.Size++
 				journal.Generations[own.generation].Receipt.Identity.Size = own.image.Size
 			}
+			// The image decision precedes the two full reads. Only the full
+			// samples can supply the predecessor returned to admission.
+			journal.Generations[own.generation].Predecessor.Revision = journal.Generations[prior.generation].Revision - 1
 			first, err := encodeHandoffJournal(journal)
 			if err != nil || os.WriteFile(path, first, 0600) != nil {
 				t.Fatal("P1 could not write the journal for the first observation")
@@ -624,6 +639,7 @@ func TestHostDecisionAcrossFullObservation(t *testing.T) {
 
 func TestHostDecisionBinding(t *testing.T) {
 	root, own, prior, _ := hostDecisionFixture(t)
+	entryTestLink(t, root, installationEntryName, runningHostMember(t, root, prior))
 	journal, err := loadHandoff(root)
 	if err != nil {
 		t.Fatal("D5 could not load binding fixture pairs")
@@ -672,6 +688,235 @@ func TestHostDecisionBinding(t *testing.T) {
 				requireHandoverStart(t, got, err, own.executable)
 				requireUnchangedInstallation(t, root, before)
 			})
+		})
+	}
+}
+
+func TestRunningHostEntry(t *testing.T) {
+	for _, name := range []string{
+		"active", "previous", "retired_dangling", "older_generation", "wrong_active_member", "wrong_previous_member",
+		"absolute", "unclean", "too_long", "absent", "foreign_owner", "regular_object", "directory", "temporary_ignored",
+		"previous_wrong_revision", "previous_missing_row", "active_missing_previous_row", "previous_distinct_layout",
+		"previous_bad_receipt", "previous_arguments",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, own, prior, foreign := hostDecisionFixture(t)
+			text := runningHostMember(t, root, own)
+			want := ReasonEntryInvalid
+			switch name {
+			case "active", "temporary_ignored", "active_missing_previous_row":
+				want = ""
+			case "previous", "retired_dangling", "previous_distinct_layout":
+				text, want = runningHostMember(t, root, prior), ""
+			case "older_generation":
+				text = runningHostMember(t, root, foreign)
+			case "wrong_active_member":
+				text += ".other"
+			case "wrong_previous_member":
+				text = runningHostMember(t, root, prior) + ".other"
+			case "absolute":
+				text = own.executable
+			case "unclean":
+				text = "payload/./" + strings.TrimPrefix(text, "payload/")
+			case "previous_wrong_revision", "previous_missing_row", "previous_bad_receipt", "previous_arguments":
+				text = runningHostMember(t, root, prior)
+			}
+			journal := handoverJournalFixture(t, root).journal
+			activeRow := journal.Generations[own.generation]
+			previousRow := journal.Generations[prior.generation]
+			switch name {
+			case "retired_dangling":
+				retireHandoverFixture(t, root, prior)
+			case "previous_wrong_revision":
+				activeRow.Predecessor.Revision--
+				requireInstallationPublishFixture(t, fixtureSaveHandoff(t, root, &journal))
+			case "previous_missing_row", "active_missing_previous_row":
+				delete(journal.Generations, prior.generation)
+				requireInstallationPublishFixture(t, fixtureSaveHandoff(t, root, &journal))
+			case "previous_distinct_layout", "previous_bad_receipt", "previous_arguments":
+				switch name {
+				case "previous_distinct_layout":
+					previousRow.Receipt.Host = filepath.Join(root, "payload", prior.generation, "old-layout", "host")
+					prior.executable = previousRow.Receipt.Host
+					text = runningHostMember(t, root, prior)
+				case "previous_bad_receipt":
+					previousRow.Receipt.Host = filepath.Dir(root) + string(filepath.Separator) + "another" + string(filepath.Separator) + text
+				case "previous_arguments":
+					previousRow.Receipt.Args = []string{"argument"}
+				}
+				requireInstallationPublishFixture(t, fixtureSaveHandoff(t, root, &journal))
+			}
+			entry := filepath.Join(root, installationEntryName)
+			switch name {
+			case "absent":
+			case "regular_object":
+				requireInstallationPublishFixture(t, os.WriteFile(entry, nil, 0600))
+			case "directory":
+				requireInstallationPublishFixture(t, os.Mkdir(entry, 0700))
+			case "too_long":
+				if !entryTestLongLink(t, root, text+strings.Repeat("a", installationEntryBuffer)) {
+					t.Skip("NOT RUN: filesystem cannot store an overlong entry")
+				}
+			default:
+				entryTestLink(t, root, installationEntryName, text)
+			}
+			if name == "foreign_owner" {
+				if os.Geteuid() != 0 {
+					t.Skip("NOT RUN: creating a foreign-owned symlink needs root")
+				}
+				requireInstallationPublishFixture(t, os.Lchown(entry, 65534, -1))
+			}
+			if name == "temporary_ignored" {
+				requireInstallationPublishFixture(t, os.Mkdir(filepath.Join(root, installationEntryTemporary), 0700))
+			}
+
+			holdHandoverLock(t, root)
+			before := installationSnapshot(t, root)
+			named, err := ObserveHostStart(t.Context(), root, own.generation, own.executable)
+			if err != nil || named.Predecessor != *activeRow.Predecessor {
+				t.Fatalf("named observation depended on the entry or lost the predecessor: %s", reasonOf(err))
+			}
+			got, err := own.observe(t.Context(), root)
+			if want != "" {
+				requireRunningRefusal(t, "running host entry", got, err, want)
+			} else if err != nil || !reflect.DeepEqual(got, named) {
+				t.Fatalf("running host refused its recorded entry: %s", reasonOf(err))
+			}
+			requireUnchangedInstallation(t, root, before)
+		})
+	}
+	t.Run("first_activation", func(t *testing.T) {
+		f := activatedHostStartFixture(t)
+		entryTestLink(t, f.root, installationEntryName, runningHostMember(t, f.root, runningHostClaim{executable: f.host}))
+		holdHandoverLock(t, f.root)
+		image, err := readHostIdentity(f.host)
+		requireInstallationPublishFixture(t, err)
+		claim := runningHostClaim{f.generation.Name, f.host, image}
+		got, err := claim.observe(t.Context(), f.root)
+		if err != nil || got.Revision == 0 || got.Predecessor != (HandoffPredecessor{}) {
+			t.Fatalf("first activated host did not accept its entry and empty predecessor: %s", reasonOf(err))
+		}
+		requireInstallationPublishFixture(t, os.Remove(filepath.Join(f.root, installationEntryName)))
+		entryTestLink(t, f.root, installationEntryName, entryTestText)
+		got, err = claim.observe(t.Context(), f.root)
+		requireRunningRefusal(t, "first activation with another entry", got, err, ReasonEntryInvalid)
+	})
+	for _, name := range []string{"valid_to_valid", "invalid_to_valid", "invalid_text_changed"} {
+		t.Run(name, func(t *testing.T) {
+			root, own, prior, _ := hostDecisionFixture(t)
+			first := runningHostMember(t, root, own)
+			second := runningHostMember(t, root, prior)
+			if name != "valid_to_valid" {
+				first = "invalid-first"
+			}
+			if name == "invalid_text_changed" {
+				second = "invalid-second"
+			}
+			entryTestLink(t, root, installationEntryName, first)
+			holdHandoverLock(t, root)
+			reads := 0
+			got, err := observeHostStartWithReaders(t.Context(), root, own.generation, own.executable, readHostIdentity,
+				func(root string) (ChannelReceipt, error) {
+					reads++
+					if reads == 2 {
+						requireInstallationPublishFixture(t, os.Remove(filepath.Join(root, installationEntryName)))
+						entryTestLink(t, root, installationEntryName, second)
+					}
+					return ReadChannelReceipt(root)
+				}, &own.image)
+			assertHostStartRefused(t, "changed entry before interpretation", got, err, ReasonStateInvalid)
+			if reads != 2 {
+				t.Fatalf("observation read the records %d times, want 2", reads)
+			}
+		})
+	}
+}
+
+func TestReadActivationPairs(t *testing.T) {
+	t.Run("under_lifetime_lock", func(t *testing.T) {
+		root, own, prior, _ := hostDecisionFixture(t)
+		journal := handoverJournalFixture(t, root).journal
+		if journal.Revision == journal.Generations[own.generation].Revision {
+			journal.Revision += 4
+			requireInstallationPublishFixture(t, fixtureSaveHandoff(t, root, &journal))
+		}
+		want := ActivationPairs{
+			InstallationID: testInstallationID, JournalRevision: journal.Revision,
+			Active:      HandoffPredecessor{Generation: own.generation, Revision: journal.Generations[own.generation].Revision},
+			Predecessor: HandoffPredecessor{Generation: prior.generation, Revision: journal.Generations[prior.generation].Revision},
+		}
+		for _, name := range []string{"channel/receipt.json", "trust/trust-state.json"} {
+			writeHandoverFixture(t, filepath.Join(root, name), []byte("{"))
+		}
+		entryTestLink(t, root, installationEntryName, "bad-entry")
+		bindingTestPut(t, root, "binding.json", "{")
+		finish := startWriterPeer(t, root, "host", "")
+		before := installationSnapshot(t, root)
+		got, err := ReadActivationPairs(root, testInstallationID)
+		if err != nil || got != want {
+			t.Fatalf("settled selection with another process holding the lifetime lock = %+v, %s, want %+v", got, reasonOf(err), want)
+		}
+		requireUnchangedInstallation(t, root, before)
+		finish(false)
+	})
+	t.Run("refresh_keeps_pairs", func(t *testing.T) {
+		root, own, prior, _ := hostDecisionFixture(t)
+		journal := handoverJournalFixture(t, root).journal
+		row := journal.Generations[own.generation]
+		before, err := ObserveHostStart(t.Context(), root, own.generation, own.executable)
+		requireInstallationPublishFixture(t, err)
+		clock := Clock{Now: row.Receipt.ActivatedAt.Add(time.Second), Trusted: true}
+		_, receipt, err := Activate(t.Context(), root, own.generation, clock)
+		requireInstallationPublishFixture(t, err)
+		retireHandoverFixture(t, root, prior)
+		if receipt.ActivatedAt.Equal(row.Receipt.ActivatedAt) {
+			t.Fatal("fixture did not refresh its receipt")
+		}
+		after, err := ReadActivationPairs(root, testInstallationID)
+		want := HandoffPredecessor{Generation: own.generation, Revision: before.Revision}
+		if err != nil || after.JournalRevision <= journal.Revision || after.Active != want || after.Predecessor != before.Predecessor {
+			t.Fatalf("receipt refresh or retirement changed the selection: %+v, %s", after, reasonOf(err))
+		}
+	})
+	for _, row := range []struct {
+		name string
+		want Reason
+	}{
+		{"another_intent", ReasonHandoffTransition},
+		{"first_intent", ReasonHandoffTransition},
+		{"no_active", ReasonHandoffTransition},
+		{"replaced_installation", ReasonInstallationInvalid},
+		{"malformed_journal", ReasonStateInvalid},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var root string
+			switch row.name {
+			case "another_intent":
+				root = pendingHostStartFixture(t).root
+			case "first_intent", "no_active":
+				var g Generation
+				root, g, _ = payloadFixture(t)
+				if row.name == "first_intent" {
+					funnelRecordActivatingIntent(t, root, g.Name)
+				}
+			case "replaced_installation":
+				root = activatedHostStartFixture(t).root
+				requireInstallationPublishFixture(t, os.Rename(root, root+"-moved"))
+				t.Cleanup(func() {
+					requireInstallationPublishFixture(t, os.RemoveAll(root))
+					requireInstallationPublishFixture(t, os.Rename(root+"-moved", root))
+				})
+				requireInstallationPublishFixture(t, CreateInstallation(t.Context(), root, "lc_bcdefghijklmnopq"))
+			case "malformed_journal":
+				root = activatedHostStartFixture(t).root
+				writeHandoverFixture(t, filepath.Join(root, "payload", "handoff.json"), []byte("{"))
+			}
+			before := installationSnapshot(t, root)
+			got, err := ReadActivationPairs(root, testInstallationID)
+			if err != row.want || got != (ActivationPairs{}) {
+				t.Fatalf("selection = %+v, %s, want zero and %s", got, reasonOf(err), row.want)
+			}
+			requireUnchangedInstallation(t, root, before)
 		})
 	}
 }

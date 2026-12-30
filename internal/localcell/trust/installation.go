@@ -43,6 +43,25 @@ const (
 	ReasonServiceBindingWrite   Reason = "service_binding_write_failed"
 )
 
+type installationEntryKind int
+
+const (
+	installationEntryAbsent    installationEntryKind = iota
+	installationEntryValid                           // the owner's link, and its text has the shape
+	installationEntryShapeless                       // the owner's link with any other text
+	installationEntryForeign                         // anything else at the name
+)
+
+// The text is set for the owner's links only. A truncated text never has the shape.
+type installationEntryFound struct {
+	kind installationEntryKind
+	text string
+}
+
+func installationEntryText(generation, host string) string {
+	return "payload/" + generation + "/" + host
+}
+
 func withWriterSession(ctx context.Context, root string, work func(*writerSession) error) (result error) {
 	if err := privateDirectory(root, false); err != nil {
 		return err

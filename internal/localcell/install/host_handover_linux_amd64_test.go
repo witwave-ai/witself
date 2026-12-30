@@ -40,27 +40,52 @@ func TestHostHandoverNative(t *testing.T) {
 
 func runHostHandover(t *testing.T, req Request, set trust.ComponentSet) {
 	tree := os.Getenv("WITSELF_HANDOVER_TREE")
-	s, previous := prepareHostHandover(t, req, set, tree)
+	s, predecessorBinding := prepareHostHandover(t, req)
 	entry := filepath.Join(s.root, repairEntryName)
-	active, err := filepath.Rel(s.root, s.activation.Host)
-	removeMust(t, err)
+	previous := s.activation
 	stale, err := filepath.Rel(s.root, previous.Host)
 	removeMust(t, err)
-	requireNativeHandoverEntry(t, entry, active)
-	if tree != "" {
-		t.Run("own", func(t *testing.T) { runHealthyHandover(t, s, active, "unit", false) })
+	if tree == "" {
+		t.Run("first_activation", func(t *testing.T) { runHealthyHandover(t, s, stale, "unit", false, predecessorBinding) })
 	}
+	restoreHandoverDocuments(t, req.SetDir)
+	stage, cancelStage := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancelStage()
+	g := stageNativeHandover(stage, t, req, set, tree, 1)
+	// Exercise the unrelated image while it is staged, within the two-generation
+	// budget of the packed release fixture.
+	t.Run("other", func(t *testing.T) {
+		host := filepath.Join(s.root, "payload", g.Name, filepath.FromSlash(g.Host))
+		requireNativeHandoverRefusal(t, s.root, host, nativeHandoverEnvironment(t, s, "unit"), "payload_identity_changed")
+	})
+	activateHostHandover(stage, t, s, g, req.Clock, stale, predecessorBinding)
+	if tree != "" {
+		requirePackedHost(t, tree, previous, s.activation)
+	}
+	active, err := filepath.Rel(s.root, s.activation.Host)
+	removeMust(t, err)
+	t.Run("previous_binding_and_entry", func(t *testing.T) {
+		runHealthyHandover(t, s, stale, "unit", false, predecessorBinding)
+	})
+	setNativeHandoverEntry(t, entry, active)
+	t.Run("previous_binding", func(t *testing.T) {
+		runHealthyHandover(t, s, active, "unit", false, predecessorBinding)
+	})
+	_, err = trust.Republish(t.Context(), s.root, s.id)
+	removeMust(t, err)
+	currentBinding := requireActivatedHandoverBinding(t, s.root)
+	t.Run("own", func(t *testing.T) { runHealthyHandover(t, s, active, "unit", false, currentBinding) })
 	setNativeHandoverEntry(t, entry, stale)
 	t.Cleanup(func() { setNativeHandoverEntry(t, entry, active) })
 	t.Run("previous", func(t *testing.T) {
 		for _, kind := range []string{"cli", "unit"} {
-			t.Run(kind, func(t *testing.T) { runHealthyHandover(t, s, stale, kind, false) })
+			t.Run(kind, func(t *testing.T) { runHealthyHandover(t, s, stale, kind, false, currentBinding) })
 		}
 	})
 	t.Run("marked", func(t *testing.T) {
 		setNativeHandoverEntry(t, entry, active)
 		t.Cleanup(func() { setNativeHandoverEntry(t, entry, stale) })
-		runHealthyHandover(t, s, active, "unit", true)
+		runHealthyHandover(t, s, active, "unit", true, currentBinding)
 	})
 	t.Run("repeated", func(t *testing.T) {
 		requireNativeHandoverEntry(t, entry, stale)
@@ -77,14 +102,15 @@ func runHostHandover(t *testing.T, req Request, set trust.ComponentSet) {
 			})
 		}
 	})
-	t.Run("other", func(t *testing.T) {
-		restoreHandoverDocuments(t, req.SetDir)
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
-		defer cancel()
-		g := stageNativeHandover(ctx, t, req, set, tree, 2)
-		host := filepath.Join(s.root, "payload", g.Name, filepath.FromSlash(g.Host))
-		requireNativeHandoverRefusal(t, s.root, host, nativeHandoverEnvironment(t, s, "unit"), "payload_identity_changed")
-	})
+	if tree == "" {
+		t.Run("other_after_activation", func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+			defer cancel()
+			g := stageNativeHandover(ctx, t, req, set, tree, 2)
+			host := filepath.Join(s.root, "payload", g.Name, filepath.FromSlash(g.Host))
+			requireNativeHandoverRefusal(t, s.root, host, nativeHandoverEnvironment(t, s, "unit"), "payload_identity_changed")
+		})
+	}
 	t.Run("exec_failure", func(t *testing.T) {
 		requireNativeHandoverEntry(t, entry, stale)
 		info, err := os.Stat(s.activation.Host)
@@ -114,7 +140,7 @@ func requireNativeHandoverAttempt(t *testing.T, target string) {
 	}
 }
 
-func prepareHostHandover(t *testing.T, req Request, set trust.ComponentSet, tree string) (*managedService, trust.ActivationReceipt) {
+func prepareHostHandover(t *testing.T, req Request) (*managedService, servicebinding.Record) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	defer cancel()
@@ -161,52 +187,44 @@ func prepareHostHandover(t *testing.T, req Request, set trust.ComponentSet, tree
 	if row.State != "activated" || row.Revision != priorPair.ActivationRevision || row.Receipt == nil || row.Receipt.Host != oldHost {
 		t.Fatal("initial activation does not match the original pair and entry")
 	}
-	if tree == "" {
-		first := &managedService{t: t, root: req.Root, id: got.InstallationID, cell: cell, activation: *row.Receipt}
-		t.Run("own", func(t *testing.T) { runHealthyHandover(t, first, priorLink, "unit", false) })
-	}
-	restoreHandoverDocuments(t, req.SetDir)
-	stage, cancelStage := context.WithTimeout(t.Context(), 5*time.Minute)
-	defer cancelStage()
-	g = stageNativeHandover(stage, t, req, set, tree, 1)
-	_, active, err := trust.Activate(stage, req.Root, g.Name, req.Clock)
+	return &managedService{t: t, root: req.Root, id: got.InstallationID, cell: cell, activation: *row.Receipt}, priorPair
+}
+
+func activateHostHandover(ctx context.Context, t *testing.T, s *managedService, g trust.Generation, clock trust.Clock, priorLink string, priorPair servicebinding.Record) localcell.Config {
+	t.Helper()
+	_, active, err := trust.Activate(ctx, s.root, g.Name, clock)
 	removeMust(t, err)
-	_, err = trust.Republish(stage, req.Root, got.InstallationID)
-	removeMust(t, err)
-	relative, err = filepath.Rel(req.Root, active.Host)
-	removeMust(t, err)
-	activePair := serviceActiveRecord(t, req.Root)
-	binding := nativeHandoverBinding(t, req.Root)
-	if binding.Generation != g.Name || binding.ActivationRevision != activePair.ActivationRevision {
-		t.Fatal("republication did not move the binding to the activated pair")
-	}
-	requireNativeHandoverEntry(t, entry, relative)
-	journal, err := trust.InspectHandoff(stage, req.Root)
+	requireNativeHandoverProjection(t, s.root, priorLink, priorPair)
+	journal, err := trust.InspectHandoff(ctx, s.root)
 	removeMust(t, err)
 	next, old := journal.Generations[g.Name], journal.Generations[priorPair.Generation]
 	if next.State != "activated" || old.State != "superseded" || next.Receipt == nil || old.Receipt == nil ||
 		next.Predecessor == nil || *next.Predecessor != (trust.HandoffPredecessor{Generation: priorPair.Generation, Revision: priorPair.ActivationRevision}) ||
-		old.Revision != priorPair.ActivationRevision || old.Receipt.Host != oldHost || next.Receipt.Host != active.Host {
+		old.Revision != priorPair.ActivationRevision || old.Receipt.Host != s.activation.Host || next.Receipt.Host != active.Host {
 		t.Fatal("settled journal did not preserve both receipts and the predecessor pair")
 	}
-	cfg, err = configuration(req.Root, g)
+	cfg, err := configuration(s.root, g)
 	removeMust(t, err)
-	cell, err = localcell.New(cfg)
+	s.cell, err = localcell.New(cfg)
 	removeMust(t, err)
-	serviceGuards(t, req.Root, false, false)
-	s := &managedService{t: t, root: req.Root, id: got.InstallationID, cell: cell, activation: *next.Receipt}
-	previous := *old.Receipt
-	if tree != "" {
-		packed := fixtureBytes(t, filepath.Join(tree, "service_host", "witself-service-host"))
-		sum := sha256.Sum256(packed)
-		digest := hex.EncodeToString(sum[:])
-		if previous.Host == s.activation.Host || len(packed) == 0 ||
-			s.activation.Identity.Digest != digest || s.activation.Identity.Size != int64(len(packed)) ||
-			previous.Identity.Digest != digest || previous.Identity.Size != int64(len(packed)) {
-			t.Fatal("packed host differs from activation receipt")
-		}
+	serviceGuards(t, s.root, false, false)
+	s.activation = *next.Receipt
+	return cfg
+}
+
+func requirePackedHost(t *testing.T, tree string, previous, active trust.ActivationReceipt) {
+	t.Helper()
+	f, err := os.Open(filepath.Join(tree, "service_host", "witself-service-host"))
+	removeMust(t, err)
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	removeMust(t, errors.Join(err, f.Close()))
+	digest := hex.EncodeToString(h.Sum(nil))
+	if previous.Host == active.Host || n == 0 ||
+		active.Identity.Digest != digest || active.Identity.Size != n ||
+		previous.Identity.Digest != digest || previous.Identity.Size != n {
+		t.Fatal("packed host differs from activation receipt")
 	}
-	return s, previous
 }
 
 func stageNativeHandover(ctx context.Context, t *testing.T, req Request, set trust.ComponentSet, tree string, increments int) trust.Generation {
@@ -248,9 +266,18 @@ func restoreHandoverDocuments(t *testing.T, dir string) {
 
 func nativeHandoverBinding(t *testing.T, root string) servicebinding.Record {
 	t.Helper()
-	binding, ok := servicebinding.Decode(fixtureBytes(t, filepath.Join(root, "service", servicebinding.FileName)))
-	if !ok {
+	binding, kind, err := readServiceBinding(root)
+	if err != nil || kind != bindingRecord {
 		t.Fatal("could not read the fixture binding")
+	}
+	return binding
+}
+
+func requireActivatedHandoverBinding(t *testing.T, root string) servicebinding.Record {
+	t.Helper()
+	binding, active := nativeHandoverBinding(t, root), serviceActiveRecord(t, root)
+	if binding.Generation != active.Generation || binding.ActivationRevision != active.ActivationRevision {
+		t.Fatal("republication did not move the binding to the activated pair")
 	}
 	return binding
 }
@@ -280,7 +307,8 @@ func setNativeHandoverEntry(t *testing.T, entry, relative string) {
 
 func nativeHandoverEnvironment(t *testing.T, s *managedService, kind string) []string {
 	t.Helper()
-	environment := []string{"WITSELF_RUNTIME=local", localcell.ServiceInstallationEnvironment + "=" + s.id}
+	environment := []string{"WITSELF_RUNTIME=local", localcell.ServiceInstallationEnvironment + "=" + s.id,
+		"WITSELF_HOME=" + t.TempDir(), "DSH_HOME=" + t.TempDir()}
 	if kind == "cli" {
 		environment = append(environment, "HOME="+t.TempDir(), "USER=fixture")
 	}
@@ -369,11 +397,15 @@ func snapshotNativeHandover(t *testing.T, root string) map[string]nativeHandover
 		if err != nil {
 			return err
 		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
 		v := nativeHandoverEntry{mode: info.Mode(), inode: info.Sys().(*syscall.Stat_t).Ino, size: info.Size()}
 		switch {
 		case info.Mode()&os.ModeSymlink != 0:
 			v.digest, err = os.Readlink(path)
-		case info.Mode().IsRegular() && entry.Name() == "control.secret":
+		case info.Mode().IsRegular() && handoverSnapshotPrivate(rel):
 			v.digest = info.ModTime().String()
 		case info.Mode().IsRegular():
 			var f *os.File
@@ -391,17 +423,21 @@ func snapshotNativeHandover(t *testing.T, root string) map[string]nativeHandover
 	return tree
 }
 
-func runHealthyHandover(t *testing.T, s *managedService, relative, kind string, marked bool) {
+func handoverSnapshotPrivate(rel string) bool {
+	path := filepath.ToSlash(rel)
+	return strings.HasSuffix(path, ".secret") || strings.HasSuffix(path, ".token") || path == "run/postgres.password" ||
+		strings.HasPrefix(path, "run/credentials/") || strings.HasPrefix(path, "pg/")
+}
+
+func runHealthyHandover(t *testing.T, s *managedService, relative, kind string, marked bool, binding servicebinding.Record) {
 	t.Helper()
 	entry := filepath.Join(s.root, repairEntryName)
 	environment := nativeHandoverEnvironment(t, s, kind)
 	if marked {
 		environment = append(environment, "WITSELF_HOST_HANDOVER=1")
 	}
-	binding := nativeHandoverBinding(t, s.root)
-	if binding.Generation != s.activation.Generation {
-		t.Fatal("direct start fixture does not bind the activated generation")
-	}
+	requireNativeHandoverProjection(t, s.root, relative, binding)
+	projections := managedSnapshot(t, []string{entry, filepath.Join(s.root, repairBinding)})
 	g, err := trust.LoadGeneration(s.root, s.activation.Generation)
 	removeMust(t, err)
 	cfg, err := configuration(s.root, g)
@@ -422,7 +458,6 @@ func runHealthyHandover(t *testing.T, s *managedService, relative, kind string, 
 			}
 		}
 	})
-	requireNativeHandoverEntry(t, entry, relative)
 	p := startNativeHandover(t, entry, environment)
 	pid := p.cmd.Process.Pid
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
@@ -458,7 +493,7 @@ func runHealthyHandover(t *testing.T, s *managedService, relative, kind string, 
 	}
 	proof.recordChildren(ctx)
 	proof.requireActivatedChildren(cfg.Binaries)
-	requireNativeHandoverProjection(t, s.root, relative, binding)
+	managedUnchanged(t, projections, "host start")
 	removeMust(t, syscall.Kill(-pid, syscall.SIGINT))
 	waitNativeHandover(t, p)
 	removeMust(t, p.err)
@@ -467,5 +502,5 @@ func runHealthyHandover(t *testing.T, s *managedService, relative, kind string, 
 	}
 	proof.childrenLive(false)
 	serviceGuards(t, s.root, false, false)
-	requireNativeHandoverProjection(t, s.root, relative, binding)
+	managedUnchanged(t, projections, "host stop")
 }

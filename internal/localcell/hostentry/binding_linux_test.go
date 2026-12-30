@@ -673,7 +673,8 @@ func TestPrepareBindingTwoSwitches(t *testing.T) {
 		archives[component.Role] = path
 	}
 	active := first.Name
-	for range 2 {
+	activePair := localcell.ServiceBindingPair{Generation: oldPair.Generation, ActivationRevision: oldPair.ActivationRevision}
+	for i := range 2 {
 		set.ReleaseSequence++
 		set.ReleaseTag = fmt.Sprintf("v1.3.%d", set.ReleaseSequence)
 		document, err := json.Marshal(set)
@@ -691,19 +692,55 @@ func TestPrepareBindingTwoSwitches(t *testing.T) {
 		_, _, err = trust.Activate(t.Context(), root, generation.Name, clock)
 		requireFixtureOK(t, err)
 		active = generation.Name
+		journal, err := trust.InspectHandoff(t.Context(), root)
+		requireFixtureOK(t, err)
+		if i == 1 {
+			// Refresh the receipt to separate the journal revision from either pair.
+			_, _, err := trust.Activate(t.Context(), root, active, clock)
+			requireFixtureOK(t, err)
+		}
+		start, err := Open(t.Context(), root, active, HostExecutable(root, active))
+		requireFixtureOK(t, err)
+		t.Cleanup(func() { _ = start.Close() })
+		want := localcell.ServiceBindingPair{Generation: active, ActivationRevision: journal.Generations[active].Revision}
+		if start.Pair != want || start.Predecessor != activePair {
+			t.Fatal("host open lost either activation row revision after the switch")
+		}
+		activePair = start.Pair
+		if i == 1 {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			admitted, err := cell.RunAdmitted(ctx, start.Guard, start.Admission, start.Entry, start.Pair, start.Predecessor)
+			cancel()
+			if admitted || !errors.Is(err, localcell.ErrServiceOwnershipConflict) {
+				t.Fatal("the second switch still accepted a binding two generations behind")
+			}
+		}
+		requireFixtureOK(t, start.Close())
 	}
 	requireFixtureOK(t, Prepare(t.Context(), root, a.InstallationID))
 	path := filepath.Join(dir, servicebinding.FileName)
 	after := startTree(t, root)
-	if after[descriptor] != before[descriptor] || after[path] != before[path] {
-		t.Fatal("preparation rewrote the descriptor or binding after the switches")
+	if after[descriptor] != before[descriptor] || after[path] != before[path] || after[EntryPath(root)] != before[EntryPath(root)] {
+		t.Fatal("host open or preparation rewrote the descriptor, entry or binding after the switches")
 	}
 	if d, err := cell.ServiceDescriptor(); err != nil || d.Payload.Host != EntryPath(root) {
 		t.Fatal("cut descriptor did not survive the switches")
 	}
 	requireStoppedPreparation(t, root, a.InstallationID, 1, oldPair)
-	requireFixtureOK(t, os.Remove(descriptor))
 	stale := bindingAt(t, dir)
+	republished, err := trust.Republish(t.Context(), root, a.InstallationID)
+	requireFixtureOK(t, err)
+	settled := bindingAt(t, dir)
+	entry, err := os.Readlink(EntryPath(root))
+	requireFixtureOK(t, err)
+	wantEntry, err := filepath.Rel(root, HostExecutable(root, active))
+	requireFixtureOK(t, err)
+	if !republished.Written || !republished.BindingWritten || entry != wantEntry ||
+		settled.Generation != activePair.Generation || settled.ActivationRevision != activePair.ActivationRevision {
+		t.Fatal("stopped republication did not advance both projections after the switches")
+	}
+
+	requireFixtureOK(t, os.Remove(descriptor))
 	stale.Revision = 7
 	writePreparationFixture(t, path, stale)
 	journal, err := trust.InspectHandoff(t.Context(), root)

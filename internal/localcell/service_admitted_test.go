@@ -41,7 +41,8 @@ func admittedServiceFixture(t *testing.T) (*Cell, *heldServiceLease, ServiceDesc
 		Host: c.path("payload", admittedFixtureGeneration, "service_host", "service_host", "witself-service-host")}
 	held := &heldServiceLease{
 		cell: c, lock: &admissionTestLock{t: t, cell: c}, admission: a, entry: entry,
-		pair: ServiceBindingPair{Generation: a.Generation, ActivationRevision: 3},
+		pair:        ServiceBindingPair{Generation: a.Generation, ActivationRevision: 3},
+		predecessor: ServiceBindingPair{Generation: "stable-6-0123456789abcdef", ActivationRevision: 2},
 	}
 	if c.PrepareService(t.Context(), ServiceDescriptor{
 		Adapter: "systemd-user", DesiredState: "stopped",
@@ -90,7 +91,7 @@ func TestServiceAdmissionMismatch(t *testing.T) {
 					}
 				}
 				before := checkpointTreeState(t, c)
-				admitted, err := c.RunAdmitted(t.Context(), held.lock, held.admission, held.entry, held.pair)
+				admitted, err := c.RunAdmitted(t.Context(), held.lock, held.admission, held.entry, held.pair, held.predecessor)
 				if admitted || err != ErrServiceOwnershipConflict || held.lock.(*admissionTestLock).calls != 0 {
 					t.Fatalf("RunAdmitted did not refuse %s before lock validation: %v", name, err)
 				}
@@ -118,7 +119,7 @@ func requireAdmissionMismatch(t *testing.T, c *Cell, held *heldServiceLease, d S
 }
 
 func TestServiceAdmissionBinding(t *testing.T) {
-	for _, name := range []string{"absent", "generation", "revision", "invalid", "empty", "oversized", "folder", "link", "mode", "empty_pair"} {
+	for _, name := range []string{"absent", "generation", "revision", "invalid", "empty", "oversized", "folder", "link", "mode", "empty_pair", "partial_active", "crossed_name", "crossed_revision", "admission_generation"} {
 		t.Run(name, func(t *testing.T) {
 			c, held, d := admittedServiceFixture(t)
 			path := c.path("service", servicebinding.FileName)
@@ -148,6 +149,15 @@ func TestServiceAdmissionBinding(t *testing.T) {
 				err = os.Chmod(path, 0644)
 			case "empty_pair":
 				held.pair = ServiceBindingPair{}
+			case "partial_active":
+				held.pair.ActivationRevision = 0
+				writeAdmissionBinding(t, c, held.predecessor)
+			case "crossed_name":
+				writeAdmissionBinding(t, c, ServiceBindingPair{held.predecessor.Generation, held.pair.ActivationRevision})
+			case "crossed_revision":
+				writeAdmissionBinding(t, c, ServiceBindingPair{held.pair.Generation, held.predecessor.ActivationRevision})
+			case "admission_generation":
+				held.admission.Generation = held.predecessor.Generation
 			}
 			if err != nil {
 				t.Fatal("could not set up binding fixture")
@@ -158,12 +168,24 @@ func TestServiceAdmissionBinding(t *testing.T) {
 }
 
 func TestServiceAdmissionRun(t *testing.T) {
+	for _, name := range []string{"active", "predecessor"} {
+		t.Run(name, func(t *testing.T) {
+			checkAdmittedServiceRun(t, name == "predecessor")
+		})
+	}
+}
+
+func checkAdmittedServiceRun(t *testing.T, boundToPredecessor bool) {
+	t.Helper()
 	c, held, _ := admittedServiceFixture(t)
+	if boundToPredecessor {
+		writeAdmissionBinding(t, c, held.predecessor)
+	}
 	if err := c.Run(t.Context(), SupervisorPolicy{}); err != ErrServiceOwnershipConflict {
 		t.Fatal("unadmitted Run bypassed executable validation")
 	}
 	requireNoServiceLease(t, c)
-	admitted, err := c.RunAdmitted(t.Context(), held.lock, held.admission, held.entry, held.pair)
+	admitted, err := c.RunAdmitted(t.Context(), held.lock, held.admission, held.entry, held.pair, held.predecessor)
 	if !admitted || err == nil || held.lock.(*admissionTestLock).calls != 1 {
 		t.Fatal("valid lock did not admit before control setup failed")
 	}
@@ -199,7 +221,7 @@ func TestServiceAdmissionLock(t *testing.T) {
 	lock := held.lock.(*admissionTestLock)
 	lock.refuse = refusal
 	before := checkpointTreeState(t, c)
-	admitted, err := c.RunAdmitted(t.Context(), lock, held.admission, held.entry, held.pair)
+	admitted, err := c.RunAdmitted(t.Context(), lock, held.admission, held.entry, held.pair, held.predecessor)
 	if admitted || err != refusal || lock.calls != 1 {
 		t.Fatal("failed lock validation did not refuse admission")
 	}
@@ -212,7 +234,7 @@ func TestServiceAdmissionLock(t *testing.T) {
 
 	held.pair.ActivationRevision--
 	lock.refuse = nil
-	admitted, err = c.RunAdmitted(t.Context(), lock, held.admission, held.entry, held.pair)
+	admitted, err = c.RunAdmitted(t.Context(), lock, held.admission, held.entry, held.pair, held.predecessor)
 	if !admitted || err == nil || lock.calls != 1 {
 		t.Fatal("same cell was not admitted before control setup with a good lock")
 	}

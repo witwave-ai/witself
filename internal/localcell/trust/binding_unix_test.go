@@ -1066,7 +1066,7 @@ func TestServiceBindingProjectionReaders(t *testing.T) {
 	for reader, want := range map[string][]string{
 		"readInstallationEntry": {
 			"entry_unix.go installationEntryReferences", "entry_unix.go publishInstallationEntry",
-			"entry_unix.go republishInstallationEntry", "removal_unix.go Removal.checkEntries",
+			"entry_unix.go readRunningHostEntry", "entry_unix.go republishInstallationEntry", "removal_unix.go Removal.checkEntries",
 		},
 		"readServiceBinding": {"binding_unix.go judgeServiceBinding", "binding_unix.go serviceBindingReferences"},
 	} {
@@ -1129,8 +1129,13 @@ func TestRetireBindingAndEntryReferences(t *testing.T) {
 		{"binding_sticky", ReasonServiceBindingInvalid},
 		{"service_public", ReasonStateIO},
 		{"service_readonly", ReasonStateIO},
+		{"TT", ReasonGenerationReferenced},
+		{"TS", ReasonGenerationReferenced},
+		{"ST", ReasonGenerationReferenced},
+		{"SS", nil},
 		{"entry_only", ReasonGenerationReferenced},
 		{"entry_with_service", ReasonGenerationReferenced},
+		{"entry_wrong_member", ReasonGenerationReferenced},
 		{"entry_other", nil},
 		{"entry_absent", nil},
 		{"entry_bad_shape", ReasonEntryInvalid},
@@ -1147,6 +1152,18 @@ func TestRetireBindingAndEntryReferences(t *testing.T) {
 			binding := filepath.Join(dir, servicebinding.FileName)
 			entry := filepath.Join(root, installationEntryName)
 			switch row.name {
+			case "TT", "TS", "ST", "SS":
+				pair := bindingTestPair(t, root)
+				if row.name[0] == 'T' {
+					pair.Generation = first.Name
+					pair.ActivationRevision = claimJournal(t, root).Generations[first.Name].Revision
+				}
+				bindingTestPut(t, root, servicebinding.FileName, bindingTestEncode(t, pair))
+				generation := next
+				if row.name[1] == 'T' {
+					generation = first
+				}
+				retireFixtureEntry(t, root, installationEntryName, generation)
 			case "binding_only", "binding_cut":
 				retireFixtureBinding(t, root, first.Name)
 				retireFixtureEntry(t, root, installationEntryName, next)
@@ -1207,6 +1224,8 @@ func TestRetireBindingAndEntryReferences(t *testing.T) {
 				}
 			case "entry_bad_shape":
 				requireInstallationPublishFixture(t, os.Symlink("unknown", entry))
+			case "entry_wrong_member":
+				entryTestLink(t, root, installationEntryName, installationEntryText(first.Name, first.Host)+".other")
 			case "entry_file":
 				requireInstallationPublishFixture(t, os.WriteFile(entry, nil, 0600))
 			case "entry_dir":

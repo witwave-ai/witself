@@ -375,7 +375,7 @@ prove_handover() {
     WITSELF_HANDOVER_TREE="$tree_path" WITSELF_HANDOVER_PACK="$pack_path" \
       go test -mod=readonly -json -count=1 -timeout=15m -run '^TestHostHandoverRelease$' ./internal/localcell/install
   ) 3>&- > "$stream" 2> "$scratch/handover.err" || status=$?
-  for leaf in own previous marked repeated bad_marker other exec_failure; do
+  for leaf in own previous marked repeated bad_marker other exec_failure previous_binding previous_binding_and_entry; do
     row=$suite/$leaf
     jq -es --arg pkg "$pkg" --arg row "$row" '
       map(select(.Package == $pkg)) |

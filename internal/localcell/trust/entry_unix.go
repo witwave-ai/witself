@@ -12,9 +12,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The entry is a symbolic link directly below the root whose text names the
-// activated generation's service host. It is never a selection: the journal
-// alone says which generation is activated.
+// The entry is a symbolic link directly below the root. After a committed
+// switch it may still name the previous service host. The journal selects the
+// activated generation.
 //
 // The leaf repeats hostentry.BinaryName (internal/localcell/hostentry/mapping.go:16),
 // because that package imports this one.
@@ -26,28 +26,8 @@ const (
 // One byte more than ValidPath allows, so a longer text cannot look complete.
 const installationEntryBuffer = 1024 + 1
 
-type installationEntryKind int
-
-const (
-	installationEntryAbsent    installationEntryKind = iota
-	installationEntryValid                           // the owner's link, and its text has the shape
-	installationEntryShapeless                       // the owner's link with any other text
-	installationEntryForeign                         // anything else at the name
-)
-
-// The text is set for the owner's links only. A text that fills the buffer is
-// cut there and never has the shape.
-type installationEntryFound struct {
-	kind installationEntryKind
-	text string
-}
-
 func (f installationEntryFound) link() bool {
 	return f.kind == installationEntryValid || f.kind == installationEntryShapeless
-}
-
-func installationEntryText(generation, host string) string {
-	return "payload/" + generation + "/" + host
 }
 
 func installationEntryShape(text string) bool {
@@ -94,6 +74,15 @@ func readInstallationEntry(root *os.File, leaf string) (installationEntryFound, 
 		found.kind = installationEntryValid
 	}
 	return found, nil
+}
+
+func readRunningHostEntry(root string) (installationEntryFound, error) {
+	dir, err := openInstallationRoot(root)
+	if err != nil {
+		return installationEntryFound{}, err
+	}
+	defer func() { _ = dir.Close() }()
+	return readInstallationEntry(dir, installationEntryName)
 }
 
 func installationEntryReferences(s *writerSession, generation string) error {

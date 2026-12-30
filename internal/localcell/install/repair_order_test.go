@@ -345,19 +345,20 @@ func TestServiceBindingCallers(t *testing.T) {
 		}
 	}
 	slices.Sort(callers)
-	want := []string{"chooseStopGeneration", "prepareLaunch", "repairBinaries", "repeat"}
+	want := []string{"chooseStopGeneration", "prepareLaunch", "readServiceSelection", "repairBinaries", "repeat"}
 	if !slices.Equal(callers, want) {
 		t.Fatalf("binding readers %q, want %q", callers, want)
 	}
 	const fixture = `package install
 func chooseStopGeneration() { readServiceBinding() }
 func prepareLaunch() { record, _, _ := readServiceBinding(); hostentry.Open(ctx, root, generation, host) }
+func readServiceSelection() { readServiceBinding() }
 func repairBinaries() { readServiceBinding() }
 func repeat() { readServiceBinding() }
 `
 	extra := serviceBindingCallers(repairOrderParse(t, "extra.go", fixture+"func unexpected() { readServiceBinding() }\n"))
 	if slices.Equal(extra, want) {
-		t.Fatal("binding inventory accepted a fifth reader")
+		t.Fatal("binding inventory accepted an additional reader")
 	}
 	bad := strings.Replace(fixture, "root, generation, host", "root, record.Generation, host", 1)
 	if usesBindingAsLaunchArgument(repairOrderParse(t, "good.go", fixture)) ||
@@ -379,14 +380,26 @@ func repeat() { readServiceBinding() }
 	}
 }
 
+func TestServiceSelectionReaders(t *testing.T) {
+	for name, want := range map[string]map[string][]string{
+		"ReadActivationPairs":  {"internal/localcell/install/binding_linux.go": {"readServiceSelection"}},
+		"readServiceSelection": {"internal/localcell/install/binding_linux.go": {"readServiceSelection"}, "internal/localcell/install/service_linux_amd64.go": {"observe", "observe"}},
+	} {
+		if got := repairOrderRepository(t, name); !reflect.DeepEqual(got, want) {
+			t.Errorf("callers of %s: %v, want %v", name, got, want)
+		}
+	}
+}
+
 // launchOrder lists where the launch first mentions each of its steps, every
 // question for the activated generation, the foreground exec arguments, and
 // what each call of confirm is told to expect.
 func launchOrder(file *ast.File) []string {
 	const question = "trust.ReadActivatedGeneration"
 	steps := map[string][]string{
-		"prepareLaunch": {"s.prepare", question, "lockfile.AcquireExisting", "s.descriptor", "hostentry.Open", "readServiceBinding", "s.cell.SetServiceDesiredState"},
-		"launchFresh":   {"host.Admission.Generation", "host.Close"},
+		"prepareLaunch": {"s.prepare", question, "lockfile.AcquireExisting", "s.descriptor", "hostentry.Open", "readServiceBinding", "bindingMatches", "s.cell.SetServiceDesiredState"},
+		"launchFresh":   {"host.Pair", "host.Close", "s.adapter.Apply", "handoff.Close"},
+		"repeat":        {"readServiceBinding"},
 	}
 	var order []string
 	for _, declaration := range file.Decls {
@@ -404,7 +417,12 @@ func launchOrder(file *ast.File) []string {
 					order = append(order, fn.Name.Name+" "+name)
 				}
 				if name == "s.confirm" && len(node.Args) != 0 {
-					order = append(order, fn.Name.Name+" confirms "+repairOrderName(node.Args[len(node.Args)-1]))
+					arg := ast.Unparen(node.Args[len(node.Args)-1])
+					expected := repairOrderName(arg)
+					if address, ok := arg.(*ast.UnaryExpr); ok && address.Op == token.AND {
+						expected = "&" + repairOrderName(ast.Unparen(address.X))
+					}
+					order = append(order, fn.Name.Name+" confirms "+expected)
 				}
 				if name == "s.replace" {
 					args := make([]string, 0, len(node.Args))
@@ -427,15 +445,15 @@ func launchOrder(file *ast.File) []string {
 
 // Behind .handoff.lock the question for the activated generation would find the
 // launch itself in its way. Before the preparation its answer could be older
-// than the descriptor. What a started host has to report is read from the
-// admission while the launch still holds it.
+// than the descriptor. Fresh registration keeps the locked activation pair
+// and repeat learns the pair at live confirmation.
 func TestServiceLaunchOrder(t *testing.T) {
 	want := []string{
 		"prepareLaunch s.prepare", "prepareLaunch trust.ReadActivatedGeneration", "prepareLaunch lockfile.AcquireExisting",
-		"prepareLaunch s.descriptor", "prepareLaunch hostentry.Open", "prepareLaunch readServiceBinding", "prepareLaunch s.cell.SetServiceDesiredState",
+		"prepareLaunch s.descriptor", "prepareLaunch hostentry.Open", "prepareLaunch readServiceBinding", "prepareLaunch bindingMatches", "prepareLaunch s.cell.SetServiceDesiredState",
 		"launchFresh replaces with ctx, fresh.Payload.Host, fresh.InstallationID",
-		"launchFresh host.Admission.Generation", "launchFresh host.Close", "launchFresh confirms generation",
-		"repeat confirms binding.Generation",
+		"launchFresh host.Pair", "launchFresh host.Close", "launchFresh s.adapter.Apply", "launchFresh handoff.Close", "launchFresh confirms &selection",
+		"repeat readServiceBinding", "repeat confirms nil",
 	}
 	if got := launchOrder(repairOrderParse(t, "service_linux_amd64.go", nil)); !slices.Equal(got, want) {
 		t.Fatalf("L1 the launch makes %q, want %q", got, want)
@@ -446,14 +464,14 @@ func TestServiceLaunchOrder(t *testing.T) {
 		question = "name := trust.ReadActivatedGeneration()\n"
 		lock     = "lockfile.AcquireExisting()\n"
 		open     = "s.descriptor()\nhostentry.Open()\n"
-		binding  = "readServiceBinding()\n"
+		binding  = "readServiceBinding()\nbindingMatches(binding, host.Pair, host.Predecessor)\n"
 		state    = "s.cell.SetServiceDesiredState()\n"
 		rest     = open + binding + state
 		replace  = "s.replace(ctx, fresh.Payload.Host, fresh.InstallationID)\n"
-		keep     = "generation := host.Admission.Generation\n"
-		release  = "host.Close()\n"
-		confirm  = "s.confirm(ctx, d, generation)\n"
-		again    = "s.confirm(ctx, d, binding.Generation)\n"
+		keep     = "selection := host.Pair\n"
+		release  = "host.Close()\ns.adapter.Apply()\nhandoff.Close()\n"
+		confirm  = "s.confirm(ctx, d, &selection)\n"
+		again    = "readServiceBinding()\ns.confirm(ctx, d, nil)\n"
 		fresh    = replace + keep + release + confirm
 	)
 	launch := func(first, second, third string) []string {
@@ -473,6 +491,7 @@ func TestServiceLaunchOrder(t *testing.T) {
 		"another generation after Apply":     launch(prepare+question+lock+rest, replace+keep+release+again, again),
 		"another generation in repeat":       launch(prepare+question+lock+rest, fresh, confirm),
 		"placeholder in repeat":              launch(prepare+question+lock+rest, fresh, "s.confirm(ctx, d, d.Payload.Generation)"),
+		"the early repeat read omitted":      launch(prepare+question+lock+rest, fresh, "s.confirm(ctx, d, nil)"),
 		"installation ID from the result":    launch(prepare+question+lock+rest, "s.replace(ctx, fresh.Payload.Host, s.result.InstallationID)\n"+keep+release+confirm, again),
 	} {
 		if slices.Equal(got, want) {

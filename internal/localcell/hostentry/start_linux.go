@@ -14,10 +14,11 @@ import (
 
 // Start holds the installation lock for the lifetime of the verified host.
 type Start struct {
-	Config    localcell.Config
-	Admission localcell.ServiceHostAdmission
-	Entry     string
-	Pair      localcell.ServiceBindingPair
+	Config      localcell.Config
+	Admission   localcell.ServiceHostAdmission
+	Entry       string
+	Pair        localcell.ServiceBindingPair
+	Predecessor localcell.ServiceBindingPair
 	// Handover is set instead of the admission for a replacement.
 	Handover string
 	*lockfile.Guard
@@ -63,6 +64,9 @@ func openObserved(ctx context.Context, root, generation, executable string, obse
 		},
 		Entry: EntryPath(root),
 		Pair:  localcell.ServiceBindingPair{Generation: observed.Generation.Name, ActivationRevision: observed.Revision},
+		Predecessor: localcell.ServiceBindingPair{
+			Generation: observed.Predecessor.Generation, ActivationRevision: observed.Predecessor.Revision,
+		},
 		Guard: guard,
 	}, nil
 }

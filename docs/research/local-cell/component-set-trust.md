@@ -825,8 +825,15 @@ If the activated host file does not match, or the system refuses to load it,
 the earlier program refuses with `handover_failed`. A program that was handed
 a start and is still not the activated one refuses with `handover_repeated`.
 The new program takes the lifetime lock itself and makes its own full check.
-The binding must name the activated generation. All other programs at this
-decision refuse with `payload_identity_changed`.
+All other programs at this decision refuse with `payload_identity_changed`.
+The activated host checks the entry even when started by its own path. It
+reads the link text twice, checks that the link belongs to the installation's
+owner, and requires the exact relative path of its own program or of the
+previous program recorded for the activation it directly replaced. It never
+follows the link to make that check. When the link target is gone, starting
+through the link itself fails before the host can run. The binding can name
+either exact activation. Starting leaves the entry and binding as they were.
+While the cell is stopped, `witself local repair` can bring both up to date.
 
 `VerifyPayloadIdentity` proves at check time that it refuses a host file whose
 identity differs from the receipt's, and a symlink.
