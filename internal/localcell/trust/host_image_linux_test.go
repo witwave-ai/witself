@@ -190,7 +190,7 @@ func TestObserveRunningHostProcess(t *testing.T) {
 		t.Fatal("the generation fixtures do not have identical programs at distinct paths")
 	}
 	t.Run("identical_predecessor", func(t *testing.T) {
-		runHostObservationHelper(t, previous, "")
+		runHostObservationHelper(t, previous, "", active.host)
 	})
 	t.Run("replaced_after_load", func(t *testing.T) {
 		// Run the helper with different bytes at the active path. Once the helper
@@ -206,7 +206,7 @@ func TestObserveRunningHostProcess(t *testing.T) {
 			os.Chmod(dir, info.Mode().Perm()) != nil {
 			t.Fatal("could not install the different program")
 		}
-		runHostObservationHelper(t, active, original)
+		runHostObservationHelper(t, active, original, "")
 	})
 }
 
@@ -256,11 +256,11 @@ func runningHostProcessFixtures(t *testing.T, data []byte) (hostStartFixture, ho
 	return previous, active
 }
 
-func runHostObservationHelper(t *testing.T, f hostStartFixture, original string) {
+func runHostObservationHelper(t *testing.T, f hostStartFixture, original, next string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, f.host, "-test.run=^TestHostObservationHelper$", "--", "observe-running-host", f.root, f.generation.Name, original)
+	cmd := exec.CommandContext(ctx, f.host, "-test.run=^TestHostObservationHelper$", "--", "observe-running-host", f.root, f.generation.Name, original, next)
 	cmd.Env = []string{"TMPDIR=" + f.root}
 	if output, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(output), hostObservationDone+"\n") {
 		t.Fatalf("host observation helper failed: %s", output)
@@ -270,10 +270,10 @@ func runHostObservationHelper(t *testing.T, f hostStartFixture, original string)
 const hostObservationDone = "host observation compared"
 
 func TestHostObservationHelper(t *testing.T) {
-	if len(os.Args) != 7 || os.Args[2] != "--" || os.Args[3] != "observe-running-host" {
+	if len(os.Args) != 8 || os.Args[2] != "--" || os.Args[3] != "observe-running-host" {
 		return
 	}
-	root, generation, original := os.Args[4], os.Args[5], os.Args[6]
+	root, generation, original, next := os.Args[4], os.Args[5], os.Args[6], os.Args[7]
 	name, err := os.Executable()
 	if err != nil {
 		t.Fatal("could not identify the running observation helper")
@@ -283,7 +283,6 @@ func TestHostObservationHelper(t *testing.T) {
 		t.Fatal("could not acquire the fixture host lock")
 	}
 	defer func() { _ = guard.Close() }()
-	want := ReasonHandoffTransition
 	if original != "" {
 		dir := filepath.Dir(name)
 		info, err := os.Stat(dir)
@@ -294,9 +293,12 @@ func TestHostObservationHelper(t *testing.T) {
 		if _, err := ObserveHostStart(t.Context(), root, generation, name); err != nil {
 			t.Fatalf("the restored named program did not pass full observation: %s", reasonOf(err))
 		}
-		want = ReasonPayloadIdentity
 	}
-	got, err := ObserveRunningHost(t.Context(), root, generation, name)
-	requireRunningRefusal(t, "loaded program", got, err, want)
+	got, err := ObserveRunningHost(t.Context(), root, generation, name, false)
+	if next != "" {
+		requireHandoverStart(t, got, err, next)
+	} else {
+		requireRunningRefusal(t, "loaded program", got, err, ReasonPayloadIdentity)
+	}
 	fmt.Println(hostObservationDone)
 }

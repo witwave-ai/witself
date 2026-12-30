@@ -120,7 +120,7 @@ func checkBuiltMarker(t *testing.T, host, value string, args []string) {
 	assertHostResult(t, hostResult{hostExitCode(t, err), stdout.String(), stderr.String()}, 6, "", markerRefusal)
 }
 
-func TestHostMarkerSource(t *testing.T) {
+func TestHostHandoverSource(t *testing.T) {
 	t.Run("production", func(t *testing.T) {
 		paths, err := filepath.Glob("*.go")
 		if err != nil {
@@ -141,6 +141,15 @@ func TestHostMarkerSource(t *testing.T) {
 		if err := checkMarkerEntrySource(fset, files); err != nil {
 			t.Fatal(err)
 		}
+		if err := checkHandoverExecutionSource(fset, files); err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range files {
+			if checkHostStopSource(fset, file) {
+				return
+			}
+		}
+		t.Fatal("stop notification must cancel on receipt and unregister before quitting and joining")
 	})
 
 	for _, row := range []struct{ name, from, to string }{
@@ -161,7 +170,8 @@ func TestHostMarkerSource(t *testing.T) {
 			fset := token.NewFileSet()
 			source := "package main\nconst handoverMarker = \"" + markerName + "\"\n" +
 				"func run(args []string, stdout, stderr io.Writer) int {\n" + markerEntryPrefix +
-				"\nreturn launch(stderr, marked)\n}\n"
+				"\nreturn launch(stderr, marked)\n}\n" +
+				"func handOver() { _ = append(os.Environ(), handoverMarker+\"=1\") }\n"
 			parse := func(text string) *ast.File {
 				file, err := parser.ParseFile(fset, "control.go", text, 0)
 				if err != nil {
@@ -231,8 +241,8 @@ func checkMarkerEntrySource(fset *token.FileSet, files []*ast.File) error {
 	}
 	if declaration == nil || len(declaration.Values) != 1 ||
 		sourceText(fset, declaration.Values[0]) != `"`+markerName+`"` ||
-		literalCount != 1 || identifierCount != 2 {
-		return errors.New("marker name must come from one constant with one use in run")
+		literalCount != 1 || identifierCount != 3 {
+		return errors.New("marker name must come from one constant with one use each in run and handOver")
 	}
 	if entry == nil || entry.Body == nil || len(entry.Body.List) < 4 {
 		return errors.New("run is missing the marker gate and launch")
@@ -321,4 +331,146 @@ func checkHostStopSource(fset *token.FileSet, file *ast.File) bool {
 		}
 	}
 	return false
+}
+
+const handoverExecutionBody = `{
+	stopped := ctx.Err() != nil
+	select {
+	case <-stops:
+		stopped = true
+	default:
+	}
+	if stopped {
+		return nil
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var saved unix.Sigset_t
+	if unix.PthreadSigmask(unix.SIG_SETMASK, &unix.Sigset_t{}, &saved) != nil {
+		return trust.ReasonHandoverFailed
+	}
+	defer func() { _ = unix.PthreadSigmask(unix.SIG_SETMASK, &saved, nil) }()
+	if protectDescriptors(unix.CloseRange) != nil {
+		return trust.ReasonHandoverFailed
+	}
+	_ = execute(host, os.Args, append(os.Environ(), handoverMarker+"=1"))
+	return trust.ReasonHandoverFailed
+}`
+
+const launchHandoverBranch = `if start.Handover != "" {
+	end()
+	return finish(ctx, stderr, false, handOver(ctx, stops, start.Handover, syscall.Exec))
+}`
+
+func checkHandoverExecutionSource(fset *token.FileSet, files []*ast.File) error {
+	var execution *ast.FuncDecl
+	launchers, execs, calls := 0, 0, 0
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Body == nil {
+				continue
+			}
+			switch fn.Name.Name {
+			case "handOver":
+				execution = fn
+			case "launch":
+				if checkLinuxHandoverOrder(fset, fn.Body.List) {
+					launchers++
+				}
+			}
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.SelectorExpr:
+				if receiver, ok := node.X.(*ast.Ident); ok && receiver.Name == "syscall" && node.Sel.Name == "Exec" {
+					execs++
+				}
+			case *ast.CallExpr:
+				if callee, ok := node.Fun.(*ast.Ident); ok && callee.Name == "handOver" {
+					calls++
+				}
+			}
+			return true
+		})
+	}
+	if launchers != 1 || execs != 1 || calls != 1 {
+		return errors.New("one handover must end stop notification and pass syscall.Exec before checking identity or building a cell")
+	}
+	if execution == nil || sourceText(fset, execution.Body) != handoverExecutionBody {
+		return errors.New("handover must check both stop sources, prepare the thread and descriptors, and execute with the original vector and environment")
+	}
+	return nil
+}
+
+func checkLinuxHandoverOrder(fset *token.FileSet, statements []ast.Stmt) bool {
+	notification, guard, branch, identity, cell := -1, -1, -1, -1, -1
+	for i, stmt := range statements {
+		switch text := sourceText(fset, stmt); {
+		case text == "stops, end := notifyStops(cancel)":
+			notification = i
+		case text == "defer func() { _ = start.Close() }()":
+			guard = i
+		case text == launchHandoverBranch:
+			branch = i
+		case strings.HasPrefix(text, "if id, ok := os.LookupEnv(localcell.ServiceInstallationEnvironment);"):
+			if identity >= 0 {
+				return false
+			}
+			identity = i
+		case text == "cell, err := localcell.New(start.Config)":
+			if cell >= 0 {
+				return false
+			}
+			cell = i
+		}
+	}
+	return notification >= 0 && notification < guard && guard < branch && branch < identity && identity < cell
+}
+
+func TestHostHandoverExecutionSourceControls(t *testing.T) {
+	source := "package main\nfunc handOver() " + handoverExecutionBody + "\n" + `func launch() {
+	stops, end := notifyStops(cancel)
+	defer func() { _ = start.Close() }()
+	` + launchHandoverBranch + `
+	if id, ok := os.LookupEnv(localcell.ServiceInstallationEnvironment); ok && id != current {
+		return 6
+	}
+	cell, err := localcell.New(start.Config)
+}
+`
+	for _, row := range []struct{ name, from, to string }{
+		{"context", "stopped := ctx.Err() != nil", "stopped := false"},
+		{"buffer", "case <-stops:", "case <-other:"},
+		{"stop_before_thread", "runtime.LockOSThread()", "touch()"},
+		{"restore", "&saved, nil", "nil, nil"},
+		{"mask", "&unix.Sigset_t{}, &saved", "nil, &saved"},
+		{"sweep", "protectDescriptors(unix.CloseRange)", "skipSweep()"},
+		{"argv", "os.Args,", "[]string{host},"},
+		{"environment", "os.Environ()", "[]string{}"},
+		{"marker", "handoverMarker+\"=1\"", "\"other=1\""},
+		{"exec", "syscall.Exec))", "anotherExec))"},
+		{"second_exec", "cell, err :=", "_ = syscall.Exec; cell, err :="},
+		{"end", "end()", "cancel()"},
+		{"identity_first", launchHandoverBranch, "if id, ok := os.LookupEnv(localcell.ServiceInstallationEnvironment); ok { return 6 }; " + launchHandoverBranch},
+		{"cell_first", launchHandoverBranch + "\n\tif id", "cell, err := localcell.New(start.Config)\n\t" + launchHandoverBranch + "\n\tif id"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			check := func(text string) error {
+				file, err := parser.ParseFile(fset, "control.go", text, 0)
+				if err != nil {
+					t.Fatal("execution source control must parse")
+				}
+				return checkHandoverExecutionSource(fset, []*ast.File{file})
+			}
+			if err := check(source); err != nil {
+				t.Fatalf("execution source control rejected its intact example: %v", err)
+			}
+			mutated := strings.Replace(source, row.from, row.to, 1)
+			if mutated == source || check(mutated) == nil {
+				t.Fatal("execution source control did not reject its mutation")
+			}
+		})
+	}
 }
