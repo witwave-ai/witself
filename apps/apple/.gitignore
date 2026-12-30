@@ -1,0 +1,8 @@
+# Local Xcode state and build products
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+*.xcresult
+*.xcarchive
+*.ipa
