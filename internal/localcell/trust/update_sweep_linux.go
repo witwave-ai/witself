@@ -216,7 +216,7 @@ func (s *updateSession) stageRetained(j HandoffJournal, generation string) bool 
 		serviceBindingReferences(s.writer.root, generation) != nil || descriptorReferences(s.writer.root, generation) != nil
 }
 
-func observeStageObject(site stageSite, originalName string, temporary, ticketed bool, document string) (update.StageObservation, []stageNode, error) {
+func observeStageObject(site stageSite, originalName string, temporary, builder bool, document string) (update.StageObservation, []stageNode, error) {
 	obs := update.StageObservation{Kind: update.StageAbsent, PayloadTemporary: temporary}
 	file, st, err := site.object()
 	if errors.Is(err, unix.ENOENT) {
@@ -253,50 +253,91 @@ func observeStageObject(site stageSite, originalName string, temporary, ticketed
 		return obs, nodes, err
 	}
 	g, err := stageMetadata(dir, site.leaf)
-	if errors.Is(err, unix.ENOENT) {
+	if errors.Is(err, unix.ENOENT) || builder && document != "" && err == ReasonStateInvalid {
 		return obs, nodes, nil
 	}
-	complete := true
-	switch {
-	case err != nil:
-		return obs, nil, err
-	case document != "" && g.ManifestDigest != document:
+	if err == ReasonStateInvalid {
 		return obs, nil, ReasonGenerationInvalid
-	default:
-		expected := map[string]bool{"generation.json": false}
-		for _, component := range g.Components {
-			for _, file := range component.Component.Inventory {
-				name := path.Join(component.Directory, file.Path)
-				expected[name] = false
-				for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
-					expected[dir] = true
-				}
-				if len(expected) >= stageEntryLimit {
-					return obs, nil, ReasonGenerationInvalid
-				}
-			}
-		}
-		for _, node := range nodes[1:] {
-			name := strings.TrimPrefix(node.name, site.leaf+"/")
-			directory, known := expected[name]
-			if !known {
-				if stageTemporary(name) || name == ".generation.json.pending" {
-					complete = false
-					continue
-				}
-				return obs, nil, ReasonGenerationInvalid
-			}
-			if directory != (node.stat.Mode&unix.S_IFMT == unix.S_IFDIR) {
-				return obs, nil, ReasonGenerationInvalid
-			}
-			delete(expected, name)
-		}
-		complete = complete && len(expected) == 0
 	}
-	if complete && (st.Mode == unix.S_IFDIR|0500 || ticketed) {
+	if err != nil {
+		return obs, nil, err
+	}
+	if document != "" && g.ManifestDigest != document {
+		return obs, nil, ReasonGenerationInvalid
+	}
+	verify := dir
+	if st.Mode == unix.S_IFDIR|0500 && document == "" {
+		verify = nil // Retained trees without staging claims need only census shape.
+	}
+	complete, err := checkStageInventory(verify, nodes, g)
+	if complete {
 		obs.Kind = update.StageWhole
+		if !builder && st.Mode == unix.S_IFDIR|0700 {
+			obs.Kind = update.StageUnsealed
+		}
 	}
-	return obs, nodes, nil
+	return obs, nodes, err
+}
+
+// checkStageInventory compares the measured tree to the authenticated metadata.
+// A nil directory requests structural evidence only for an existing sealed tree.
+func checkStageInventory(dir *os.File, nodes []stageNode, g Generation) (bool, error) {
+	expected := map[string]InventoryEntry{"generation.json": {}}
+	for _, component := range g.Components {
+		for _, file := range component.Component.Inventory {
+			name := path.Join(component.Directory, file.Path)
+			expected[name] = file
+			for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+				expected[parent] = InventoryEntry{}
+			}
+			if len(expected) >= stageEntryLimit {
+				return false, ReasonGenerationInvalid
+			}
+		}
+	}
+	complete := true
+	for _, node := range nodes[1:] {
+		name := strings.TrimPrefix(node.name, nodes[0].name+"/")
+		file, known := expected[name]
+		if !known {
+			if stageTemporary(name) || name == ".generation.json.pending" {
+				complete = false
+				continue
+			}
+			return false, ReasonGenerationInvalid
+		}
+		directory := file.Mode == "" && name != "generation.json"
+		if directory != (node.stat.Mode&unix.S_IFMT == unix.S_IFDIR) {
+			return false, ReasonGenerationInvalid
+		}
+		delete(expected, name)
+		if dir == nil || name == "generation.json" {
+			continue
+		}
+		if directory {
+			complete = complete && node.stat.Mode == unix.S_IFDIR|0700
+			continue
+		}
+		mode, _ := entryMode(file.Mode)
+		if node.stat.Mode != unix.S_IFREG|uint32(mode) || node.stat.Size != int64(file.Size) {
+			complete = false
+			continue
+		}
+		f, before, err := openStageName(dir, name, unix.O_RDONLY|unix.O_NONBLOCK)
+		if err != nil {
+			return false, err
+		}
+		hash := sha256.New()
+		n, readErr := io.Copy(hash, io.LimitReader(f, int64(file.Size)+1))
+		var after unix.Stat_t
+		statErr := unix.Fstat(int(f.Fd()), &after)
+		closeErr := f.Close()
+		if readErr != nil || statErr != nil || closeErr != nil || !stageStatMatches(node.stat, before) || !stageStatMatches(before, after) {
+			return false, ReasonStateIO
+		}
+		complete = complete && n == int64(file.Size) && hex.EncodeToString(hash.Sum(nil)) == file.SHA256
+	}
+	return complete && len(expected) == 0, nil
 }
 
 func (s *updateSession) inspectStage(object string, m update.StageMember, j HandoffJournal, act func(update.StageObservation, stageSite, stageSite, []stageNode) error) error {
@@ -321,7 +362,7 @@ func (s *updateSession) inspectStage(object string, m update.StageMember, j Hand
 		var err error
 		*site, err = s.openStageSite(directory, name)
 		if err == nil {
-			obs, nodes, err = observeStageObject(*site, originalName, pending, m.Ticket != nil, document)
+			obs, nodes, err = observeStageObject(*site, originalName, pending, parent != "payload", document)
 		}
 		if stageForeign(err) {
 			return update.StageObservation{Kind: update.StageForeign}, nil, nil
@@ -392,7 +433,10 @@ func stageMetadata(dir *os.File, name string) (Generation, error) {
 		return Generation{}, ReasonStateIO
 	}
 	var g Generation
-	if decodePrivateJSON(raw, &g) != nil || g.Name != name || validateGeneration(g) != nil {
+	if decodePrivateJSON(raw, &g) != nil {
+		return Generation{}, ReasonStateInvalid
+	}
+	if g.Name != name || validateGeneration(g) != nil {
 		return Generation{}, ReasonGenerationInvalid
 	}
 	return g, nil
@@ -534,7 +578,7 @@ func (s *updateSession) deleteStage(old, slot stageSite, issuer string, m update
 		return s.stageSync(old.parent)
 	}
 	root := nodes[0].stat
-	if obs.Kind == update.StageWhole {
+	if obs.Kind != update.StageAbsent {
 		moved, err := s.moveStage(old, slot, issuer, m.Ticket.Digest, nodes)
 		if moved.parent != nil && moved.parent != slot.parent {
 			defer func() { _ = moved.parent.Close() }()
@@ -615,7 +659,7 @@ func (s *updateSession) deleteStage(old, slot stageSite, issuer string, m update
 	return s.syncStageAbsence(old, slot, issuer)
 }
 
-func (s *updateSession) stageFolderNames(folder string) ([]string, error) {
+func (s *updateSession) stageFolderNames(folder string, limit int) ([]string, error) {
 	dir, full, err := openStageParent(s.writer.dir, folder)
 	if err != nil {
 		return nil, err
@@ -624,7 +668,7 @@ func (s *updateSession) stageFolderNames(folder string) ([]string, error) {
 	if !full {
 		return nil, nil
 	}
-	return stageNames(dir, 256)
+	return stageNames(dir, limit)
 }
 
 func (s *updateSession) stageCensus(operations []string, members map[string]update.StageMember, j HandoffJournal) (map[string]update.StageObservation, error) {
@@ -635,6 +679,18 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 	// cut that erased the only visible name of a legacy temporary.
 	keys := map[string]bool{".handoff.json.pending": true}
 	ops, slots := map[string]bool{}, map[string]string{}
+	if operations == nil {
+		// The bound on open claims does not include finished operation folders.
+		names, err := s.stageFolderNames("journal/updates", 65_536)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range names {
+			if stageOperation(name) {
+				ops[name] = true
+			}
+		}
+	}
 	for _, op := range operations {
 		if !stageOperation(op) {
 			return nil, ReasonStateInvalid
@@ -662,7 +718,7 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 		}
 	}
 	found := map[string]update.StageObservation{}
-	names, err := s.stageFolderNames("payload")
+	names, err := s.stageFolderNames("payload", 256)
 	if err != nil {
 		return nil, err
 	}
@@ -672,8 +728,11 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 		}
 	}
 	for op, build := range ops {
+		if s.ctx.Err() != nil {
+			return nil, ReasonStateIO
+		}
 		if build {
-			names, err := s.stageFolderNames("journal/updates/" + op + "/build")
+			names, err := s.stageFolderNames("journal/updates/"+op+"/build", 256)
 			if stageForeign(err) {
 				found[op+"/build"] = update.StageObservation{Kind: update.StageForeign}
 			} else if err != nil {
@@ -683,7 +742,7 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 				keys[op+"/"+name] = true
 			}
 		}
-		names, err := s.stageFolderNames("journal/updates/" + op + "/sweep")
+		names, err := s.stageFolderNames("journal/updates/"+op+"/sweep", 256)
 		if stageForeign(err) {
 			found[op+"/sweep"] = update.StageObservation{Kind: update.StageForeign}
 		} else if err != nil {
@@ -711,6 +770,17 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 			found[object] = update.StageObservation{Kind: update.StageForeign}
 		} else if err != nil {
 			return nil, ReasonStateIO
+		}
+	}
+	if operations == nil {
+		for object, member := range members {
+			observed := found[object]
+			for _, claim := range member.Claims {
+				private := found[claim.Operation+"/"+claim.Generation]
+				if claim.Location == update.StageIntroduced && !observed.Retained && observed.Kind > update.StageAbsent && private.Kind > update.StageAbsent {
+					found[object] = update.StageObservation{Kind: update.StageForeign, Object: object}
+				}
+			}
 		}
 	}
 	return found, nil
@@ -747,7 +817,7 @@ func (s *updateSession) sweepStage(object string, read func() (update.StageMembe
 	// A store settling a ticket can revalidate this session's host hold.
 	m, err := read()
 	if err != nil {
-		return update.StageUnexplained, update.StageRefuse, observation, ReasonStateIO
+		return update.StageUnexplained, update.StageRefuse, observation, err
 	}
 	result = s.use(func() error {
 		if err := s.checkPublicationEffect(); err != nil {

@@ -39,11 +39,12 @@ func TestStageClaimObservationMatrix(t *testing.T) {
 	type outcomes [2]stageDecision
 	absent := positionPair{StageAbsent, StageAbsent}
 	original := positionPair{StageWhole, StageAbsent}
+	partialOriginal := positionPair{StagePartial, StageAbsent}
 	whole := positionPair{StageAbsent, StageWhole}
 	partial := positionPair{StageAbsent, StagePartial}
 	kinds := map[string]StageObject{
 		"unknown": StageUnknown, "absent": StageAbsent, "whole": StageWhole,
-		"partial": StagePartial, "foreign": StageForeign,
+		"partial": StagePartial, "unsealed": StageUnsealed, "foreign": StageForeign,
 	}
 	for _, row := range []struct {
 		name   string
@@ -51,16 +52,18 @@ func TestStageClaimObservationMatrix(t *testing.T) {
 		want   map[positionPair]outcomes
 	}{
 		{"visible", StageMember{Claims: ticket.Claims, Ticket: ticket}, map[positionPair]outcomes{
-			absent:   {{StageWA, StageSettle}, {StageWS, StageSettle}},
-			original: {{StageWT, StageSettle}, {StageWT, StageSettle}},
-			whole:    {{StageWX, StageSettle}, {StageWX, StageSettle}},
-			partial:  {{StageWX, StageSettle}, {StageWX, StageSettle}},
+			absent:          {{StageWA, StageSettle}, {StageWS, StageSettle}},
+			original:        {{StageWT, StageSettle}, {StageWT, StageSettle}},
+			partialOriginal: {{StageWT, StageSettle}, {StageWT, StageSettle}},
+			whole:           {{StageWX, StageSettle}, {StageWX, StageSettle}},
+			partial:         {{StageWX, StageSettle}, {StageWX, StageSettle}},
 		}},
 		{"durable", StageMember{Claims: ticket.Claims, Ticket: ticket, TicketDurable: true}, map[positionPair]outcomes{
-			absent:   {{StageWA, StageSync}, {StageWS, StageConsume}},
-			original: {{StageWT, StageMove}, {StageWT, StageMove}},
-			whole:    {{StageWX, StageSync}, {StageWX, StageDelete}},
-			partial:  {{StageWX, StageSync}, {StageWX, StageDelete}},
+			absent:          {{StageWA, StageSync}, {StageWS, StageConsume}},
+			original:        {{StageWT, StageMove}, {StageWT, StageMove}},
+			partialOriginal: {{StageWT, StageMove}, {StageWT, StageMove}},
+			whole:           {{StageWX, StageSync}, {StageWX, StageDelete}},
+			partial:         {{StageWX, StageSync}, {StageWX, StageDelete}},
 		}},
 		{"absence_mark", StageMember{Claims: ticket.Claims, Ticket: ticket, TicketDurable: true, Absent: true}, map[positionPair]outcomes{
 			absent: {{StageWA, StageSync}, {StageWS, StageConsume}},
@@ -115,9 +118,11 @@ func TestStageClaimObservationMatrix(t *testing.T) {
 		originalSynced, ticketSynced bool
 		want                         stageDecision
 	}{
-		{"private_partial", builder, StagePartial, false, false, stageDecision{StageWB, StageKeep}},
+		{"private_partial", builder, StagePartial, false, false, stageDecision{StageWB, StageIssue}},
 		{"private_whole", builder, StageWhole, false, false, stageDecision{StageWB, StageIssue}},
+		{"private_unsealed_introduction", builder, StageUnsealed, false, false, refuse},
 		{"introduced_partial", introduced, StagePartial, false, false, refuse},
+		{"introduced_unsealed", introduced, StageUnsealed, false, false, stageDecision{StageWR, StageIssue}},
 		{"introduced_whole", introduced, StageWhole, false, false, stageDecision{StageWR, StageIssue}},
 		{"empty_unsynced", introduced, StageAbsent, false, false, stageDecision{StageOutside, StageSync}},
 		{"empty_original_synced", introduced, StageAbsent, true, false, stageDecision{StageOutside, StageSync}},
@@ -232,12 +237,6 @@ func TestStageClaimCustody(t *testing.T) {
 		seen.Object = later.Object()
 		assertStageDecision(t, StageMember{Claims: ticket.Claims}, seen, false, refuse)
 	})
-	t.Run("partial_object_requires_ticket_attribution", func(t *testing.T) {
-		member := StageMember{Claims: []StageClaim{original}, Ticket: ticket}
-		seen := whole
-		seen.Kind = StagePartial
-		assertCustodyDecision(t, member, seen, false, refuse)
-	})
 	t.Run("untransferred_claim_for_same_introduced_generation_refuses", func(t *testing.T) {
 		first, second := stageClaimFixture(StageIntroduced), stageClaimFixture(StageIntroduced)
 		second.Operation, second.Maintenance = "update-other", first.Maintenance+1
@@ -261,6 +260,31 @@ func TestStageClaimCustody(t *testing.T) {
 		assertCustodyDecision(t, member, seen, false, stageDecision{StageOutside, StageKeep})
 		member.Ticket = stageTicketFixture(claim)
 		assertCustodyDecision(t, member, seen, false, refuse)
+	})
+}
+
+func TestStageUnsealedIntroductionCustody(t *testing.T) {
+	claim := stageClaimFixture(StageIntroduced)
+	ticket := stageTicketFixture(claim)
+	observation := StageObservation{Kind: StageUnsealed, TicketKind: StageAbsent, Object: claim.Object(), Digest: ticket.Digest}
+	member := StageMember{Claims: []StageClaim{claim}}
+	refuse := stageDecision{StageUnexplained, StageRefuse}
+	assertStageDecision(t, StageMember{}, observation, false, refuse)
+	assertStageDecision(t, member, observation, true, stageDecision{StageWR, StageKeep})
+	member.Ticket = ticket
+	observation.StageTicketID = ticket.ID
+	assertStageDecision(t, member, observation, false, stageDecision{StageWT, StageSettle})
+	member.TicketDurable = true
+	assertStageDecision(t, member, observation, false, stageDecision{StageWT, StageMove})
+	t.Run("wrong_digest", func(t *testing.T) {
+		changed := observation
+		changed.Digest = strings.Repeat("c", 64)
+		assertStageDecision(t, member, changed, false, refuse)
+	})
+	t.Run("incomplete_final_name", func(t *testing.T) {
+		changed := observation
+		changed.Kind = StagePartial
+		assertStageDecision(t, member, changed, false, refuse)
 	})
 }
 

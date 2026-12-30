@@ -2,6 +2,7 @@ package trust
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -135,6 +136,94 @@ func TestUpdateSessionGuardLoss(t *testing.T) {
 				requireWriterRoundTrip(t, root)
 			})
 		}
+	}
+}
+
+func TestUpdateSessionHostFenceChecksOuterHolds(t *testing.T) {
+	root := installedRoot(t)
+	marker, pair := updateSessionHolds(t, root)
+	err := WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(s UpdateSession, _ TrustState) error {
+		path := filepath.Join(root, "run", "operation.lock")
+		saved := filepath.Join(root, "saved-operation")
+		managedTestOK(t, os.Rename(path, saved))
+		err := s.HostSession.RevalidateHostSession(t.Context(), root)
+		managedTestOK(t, os.Rename(saved, path))
+		if err == nil {
+			t.Fatal("host fence accepted missing outer operation lock")
+		}
+		return err
+	})
+	if err == nil {
+		t.Fatal("session survived loss of its operation lock")
+	}
+}
+
+func TestUpdateStageOrdinaryStagedAdmission(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*testing.T, updateSwitchFixture, *UpdateObservation, *Generation)
+		want   error
+	}{
+		{"exact", func(*testing.T, updateSwitchFixture, *UpdateObservation, *Generation) {}, nil},
+		{"wrong-anchor", func(_ *testing.T, _ updateSwitchFixture, _ *UpdateObservation, g *Generation) {
+			clear(g.Trust.Installed)
+		}, ReasonHandoffTransition},
+		{"unread-predecessor", func(_ *testing.T, f updateSwitchFixture, o *UpdateObservation, _ *Generation) {
+			row := o.Journal.Generations[f.target.Name]
+			row.Predecessor = &f.source
+			o.Journal.Generations[f.target.Name] = row
+		}, ReasonHandoffTransition},
+		{"exchanged-trust-record", func(t *testing.T, f updateSwitchFixture, _ *UpdateObservation, _ *Generation) {
+			old := switchNamedBytes(t, f.trust)
+			managedTestOK(t, os.Rename(f.trust, f.trust+".saved"))
+			managedTestWrite(t, f.trust, old)
+		}, ReasonHandoffTransition},
+		{"wrong-inventory", func(_ *testing.T, _ updateSwitchFixture, _ *UpdateObservation, g *Generation) {
+			g.InventoryDigest = digestBytes([]byte("other inventory"))
+		}, ReasonPayloadIdentity},
+		{"exchanged-anchor", func(t *testing.T, f updateSwitchFixture, _ *UpdateObservation, _ *Generation) {
+			g := f.target
+			g.Trust = cloneState(g.Trust)
+			installed := g.Trust.Installed[g.ManifestDigest]
+			installed.KeyID = digestBytes([]byte("other signer"))
+			g.Trust.Installed[g.ManifestDigest] = installed
+			raw, err := json.Marshal(g)
+			managedTestOK(t, err)
+			managedTestWrite(t, filepath.Join(f.root, "payload", g.Name, "generation.json"), string(raw))
+		}, ReasonPayloadIdentity},
+		{"altered-tree", func(t *testing.T, f updateSwitchFixture, _ *UpdateObservation, _ *Generation) {
+			host := filepath.Join(f.root, "payload", f.target.Name, filepath.FromSlash(f.target.Host))
+			prior, err := os.Stat(host)
+			managedTestOK(t, err)
+			managedTestOK(t, os.Chmod(host, 0o700))
+			managedTestWrite(t, host, "evil")
+			managedTestOK(t, os.Chmod(host, prior.Mode().Perm()))
+		}, ExtractEntryDigest},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateSwitchFixture(t)
+			managedTestOK(t, f.run(t, func(session UpdateSession, private *updateSession) {
+				before, err := session.Observe()
+				managedTestOK(t, err)
+				want := f.target
+				want.Trust = cloneState(want.Trust)
+				check := func() error {
+					return private.use(func() error {
+						_, err := private.checkOrdinaryStaged(before, want)
+						return err
+					})
+				}
+				snapshot := installationSnapshot(t, f.root)
+				managedTestOK(t, check())
+				requireUnchangedInstallation(t, f.root, snapshot)
+				row.change(t, f, &before, &want)
+				snapshot = installationSnapshot(t, f.root)
+				if err := check(); err != row.want {
+					t.Fatalf("ordinary staged recheck = %v, want %v", err, row.want)
+				}
+				requireUnchangedInstallation(t, f.root, snapshot)
+			}))
+		})
 	}
 }
 
@@ -345,6 +434,9 @@ func TestUpdateSessionScopeAndVerification(t *testing.T) {
 	}
 	if err := escaped.HostSession.RevalidateHostSession(t.Context(), root); err != ReasonInstallationInvalid {
 		t.Errorf("escaped host session revalidation returned %v", err)
+	}
+	if _, err := escaped.StageUpdate(UpdateStageRequest{}); err != ReasonInstallationInvalid {
+		t.Errorf("escaped staging returned %v", err)
 	}
 	if _, err := verifier.Load(); err != ReasonInstallationInvalid {
 		t.Errorf("escaped verifier Load returned %v", err)

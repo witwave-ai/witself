@@ -392,7 +392,7 @@ func extractGeneration(ctx context.Context, s *writerSession, g Generation, arch
 	if ctx.Err() != nil {
 		return ExtractCancelled
 	}
-	if err := syncGenerationDirectories(dir); err != nil {
+	if err := syncGenerationDirectories(dir, nil); err != nil {
 		return err
 	}
 	if err := s.writeRecord(ctx, dir, "generation.json", g); err != nil {
@@ -428,7 +428,7 @@ func extractGeneration(ctx context.Context, s *writerSession, g Generation, arch
 
 // All component inventories have been checked. Persist each new directory
 // before its parent, including the payload entry naming the generation.
-func syncGenerationDirectories(dir string) error {
+func syncGenerationDirectories(dir string, syncDir func(string) error) error {
 	var dirs []string
 	if err := filepath.WalkDir(dir, func(name string, d os.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
@@ -440,12 +440,15 @@ func syncGenerationDirectories(dir string) error {
 	}
 	depth := func(i int) int { return strings.Count(dirs[i], string(filepath.Separator)) }
 	sort.Slice(dirs, func(i, j int) bool { return depth(i) > depth(j) })
-	for _, name := range dirs {
-		if err := syncPayloadDirectory(name); err != nil {
+	if syncDir == nil {
+		syncDir = syncPayloadDirectory
+	}
+	for _, name := range append(dirs, filepath.Dir(dir)) {
+		if err := syncDir(name); err != nil {
 			return err
 		}
 	}
-	return syncPayloadDirectory(filepath.Dir(dir))
+	return nil
 }
 
 // ReadActivatedGeneration reads the active name under the installation

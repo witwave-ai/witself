@@ -174,14 +174,14 @@ func TestUpdateSweepDigest(t *testing.T) {
 		change func(string) error
 		kind   update.StageObject
 	}{
-		{"mode", func(file string) error { return os.Chmod(file, 0744) }, update.StageWhole},
+		{"mode", func(file string) error { return os.Chmod(file, 0744) }, update.StagePartial},
 		{"size", func(file string) error {
 			st, err := os.Stat(file)
 			if err != nil {
 				return err
 			}
 			return os.Truncate(file, st.Size()+1)
-		}, update.StageWhole},
+		}, update.StagePartial},
 		{"name", func(file string) error { return os.Rename(file, file+".other") }, update.StageForeign},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -196,7 +196,7 @@ func TestUpdateSweepDigest(t *testing.T) {
 			requireInstallationPublishFixture(t, row.change(filepath.Join(f.old, filepath.FromSlash(g.Host))))
 			if obs := f.sweep(t, f.pair, update.StageUnexplained, update.StageRefuse); obs.Kind != row.kind ||
 				obs.Digest == f.member.Ticket.Digest {
-				t.Fatal("changed whole object did not produce distinct evidence")
+				t.Fatal("changed object did not produce distinct evidence")
 			}
 			if !sweepExists(t, f.old) || sweepExists(t, f.slot) {
 				t.Fatal("deletion moved a tree with a changed fingerprint")
@@ -369,6 +369,10 @@ func TestUpdateSweepCensus(t *testing.T) {
 			if _, exists := found[name]; exists {
 				t.Fatal("census included an excluded or unrequested name")
 			}
+		}
+		complete, err := s.ObserveStages(nil, members)
+		if err != nil || complete[sweepIssuer+"/other"].Kind != update.StageForeign {
+			t.Fatal("complete census overlooked an unclaimed private name")
 		}
 		for _, name := range []string{".handoff.json.pending", ".handoff-tmp-21"} {
 			for _, want := range []update.StageStep{update.StageDelete, update.StageSync} {
@@ -552,21 +556,112 @@ func TestUpdateSweepReaderRevalidatesHost(t *testing.T) {
 	}))
 }
 
-func TestUpdateSweepDoesNotMovePartialOriginal(t *testing.T) {
+func TestUpdateSweepPartialBuilder(t *testing.T) {
 	f := newSweepFixture(t, installedRoot(t), Generation{}, update.StageBuilder)
-	requireInstallationPublishFixture(t, os.Remove(filepath.Join(f.old, "app", "bin", "app")))
+	requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(f.old, "generation.json"), []byte("{"), 0600))
 	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, f.pair, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
-		found, err := s.ObserveStages(nil, map[string]update.StageMember{f.object: f.member})
-		if err == nil {
-			// Even an exact fingerprint cannot make an unfinished builder whole.
-			f.member.Ticket.Digest = found[f.object].Digest
+		m := update.StageMember{Claims: f.member.Claims}
+		found, err := s.ObserveStages(nil, map[string]update.StageMember{f.object: m})
+		obs := found[f.object]
+		if err != nil || obs.Kind != update.StagePartial {
+			t.Fatal("torn metadata hid the attributable partial builder")
 		}
-		return err
+		if form, step := update.ClassifyStageClaim(m, obs, false); form != update.StageWB || step != update.StageIssue {
+			t.Fatal("a later staging could not ticket the exact partial builder")
+		}
+		if form, step := update.ClassifyStageClaim(m, obs, true); form != update.StageWB || step != update.StageKeep {
+			t.Fatal("aborting staging could sweep the partial builder")
+		}
+		f.member.Ticket.Digest = obs.Digest
+		return nil
 	}))
-	obs := f.sweep(t, f.pair, update.StageUnexplained, update.StageRefuse)
-	if obs.Kind != update.StagePartial || obs.TicketKind != update.StageAbsent || !sweepExists(t, f.old) || sweepExists(t, f.slot) {
-		t.Fatal("a partial builder left its owner's original place")
+	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, f.pair, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+		form, step, obs, err := s.Sweep(f.object, f.read, false)
+		if err != nil || form != update.StageWT || step != update.StageMove || !sweepAbsence(obs) {
+			t.Fatal("a ticketed partial builder did not reach durable absence")
+		}
+		return nil
+	}))
+}
+
+func TestUpdateSweepUnsealedIntroduction(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(string) error
+		kind   update.StageObject
+	}{
+		{"complete", func(string) error { return nil }, update.StageUnsealed},
+		{"missing", os.Remove, update.StagePartial},
+		{"size", func(file string) error { return os.Truncate(file, 3) }, update.StagePartial},
+		{"mode", func(file string) error { return os.Chmod(file, 0644) }, update.StagePartial},
+		{"bytes", func(file string) error { return os.WriteFile(file, []byte("edit"), 0755) }, update.StagePartial},
+		{"sealed_bytes", func(file string) error { return os.WriteFile(file, []byte("edit"), 0755) }, update.StagePartial},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, g, _ := payloadFixture(t)
+			j, err := loadHandoff(root)
+			requireInstallationPublishFixture(t, err)
+			delete(j.Generations, g.Name)
+			raw, err := encodeHandoffJournal(j)
+			requireInstallationPublishFixture(t, err)
+			requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, "payload", "handoff.json"), raw, 0600))
+			f := newSweepFixture(t, root, g, update.StageIntroduced)
+			if row.name != "sealed_bytes" {
+				requireInstallationPublishFixture(t, os.Chmod(f.old, 0700))
+			}
+			requireInstallationPublishFixture(t, row.change(filepath.Join(f.old, filepath.FromSlash(g.Host))))
+			requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, f.pair, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+				m := update.StageMember{Claims: f.member.Claims}
+				found, err := s.ObserveStages(nil, map[string]update.StageMember{f.object: m})
+				obs := found[f.object]
+				if err != nil || obs.Kind != row.kind {
+					t.Fatal("unsealed observation did not establish the signed inventory")
+				}
+				if row.kind == update.StageUnsealed {
+					if form, step := update.ClassifyStageClaim(m, obs, false); form != update.StageWR || step != update.StageIssue {
+						t.Fatal("complete unsealed tree could not receive a sweep ticket")
+					}
+					if _, step := update.ClassifyStageClaim(update.StageMember{}, obs, false); step != update.StageRefuse {
+						t.Fatal("a complete unsealed tree was attributed without a claim")
+					}
+				}
+				f.member.Ticket.Digest = obs.Digest
+				return nil
+			}))
+			if row.kind == update.StageUnsealed {
+				if obs := f.sweep(t, f.pair, update.StageWT, update.StageMove); !sweepAbsence(obs) {
+					t.Fatal("the complete introduced tree did not reach durable absence")
+				}
+				return
+			}
+			if obs := f.sweep(t, f.pair, update.StageUnexplained, update.StageRefuse); obs.Kind != row.kind || !sweepExists(t, f.old) {
+				t.Fatal("an incomplete introduced tree was eligible for deletion")
+			}
+		})
 	}
+}
+
+func TestUpdateSweepCensusRefusesBothIntroductionNames(t *testing.T) {
+	root, g, _ := payloadFixture(t)
+	j, err := loadHandoff(root)
+	requireInstallationPublishFixture(t, err)
+	delete(j.Generations, g.Name)
+	raw, err := encodeHandoffJournal(j)
+	requireInstallationPublishFixture(t, err)
+	requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, "payload", "handoff.json"), raw, 0600))
+	f := newSweepFixture(t, root, g, update.StageBuilder)
+	claim := f.member.Claims[0]
+	claim.Location = update.StageIntroduced
+	requireInstallationPublishFixture(t, os.Chmod(filepath.Join(root, "payload", g.Name), 0700))
+	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, f.pair, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+		found, err := s.ObserveStages(nil, map[string]update.StageMember{
+			f.object: {Claims: f.member.Claims}, g.Name: {Claims: []update.StageClaim{claim}},
+		})
+		if err != nil || found[f.object].Kind != update.StageWhole || found[g.Name].Kind != update.StageForeign {
+			t.Fatal("both occupied introduction names established false custody of the final name")
+		}
+		return nil
+	}))
 }
 
 func TestUpdateSweepReceiptShape(t *testing.T) {

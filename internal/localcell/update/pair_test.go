@@ -536,6 +536,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const claimStore = "internal/localcell/update_claim.go"
 	const progress = "internal/localcell/update_progress.go"
 	const sweep = "internal/localcell/trust/update_sweep_linux.go"
+	const stage = "internal/localcell/trust/update_stage_linux.go"
 	const session = "internal/localcell/trust/update_session_linux.go"
 	const landing = "internal/localcell/update/land.go"
 	const migration = "internal/localcell/update/migration.go"
@@ -550,14 +551,15 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"FinalUpdateResult":   {result},
 		"MeasureMigration":    {migration},
 		"MigrationProgress":   {migration},
-		"ClassifyStageClaim":  {claim, claimStore, sweep},
-		"StageClaim":          {claim, claimStore, progress, sweep},
+		"ClassifyStageClaim":  {claim, claimStore, sweep, stage},
+		"StageClaim":          {claim, claimStore, progress, sweep, stage},
 		"StageTicket":         {claim, claimStore, progress, sweep},
-		"StageMember":         {claim, claimStore, sweep, session},
-		"StageObservation":    {claim, claimStore, sweep, session},
+		"StageMember":         {claim, claimStore, sweep, session, stage},
+		"StageObservation":    {claim, claimStore, sweep, session, stage},
+		"StageUnsealed":       {claim, sweep},
 		"SweepPlace":          {claim, claimStore, sweep},
 		"AtTicket":            {claim, sweep},
-		"PayloadTemporary":    {claim, sweep},
+		"PayloadTemporary":    {claim, sweep, stage},
 	}
 	for _, name := range strings.Fields(`
 		MoveTicket DataMove ManifestTuple ReadMoveTicket DecideLanding

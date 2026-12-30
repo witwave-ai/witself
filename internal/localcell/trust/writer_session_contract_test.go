@@ -124,6 +124,8 @@ func updateObservationEffect(entry, name string) string {
 		return "activation commit"
 	case "switchActivation":
 		return "activation switch"
+	case "StageUpdate", "stageUpdate", "advanceStageTrust":
+		return "generation staging"
 	case "settleUpdateRecord":
 		return "settle"
 	case "withUpdatePublication":
@@ -229,6 +231,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"observe", "publication", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).publishUpdateRecordWith", ""},
 		{"observe", "activation intent", "update_read.go", trustRead, "_ = (*updateSession).publishActivationIntent\n\t" + trustRead, ""},
 		{"observe", "activation switch", "update_read.go", trustRead, "_ = (*updateSession).switchActivation\n\t" + trustRead, ""},
+		{"observe", "generation staging", "update_read.go", trustRead, "_ = (*updateSession).stageUpdate\n\t" + trustRead, ""},
 		{"observe", "settle", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).settleUpdateRecord", ""},
 		{"observe", "publication session", "update_read.go", trustRead, "_ = (*updateSession).withUpdatePublication\n\t" + trustRead, ""},
 		{"observe", "publication holds", "update_read.go", trustRead, "_ = (*updateSession).checkPublicationEffect\n\t" + trustRead, ""},
@@ -245,6 +248,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"WithUpdateHost", "start decision", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal() { _ = readHostStartRecords }\n"},
 		{"WithUpdateHost", "publication", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ publishUpdateRecord() }) { s.publishUpdateRecord() }\n"},
 		{"WithUpdateHost", "activation commit", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ PublishActivationCommit() }) { _ = s.PublishActivationCommit }\n"},
+		{"WithUpdateHost", "generation staging", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ StageUpdate() }) { _ = s.StageUpdate }\n"},
 		{"WithUpdateHost", "budget computation", "update_host_linux.go", "view, err := openInstallationView(", "_ = MeasureUpdateTrust\n\tview, err := openInstallationView(", ""},
 		{"WithUpdateHost", "entry projection", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ProjectEntry() }) { _ = s.ProjectEntry }\n"},
 		{"WithUpdateHost", "binding projection", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ProjectBinding() }) { _ = s.ProjectBinding }\n"},
@@ -592,7 +596,7 @@ func updateSessionCallbackCapabilities(file *ast.File) (fields, wiring []string)
 						continue
 					}
 					name := field.Names[0].Name
-					if _, callable := field.Type.(*ast.FuncType); !callable || name == "PublishActivationIntent" || name == "PublishActivationCommit" {
+					if _, callable := field.Type.(*ast.FuncType); !callable || name == "PublishActivationIntent" || name == "PublishActivationCommit" || name == "StageUpdate" {
 						name += " " + types.ExprString(field.Type)
 					} else if name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" {
 						name += " " + handoffGuardSyntax(field.Type)
@@ -628,10 +632,11 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		"ObserveStages func(operations []string, members map[string]update.StageMember) (map[string]update.StageObservation, error)",
 		"Sweep func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)",
 		"GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)",
+		"StageUpdate func(UpdateStageRequest) (Generation, error)",
 		"PublishActivationIntent " + switchSignature, "PublishActivationCommit " + switchSignature}
 	wantWiring := []string{"HostSession=s", "Observe=s.observe", "Revalidate=s.revalidate", "ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding",
 		"PublishActivationIntent=s.publishActivationIntent", "PublishActivationCommit=s.publishActivationCommit",
-		"ObserveStages=s.observeStages", "Sweep=s.sweepStage", "GenerationCapacity=s.generationCapacity"}
+		"ObserveStages=s.observeStages", "Sweep=s.sweepStage", "GenerationCapacity=s.generationCapacity", "StageUpdate=s.stageUpdate"}
 	fields, wiring := updateSessionCallbackCapabilities(entrySourceParse(t, name, source))
 	if !slices.Equal(fields, wantFields) || !slices.Equal(wiring, wantWiring) {
 		t.Fatalf("callback capabilities fields=%q wiring=%q", fields, wiring)
@@ -655,6 +660,7 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		{"unreviewed_stage_observer", "s.observeStages", "s.uncheckedStageObservation"},
 		{"unreviewed_sweep", "s.sweepStage", "s.uncheckedSweep"},
 		{"unreviewed_generation_capacity", "s.generationCapacity", "s.uncheckedGenerationCapacity"},
+		{"unreviewed_generation_staging", "s.stageUpdate", "s.uncheckedStageUpdate"},
 		{"unchecked_sweep_records", "read func() (update.StageMember, error)", "member update.StageMember"},
 	} {
 		t.Run(row.name, func(t *testing.T) {

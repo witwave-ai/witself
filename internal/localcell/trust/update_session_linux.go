@@ -40,13 +40,15 @@ type UpdateSession struct {
 	ObserveStages      func(operations []string, members map[string]update.StageMember) (map[string]update.StageObservation, error)
 	Sweep              func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)
 	GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)
+	// StageUpdate returns a verified sealed tree. A new tree keeps its claim
+	// for a separate handoff publication.
+	StageUpdate func(UpdateStageRequest) (Generation, error)
 
 	PublishActivationIntent func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult
 	PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult
 }
 
-// AdvanceTrust, Materialize, Stage and FaultBound
-// are reserved for later guarded steps.
+// FaultBound is reserved for a later guarded step.
 
 // WithUpdateSession admits one callback under the caller's existing marker
 // and operation holds. The caller retains the outer holds through return.
@@ -93,6 +95,7 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 		ProjectEntry: s.projectEntry, ProjectBinding: s.projectBinding,
 		PublishActivationIntent: s.publishActivationIntent, PublishActivationCommit: s.publishActivationCommit,
 		ObserveStages: s.observeStages, Sweep: s.sweepStage, GenerationCapacity: s.generationCapacity,
+		StageUpdate: s.stageUpdate,
 	}, s)
 }
 
@@ -122,6 +125,8 @@ type updateSession struct {
 	checkOuter      func(context.Context) error
 	failed          error
 	verification    MemoryState
+	stageStarted    bool
+	stageProbe      func(string) error
 	projectionProbe func(string) error
 	switchProbe     managedPublicationProbe
 	switchBlocked   atomic.Bool
@@ -131,6 +136,28 @@ type updateSession struct {
 }
 
 var updatePublicationAttempt atomic.Uint64
+
+func (s *updateSession) checkOrdinaryStaged(expected UpdateObservation, g Generation) (Generation, error) {
+	observed, err := s.issueSwitchObservation()
+	if err != nil {
+		return Generation{}, err
+	}
+	row := observed.Journal.Generations[g.Name]
+	anchor := row.StagingAnchor
+	if !reflect.DeepEqual(expected, observed) || anchor.Document != g.ManifestDigest ||
+		!HandoffAnchorAdmitted(anchor, g.Trust) || row != (HandoffRecord{State: "staged", StagingAnchor: anchor}) {
+		return Generation{}, ReasonHandoffTransition
+	}
+	loaded, err := LoadGeneration(observed.Root, g.Name)
+	if err != nil {
+		return Generation{}, activationFailure(err)
+	}
+	if loaded.ManifestDigest != g.ManifestDigest || loaded.InventoryDigest != g.InventoryDigest || loaded.OS != g.OS || loaded.Arch != g.Arch ||
+		!HandoffAnchorAdmitted(anchor, loaded.Trust) {
+		return Generation{}, ReasonPayloadIdentity
+	}
+	return loaded, activationFailure(RecheckGeneration(observed.Root, loaded))
+}
 
 func (s *updateSession) publishUpdateRecord(record UpdatePublicationRecord, previous, next []byte, probe managedPublicationProbe) UpdatePublicationEvidence {
 	return s.publishUpdateRecordWith(s.use, record, previous, next, probe)

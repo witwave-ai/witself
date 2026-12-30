@@ -228,7 +228,10 @@ func (s updateStore) writeUpdateStageClaim(ctx context.Context, c update.StageCl
 		return errUpdateStageClaim
 	}
 	members, ok := s.updateStageWriteView(ctx)
-	if !ok || updateStageObligations(members) == updateStageLimit && !slices.Contains(members[c.Object()].Claims, c) {
+	m := members[c.Object()]
+	retry := slices.Equal(m.Claims, []update.StageClaim{c})
+	if !ok || m.Ticket != nil || len(m.Claims) != 0 && !retry ||
+		!retry && updateStageObligations(members) == updateStageLimit {
 		return errUpdateStageClaim
 	}
 	if !s.settleUpdateStageOpener(ctx, c.Operation) {

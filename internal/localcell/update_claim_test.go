@@ -206,6 +206,27 @@ func TestUpdateStageClaimNeedsCompleteOpener(t *testing.T) {
 	}
 }
 
+func TestUpdateStageClaimRequiresUnownedObject(t *testing.T) {
+	for _, row := range []string{"earlier_claim", "consumed_ticket"} {
+		t.Run(row, func(t *testing.T) {
+			s, old, ticket := stageClaimTestFixture(t, update.StageIntroduced)
+			if row == "consumed_ticket" {
+				updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket, stageClaimTestWhole(ticket), false))
+				updateHoldCheck(t, s.advanceUpdateStageTicket(t.Context(), ticket.ID, stageClaimTestAbsence(old.Object(), ticket.ID), false))
+				if m := stageClaimTestRead(t, s, old); m.Ticket == nil || len(m.Claims) != 0 {
+					t.Fatal("fixture must have only the retiring ticket's custody")
+				}
+			}
+			later := old
+			later.Operation, later.Maintenance = s.operation, uint64(s.issued)
+			if err := s.writeUpdateStageClaim(t.Context(), later); err == nil {
+				t.Fatal("a new claim displaced earlier custody")
+			}
+			stageClaimTestAbsent(t, stageClaimTestFile(s, later))
+		})
+	}
+}
+
 func TestUpdateStageClaimRecoveryCuts(t *testing.T) {
 	for cut, row := range []struct {
 		name string

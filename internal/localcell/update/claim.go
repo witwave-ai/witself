@@ -92,6 +92,7 @@ const (
 	StageAbsent
 	StageWhole
 	StagePartial
+	StageUnsealed // A complete tree introduced at its final name in mode 0700.
 	StageForeign
 )
 
@@ -149,7 +150,7 @@ func ClassifyStageClaim(m StageMember, o StageObservation, abort bool) (form Sta
 			step = StageKeep
 		}
 	}()
-	if m.Invalid || o.Kind < StageAbsent || o.Kind > StagePartial || o.PayloadTemporary && !m.Temporary {
+	if m.Invalid || o.Kind < StageAbsent || o.Kind > StageUnsealed || o.PayloadTemporary && !m.Temporary {
 		return StageUnexplained, StageRefuse
 	}
 	if t := m.Ticket; t != nil {
@@ -168,6 +169,8 @@ func ClassifyStageClaim(m StageMember, o StageObservation, abort bool) (form Sta
 		}
 		synced := o.OriginalSynced && o.TicketSynced
 		durableAbsence := o.StageAbsence(t.Claims[0].Object(), t.ID)
+		movable := o.Kind == StageWhole || o.Kind == StagePartial && t.Claims[0].Location == StageBuilder ||
+			o.Kind == StageUnsealed && t.Claims[0].Location == StageIntroduced
 		switch {
 		case durableAbsence && retiring:
 			form, step = StageWC, StageRetire
@@ -179,7 +182,7 @@ func ClassifyStageClaim(m StageMember, o StageObservation, abort bool) (form Sta
 			form, step = StageWX, StageDelete
 		case o.Kind == StageAbsent:
 			form, step = StageWX, StageSync
-		case o.Kind == StageWhole && o.TicketKind == StageAbsent && o.Digest == t.Digest:
+		case movable && o.TicketKind == StageAbsent && o.Digest == t.Digest:
 			form, step = StageWT, StageMove
 		default:
 			return StageUnexplained, StageRefuse
@@ -212,11 +215,9 @@ func ClassifyStageClaim(m StageMember, o StageObservation, abort bool) (form Sta
 	case absent:
 		return StageOutside, StageSync
 	case !ValidDigest(o.Digest):
-	case m.Claims[0].Location == StageBuilder && o.Kind == StagePartial:
-		return StageWB, StageKeep
-	case m.Claims[0].Location == StageBuilder:
+	case m.Claims[0].Location == StageBuilder && (o.Kind == StageWhole || o.Kind == StagePartial):
 		return StageWB, StageIssue
-	case o.Kind == StageWhole:
+	case m.Claims[0].Location == StageIntroduced && (o.Kind == StageWhole || o.Kind == StageUnsealed):
 		return StageWR, StageIssue
 	}
 	return StageUnexplained, StageRefuse

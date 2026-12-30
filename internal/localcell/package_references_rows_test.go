@@ -599,7 +599,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		for _, declaration := range file.Decls {
 			referencesDeclarations(declaration, func(owner string, node ast.Node) {
 				checkUpdateProbeReferences(t.Errorf, fset, path, owner, node)
-				if path == updateSweepFile {
+				if path == updateSweepFile || path == updateStageFile {
 					if issue := updateSweepInitialization(node); issue != "" {
 						t.Errorf("%s: %s", fset.PositionFor(node.Pos(), false), issue)
 					}
@@ -658,9 +658,11 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != switchStep || owner != "selectionReceipt" && owner != "(*updateSession).activationSwitchImage"
 					case "issueSwitchObservation":
 						referenced = (path != switchStep || owner != "(*updateSession).issueSwitchObservation" && owner != "(*updateSession).switchActivation") &&
-							(path != session || owner != "(*updateSession).observe")
+							(path != session || owner != "(*updateSession).observe" && owner != "(*updateSession).checkOrdinaryStaged") &&
+							(path != updateStageFile || !slices.Contains([]string{"(*updateSession).stageUpdate", "(*updateSession).advanceStageTrust", "(*updateSession).recheckStageAuthority"}, owner))
 					case "sameUpdateSwitchContext", "completeUpdateReplacement":
-						referenced = path != switchStep || owner != id.Name && owner != "(*updateSession).switchActivation"
+						referenced = (path != switchStep || owner != id.Name && owner != "(*updateSession).switchActivation") &&
+							(path != updateStageFile || owner != "(*updateSession).advanceStageTrust" || id.Name != "completeUpdateReplacement")
 					case "updateObservationSeal":
 						referenced = (path != reader || owner != "UpdateObservation" && owner != id.Name) &&
 							(path != session || owner != "updateSession") && (path != switchStep || owner != "(*updateSession).issueSwitchObservation")
@@ -831,7 +833,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "handoffRecord", "trustRecord":
 						referenced = (path != reader || owner != "UpdateObservation" && owner != "readUpdateTrust") &&
 							(path != host || owner != "withUpdateHost") && (path != switchStep || !slices.Contains([]string{"(*updateSession).switchActivation",
-							"(*updateSession).issueSwitchObservation", "sameUpdateSwitchContext"}, owner))
+							"(*updateSession).issueSwitchObservation", "sameUpdateSwitchContext"}, owner)) &&
+							(path != updateStageFile || owner != "(*updateSession).advanceStageTrust")
 					case "readObservedUpdateRecord", "decodeObservedUpdateTrust":
 						referenced = path != reader || owner != "readUpdateTrust" && (owner != id.Name || !isFunction || id != function.Name)
 					case "decodeInstalledHandoff":
@@ -842,7 +845,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "publishUpdateRecordWith":
 						referenced = (path != session || owner != "(*updateSession).publishUpdateRecord" &&
 							(owner != "(*updateSession).publishUpdateRecordWith" || !isFunction || id != function.Name)) &&
-							(path != switchStep || owner != "(*updateSession).switchActivation")
+							(path != switchStep || owner != "(*updateSession).switchActivation") &&
+							(path != updateStageFile || owner != "(*updateSession).advanceStageTrust")
 					case "withUpdatePublication":
 						referenced = path != session || (owner != "(*updateSession).publishUpdateRecordWith" &&
 							owner != "(*updateSession).settleUpdateRecord" &&
@@ -858,7 +862,9 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "checkPublicationEffect":
 						sweepEffect := path == updateSweepFile &&
 							slices.Contains([]string{"(*updateSession).stageEffect", "(*updateSession).observeStages", "(*updateSession).sweepStage"}, owner)
-						referenced = !sweepEffect && (path != session || !slices.Contains([]string{"(*updateSession).publishUpdateRecordWith",
+						stageEffect := path == updateStageFile && slices.Contains([]string{"(*updateSession).stageUpdate",
+							"(*updateSession).proveStageClaim", "(*updateSession).sweepUpdateStage", "(*updateSession).stageBefore"}, owner)
+						referenced = !sweepEffect && !stageEffect && (path != session || !slices.Contains([]string{"(*updateSession).publishUpdateRecordWith",
 							"(*updateSession).settleUpdateRecord", "(*updateSession).checkPublicationEffect"}, owner))
 					case "revalidateHolds":
 						referenced = (path != publication || !slices.Contains([]string{"(*managedPublicationProbe).revalidateHolds", "(*managedRecordTarget).createPending",
@@ -969,6 +975,7 @@ func TestRegistrationStartAdmissionRows(t *testing.T) {
 }
 
 const updateSweepFile = "internal/localcell/trust/update_sweep_linux.go"
+const updateStageFile = "internal/localcell/trust/update_stage_linux.go"
 
 func updateSweepInitialization(node ast.Node) string {
 	switch declaration := node.(type) {
@@ -999,18 +1006,39 @@ func updateSweepInitialization(node ast.Node) string {
 func updateSweepProductionReference(path, owner, name string) bool {
 	const session = "internal/localcell/trust/update_session_linux.go"
 	const payload = "internal/localcell/trust/payload.go"
+	const extract = "internal/localcell/trust/extract.go"
 	const claim = "internal/localcell/update/claim.go"
 	const claimStore = "internal/localcell/update_claim.go"
 	switch name {
+	case "StageUpdate":
+		return path != session || owner != "UpdateSession" && owner != "WithUpdateSession"
+	case "UpdateStageRequest":
+		return (path != session || owner != "UpdateSession") && path != updateStageFile
+	case "stageUpdate":
+		return path != updateStageFile && (path != session || owner != "WithUpdateSession")
+	case "stageStarted", "stageProbe":
+		return path != updateStageFile && (path != session || owner != "updateSession")
+	case "checkOrdinaryStaged":
+		return (path != updateStageFile || owner != "(*updateSession).stageUpdate") && (path != session || owner != "(*updateSession).checkOrdinaryStaged")
+	case "recheckStageAuthority":
+		return path != updateStageFile || owner != "(*updateSession).stageUpdate" && owner != "(*updateSession).recheckStageAuthority"
+	case "advanceStageTrust", "proveStageClaim", "sweepUpdateStage", "stageBefore", "buildUpdateStage", "introduceUpdateStage",
+		"extractUpdateStage", "stageMutation", "writeStageMetadata", "verifyUpdateStageTree", "ReadMembers", "WriteClaim", "StageRecord":
+		return path != updateStageFile
+	case "extractArchive":
+		return (path != extract || owner != "extractArchive" && owner != "extractVerified") && path != updateStageFile
+	case "archiveWriteFunc":
+		return path != extract || owner != "archiveWriteFunc" && owner != "(archiveWriteFunc).Write" && owner != "extractArchive"
 	case "ObserveStages", "Sweep", "GenerationCapacity":
 		return path != session || owner != "UpdateSession" && owner != "WithUpdateSession"
 	case "observeStages", "sweepStage":
-		return path != updateSweepFile && (path != session || owner != "WithUpdateSession")
+		return path != updateSweepFile && (path != updateStageFile || owner != "(*updateSession).sweepUpdateStage") &&
+			(path != session || owner != "WithUpdateSession")
 	case "stageEntryLimit", "stageDepthLimit", "openStageName", "stageForeign", "openStageParent", "stageNames", "stageTemporary",
 		"stageOperation", "stageObjectName", "stageStatMatches", "stageNode", "stageTree", "stageSite", "openStageSite", "stageRetained", "observeStageObject", "stageMetadata",
 		"inspectStage", "checkStageParent", "stageEffect", "stageSync", "removeStageNode", "syncStageAbsence", "openStageIssuer", "moveStage", "deleteStage",
-		"stageFolderNames", "stageCensus":
-		return path != updateSweepFile
+		"stageFolderNames", "stageCensus", "checkStageInventory":
+		return path != updateSweepFile && path != updateStageFile
 	case "generationCapacity":
 		return (path != payload || owner != "stageAcceptedGeneration" && owner != "generationCapacity") &&
 			(path != session || owner != "WithUpdateSession" && owner != "(*updateSession).generationCapacity") &&
@@ -1018,14 +1046,17 @@ func updateSweepProductionReference(path, owner, name string) bool {
 	case "PayloadCapacity", "readGenerationCapacity":
 		return (path != payload || owner != name && owner != "readGenerationCapacity") &&
 			(path != session || owner != "UpdateSession" && owner != "(*updateSession).generationCapacity") &&
-			(path != updateSweepFile || owner != "(*updateSession).generationCapacity")
+			(path != updateSweepFile || owner != "(*updateSession).generationCapacity") &&
+			(path != updateStageFile || name != "readGenerationCapacity" || owner != "(*updateSession).stageUpdate")
 	case "SweepPlace":
 		return (path != claim || owner != "(StageTicket).SweepPlace") &&
 			(path != claimStore || owner != "(updateStore).readUpdateStageTickets") && path != updateSweepFile
 	case "PayloadTemporary":
-		return (path != claim || owner != "StageObservation" && owner != "ClassifyStageClaim") && path != updateSweepFile
-	case "StageAbsence", "StageMove", "StageSettle", "TicketDurable", "TicketKind", "StageTicketID", "OriginalSynced", "TicketSynced":
-		return path != claim && path != claimStore && path != updateSweepFile
+		return (path != claim || owner != "StageObservation" && owner != "ClassifyStageClaim") && path != updateSweepFile &&
+			(path != updateStageFile || owner != "(*updateSession).sweepUpdateStage")
+	case "StageAbsence", "StageMove", "StageSettle", "TicketDurable", "TicketKind", "StageTicketID", "OriginalSynced", "TicketSynced", "StageUnsealed":
+		return path != claim && path != claimStore && path != updateSweepFile &&
+			(path != updateStageFile || owner != "(*updateSession).sweepUpdateStage" || name != "StageSettle" && name != "OriginalSynced")
 	}
 	return false
 }
@@ -1033,7 +1064,10 @@ func updateSweepProductionReference(path, owner, name string) bool {
 func TestUpdateSweepProductionReferenceRows(t *testing.T) {
 	for _, name := range []string{"ObserveStages", "Sweep", "GenerationCapacity", "observeStages", "sweepStage", "readGenerationCapacity", "PayloadCapacity",
 		"SweepPlace", "PayloadTemporary", "stageTree", "generationCapacity",
-		"StageAbsence", "StageMove", "StageSettle", "TicketDurable", "TicketKind", "StageTicketID", "OriginalSynced", "TicketSynced"} {
+		"StageAbsence", "StageMove", "StageSettle", "TicketDurable", "TicketKind", "StageTicketID", "OriginalSynced", "TicketSynced", "StageUnsealed",
+		"StageUpdate", "UpdateStageRequest", "stageUpdate", "stageStarted", "stageProbe", "checkOrdinaryStaged", "advanceStageTrust", "checkStageInventory",
+		"proveStageClaim", "sweepUpdateStage", "stageBefore", "buildUpdateStage", "introduceUpdateStage", "extractUpdateStage", "stageMutation", "recheckStageAuthority",
+		"writeStageMetadata", "verifyUpdateStageTree", "extractArchive", "archiveWriteFunc", "ReadMembers", "WriteClaim", "StageRecord"} {
 		t.Run(name, func(t *testing.T) {
 			if !updateSweepProductionReference("internal/localcell/start.go", "(*Cell).Start", name) {
 				t.Fatalf("start can reach the stage sweep through %s", name)
