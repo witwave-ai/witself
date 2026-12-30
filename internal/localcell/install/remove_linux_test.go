@@ -526,6 +526,7 @@ func TestRemoveSyncsRecordedAbsence(t *testing.T) {
 		dirs              []string
 		fail              string
 		offline, noRecord bool
+		unreadable        bool
 	}{
 		{name: "both", dirs: []string{"wants", "unit"}},
 		{name: "wants_failure", dirs: []string{"wants", "unit"}, fail: "wants"},
@@ -534,6 +535,7 @@ func TestRemoveSyncsRecordedAbsence(t *testing.T) {
 		{name: "offline_parent_failure", dirs: []string{"unit"}, fail: "unit", offline: true},
 		{name: "both_missing"},
 		{name: "no_record", dirs: []string{"wants", "unit"}, noRecord: true},
+		{name: "unreadable", dirs: []string{"wants", "unit"}, unreadable: true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			r, manager := removeFixture(t)
@@ -560,6 +562,12 @@ func TestRemoveSyncsRecordedAbsence(t *testing.T) {
 				removeMust(t, os.Symlink(unit, link))
 				removeMust(t, os.Remove(link))
 			}
+			if row.unreadable {
+				for _, dir := range []string{wantsDir, unitDir} {
+					t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+					removeMust(t, os.Chmod(dir, 0100))
+				}
+			}
 			before := removeSnapshot(t, r.Root)
 			var syncs []string
 			original := removeSyncDir
@@ -580,7 +588,7 @@ func TestRemoveSyncsRecordedAbsence(t *testing.T) {
 				return original(dir)
 			}
 			want := row.dirs
-			if row.noRecord {
+			if row.noRecord || row.unreadable {
 				want = nil
 			}
 			if row.fail != "" {
