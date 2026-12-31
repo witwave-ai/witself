@@ -33,6 +33,14 @@
 		8D71A4042F02DF5A001DB462 /* WitSelfUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WitSelfUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		6C07E1402F02DF5A001DB462 /* Sources */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Sources;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
 /* Begin PBXFrameworksBuildPhase section */
 		6C07E12A2F02DF5A001DB462 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
@@ -67,6 +75,7 @@
 			children = (
 				6C07E1302F02DF5A001DB462 /* WitSelfApp.swift */,
 				6C07E1322F02DF5A001DB462 /* ContentView.swift */,
+				6C07E1402F02DF5A001DB462 /* Sources */,
 				6C07E1342F02DF5A001DB462 /* Assets.xcassets */,
 				6C07E1362F02DF5A001DB462 /* Info.plist */,
 			);
@@ -95,6 +104,9 @@
 			buildRules = (
 			);
 			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				6C07E1402F02DF5A001DB462 /* Sources */,
 			);
 			name = WitSelf;
 			productName = WitSelf;
