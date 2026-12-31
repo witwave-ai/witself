@@ -1359,6 +1359,11 @@ jobs:
       - name: Test control-plane release artifact contract
         run: bash scripts/test-control-plane-release-artifact.sh
 
+      - name: Test GoReleaser product tag contract
+        env:
+          WITSELF_TEST_REQUIRE_GORELEASER: "1"
+        run: bash scripts/test-goreleaser-product-tags.sh
+
       - name: Test complete release asset-count contract
         run: bash scripts/test-release-artifact-contract.sh
 

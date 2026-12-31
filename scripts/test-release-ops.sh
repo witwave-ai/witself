@@ -260,6 +260,8 @@ printf 'select 2;\n' > "$REPO/internal/store/migrations/0002_b.sql"
 "$REAL_GIT" -C "$REPO" tag v1.2.4
 TAG_COMMIT=$("$REAL_GIT" -C "$REPO" rev-parse 'refs/tags/v1.2.4^{commit}')
 printf 'operator checkout after release\n' > "$REPO/infra/cloudflare/control-plane/package.json"
+# Only the commit after the release holds the script that names the product's tags to GoReleaser.
+cp "$SOURCE_ROOT/scripts/goreleaser-product-tags.sh" "$REPO/scripts/"
 "$REAL_GIT" -C "$REPO" add .
 "$REAL_GIT" -C "$REPO" commit -qm post-release
 "$REAL_GIT" -C "$REPO" update-ref refs/remotes/origin/main HEAD
@@ -1060,6 +1062,18 @@ expect_rc 0
 contains "$OUT/calls" "<tag> <-a> <v1.2.4> <-m> <v1.2.4> <$TAG_COMMIT>"
 contains "$OUT/calls" '<push> <origin> <refs/tags/v1.2.4>'
 "$REAL_GIT" -C "$REPO" tag -d witself-ios-9.9.9-beta.1 v1.2.3-rc.1 v1.2.4 >/dev/null
+# A release commit that holds scripts/goreleaser-product-tags.sh names the product's tags to
+# GoReleaser in its own release.yml: another tag on it does not refuse.
+for other in witself-ios-9.9.9-beta.1 vendor-9; do
+  CASE="T6 other tag on a release commit that names its product tags ($other)"
+  reset_case
+  "$REAL_GIT" -C "$REPO" tag "$other" "$RO_TEST_HEAD"
+  run "$TAG" 1.2.4 --commit "$RO_TEST_HEAD" --execute
+  expect_rc 0
+  contains "$OUT/calls" "<tag> <-a> <v1.2.4> <-m> <v1.2.4> <$RO_TEST_HEAD>"
+  contains "$OUT/calls" '<push> <origin> <refs/tags/v1.2.4>'
+  "$REAL_GIT" -C "$REPO" tag -d "$other" v1.2.4 >/dev/null
+done
 CASE='T6 existing different commit'
 reset_case
 "$REAL_GIT" -C "$REPO" tag v1.2.4 "$TAG_COMMIT"
