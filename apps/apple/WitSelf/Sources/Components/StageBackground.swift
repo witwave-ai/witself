@@ -84,3 +84,23 @@ struct CardGlow: View {
             .accessibilityHidden(true)
     }
 }
+
+/// The blue light in the top corner of the Usage screen.
+struct UsageGlow: View {
+    var body: some View {
+        Rectangle()
+            .fill(
+                EllipticalGradient(
+                    stops: [
+                        .init(color: Theme.blue.opacity(0.16), location: 0),
+                        .init(color: Theme.blue.opacity(0), location: 0.72),
+                    ],
+                    center: .center,
+                    startRadiusFraction: 0,
+                    endRadiusFraction: 0.5
+                )
+            )
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}

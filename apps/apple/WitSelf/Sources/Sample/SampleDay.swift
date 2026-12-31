@@ -28,33 +28,7 @@ struct SampleDay: Equatable, Sendable {
     init(agent: SampleAgent, currentHour: Int, hoursSinceLaunch: Int = 0, carrying previous: SampleDay? = nil) {
         let launchHour = ((currentHour - hoursSinceLaunch) % Self.hours + Self.hours) % Self.hours
         let kinds = ActivityKind.allCases
-        var random = SampleRandom(seed: agent.seed)
-        var intensity = [[Double]](repeating: [Double](repeating: 0, count: Self.hours), count: kinds.count)
-
-        // The concept's own arithmetic, in its order, so that seed 7 with the
-        // working-day shape gives the drawn dial.
-        for kind in kinds {
-            for hour in 0..<Self.hours {
-                let busy = agent.profile[hour]
-                var value = 0.0
-                if busy > 0.04, random.next() < agent.density[kind.rawValue] * min(1, busy * 1.7) {
-                    value = min(1, busy * (0.55 + 0.6 * random.next()))
-                }
-                if kind == .operations, busy > 0.04 {
-                    value = max(value, busy * 0.7)
-                }
-                intensity[kind.rawValue][hour] = value
-            }
-        }
-
-        // Secrets are rare. A day that drew none still touches the vault once,
-        // in its first peak hour.
-        let secrets = ActivityKind.secrets.rawValue
-        if !intensity[secrets].contains(where: { $0 > 0 }),
-           let peak = agent.profile.max(), peak > 0.04,
-           let hour = agent.profile.firstIndex(of: peak) {
-            intensity[secrets][hour] = 0.5
-        }
+        var intensity = Self.drawnIntensity(for: agent)
 
         // An idle agent had written nothing for a while when the app opened.
         for back in 0..<min(agent.quietHours, Self.hours) {
@@ -83,9 +57,7 @@ struct SampleDay: Equatable, Sendable {
 
         self.intensity = intensity
         self.volume = agent.volume
-        self.counts = intensity.enumerated().map { kind, row in
-            row.map { $0 > 0 ? max(1, Int(($0 * Self.peaks[kind] * agent.volume).rounded())) : 0 }
-        }
+        self.counts = Self.counts(of: intensity, volume: agent.volume)
         self.recorded = [[Int]](repeating: [Int](repeating: 0, count: Self.hours), count: kinds.count)
 
         if let previous {
@@ -97,6 +69,53 @@ struct SampleDay: Equatable, Sendable {
                 }
             }
         }
+    }
+
+    /// The agent's day as its seed and day shape draw it, before the hour
+    /// the app opened in is taken into account: how bright each cell is.
+    private static func drawnIntensity(for agent: SampleAgent) -> [[Double]] {
+        let kinds = ActivityKind.allCases
+        var random = SampleRandom(seed: agent.seed)
+        var intensity = [[Double]](repeating: [Double](repeating: 0, count: hours), count: kinds.count)
+
+        // The concept's own arithmetic, in its order, so that seed 7 with the
+        // working-day shape gives the drawn dial.
+        for kind in kinds {
+            for hour in 0..<hours {
+                let busy = agent.profile[hour]
+                var value = 0.0
+                if busy > 0.04, random.next() < agent.density[kind.rawValue] * min(1, busy * 1.7) {
+                    value = min(1, busy * (0.55 + 0.6 * random.next()))
+                }
+                if kind == .operations, busy > 0.04 {
+                    value = max(value, busy * 0.7)
+                }
+                intensity[kind.rawValue][hour] = value
+            }
+        }
+
+        // Secrets are rare. A day that drew none still touches the vault once,
+        // in its first peak hour.
+        let secrets = ActivityKind.secrets.rawValue
+        if !intensity[secrets].contains(where: { $0 > 0 }),
+           let peak = agent.profile.max(), peak > 0.04,
+           let hour = agent.profile.firstIndex(of: peak) {
+            intensity[secrets][hour] = 0.5
+        }
+        return intensity
+    }
+
+    /// How many entries each cell stands for.
+    private static func counts(of intensity: [[Double]], volume: Double) -> [[Int]] {
+        intensity.enumerated().map { kind, row in
+            row.map { $0 > 0 ? max(1, Int(($0 * peaks[kind] * volume).rounded())) : 0 }
+        }
+    }
+
+    /// The counts of a whole day as drawn, by kind and by hour of the day:
+    /// what the agent gets through on a working day.
+    static func drawnCounts(for agent: SampleAgent) -> [[Int]] {
+        counts(of: drawnIntensity(for: agent), volume: agent.volume)
     }
 
     func intensity(_ kind: ActivityKind, at hour: Int) -> Double {

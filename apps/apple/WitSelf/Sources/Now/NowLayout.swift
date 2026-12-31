@@ -1,27 +1,31 @@
 import SwiftUI
 
-/// The measures of the Now screen for one window size.
+/// The measures of the Now screen for the room the tab bar leaves it.
 ///
 /// One rule picks the arrangement: two columns (dial left, cards right) when
-/// the window is wider than it is tall and at least 640 points wide,
+/// that room is wider than it is tall and at least 590 points wide,
 /// otherwise one column, as drawn in the concept.
 ///
-/// The concept is drawn on a 390-point screen with a 350-point card column;
-/// `unit` scales that column to the room there is. On a phone the width sets
-/// the unit, up to 1.2, and the column scrolls where the screen is short. A
-/// one-column window at least 700 points wide, such as a tablet held
-/// upright, is scaled further, up to 1.6, as far as its width and its height
-/// allow, so that the column fills the height without scrolling.
+/// `unit` scales the concept's column to the room there is (see
+/// `ScreenMetrics`). The window's size settles everything here except the
+/// dial. The dial takes the height the other parts leave it, between
+/// `dialFloor` and `dialScale`: how tall those parts are depends on the text
+/// size the person has chosen, and no estimate made here would hold for
+/// every one. Only when the dial at its floor still does not fit does the
+/// screen scroll.
 struct NowLayout: Equatable {
     /// The height of the one column at unit 1 with its gaps open.
-    private static let columnHeight: CGFloat = 750
+    private static let columnHeight: CGFloat = 719
 
     /// Two columns rather than one.
     let isWide: Bool
     /// Scale of the card column: its type, paddings and radii.
     let unit: CGFloat
-    /// Scale of the dial; 1 is the concept's 140-point outer ring.
+    /// Scale of the dial where it has the room; 1 is the concept's
+    /// 140-point outer ring.
     let dialScale: CGFloat
+    /// The smallest scale the dial is drawn at.
+    let dialFloor: CGFloat
     /// Scale of the name and status lines under the dial.
     let titleScale: CGFloat
     /// Width of everything together.
@@ -35,10 +39,9 @@ struct NowLayout: Equatable {
     /// Wide only: the most room left above the two columns. In a tall window
     /// they sit above the middle rather than on it.
     let leadMax: CGFloat
-    /// One column only: the most room between the card and the version line.
-    /// On a phone (`nil`) that gap takes what the screen has left over; in a
-    /// larger window it stays small and the column sits in the middle.
-    let footerGapMax: CGFloat?
+    /// One column only: the column starts at the top of the window, as on a
+    /// phone. In a larger window it sits in the middle.
+    let startsAtTop: Bool
     /// Whether the faint dot grid is drawn: where there is room around the
     /// content.
     let showsGrid: Bool
@@ -46,14 +49,13 @@ struct NowLayout: Equatable {
     let bottomPadding: CGFloat
 
     /// - Parameters:
-    ///   - size: the window inside its safe area.
+    ///   - size: the window inside its safe area, which keeps the tab
+    ///     bar's room clear.
     ///   - safeAreaTop: the height of the safe area above it.
     init(size: CGSize, safeAreaTop: CGFloat) {
         let width = size.width
         let height = size.height
-        // A window too narrow to hold two columns side by side keeps one,
-        // whatever its shape.
-        isWide = width > height && width >= 640
+        isWide = ScreenMetrics.isWide(size)
 
         if isWide {
             let margin: CGFloat = width >= 900 ? 40 : (width >= 760 ? 32 : 24)
@@ -64,32 +66,29 @@ struct NowLayout: Equatable {
             unit = min(max(rightWidth / 350, 0.9), 1.2)
             headerSpans = height >= 560
             leadMax = height * 0.16
-            footerGapMax = nil
+            startsAtTop = true
             showsGrid = true
             topPadding = headerSpans ? 16 : 12
             bottomPadding = headerSpans ? 16 : 4
             titleScale = min(max(leftWidth / 330, 0.9), 1.25)
-            let header = headerSpans ? 28 * unit + 20 : 0
-            let room = height - topPadding - bottomPadding - header - 78 * titleScale
-            dialScale = min(max(min(leftWidth / 322, room / 318), 0.72), 1.5)
+            // The dial is never wider than its column: the narrowest one,
+            // a small phone's held sideways, holds less than 0.72 of it.
+            dialFloor = min(0.72, leftWidth / DialGeometry(scale: 1).boxSide)
+            dialScale = min(max(leftWidth / 322, dialFloor), 1.5)
         } else {
-            // The concept's column, as large as the width allows.
-            let widthUnit = min(width / 390, (width - 16) / 350)
-            if width >= 700 {
-                // Room to spare: as large as the height allows as well.
+            if width >= ScreenMetrics.phoneWidth {
                 topPadding = 16
                 bottomPadding = 16
-                let heightUnit = (height - topPadding - bottomPadding) / Self.columnHeight
-                unit = min(max(min(widthUnit, heightUnit), 1.2), 1.6)
-                footerGapMax = 18 * unit
+                unit = ScreenMetrics.roomyUnit(size: size, padding: 16, columnHeight: Self.columnHeight)
+                startsAtTop = false
                 showsGrid = true
             } else {
-                unit = min(max(widthUnit, 0.75), 1.2)
+                unit = ScreenMetrics.phoneUnit(width)
                 // The concept starts its brand row 60 points down a 390-point screen.
                 // Where the safe area already reaches that far, the row starts at its edge.
                 topPadding = min(max(60 * unit - safeAreaTop, 0), 14)
-                bottomPadding = 6
-                footerGapMax = nil
+                bottomPadding = 4
+                startsAtTop = true
                 showsGrid = false
             }
             contentWidth = 350 * unit
@@ -99,6 +98,7 @@ struct NowLayout: Equatable {
             headerSpans = true
             leadMax = 0
             dialScale = unit
+            dialFloor = 0.72 * unit
             titleScale = unit
         }
     }

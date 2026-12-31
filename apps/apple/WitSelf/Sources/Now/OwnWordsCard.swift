@@ -47,6 +47,7 @@ struct OwnWordsCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard(cornerRadius: 26 * unit)
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("now.ownWords")
     }
 
     private var title: some View {
