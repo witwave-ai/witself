@@ -1,11 +1,11 @@
 import SwiftUI
 
-/// The measures of the Usage screen for one window size.
+/// The measures of the Usage screen for the room the tab bar leaves it.
 ///
-/// As on the Now screen, a window wider than it is tall and at least 640
+/// As on the Now screen, a room wider than it is tall and at least 590
 /// points wide gets two columns: the activity card on the left, the plan and
-/// the tools on the right. Any other window gets the concept's one column,
-/// which scrolls where the screen is short.
+/// the tools on the right. Any other gets the concept's one column, which
+/// scrolls where the screen is short.
 struct UsageLayout: Equatable {
     /// The height of the one column at unit 1.
     private static let columnHeight: CGFloat = 728
@@ -31,7 +31,8 @@ struct UsageLayout: Equatable {
     let bottomPadding: CGFloat
 
     /// - Parameters:
-    ///   - size: the window inside its safe area.
+    ///   - size: the window inside its safe area, which keeps the tab
+    ///     bar's room clear.
     ///   - safeAreaTop: the height of the safe area above it.
     init(size: CGSize, safeAreaTop: CGFloat) {
         let width = size.width

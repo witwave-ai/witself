@@ -17,7 +17,7 @@ struct ToolShareCard: View {
                 Spacer(minLength: 0)
                 Text("share of recorded entries")
                     .conceptFont(11.5, unit: unit, relativeTo: .caption)
-                    .foregroundStyle(Theme.faint)
+                    .foregroundStyle(Theme.mute)
             }
             .lineLimit(1)
             .minimumScaleFactor(0.7)

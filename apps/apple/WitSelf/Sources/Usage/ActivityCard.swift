@@ -22,6 +22,10 @@ struct ActivityCard: View {
     /// The least of that room, where the screen is short.
     private static let rowMarginFloor: CGFloat = 3.5
 
+    /// The room two marks of two digits need between their middles, at unit
+    /// 1. It grows with the text size, as the marks do.
+    @ScaledMetric(relativeTo: .caption2) private var markRoom: CGFloat = 15.4
+
     var body: some View {
         VStack(spacing: 0) {
             line {
@@ -73,14 +77,15 @@ struct ActivityCard: View {
         .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, Self.rowMarginFloor * unit)
         .modifier(GivingMargins(most: (Self.rowMargin - Self.rowMarginFloor) * unit))
-        // A hairline over every row but the first. The first keeps a clear
-        // one, so that every row has the same frame for assistive
-        // technologies.
+        // A hairline over every row but the first.
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(.white.opacity(kind == ActivityKind.allCases.first ? 0 : 0.06))
                 .frame(height: 1)
         }
+        // The whole row is the element, the first row like the others:
+        // without this its frame would be only what is drawn in it.
+        .contentShape(.accessibility, Rectangle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(kind.title)
         .accessibilityValue("\(total.formatted()) in \(period.spoken)")
@@ -111,11 +116,15 @@ struct ActivityCard: View {
         let last = period.barCount - 1
         switch period {
         case .day:
+            // A quarter close to the last bar makes way for its label: four
+            // bars as the concept draws them, more where the bars are narrow
+            // or the text is large.
+            let bar = max(barsWidth, 1) / CGFloat(period.barCount)
+            let clear = max(4, Int((markRoom * unit / bar).rounded(.up)))
             // Bar `index` is the hour `index + 1` hours after the current one.
             let quarters = (0..<last).compactMap { index -> BarMarks.Mark? in
                 let hour = (currentHour + 1 + index) % SampleDay.hours
-                // A quarter close to the last bar makes way for its label.
-                guard hour % 6 == 0, index <= last - 4 else { return nil }
+                guard hour % 6 == 0, index <= last - clear else { return nil }
                 return BarMarks.Mark(bar: index, text: Self.twoDigits(hour), isNow: false)
             }
             return quarters + [BarMarks.Mark(bar: last, text: Self.twoDigits(currentHour), isNow: true)]
@@ -200,7 +209,7 @@ struct BarMarks: View {
                 let span = UsageBars.span(index: mark.bar, count: count, width: room.size.width, unit: unit)
                 Text(mark.text)
                     .conceptFont(9.5, weight: .semibold, design: .monospaced, unit: unit, relativeTo: .caption2)
-                    .foregroundStyle(mark.isNow ? Theme.mint : Theme.faint)
+                    .foregroundStyle(mark.isNow ? Theme.mint : Theme.mute)
                     .fixedSize()
                     .position(x: span.start + span.width / 2, y: room.size.height / 2)
             }

@@ -2,7 +2,9 @@ import Foundation
 
 /// Launch arguments for tests and screenshots.
 ///
-/// - `-WSDemoHour 16.2` pins the local clock to that hour of the day.
+/// - `-WSDemoHour 16.2` pins the local clock to that hour of the day. A
+///   number beyond the clock's 24 is the hour of the day it comes to: 40.2
+///   and -7.8 are 16.2 as well.
 /// - `-WSDemoDate 2026-12-30` pins the local day.
 /// - `-WSDemoStill 1` holds the screen still: no sample events, no counting
 ///   seconds, no pulse.
@@ -42,8 +44,8 @@ struct DemoOptions: Equatable, Sendable {
         for (name, value) in zip(arguments, arguments.dropFirst()) {
             switch name {
             case "-WSDemoHour":
-                if let hour = Double(value), hour.isFinite {
-                    pinnedHour = hour - 24 * (hour / 24).rounded(.down)
+                if let hours = Double(value), let hour = Self.hourOfDay(hours) {
+                    pinnedHour = hour
                 }
             case "-WSDemoDate":
                 let parts = value.split(separator: "-", omittingEmptySubsequences: false).map { Int($0) }
@@ -65,6 +67,20 @@ struct DemoOptions: Equatable, Sendable {
                 break
             }
         }
+    }
+
+    /// The hour of the day, from 0 up to but not including 24, that a
+    /// number of hours comes to. `nil` unless the number is finite.
+    static func hourOfDay(_ hours: Double) -> Double? {
+        guard hours.isFinite else { return nil }
+        // The remainder is exact, and between -24 and 24.
+        var hour = hours.truncatingRemainder(dividingBy: 24)
+        if hour < 0 {
+            hour += 24
+        }
+        // A moment before midnight too short to tell from it rounds up to
+        // 24 itself: it stays the last moment of the day.
+        return min(hour, (24.0).nextDown)
     }
 
     /// The options this launch was started with.

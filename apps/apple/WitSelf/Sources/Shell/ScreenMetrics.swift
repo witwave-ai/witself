@@ -8,10 +8,15 @@ enum ScreenMetrics {
     /// The widest a window can be and still be laid out as a phone.
     static let phoneWidth: CGFloat = 700
 
-    /// Two columns rather than one: the window is wider than it is tall and
-    /// wide enough to hold them side by side.
+    /// The narrowest room that holds two columns side by side. A 4.7-inch
+    /// phone held sideways has 597 points beside the tab bar.
+    static let twoColumnWidth: CGFloat = 590
+
+    /// Two columns rather than one: the room a screen has, beside or above
+    /// the tab bar, is wider than it is tall and wide enough to hold them
+    /// side by side.
     static func isWide(_ size: CGSize) -> Bool {
-        size.width > size.height && size.width >= 640
+        size.width > size.height && size.width >= twoColumnWidth
     }
 
     /// The unit at which the concept's column takes up the whole width.

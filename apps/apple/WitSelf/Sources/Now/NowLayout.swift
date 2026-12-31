@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// The measures of the Now screen for one window size.
+/// The measures of the Now screen for the room the tab bar leaves it.
 ///
 /// One rule picks the arrangement: two columns (dial left, cards right) when
-/// the window is wider than it is tall and at least 640 points wide,
+/// that room is wider than it is tall and at least 590 points wide,
 /// otherwise one column, as drawn in the concept.
 ///
 /// `unit` scales the concept's column to the room there is (see
@@ -49,7 +49,8 @@ struct NowLayout: Equatable {
     let bottomPadding: CGFloat
 
     /// - Parameters:
-    ///   - size: the window inside its safe area.
+    ///   - size: the window inside its safe area, which keeps the tab
+    ///     bar's room clear.
     ///   - safeAreaTop: the height of the safe area above it.
     init(size: CGSize, safeAreaTop: CGFloat) {
         let width = size.width
@@ -70,8 +71,10 @@ struct NowLayout: Equatable {
             topPadding = headerSpans ? 16 : 12
             bottomPadding = headerSpans ? 16 : 4
             titleScale = min(max(leftWidth / 330, 0.9), 1.25)
-            dialScale = min(max(leftWidth / 322, 0.72), 1.5)
-            dialFloor = 0.72
+            // The dial is never wider than its column: the narrowest one,
+            // a small phone's held sideways, holds less than 0.72 of it.
+            dialFloor = min(0.72, leftWidth / DialGeometry(scale: 1).boxSide)
+            dialScale = min(max(leftWidth / 322, dialFloor), 1.5)
         } else {
             if width >= ScreenMetrics.phoneWidth {
                 topPadding = 16

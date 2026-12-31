@@ -39,9 +39,11 @@ struct SampleUsage: Equatable, Sendable {
                 values = kinds.map { day.counts[$0][...currentHour].reduce(0, +) }
             case 1:
                 // Its late hours are still on the dial. Its early hours have
-                // left it: a working day's, a little more or less.
-                var random = Self.random(for: agent, on: today.adding(days: -1))
-                let share = 0.7 + 0.6 * random.next()
+                // left it: they are drawn as a whole day before it is, so
+                // that at midnight the day keeps its numbers.
+                let date = today.adding(days: -1)
+                var random = Self.random(for: agent, on: date)
+                let share = Self.share(of: date, for: agent, random: &random)
                 values = kinds.map { kind in
                     let early = Double(drawn[kind][...currentHour].reduce(0, +))
                     let late = day.counts[kind][(currentHour + 1)...].reduce(0, +)
@@ -50,9 +52,7 @@ struct SampleUsage: Equatable, Sendable {
             default:
                 let date = today.adding(days: -daysAgo)
                 var random = Self.random(for: agent, on: date)
-                let share = date.isWeekend
-                    ? agent.weekendShare * (0.6 + 0.8 * random.next())
-                    : 0.7 + 0.6 * random.next()
+                let share = Self.share(of: date, for: agent, random: &random)
                 values = kinds.map { kind in
                     let whole = Double(drawn[kind].reduce(0, +))
                     return Int((whole * share * (0.85 + 0.3 * random.next())).rounded())
@@ -63,6 +63,14 @@ struct SampleUsage: Equatable, Sendable {
             }
         }
         self.bars = bars
+    }
+
+    /// How much of the agent's drawn day a past day has: a working day a
+    /// little more or less, a day of the weekend much less.
+    private static func share(of date: CalendarDay, for agent: SampleAgent, random: inout SampleRandom) -> Double {
+        date.isWeekend
+            ? agent.weekendShare * (0.6 + 0.8 * random.next())
+            : 0.7 + 0.6 * random.next()
     }
 
     /// The generator for one agent's past day: the same for a date whenever

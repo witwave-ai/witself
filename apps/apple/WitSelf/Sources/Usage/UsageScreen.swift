@@ -37,11 +37,17 @@ struct UsageScreen: View {
                     .allowsHitTesting(false)
                 ScrollView(.vertical) {
                     FittedPage(height: window.size.height, startsAtTop: layout.startsAtTop) {
-                        if layout.isWide {
-                            columns(layout)
-                        } else {
-                            column(layout)
+                        Group {
+                            if layout.isWide {
+                                columns(layout)
+                            } else {
+                                column(layout)
+                            }
                         }
+                        // As on the Now screen: a fresh sample day is put
+                        // up whole, and no number rolls over from the old
+                        // one.
+                        .id(model.dayNumber)
                     }
                 }
                 .scrollBounceBehavior(.basedOnSize)
@@ -160,7 +166,7 @@ struct UsageScreen: View {
             Spacer(minLength: 0)
             Text("each kind on its own scale")
                 .conceptFont(11.5, unit: unit, relativeTo: .caption)
-                .foregroundStyle(Theme.faint)
+                .foregroundStyle(Theme.mute)
         }
         .lineLimit(1)
         .minimumScaleFactor(0.7)

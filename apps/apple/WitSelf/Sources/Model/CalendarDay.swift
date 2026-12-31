@@ -17,9 +17,10 @@ struct CalendarDay: Hashable, Sendable {
 
     /// `nil` unless the three numbers name a day of the calendar.
     init?(year: Int, month: Int, day: Int) {
+        // Only numbers a date can have are put to the calendar.
+        guard (1...9999).contains(year), (1...12).contains(month), (1...31).contains(day) else { return nil }
         let parts = DateComponents(year: year, month: month, day: day, hour: 12)
-        guard (1...9999).contains(year),
-              parts.isValidDate(in: Self.calendar),
+        guard parts.isValidDate(in: Self.calendar),
               let noon = Self.calendar.date(from: parts) else { return nil }
         self.noon = noon
     }
