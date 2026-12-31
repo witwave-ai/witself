@@ -107,9 +107,10 @@ func (u programUpdater) run(ctx context.Context, args []string) int {
 	origin := originOf(path)
 	if *check {
 		u.say(u.out, "Witself %s is available. This is %s.", newest, have)
-		if origin == updateOriginHomebrew {
+		switch origin {
+		case updateOriginHomebrew:
 			u.say(u.out, "Update it with: brew upgrade witself")
-		} else if origin == updateOriginInstaller {
+		case updateOriginInstaller:
 			u.say(u.out, "Update it with: witself update")
 		}
 		return 0
