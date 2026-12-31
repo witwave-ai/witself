@@ -9,7 +9,10 @@ uses `v*`, so keep those tags separate.
 ## Set up once
 
 Apple stores [the workflow](https://developer.apple.com/documentation/xcode/configuring-your-first-xcode-cloud-workflow)
-in Xcode Cloud. Merging the [hooks](ci_scripts/) alone leaves delivery off.
+in Xcode Cloud. The [shared manifest](WitSelf.xcodeproj/xcshareddata/xcodecloud/manifest.json)
+links Xcode to the existing product. Open **Integrate → Manage Workflows**
+and edit **WitSelf TestFlight**. Keep automatic starts off until the hooks
+are on green `main` and the mobile tag rules are verified.
 
 1. Get the organization owner's approval for Apple's
    [GitHub connection](https://developer.apple.com/documentation/xcode/connecting-xcode-cloud-to-github).
@@ -35,8 +38,8 @@ in Xcode Cloud. Merging the [hooks](ci_scripts/) alone leaves delivery off.
 | Name and platform | `WitSelf TestFlight`, iOS |
 | General | Restrict Editing, Clean, a supported Xcode with `xcresulttool get test-results` |
 | Only start condition | Tag Changes, starts with `witself-ios-`. Remove default branch, PR and schedule triggers. |
-| Test | **Required to Pass**. Run the shared scheme on an iPhone and an iPad simulator. Use one destination per test action. Disable retries for the launch test. |
-| Archive | **Required to Pass**, iOS, Release, **TestFlight and App Store**. Use Apple's managed signing. |
+| Test | Two **Required to Pass** actions with scheme settings. Use one simulator per action, iPhone 17 and iPad Air 11-inch (M4). Keep the launch test free of retries. |
+| Archive | iOS, Release, **App Store Connect** (called **TestFlight and App Store** in earlier versions). Use Apple's managed signing. |
 | Successful build post-action | TestFlight Internal Testing → **WitSelf Internal** only. No external group or App Store submission. |
 
 In App Store Connect → WitSelf → Xcode Cloud → Settings → Build Number, set
