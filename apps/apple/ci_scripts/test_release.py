@@ -26,6 +26,11 @@ JOBS = [{"name": job, "conclusion": "success"} for job in (
     "go", "helm", "release-config", "homebrew-formula", "avatar-renderer-portability (ubuntu-latest)",
     "avatar-renderer-portability (ubuntu-24.04-arm)",
 )]
+# Two tests drive a Mac's own tools and are skipped where the tool is missing, as on CI's Linux
+# runners. scripts/check-apple.sh, which runs these tests, counts the skipped ones in its NOT RUN
+# line and refuses any on a machine with Xcode. By hand, set DEVELOPER_DIR to an Xcode first.
+PLUTIL = Path("/usr/bin/plutil").exists()
+AGVTOOL = PLUTIL and subprocess.run(["/usr/bin/xcrun", "--find", "agvtool"], capture_output=True).returncode == 0
 
 
 class ReleaseTests(unittest.TestCase):
@@ -81,6 +86,7 @@ class ReleaseTests(unittest.TestCase):
             with patch.object(release, "command", side_effect=output), self.assertRaisesRegex(ValueError, reason):
                 release.check_candidate(TAG, SHA)
 
+    @unittest.skipUnless(AGVTOOL, "sets the build number with Xcode's agvtool")
     def test_cloud_prepares_only_the_disposable_project(self):
         with self.assertRaisesRegex(ValueError, "requires Xcode Cloud"):
             release.prepare_archive(CLOUD)
@@ -130,15 +136,19 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "launch test"):
                 release.check_result(report, "A")
 
-    def test_executable_hooks(self):
-        def hook(name, **env):
-            return subprocess.run([str(Path(__file__).with_name(name))], env={"PATH": "/usr/bin:/bin", **env},
-                                  capture_output=True, text=True)
+    @staticmethod
+    def hook(name, **env):
+        return subprocess.run([str(Path(__file__).with_name(name))], env={"PATH": "/usr/bin:/bin", **env},
+                              capture_output=True, text=True)
 
+    def test_executable_hooks(self):
         pre, post = "ci_post_clone.sh", "ci_post_xcodebuild.sh"
-        self.assertEqual(hook(pre, CI_XCODEBUILD_ACTION="build", CI_WORKFLOW="Onboarding").returncode, 0)
-        result = hook(pre, CI_XCODEBUILD_ACTION="archive", CI_WORKFLOW="Onboarding")
+        self.assertEqual(self.hook(pre, CI_XCODEBUILD_ACTION="build", CI_WORKFLOW="Onboarding").returncode, 0)
+        self.assertNotEqual(self.hook(post, CI_XCODEBUILD_ACTION="build", CI_XCODEBUILD_EXIT_CODE="65").returncode, 0)
+        self.assertEqual(self.hook(post, CI_XCODEBUILD_ACTION="build", CI_XCODEBUILD_EXIT_CODE="0").returncode, 0)
+
+    @unittest.skipUnless(PLUTIL, "reads the project with a Mac's plutil")
+    def test_archive_hook_requires_a_release_tag(self):
+        result = self.hook("ci_post_clone.sh", CI_XCODEBUILD_ACTION="archive", CI_WORKFLOW="Onboarding")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("expected witself-ios", result.stderr)
-        self.assertNotEqual(hook(post, CI_XCODEBUILD_ACTION="build", CI_XCODEBUILD_EXIT_CODE="65").returncode, 0)
-        self.assertEqual(hook(post, CI_XCODEBUILD_ACTION="build", CI_XCODEBUILD_EXIT_CODE="0").returncode, 0)

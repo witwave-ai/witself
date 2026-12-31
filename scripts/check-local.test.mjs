@@ -13,12 +13,13 @@ function fixture(overrides = {}) {
   const options = {
     cwd: '/fixture', env: {MARKER: 'retained'},
     run: (file, args, options) => calls.push({file, args, options}),
-    productClassifier: () => ({website_only: false}),
+    productClassifier: () => ({website_only: false, apple: false}),
     rollClassifier: () => ({roll_only: false}),
     integrityChecker: () => ({safe: true}),
     contextChecker: () => ({safe: true}),
     verifyRoll: async () => { throw new Error('unexpected release verification'); },
     captureDocsState: () => 'unchanged-fixture',
+    captureAppleState: () => 'unchanged-fixture',
     log: text => logs.push(text), ...overrides,
   };
   return {options, calls, logs};
@@ -33,6 +34,91 @@ test('ordinary or uncertain changes use the full gate with required package data
       MARKER: 'retained', WITSELF_TEST_REQUIRE_DATABASE: '1', WITSELF_TEST_REQUIRE_NODE: '1',
       WITSELF_TEST_REQUIRE_PACKAGE_DATABASE: '1',
     });
+  }
+});
+
+const fullEnv = {
+  MARKER: 'retained', WITSELF_TEST_REQUIRE_DATABASE: '1', WITSELF_TEST_REQUIRE_NODE: '1',
+  WITSELF_TEST_REQUIRE_PACKAGE_DATABASE: '1',
+};
+
+test('an app-only change runs the app gate and requires Xcode for its approval', async () => {
+  const f = fixture({
+    productClassifier: () => ({website_only: false, docs_only: false, apple: true, apple_only: true}),
+    rollClassifier: () => assert.fail('must not inspect release roll'),
+  });
+  assert.deepEqual(await runLocalChecks(f.options), {passed: true, gate: 'apple'});
+  assert.deepEqual(f.calls.map(c => [c.file, ...c.args]), [['git', 'fetch', 'origin'], ['make', 'check-apple']]);
+  assert.deepEqual(f.calls[1].options.env, {MARKER: 'retained', WITSELF_TEST_REQUIRE_XCODE: '1'});
+  assert.deepEqual(f.logs, ['local check: selected apple', 'local check: PASS apple']);
+});
+
+test('the app gate overrides a caller that waived Xcode and leaves the caller environment alone', async () => {
+  const env = {MARKER: 'retained', WITSELF_TEST_REQUIRE_XCODE: '0'};
+  const f = fixture({env, productClassifier: () => ({apple: true, apple_only: true})});
+  assert.equal((await runLocalChecks(f.options)).gate, 'apple');
+  assert.deepEqual(f.calls[1].options.env, {MARKER: 'retained', WITSELF_TEST_REQUIRE_XCODE: '1'});
+  assert.equal(env.WITSELF_TEST_REQUIRE_XCODE, '0');
+});
+
+test('a change that reaches the app without its lane runs the full gate and then the app checks', async () => {
+  // Exactly false says the app is untouched. A missing, truthy or unknown value does not.
+  for (const scope of [{apple: true}, {apple: true, apple_only: false}, {}, {apple: 'false'}, {apple: 0}, {apple: null},
+    {apple: true, apple_only: 'true'}, {apple: true, apple_only: 1}]) {
+    const f = fixture({productClassifier: () => ({website_only: false, ...scope})});
+    assert.deepEqual(await runLocalChecks(f.options), {passed: true, gate: 'application'}, JSON.stringify(scope));
+    assert.deepEqual(f.calls.map(c => [c.file, ...c.args]),
+      [['git', 'fetch', 'origin'], ['make', 'check'], ['make', 'check-apple']], JSON.stringify(scope));
+    assert.deepEqual(f.calls[1].options.env, fullEnv);
+    // A host without Xcode still gates the product: it reports the app's build as not run.
+    assert.deepEqual(f.calls[2].options.env, {MARKER: 'retained'});
+  }
+});
+
+test('an unknown comparison or hidden Git state runs the app checks as well as the full gate', async () => {
+  for (const overrides of [
+    {productClassifier: () => { throw new Error('missing base'); }},
+    {integrityChecker: () => ({safe: false}), productClassifier: () => assert.fail('hidden comparison')},
+    {integrityChecker: () => { throw new Error('unknown'); }, productClassifier: () => assert.fail('hidden comparison')},
+  ]) {
+    const f = fixture(overrides);
+    assert.deepEqual(await runLocalChecks(f.options), {passed: true, gate: 'application'});
+    assert.deepEqual(f.calls.map(c => [c.file, ...c.args]), [['git', 'fetch', 'origin'], ['make', 'check'], ['make', 'check-apple']]);
+  }
+});
+
+test('a failed full gate never reaches the app checks, and failed app checks never pass', async () => {
+  const stopped = fixture({productClassifier: () => ({apple: true}), run: (file, args) => {
+    if (args[0] === 'check') throw new Error('tests failed');
+    if (args[0] === 'check-apple') assert.fail('app checks after a failed gate');
+  }});
+  await assert.rejects(runLocalChecks(stopped.options), /tests failed/);
+  for (const scope of [{apple: true}, {apple: true, apple_only: true}]) {
+    const f = fixture({productClassifier: () => scope, run: (file, args) => { if (args[0] === 'check-apple') throw new Error('UI test failed'); }});
+    await assert.rejects(runLocalChecks(f.options), /UI test failed/);
+    assert.equal(f.logs.some(l => l.includes('PASS')), false);
+  }
+});
+
+test('app bytes that change while Xcode runs are not approved', async () => {
+  let snapshots = 0;
+  const f = fixture({productClassifier: () => ({apple: true, apple_only: true}), captureAppleState: () => String(++snapshots)});
+  await assert.rejects(runLocalChecks(f.options), /app validation state changed/);
+  assert.equal(snapshots, 2);
+  assert.equal(f.logs.some(l => l.includes('PASS')), false);
+});
+
+test('a checkout that leaves the app lane during its checks is not approved', async () => {
+  let calls = 0;
+  const f = fixture({productClassifier: () => (++calls === 1 ? {apple: true, apple_only: true} : {apple: true, apple_only: false})});
+  await assert.rejects(runLocalChecks(f.options), /checkout changed/);
+  assert.equal(f.logs.some(l => l.includes('PASS')), false);
+});
+
+test('other lanes never capture or compare app state', async () => {
+  for (const scope of [{website_only: true, apple: false}, {docs_only: true, apple: false}, {apple: false}, {apple: true}]) {
+    const f = fixture({productClassifier: () => scope, captureAppleState: () => assert.fail('app state outside the app lane')});
+    await runLocalChecks(f.options);
   }
 });
 
@@ -138,6 +224,12 @@ test('check failures never emit a passing verdict', async () => {
 test('truthy eligibility and unsupported base overrides cannot grant the shorter path', async () => {
   assert.equal(selectLocalGate('/fixture', () => ({website_only: 'true'}), () => ({roll_only: 1}), () => ({safe: true})), 'application');
   assert.equal(selectLocalGate('/fixture', () => ({docs_only: 'true'}), () => ({roll_only: false}), () => ({safe: true})), 'application');
+  assert.equal(selectLocalGate('/fixture', () => ({apple: true, apple_only: 'true'}), () => ({roll_only: false}), () => ({safe: true})), 'application');
+  assert.equal(selectLocalGate('/fixture', () => ({apple: true, apple_only: true}), () => ({roll_only: false}), () => ({safe: true})), 'apple');
+  assert.equal(selectLocalGate('/fixture', () => ({apple: true, apple_only: true}), () => ({roll_only: false}), () => ({safe: false})), 'application');
+  // The first short lane that claims the change takes it: the classifier never claims two.
+  assert.equal(selectLocalGate('/fixture', () => ({website_only: true, apple_only: true}), () => ({roll_only: false}), () => ({safe: true})), 'website');
+  assert.equal(selectLocalGate('/fixture', () => ({docs_only: true, apple_only: true}), () => ({roll_only: false}), () => ({safe: true})), 'documentation');
   await assert.rejects(main(['--base', 'HEAD']), /usage/);
 });
 

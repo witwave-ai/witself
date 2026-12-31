@@ -5,15 +5,18 @@ import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import test from 'node:test';
-import {REASONS, brochureFiles, classifyEvent, classifyLocal, classifyPaths, classifyChanges, parseChanges, parsePaths} from './ci-product-scope.mjs';
+import {REASONS, appleKinds, appleNamedOutside, applePrefix, brochureFiles, classifyCommit, classifyEvent, classifyLocal, classifyPaths, classifyChanges, isAppleFastLanePath, parseChanges, parsePaths} from './ci-product-scope.mjs';
 import {captureDocsSnapshot, collectDocsInputs, docsIndex as docsIndexPath, isDocsPath, testCoupledDocs} from './docs-scope.mjs';
 import {cleanupGitFixture, configureFixtureGit, fixtureGitArgs} from './test-support/git-fixture.mjs';
 import {findGoDocReferences} from './test-support/go-doc-references.mjs';
 
 const script = fileURLToPath(new URL('./ci-product-scope.mjs', import.meta.url));
-const site = {application: false, website: true, website_only: true, docs: false, docs_only: false, docs_index: false};
-const full = {application: true, website: true, website_only: false, docs: true, docs_only: false, docs_index: true};
-const application = {application: true, website: false, website_only: false, docs: false, docs_only: false, docs_index: false};
+const site = {application: false, website: true, website_only: true, docs: false, docs_only: false, docs_index: false, apple: false, apple_only: false};
+const full = {application: true, website: true, website_only: false, docs: true, docs_only: false, docs_index: true, apple: true, apple_only: false};
+const application = {application: true, website: false, website_only: false, docs: false, docs_only: false, docs_index: false, apple: false, apple_only: false};
+const apple = {...application, application: false, apple: true, apple_only: true};
+const mixedApple = {...application, apple: true};
+const applePath = 'apps/apple/WitSelf/WitSelfApp.swift';
 const mixedWebsite = {...application, website: true};
 const docs = {...application, application: false, docs: true, docs_only: true};
 const docsIndex = {...docs, docs_index: true};
@@ -47,6 +50,8 @@ function fixture(t, researchPath = docsPath) {
   write('cmd/witself/main.go', 'base application\n');
   write('docs/README.md', '# Docs\n');
   write(researchPath, '# Research\n');
+  write(applePath, '// base app\n');
+  write('apps/apple/ci_scripts/ci_post_clone.sh', '#!/bin/sh\n');
   const base = commit('base');
   return {cwd, git, write, commit, base};
 }
@@ -68,7 +73,7 @@ function docsMergeFixture(t, researchPath = docsPath) {
 
 test('docs event refusal reasons are an exact frozen contract', () => {
   assert(Object.isFrozen(REASONS));
-  assert.deepEqual(REASONS, ['merge-ref-unavailable', 'docs-checkout-mismatch', 'comparison-unavailable']);
+  assert.deepEqual(REASONS, ['merge-ref-unavailable', 'docs-checkout-mismatch', 'app-checkout-mismatch', 'comparison-unavailable']);
 });
 
 test('Git fixtures disable background maintenance for direct and indirect commands', t => {
@@ -293,7 +298,8 @@ test('CLI writes explicit outputs and fails closed for missing or malformed even
     }});
     const result = JSON.parse(stdout);
     assert.equal(readFileSync(outputPath, 'utf8'),
-      `application=${result.application}\nwebsite=${result.website}\nwebsite_only=${result.website_only}\ndocs=${result.docs}\ndocs_only=${result.docs_only}\ndocs_index=${result.docs_index}\n`);
+      `application=${result.application}\nwebsite=${result.website}\nwebsite_only=${result.website_only}\ndocs=${result.docs}\ndocs_only=${result.docs_only}\ndocs_index=${result.docs_index}\n` +
+      `apple=${result.apple}\napple_only=${result.apple_only}\n`);
     return result;
   };
   scope(run(), {...full, reason: 'event-unavailable'});
@@ -335,7 +341,8 @@ test('CLI reads the trimmed declared merge for PRs and never reads it for push',
     });
     const result = JSON.parse(stdout);
     assert.equal(readFileSync(outputPath, 'utf8'),
-      `application=${result.application}\nwebsite=${result.website}\nwebsite_only=${result.website_only}\ndocs=${result.docs}\ndocs_only=${result.docs_only}\ndocs_index=${result.docs_index}\n`);
+      `application=${result.application}\nwebsite=${result.website}\nwebsite_only=${result.website_only}\ndocs=${result.docs}\ndocs_only=${result.docs_only}\ndocs_index=${result.docs_index}\n` +
+      `apple=${result.apple}\napple_only=${result.apple_only}\n`);
     return result;
   };
   const event = pull(f.target, f.head);
@@ -869,6 +876,310 @@ test('docs collector rejects symlink parents, symlink sources, executable and mi
     assert.throws(() => collectDocsInputs(f.cwd), mutation);
     assert.throws(() => captureDocsSnapshot(f.cwd), mutation);
   }
+});
+
+// The WitSelf app lane.
+const appRecord = (path, status = 'M', oldMode = '100644', newMode = '100644') => ({
+  path, status, oldMode, newMode,
+  oldOID: status === 'A' ? '0'.repeat(40) : 'a'.repeat(40), newOID: status === 'D' ? '0'.repeat(40) : 'b'.repeat(40),
+});
+
+test('app lane takes regular files of named kinds below apps/apple and nothing else', () => {
+  assert(Object.isFrozen(appleKinds));
+  assert.deepEqual([...appleKinds], [...new Set(appleKinds)].sort(), 'the kinds are sorted and unique');
+  assert.equal(applePrefix, 'apps/apple/');
+  for (const kind of appleKinds) assert.equal(isAppleFastLanePath(`apps/apple/Folder/name.${kind}`), true, kind);
+  for (const path of [applePath, 'apps/apple/.gitignore', 'apps/apple/README.md', 'apps/apple/WitSelf.xcodeproj/project.pbxproj',
+    'apps/apple/WitSelf/Assets.xcassets/AppIcon.appiconset/Contents.json', 'apps/apple/ci_scripts/release.py',
+    'apps/apple/a b/odd name.swift']) {
+    assert.equal(isAppleFastLanePath(path), true, path);
+    scope(classifyChanges([appRecord(path)]), apple);
+  }
+  // Source that Go tooling compiles or vets, build and configuration files that a tool
+  // finds by name, a name without a kind, and every path that is not below the folder.
+  for (const path of ['apps/apple/tools/main.go', 'apps/apple/tools/asm.s', 'apps/apple/go.mod', 'apps/apple/go.sum',
+    'apps/apple/go.work', 'apps/apple/Makefile', 'apps/apple/Dockerfile', 'apps/apple/.gitattributes', 'apps/apple/.gitmodules',
+    'apps/apple/workflow.yml', 'apps/apple/config.yaml', 'apps/apple/script.mjs', 'apps/apple/tool.js', 'apps/apple/lib.c',
+    'apps/apple/name.swift.', 'apps/apple/name.', 'apps/apple/swift', 'apps/apple/.swift/file', 'apps/apple/NAME.SWIFT',
+    'apps/apple', 'apps/apple/', 'apps/applex/App.swift', 'apps/apple2/App.swift', 'apps/android/App.swift',
+    'xapps/apple/App.swift', 'App.swift', 'Apps/Apple/App.swift']) {
+    assert.equal(isAppleFastLanePath(path), false, path);
+  }
+  for (const path of ['apps/apple/tools/main.go', 'apps/apple/Makefile', 'apps/apple/.gitattributes', 'apps/apple/workflow.yml']) {
+    scope(classifyChanges([appRecord(path)]), mixedApple);
+    scope(classifyChanges([appRecord(applePath), appRecord(path)]), mixedApple);
+  }
+  for (const invalid of [undefined, null, 7, {}, [], '', '/apps/apple/App.swift', 'apps/apple/../App.swift', 'apps/apple//App.swift',
+    'apps/apple/./App.swift', 'apps/apple\\App.swift']) {
+    assert.equal(isAppleFastLanePath(invalid), false, String(invalid));
+  }
+});
+
+test('app additions, edits and deletions of regular files qualify; links, submodules, type changes and mode changes never do', () => {
+  for (const [status, oldMode, newMode] of [
+    ['A', '000000', '100644'], ['A', '000000', '100755'],
+    ['M', '100644', '100644'], ['M', '100755', '100755'],
+    ['D', '100644', '000000'], ['D', '100755', '000000'],
+  ]) {
+    assert.deepEqual(classifyChanges([appRecord(applePath, status, oldMode, newMode)]), {...apple, reason: 'app-only'},
+      `${status} ${oldMode} ${newMode}`);
+  }
+  for (const [status, oldMode, newMode] of [
+    ['A', '000000', '120000'], ['A', '000000', '160000'],
+    ['M', '100644', '100755'], ['M', '100755', '100644'],
+    ['M', '120000', '120000'], ['M', '160000', '160000'],
+    ['T', '100644', '120000'], ['T', '120000', '100644'], ['T', '100644', '160000'], ['T', '160000', '100644'],
+    ['D', '120000', '000000'], ['D', '160000', '000000'],
+    ['U', '100644', '100644'],
+  ]) {
+    const change = appRecord(applePath, status, oldMode, newMode);
+    assert.deepEqual(classifyChanges([change]), {...mixedApple, reason: 'application-or-shared-change'},
+      `${status} ${oldMode} ${newMode}`);
+    assert.deepEqual(classifyChanges([appRecord('apps/apple/README.md'), change]), {...mixedApple, reason: 'application-or-shared-change'},
+      `with a regular edit: ${status} ${oldMode} ${newMode}`);
+  }
+});
+
+test('path-only callers and empty or malformed comparisons never earn the app lane', () => {
+  scope(classifyPaths([applePath]), mixedApple);
+  scope(classifyPaths([applePath, 'apps/apple/README.md']), mixedApple);
+  scope(classifyPaths([]), full);
+  scope(classifyChanges([]), full);
+  for (const invalid of [[{...appRecord(applePath), newMode: '100600'}], [{...appRecord(applePath), status: 'R100'}],
+    [{...appRecord(applePath), path: 'apps/apple/../x.swift'}], [appRecord(applePath), null]]) {
+    scope(classifyChanges(invalid), full);
+  }
+});
+
+test('the app with a brochure, documentation or runtime change always requires application checks', () => {
+  for (const [path, extra] of [
+    ['cmd/witself/main.go', {}], ['web/product/content.mjs', {website: true}], [docsPath, {docs: true}],
+    ['docs/README.md', {docs: true, docs_index: true}], ['scripts/check-apple.sh', {}], ['.github/workflows/ci.yml', {website: true}],
+    ['apps/README.md', {}], ['apps/apple.md', {}], ['Makefile', {website: true}],
+  ]) {
+    assert.deepEqual(classifyChanges([appRecord(applePath), appRecord(path)]),
+      {...mixedApple, ...extra, reason: 'application-or-shared-change'}, path);
+    assert.deepEqual(classifyChanges([appRecord(path), appRecord(applePath)]),
+      {...mixedApple, ...extra, reason: 'application-or-shared-change'}, `${path} first`);
+  }
+  // Each short lane stands alone: together they are an application change.
+  for (const lane of [docs, site]) assert.equal(lane.apple || lane.apple_only, false);
+  scope(classifyChanges([appRecord('web/product/content.mjs')]), site);
+  scope(classifyChanges([appRecord(docsPath)]), docs);
+});
+
+test('app changes qualify for PR, push, and every local comparison layer', t => {
+  for (const [name, change] of [
+    ['edit', f => f.write(applePath, '// edited\n')],
+    ['add', f => f.write('apps/apple/WitSelf/New.swift', '// new\n')],
+    ['delete', f => rmSync(join(f.cwd, applePath))],
+    ['rename', f => { f.write('apps/apple/WitSelf/Renamed.swift', '// base app\n'); rmSync(join(f.cwd, applePath)); }],
+    ['hook edit', f => f.write('apps/apple/ci_scripts/ci_post_clone.sh', '#!/bin/sh\nexit 0\n')],
+  ]) {
+    const f = fixture(t);
+    change(f);
+    assert.deepEqual(classifyLocal(f.base, f.cwd), {...apple, reason: 'app-only'}, `${name}: unstaged`);
+    f.git('add', '--all');
+    assert.deepEqual(classifyLocal(f.base, f.cwd), {...apple, reason: 'app-only'}, `${name}: staged`);
+    const head = f.commit(name);
+    assert.deepEqual(classifyLocal(f.base, f.cwd), {...apple, reason: 'app-only'}, `${name}: committed`);
+    assert.deepEqual(classifyEvent('push', push(f.base, head), f.cwd), {...apple, reason: 'app-only'}, `${name}: push`);
+    assert.deepEqual(classifyEvent('pull_request', pull(f.base, head), f.cwd), {...apple, reason: 'app-only'}, `${name}: PR`);
+  }
+});
+
+test('app links, unknown kinds and outside changes never qualify in any local layer or event', t => {
+  // A link in the index, or in place of a tracked file, stops the local comparison before it
+  // classifies anything, with every check selected. An event has no working tree to distrust
+  // and reads the link's mode.
+  const linked = {...full, reason: 'nonregular-or-unmerged-index-file'};
+  for (const [name, change, extra = {}, indexed, working] of [
+    ['symbolic link', f => symlinkSync('WitSelfApp.swift', join(f.cwd, 'apps/apple/WitSelf/Link.swift')), {}, linked],
+    ['link replacing a file', f => { rmSync(join(f.cwd, applePath)); symlinkSync('../README.md', join(f.cwd, applePath)); }, {}, linked,
+      {...full, reason: 'nonregular-working-file'}],
+    ['Go source', f => f.write('apps/apple/tools/main.go', 'package main\n')],
+    ['unnamed kind', f => f.write('apps/apple/Makefile', 'all:\n')],
+    ['mode change', f => chmodSync(join(f.cwd, 'apps/apple/ci_scripts/ci_post_clone.sh'), 0o755)],
+    ['mode change with an edit', f => { f.write('apps/apple/ci_scripts/ci_post_clone.sh', '#!/bin/sh\nexit 0\n'); chmodSync(join(f.cwd, 'apps/apple/ci_scripts/ci_post_clone.sh'), 0o755); }],
+    ['runtime change beside the app', f => { f.write(applePath, '// edited\n'); f.write('cmd/witself/main.go', 'changed\n'); }],
+    ['brochure change beside the app', f => { f.write(applePath, '// edited\n'); f.write('web/product/content.mjs', 'changed\n'); }, {website: true}],
+  ]) {
+    const f = fixture(t);
+    const mixed = {...mixedApple, ...extra, reason: 'application-or-shared-change'};
+    change(f);
+    assert.deepEqual(classifyLocal(f.base, f.cwd), working ?? mixed, `${name}: unstaged`);
+    f.git('add', '--all');
+    assert.deepEqual(classifyLocal(f.base, f.cwd), indexed ?? mixed, `${name}: staged`);
+    const head = f.commit(name);
+    assert.deepEqual(classifyLocal(f.base, f.cwd), indexed ?? mixed, `${name}: committed`);
+    assert.deepEqual(classifyEvent('push', push(f.base, head), f.cwd), mixed, `${name}: push`);
+    assert.deepEqual(classifyEvent('pull_request', pull(f.base, head), f.cwd), mixed, `${name}: PR`);
+  }
+});
+
+test('an uncommitted reversal cannot hide a committed runtime change behind an app change', t => {
+  const f = fixture(t);
+  f.write('cmd/witself/main.go', 'changed\n');
+  f.write(applePath, '// edited\n');
+  f.commit('mixed');
+  f.write('cmd/witself/main.go', 'base application\n');
+  assert.deepEqual(classifyLocal(f.base, f.cwd), {...mixedApple, reason: 'application-or-shared-change'});
+  f.git('add', '--all');
+  assert.deepEqual(classifyLocal(f.base, f.cwd), {...mixedApple, reason: 'application-or-shared-change'});
+});
+
+test('app PR and local comparisons use the merge base when main advances', t => {
+  const f = fixture(t);
+  f.git('switch', '--quiet', '-c', 'app');
+  f.write(applePath, '// branch\n');
+  const head = f.commit('app');
+  f.git('switch', '--quiet', 'main');
+  f.write('cmd/witself/main.go', 'unrelated main update\n');
+  const movedBase = f.commit('main moves');
+  f.git('switch', '--quiet', 'app');
+  assert.deepEqual(classifyEvent('pull_request', pull(movedBase, head), f.cwd), {...apple, reason: 'app-only'});
+  assert.deepEqual(classifyLocal('main', f.cwd), {...apple, reason: 'app-only'});
+});
+
+test('app event grants bind to head checkout or the exact declared PR test merge', async t => {
+  const f = fixture(t);
+  f.git('switch', '--quiet', '-c', 'app');
+  f.write(applePath, '// branch\n');
+  const head = f.commit('app');
+  f.git('switch', '--quiet', 'main');
+  f.write('cmd/witself/main.go', 'main advances\n');
+  const target = f.commit('new base');
+  f.git('-c', 'commit.gpgsign=false', 'merge', '--quiet', '--no-ff', 'app', '-m', 'synthetic test merge');
+  const merge = f.git('rev-parse', 'HEAD');
+  const tree = f.git('rev-parse', `${merge}^{tree}`);
+  const reversed = f.git('commit-tree', tree, '-p', head, '-p', target, '-m', 'reversed parents');
+  const differentBase = f.git('commit-tree', tree, '-p', f.base, '-p', head, '-m', 'different base');
+  f.write('cmd/witself/main.go', 'later runtime commit\n');
+  const later = f.commit('later');
+  const granted = {expected: apple, reason: 'app-only'};
+  const cases = [
+    {name: 'head checkout needs no declared merge', checkout: head, payload: null, ...granted},
+    {name: 'payload null without declared merge', payload: null, reason: 'merge-ref-unavailable'},
+    {name: 'payload absent without declared merge', reason: 'merge-ref-unavailable'},
+    {name: 'payload null with exact declared merge', payload: null, declared: merge, ...granted},
+    {name: 'payload with the exact merge', payload: merge, ...granted},
+    {name: 'declared base commit is not the merge', payload: null, declared: target, reason: 'app-checkout-mismatch'},
+    {name: 'declared reversed parents refuse at the parent check', payload: null, declared: reversed, checkout: reversed, reason: 'app-checkout-mismatch'},
+    {name: 'declared different base refuses at the parent check', payload: null, declared: differentBase, checkout: differentBase, reason: 'app-checkout-mismatch'},
+    {name: 'payload governs mismatch even when declared merge matches checkout', payload: target, declared: merge, reason: 'app-checkout-mismatch'},
+    {name: 'well-formed unavailable payload cannot be replaced by declared merge', payload: 'f'.repeat(40), declared: merge, reason: 'comparison-unavailable'},
+    {name: 'declared merge cannot authorize a later checkout', payload: null, declared: merge, checkout: later, reason: 'app-checkout-mismatch'},
+    {name: 'payload merge cannot authorize a later checkout', payload: merge, checkout: later, reason: 'app-checkout-mismatch'},
+  ];
+  for (const row of cases) await t.test(row.name, () => {
+    f.git('switch', '--quiet', '--detach', row.checkout ?? merge);
+    const event = pull(target, head);
+    if (row.payload !== undefined) event.pull_request.merge_commit_sha = row.payload;
+    const result = classifyEvent('pull_request', event, f.cwd, row.declared);
+    assert.deepEqual(result, {...(row.expected ?? full), reason: row.reason}, row.name);
+    if (!result.apple_only) assert(REASONS.includes(result.reason), 'refusal is in the frozen contract');
+  });
+  await t.test('a push run validates the pushed commit, not another checkout', () => {
+    f.git('switch', '--quiet', '--detach', head);
+    assert.deepEqual(classifyEvent('push', push(f.base, head), f.cwd), {...apple, reason: 'app-only'});
+    f.git('switch', '--quiet', '--detach', later);
+    assert.deepEqual(classifyEvent('push', push(f.base, head), f.cwd), {...full, reason: 'app-checkout-mismatch'});
+  });
+});
+
+// scripts/nearest-application-run.sh asks about one commit of main at a time: was its own change,
+// against its first parent, one that the product's checks had to run for?
+test('one commit is classified by its own change against its first parent', t => {
+  const f = fixture(t);
+  f.write(applePath, '// app change\n');
+  const app = f.commit('app');
+  f.write('cmd/witself/main.go', 'application change\n');
+  const product = f.commit('product');
+  f.write('web/product/content.mjs', 'brochure change\n');
+  const brochure = f.commit('brochure');
+  f.write(docsPath, '# Research change\n');
+  const research = f.commit('research');
+  f.write(applePath, '// app change beside the product\n');
+  f.write('cmd/witself/main.go', 'application change beside the app\n');
+  const both = f.commit('both');
+  f.git('-c', 'commit.gpgsign=false', 'commit', '--quiet', '--allow-empty', '-m', 'empty');
+  const empty = f.git('rev-parse', 'HEAD');
+
+  scope(classifyCommit(app, f.cwd), {...apple, reason: 'app-only'});
+  scope(classifyCommit(product, f.cwd), {...application, reason: 'application-or-shared-change'});
+  scope(classifyCommit(brochure, f.cwd), {...site, reason: 'brochure-only'});
+  scope(classifyCommit(research, f.cwd), {...docs, reason: 'research-docs-only'});
+  scope(classifyCommit(both, f.cwd), {...mixedApple, reason: 'application-or-shared-change'});
+  // Only the commit's own change counts, not what its ancestors changed.
+  scope(classifyCommit(research, f.cwd), classifyChanges(parseChanges(execFileSync('git', fixtureGitArgs(
+    ['diff', '--no-renames', '--raw', '--abbrev=40', '-z', `${brochure}`, `${research}`, '--']), {cwd: f.cwd}))));
+  // No change is not "no application change", and neither is a commit that cannot be compared.
+  scope(classifyCommit(empty, f.cwd), {...full, reason: 'empty-comparison'});
+  scope(classifyCommit(f.base, f.cwd), {...full, reason: 'comparison-unavailable'});
+  for (const unknown of ['0'.repeat(40), 'no-such-ref', '--all', '', undefined, 7]) {
+    scope(classifyCommit(unknown, f.cwd), {...full, reason: 'comparison-unavailable'});
+  }
+  scope(classifyCommit(app, join(f.cwd, 'no-such-directory')), {...full, reason: 'comparison-unavailable'});
+
+  // The checkout is not read: what is staged, changed or untracked does not change the answer.
+  f.write('cmd/witself/main.go', 'not committed\n');
+  f.write('cmd/witself/untracked.go', 'untracked\n');
+  f.git('add', 'cmd/witself/main.go');
+  scope(classifyCommit(app, f.cwd), {...apple, reason: 'app-only'});
+  f.git('reset', '--quiet', '--hard', 'HEAD');
+  rmSync(join(f.cwd, 'cmd/witself/untracked.go'));
+
+  // A merge is compared with its first parent: the line of main.
+  f.git('switch', '--quiet', '-c', 'side', app);
+  f.write('cmd/witself/main.go', 'side application change\n');
+  f.commit('side');
+  f.git('switch', '--quiet', '-c', 'line', app);
+  f.write(applePath, '// app change on the line\n');
+  const line = f.commit('line');
+  f.git('-c', 'commit.gpgsign=false', 'merge', '--quiet', '--no-ff', 'side', '-m', 'merge the side');
+  const merge = f.git('rev-parse', 'HEAD');
+  assert.equal(f.git('rev-parse', `${merge}^1`), line);
+  scope(classifyCommit(merge, f.cwd), {...application, reason: 'application-or-shared-change'});
+  scope(classifyCommit(line, f.cwd), {...apple, reason: 'app-only'});
+});
+
+test('the command line answers about one commit and sets no workflow output', t => {
+  const f = fixture(t);
+  f.write(applePath, '// app change\n');
+  const app = f.commit('app');
+  const outputPath = join(f.cwd, 'github-output');
+  const run = (...args) => spawnSync(process.execPath, [script, ...args], {
+    cwd: f.cwd, encoding: 'utf8', env: {...process.env, GITHUB_OUTPUT: outputPath, GITHUB_EVENT_NAME: 'push', GITHUB_EVENT_PATH: join(f.cwd, 'no-event')},
+  });
+  const answer = run('--commit', app);
+  assert.equal(answer.status, 0, answer.stderr);
+  assert.deepEqual(JSON.parse(answer.stdout), {...apple, reason: 'app-only'});
+  assert.equal(answer.stdout.trim().split('\n').length, 1, 'one line');
+  assert.equal(existsSync(outputPath), false, 'a question about history sets no workflow output');
+  assert.deepEqual(JSON.parse(run('--commit', f.base).stdout), {...full, reason: 'comparison-unavailable'});
+  for (const args of [['--commit'], ['--commit', app, 'extra'], ['--commits', app]]) {
+    const wrong = run(...args);
+    assert.notEqual(wrong.status, 0, `${args.join(' ')} is a wrong call`);
+    assert.match(wrong.stderr, /usage: ci-product-scope\.mjs \[--base origin\/main \| --commit SHA\]/);
+    assert.equal(existsSync(outputPath), false);
+  }
+});
+
+// The lane rests on one fact: no product check reads a file below apps/apple by name. A file
+// outside the folder that starts to name it may have made that false. Read what it reads, then
+// either list it here or keep the app's files out of the lane.
+test('app_named_outside', () => {
+  assert(Object.isFrozen(appleNamedOutside));
+  assert.deepEqual([...appleNamedOutside], [...new Set(appleNamedOutside)].sort(), 'the list is sorted and unique');
+  const needle = Buffer.from('apps/apple');
+  const tracked = parsePaths(execFileSync('git', fixtureGitArgs(['ls-files', '-z']), {cwd: repositoryRoot, maxBuffer: 64 * 1024 * 1024}));
+  assert(tracked.some(path => path.startsWith(applePrefix)), 'the app is tracked');
+  const naming = tracked.filter(path => !path.startsWith(applePrefix)).filter(path => {
+    const info = lstatSync(join(repositoryRoot, path), {throwIfNoEntry: false});
+    return info?.isFile() && readFileSync(join(repositoryRoot, path)).includes(needle);
+  });
+  assert.deepEqual(naming, [...appleNamedOutside],
+    'app_named_outside: exactly the listed files outside apps/apple may name it');
 });
 
 function mainProbe(path, cwd) {

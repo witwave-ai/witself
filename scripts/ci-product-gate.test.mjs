@@ -7,23 +7,30 @@ import {dirname, join} from 'node:path';
 import test from 'node:test';
 import {assertGate} from './ci-product-gate.mjs';
 
+const none = {apple: false, apple_only: false};
 const lanes = {
-  brochure: {application: false, docs: false, docs_index: false, docs_only: false, website: true, website_only: true},
-  docs: {application: false, docs: true, docs_index: false, docs_only: true, website: false, website_only: false},
-  index: {application: false, docs: true, docs_index: true, docs_only: true, website: false, website_only: false},
-  application: {application: true, docs: false, docs_index: false, docs_only: false, website: false, website_only: false},
-  mixed: {application: true, docs: false, docs_index: false, docs_only: false, website: true, website_only: false},
-  'docs-code': {application: true, docs: true, docs_index: false, docs_only: false, website: false, website_only: false},
-  'docs-brochure': {application: true, docs: true, docs_index: false, docs_only: false, website: true, website_only: false},
-  unknown: {application: true, docs: true, docs_index: true, docs_only: false, website: true, website_only: false},
+  brochure: {application: false, docs: false, docs_index: false, docs_only: false, website: true, website_only: true, ...none},
+  docs: {application: false, docs: true, docs_index: false, docs_only: true, website: false, website_only: false, ...none},
+  index: {application: false, docs: true, docs_index: true, docs_only: true, website: false, website_only: false, ...none},
+  app: {application: false, docs: false, docs_index: false, docs_only: false, website: false, website_only: false, apple: true, apple_only: true},
+  application: {application: true, docs: false, docs_index: false, docs_only: false, website: false, website_only: false, ...none},
+  mixed: {application: true, docs: false, docs_index: false, docs_only: false, website: true, website_only: false, ...none},
+  'docs-code': {application: true, docs: true, docs_index: false, docs_only: false, website: false, website_only: false, ...none},
+  'docs-brochure': {application: true, docs: true, docs_index: false, docs_only: false, website: true, website_only: false, ...none},
+  'app-code': {application: true, docs: false, docs_index: false, docs_only: false, website: false, website_only: false, apple: true, apple_only: false},
+  'app-brochure': {application: true, docs: false, docs_index: false, docs_only: false, website: true, website_only: false, apple: true, apple_only: false},
+  'app-docs': {application: true, docs: true, docs_index: false, docs_only: false, website: false, website_only: false, apple: true, apple_only: false},
+  unknown: {application: true, docs: true, docs_index: true, docs_only: false, website: true, website_only: false, apple: true, apple_only: false},
 };
 
+// The WitSelf app's job is `apple`. `app-first` and `app-second` stand for application jobs.
 function needs(lane = 'brochure') {
-  const {application, docs, website} = lanes[lane];
+  const {application, docs, website, apple} = lanes[lane];
   return {
     changes: {result: 'success', outputs: Object.fromEntries(Object.entries(lanes[lane]).map(([key, value]) => [key, String(value)]))},
     website: {result: website ? 'success' : 'skipped'},
     docs: {result: docs ? 'success' : 'skipped'},
+    apple: {result: apple ? 'success' : 'skipped'},
     'app-first': {result: application ? 'success' : 'skipped'},
     'app-second': {result: application ? 'success' : 'skipped'},
   };
@@ -33,7 +40,8 @@ test('only successful applicable gates and deliberately skipped inapplicable gat
   assert.equal(assertGate(needs('brochure')), 'brochure-only');
   assert.equal(assertGate(needs('docs')), 'docs-only');
   assert.equal(assertGate(needs('index')), 'docs-only');
-  for (const lane of ['application', 'mixed', 'docs-code', 'docs-brochure', 'unknown']) {
+  assert.equal(assertGate(needs('app')), 'app-only');
+  for (const lane of ['application', 'mixed', 'docs-code', 'docs-brochure', 'app-code', 'app-brochure', 'app-docs', 'unknown']) {
     assert.equal(assertGate(needs(lane)), 'application');
   }
 });
@@ -62,27 +70,39 @@ test('missing outputs or booleans other than exact strings fail closed', () => {
   assert.throws(() => assertGate(value));
 });
 
-test('the complete scope truth table cannot waive application, documentation, or website validation', () => {
-  const names = ['application', 'docs', 'docs_index', 'docs_only', 'website', 'website_only'];
+test('the complete scope truth table cannot waive application, documentation, website, or app validation', () => {
+  const names = ['application', 'docs', 'docs_index', 'docs_only', 'website', 'website_only', 'apple', 'apple_only'];
+  let passed = 0;
   for (let mask = 0; mask < 2 ** names.length; mask++) {
     const scope = Object.fromEntries(names.map((name, index) => [name, Boolean(mask & (1 << index))]));
     const value = needs();
     value.changes.outputs = Object.fromEntries(Object.entries(scope).map(([name, flag]) => [name, String(flag)]));
     value.website.result = scope.website ? 'success' : 'skipped';
     value.docs.result = scope.docs ? 'success' : 'skipped';
+    value.apple.result = scope.apple ? 'success' : 'skipped';
     value['app-first'].result = value['app-second'].result = scope.application ? 'success' : 'skipped';
-    const validApplication = scope.application && !scope.docs_only && !scope.website_only && (!scope.docs_index || scope.docs);
-    const validDocs = !scope.application && scope.docs && scope.docs_only && !scope.website && !scope.website_only;
-    const validBrochure = !scope.application && !scope.docs && !scope.docs_index && !scope.docs_only && scope.website && scope.website_only;
+    const validApplication = scope.application && !scope.docs_only && !scope.website_only && !scope.apple_only &&
+      (!scope.docs_index || scope.docs);
+    const validDocs = !scope.application && scope.docs && scope.docs_only && !scope.website && !scope.website_only &&
+      !scope.apple && !scope.apple_only;
+    const validBrochure = !scope.application && !scope.docs && !scope.docs_index && !scope.docs_only && scope.website &&
+      scope.website_only && !scope.apple && !scope.apple_only;
+    const validApp = !scope.application && scope.apple && scope.apple_only && !scope.docs && !scope.docs_index &&
+      !scope.docs_only && !scope.website && !scope.website_only;
     const label = JSON.stringify(scope);
-    if (validApplication || validDocs || validBrochure) assert.doesNotThrow(() => assertGate(value), label);
-    else assert.throws(() => assertGate(value), label);
+    if (validApplication || validDocs || validBrochure || validApp) {
+      assert.doesNotThrow(() => assertGate(value), label);
+      passed++;
+    } else assert.throws(() => assertGate(value), label);
   }
+  // Application: docs and docs_index give three states, website and apple two each. Then
+  // documentation with and without its index, the brochure, and the app.
+  assert.equal(passed, 3 * 2 * 2 + 2 + 1 + 1);
 });
 
 test('each documentation, website, and application dependency must match its exact applicable result', () => {
   for (const lane of Object.keys(lanes)) {
-    for (const key of ['website', 'docs', 'app-first', 'app-second']) {
+    for (const key of ['website', 'docs', 'apple', 'app-first', 'app-second']) {
       const expected = needs(lane)[key].result;
       for (const status of [undefined, null, '', 'success', 'failure', 'cancelled', 'skipped', 'neutral', 'timed_out', 'in_progress']) {
         if (status === expected) continue;
@@ -97,7 +117,7 @@ test('each documentation, website, and application dependency must match its exa
 test('absent documentation, website, and application result objects fail closed', () => {
   for (const lane of Object.keys(lanes)) {
     for (const replacement of [undefined, null, {}]) {
-      for (const key of ['website', 'docs', 'app-first']) {
+      for (const key of ['website', 'docs', 'apple', 'app-first']) {
         const value = needs(lane);
         value[key] = replacement;
         assert.throws(() => assertGate(value), `${lane}: missing ${key}`);
@@ -124,7 +144,11 @@ test('CLI exits unsuccessfully for malformed or missing dependency input', () =>
   const script = fileURLToPath(new URL('./ci-product-gate.mjs', import.meta.url));
   for (const input of ['', 'not json', 'null', '{}',
     JSON.stringify({...needs(), website: {result: 'failure'}}),
-    JSON.stringify({...needs('docs'), docs: {result: 'failure'}})]) {
+    JSON.stringify({...needs('docs'), docs: {result: 'failure'}}),
+    JSON.stringify({...needs('app'), apple: {result: 'failure'}}),
+    JSON.stringify({...needs('app'), apple: {result: 'skipped'}}),
+    JSON.stringify({...needs('app-code'), apple: {result: 'skipped'}}),
+    JSON.stringify({...needs('application'), apple: {result: 'success'}})]) {
     assert.throws(() => execFileSync(process.execPath, [script], {
       env: {...process.env, NEEDS_JSON: input}, stdio: ['ignore', 'pipe', 'pipe'],
     }));
@@ -132,7 +156,9 @@ test('CLI exits unsuccessfully for malformed or missing dependency input', () =>
   for (const [lane, message] of [
     ['brochure', /PASS: brochure-only change; website validation succeeded/],
     ['docs', /PASS: docs-only change; documentation validation succeeded/],
-    ['docs-code', /PASS: all required application gates and any affected documentation and website validation succeeded/],
+    ['app', /PASS: app-only change; WitSelf app validation succeeded; application gates are not applicable/],
+    ['docs-code', /PASS: all required application gates and any affected documentation, website and WitSelf app validation succeeded/],
+    ['app-code', /PASS: all required application gates and any affected documentation, website and WitSelf app validation succeeded/],
   ]) {
     const output = execFileSync(process.execPath, [script], {
       env: {...process.env, NEEDS_JSON: JSON.stringify(needs(lane))}, encoding: 'utf8',

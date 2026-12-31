@@ -454,6 +454,29 @@ function assertDocsJob(job) {
   assert.equal(checks[0]['continue-on-error'], undefined);
 }
 
+// The WitSelf app's checks run for every change that reaches apps/apple, mixed or not.
+// These runners have no Xcode, so the job may not claim the build: it runs the one
+// command the local gate runs, without the setting that makes a missing Xcode fatal.
+function assertAppleJob(job) {
+  const label = 'WitSelf app validation';
+  assert(job, 'Missing WitSelf app validation job');
+  needs(job, ['changes'], label);
+  assert.equal(expression(job.if), "needs.changes.outputs.apple == 'true'", 'Every change that reaches the app is validated');
+  assert.equal(job['runs-on'], 'ubuntu-24.04');
+  assert.equal(job['continue-on-error'], undefined);
+  assert.equal(job.services, undefined, 'WitSelf app validation needs no database or container service');
+  assert.equal(job.env, undefined, 'WitSelf app validation needs no job environment');
+  assert.equal(job.environment, undefined, 'WitSelf app validation cannot enter a deployment environment');
+  assert(!JSON.stringify(job).includes('secrets.'), 'WitSelf app validation receives no secrets');
+  assert.equal(action(job, 'actions/checkout@', label).with['persist-credentials'], false);
+  assert.equal(action(job, 'actions/setup-node@', label).with['node-version'], 22);
+  const checks = job.steps.filter(step => step.run !== undefined);
+  assert.deepEqual(checks.map(step => step.run), ['make check-apple'], 'Local and CI app checks share one command');
+  assert.equal(checks[0].if, undefined);
+  assert.equal(checks[0]['continue-on-error'], undefined);
+  assert.equal(checks[0].env, undefined, 'CI cannot require or claim an Xcode it does not have');
+}
+
 const checkpointStage = 'Test Local Checkpoint command and require complete results';
 const checkpointTest = "go test -json ./cmd/witself -run '^TestLocalCheckpoint' -count=1 -timeout=10m";
 const checkpointPlatforms = {
@@ -2188,10 +2211,11 @@ function assertWorkflowContracts(sources) {
   assert.equal(ci.on.pull_request, null, 'CI PR cannot have a path filter');
   assert.deepEqual(ci.permissions, {contents: 'read'});
   assertCIConcurrency(ci);
-  assertClassifier(ci.jobs.changes, ['application', 'docs', 'docs_index', 'docs_only', 'website', 'website_only'], 'ci changes');
+  assertClassifier(ci.jobs.changes, ['apple', 'apple_only', 'application', 'docs', 'docs_index', 'docs_only', 'website', 'website_only'], 'ci changes');
   assertMergeRefLookup(ci);
   assertWebsiteCall(ci.jobs.website, 'ci website');
   assertDocsJob(ci.jobs.docs);
+  assertAppleJob(ci.jobs.apple);
   // Style and strict audit of the rendered formulae do not depend on the processor; the job stays on
   // macOS, on the pinned pool that hands out runners (the floating arm64 label left it unacquired).
   assert.equal(ci.jobs['homebrew-formula-full']?.['runs-on'], 'macos-15-intel', 'homebrew-formula-full: Homebrew audit runs on pinned Intel macOS');
@@ -2208,7 +2232,7 @@ function assertWorkflowContracts(sources) {
     const job = ci.jobs[id];
     assert(job, `Missing required wrapper: ${id}`);
     assert.equal(expression(job.if), 'always()', `${id}: required check must report despite failed or skipped dependencies`);
-    needs(job, ['changes', 'website', 'docs', ...dependencies], id);
+    needs(job, ['changes', 'website', 'docs', 'apple', ...dependencies], id);
     assert.equal(job['continue-on-error'], undefined, `${id}: required gate cannot ignore failure`);
     const guard = job.steps.filter(step => step.run === 'node scripts/ci-product-gate.mjs');
     assert.equal(guard.length, 1, `${id}: strict helper runs exactly once`);
@@ -2428,6 +2452,7 @@ test('either Windows job blocks go on failure and both skip brochure-only and do
   for (const [path, application] of [
     ['web/product/content.mjs', false],
     ['docs/research/local-cell/implementation-plan.md', false],
+    ['apps/apple/WitSelf/WitSelfApp.swift', false],
     ['.github/workflows/ci.yml', true],
     ['scripts/ci-go-test-json-check.mjs', true],
   ]) {
@@ -2441,6 +2466,7 @@ test('either Windows job blocks go on failure and both skip brochure-only and do
       changes: {result: 'success', outputs},
       docs: {result: scope.docs ? 'success' : 'skipped'},
       website: {result: scope.website ? 'success' : 'skipped'},
+      apple: {result: scope.apple ? 'success' : 'skipped'},
       ...Object.fromEntries(wrapperDependencies.go.map(id => [id, {result: application ? 'success' : 'skipped'}])),
     };
     assert.doesNotThrow(() => assertGate(results), path);
@@ -2458,6 +2484,7 @@ test('either non-store Go job blocks go on failure and both skip brochure-only a
   for (const [path, application] of [
     ['web/product/content.mjs', false],
     ['docs/research/local-cell/implementation-plan.md', false],
+    ['apps/apple/WitSelf/WitSelfApp.swift', false],
     ['.github/workflows/ci.yml', true],
     ['scripts/ci-go-rest-packages.sh', true],
     ['internal/localcell/checkpoint.go', true],
@@ -2472,6 +2499,7 @@ test('either non-store Go job blocks go on failure and both skip brochure-only a
       changes: {result: 'success', outputs},
       docs: {result: scope.docs ? 'success' : 'skipped'},
       website: {result: scope.website ? 'success' : 'skipped'},
+      apple: {result: scope.apple ? 'success' : 'skipped'},
       ...Object.fromEntries(wrapperDependencies.go.map(id => [id, {result: application ? 'success' : 'skipped'}])),
     };
     assert.doesNotThrow(() => assertGate(results), path);
@@ -2490,6 +2518,7 @@ for (const id of ['localcell-unix', 'macos-arm64-native']) test(`native ${id} fa
   for (const [path, application] of [
     ['web/product/content.mjs', false],
     ['docs/research/local-cell/implementation-plan.md', false],
+    ['apps/apple/WitSelf/WitSelfApp.swift', false],
     ['.github/workflows/ci.yml', true],
     ['scripts/ci-postgres16-unix.sh', true],
     ['scripts/ci-postgres16-unix.json', true],
@@ -2505,6 +2534,7 @@ for (const id of ['localcell-unix', 'macos-arm64-native']) test(`native ${id} fa
       changes: {result: 'success', outputs},
       docs: {result: scope.docs ? 'success' : 'skipped'},
       website: {result: scope.website ? 'success' : 'skipped'},
+      apple: {result: scope.apple ? 'success' : 'skipped'},
       ...Object.fromEntries(wrapperDependencies.go.map(id => [id, {result: application ? 'success' : 'skipped'}])),
     };
     assert.doesNotThrow(() => assertGate(results), path);
@@ -2516,16 +2546,31 @@ for (const id of ['localcell-unix', 'macos-arm64-native']) test(`native ${id} fa
 
 test('classified docs, mixed, and checker changes preserve every required wrapper and publication fence', () => {
   const research = 'docs/research/local-cell/notes.md';
+  const app = 'apps/apple/WitSelf/WitSelfApp.swift';
+  const none = {apple: false, apple_only: false};
   const cases = [
-    {paths: [research], application: false, docs: true, docs_index: false, docs_only: true, website: false, website_only: false},
-    {paths: ['docs/README.md'], application: false, docs: true, docs_index: true, docs_only: true, website: false, website_only: false},
-    {paths: [research, 'web/product/content.mjs'], application: true, docs: true, docs_index: false, docs_only: false, website: true, website_only: false},
-    {paths: [research, 'internal/store/transcripts.go'], application: true, docs: true, docs_index: false, docs_only: false, website: false, website_only: false},
-    {paths: ['web/product/content.mjs'], application: false, docs: false, docs_index: false, docs_only: false, website: true, website_only: true},
+    {paths: [research], application: false, docs: true, docs_index: false, docs_only: true, website: false, website_only: false, ...none},
+    {paths: ['docs/README.md'], application: false, docs: true, docs_index: true, docs_only: true, website: false, website_only: false, ...none},
+    {paths: [research, 'web/product/content.mjs'], application: true, docs: true, docs_index: false, docs_only: false, website: true, website_only: false, ...none},
+    {paths: [research, 'internal/store/transcripts.go'], application: true, docs: true, docs_index: false, docs_only: false, website: false, website_only: false, ...none},
+    {paths: ['web/product/content.mjs'], application: false, docs: false, docs_index: false, docs_only: false, website: true, website_only: true, ...none},
     ...['scripts/check-docs.mjs', 'scripts/run-docs-check.mjs'].map(path => ({
-      paths: [path], application: true, docs: false, docs_index: false, docs_only: false, website: false, website_only: false,
+      paths: [path], application: true, docs: false, docs_index: false, docs_only: false, website: false, website_only: false, ...none,
     })),
-    {paths: ['docs/README.md', '.github/workflows/ci.yml'], application: true, docs: true, docs_index: true, docs_only: false, website: true, website_only: false},
+    // The app's own check scripts are product files, and a change of them also runs the app's checks.
+    ...['scripts/check-apple.sh', 'scripts/test-check-apple.sh'].map(path => ({
+      paths: [path], application: true, docs: false, docs_index: false, docs_only: false, website: false, website_only: false, apple: true, apple_only: false,
+    })),
+    {paths: ['docs/README.md', '.github/workflows/ci.yml'], application: true, docs: true, docs_index: true, docs_only: false, website: true, website_only: false, ...none},
+    // The app alone takes its own lane. With anything else, or with a kind of file the lane
+    // does not name, every application gate runs and the app is validated as well.
+    {paths: [app], application: false, docs: false, docs_index: false, docs_only: false, website: false, website_only: false, apple: true, apple_only: true},
+    {paths: [app, 'apps/apple/ci_scripts/release.py'], application: false, docs: false, docs_index: false, docs_only: false, website: false, website_only: false, apple: true, apple_only: true},
+    {paths: [app, 'internal/store/transcripts.go'], application: true, docs: false, docs_index: false, docs_only: false, website: false, website_only: false, apple: true, apple_only: false},
+    {paths: [app, 'web/product/content.mjs'], application: true, docs: false, docs_index: false, docs_only: false, website: true, website_only: false, apple: true, apple_only: false},
+    {paths: [app, research], application: true, docs: true, docs_index: false, docs_only: false, website: false, website_only: false, apple: true, apple_only: false},
+    {paths: ['apps/apple/Makefile'], application: true, docs: false, docs_index: false, docs_only: false, website: false, website_only: false, apple: true, apple_only: false},
+    {paths: ['apps/apple/tools/main.go'], application: true, docs: false, docs_index: false, docs_only: false, website: false, website_only: false, apple: true, apple_only: false},
   ];
   for (const {paths, ...expected} of cases) {
     const {reason, ...scope} = classifyChanges(paths.map(path => ({
@@ -2537,6 +2582,7 @@ test('classified docs, mixed, and checker changes preserve every required wrappe
     const context = Object.fromEntries(Object.entries(outputs).map(([key, flag]) => [`needs.changes.outputs.${key}`, flag]));
     assert.equal(evaluateExpression(workflows['ci.yml'].jobs.docs.if, context), scope.docs);
     assert.equal(evaluateExpression(workflows['ci.yml'].jobs.website.if, context), scope.website);
+    assert.equal(evaluateExpression(workflows['ci.yml'].jobs.apple.if, context), scope.apple, `${paths}: app validation`);
     for (const id of fullJobs) {
       assert.equal(evaluateExpression(expression(workflows['ci.yml'].jobs[id].if).replace(/^always\(\) && /, ''), context), scope.application, `${paths}: ${id}`);
     }
@@ -2545,17 +2591,22 @@ test('classified docs, mixed, and checker changes preserve every required wrappe
         changes: {result: 'success', outputs},
         docs: {result: scope.docs ? 'success' : 'skipped'},
         website: {result: scope.website ? 'success' : 'skipped'},
+        apple: {result: scope.apple ? 'success' : 'skipped'},
         ...Object.fromEntries(dependencies.map(name => [name, {result: scope.application ? 'success' : 'skipped'}])),
       };
-      assert.equal(assertGate(results), scope.docs_only ? 'docs-only' : scope.website_only ? 'brochure-only' : 'application', `${paths}: ${id}`);
+      assert.equal(assertGate(results),
+        scope.docs_only ? 'docs-only' : scope.website_only ? 'brochure-only' : scope.apple_only ? 'app-only' : 'application', `${paths}: ${id}`);
       for (const status of ['failure', 'cancelled', undefined]) {
         assert.throws(() => assertGate({...results, docs: {result: status}}), `${paths}: ${id} cannot hide documentation ${status}`);
+        assert.throws(() => assertGate({...results, apple: {result: status}}), `${paths}: ${id} cannot hide app validation ${status}`);
       }
-      assert.throws(() => {
+      assert.throws(() => assertGate({...results, apple: {result: scope.apple ? 'skipped' : 'success'}}),
+        {message: /WitSelf app validation did not match its scope/}, `${paths}: ${id} app validation must match its scope`);
+      for (const name of ['docs', 'apple']) assert.throws(() => {
         const missing = {...results};
-        delete missing.docs;
+        delete missing[name];
         assertGate(missing);
-      }, `${paths}: ${id} cannot omit documentation result`);
+      }, `${paths}: ${id} cannot omit the ${name} result`);
     }
     assert.equal(evaluateExpression(workflows['product-site.yml'].jobs.deploy.if, {
       ...context,
@@ -3197,6 +3248,20 @@ const mutations = [
     `missing required documentation dependency from ${id}`,
     data => { data['ci.yml'].jobs[id].needs = data['ci.yml'].jobs[id].needs.filter(dependency => dependency !== 'docs'); },
   ]),
+  ...Object.keys(wrapperDependencies).map(id => [
+    `missing required app dependency from ${id}`,
+    data => { data['ci.yml'].jobs[id].needs = data['ci.yml'].jobs[id].needs.filter(dependency => dependency !== 'apple'); },
+  ]),
+  ['wrong app output forwarding', data => { data['ci.yml'].jobs.changes.outputs.apple = '${{ steps.scope.outputs.apple_only }}'; }],
+  ['missing app-only output', data => { delete data['ci.yml'].jobs.changes.outputs.apple_only; }],
+  ['mixed app validation skipped', data => { data['ci.yml'].jobs.apple.if = "needs.changes.outputs.apple_only == 'true'"; }],
+  ['app validation follows the application lane', data => { data['ci.yml'].jobs.apple.if = "needs.changes.outputs.application == 'true'"; }],
+  ['different local and CI app gate', data => { data['ci.yml'].jobs.apple.steps.at(-1).run = 'echo passed'; }],
+  ['app failure ignored', data => { data['ci.yml'].jobs.apple.steps.at(-1)['continue-on-error'] = true; }],
+  ['app check skipped', data => { data['ci.yml'].jobs.apple.steps.at(-1).if = 'false'; }],
+  ['app job failure ignored', data => { data['ci.yml'].jobs.apple['continue-on-error'] = true; }],
+  ['app job claims an Xcode it does not have', data => { data['ci.yml'].jobs.apple.steps.at(-1).env = {WITSELF_TEST_REQUIRE_XCODE: '0'}; }],
+  ['app job gains a secret', data => { data['ci.yml'].jobs.apple.env = {TOKEN: '${{ secrets.CLOUDFLARE_API_TOKEN }}'}; }],
   ['missing static analysis dependency', data => { data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(id => id !== 'static-analysis'); }],
   ['wrong docs output forwarding', data => { data['ci.yml'].jobs.changes.outputs.docs = '${{ steps.scope.outputs.website }}'; }],
   ['missing docs-only output', data => { delete data['ci.yml'].jobs.changes.outputs.docs_only; }],
@@ -3640,7 +3705,7 @@ function assertStandaloneService(ci) {
   assert(job['timeout-minutes'] === 25 && isDeepStrictEqual(job.permissions, {contents: 'read'}),
     'standalone job timeout and permissions');
   assert(isDeepStrictEqual(job.services, standaloneService), 'standalone isolated service');
-  assert(isDeepStrictEqual(ci.jobs.go.needs, ['changes', 'website', 'docs', ...wrapperDependencies.go]),
+  assert(isDeepStrictEqual(ci.jobs.go.needs, ['changes', 'website', 'docs', 'apple', ...wrapperDependencies.go]),
     'standalone exact aggregate dependencies');
   assert(standaloneWorkflowDigest(job.steps.slice(0, -1)) === standaloneSetup, 'standalone immutable setup');
 }
@@ -3866,6 +3931,7 @@ test('standalone restart job owns its service and exact aggregate dependency', (
       changes: {result: 'success', outputs},
       docs: {result: scope.docs ? 'success' : 'skipped'},
       website: {result: scope.website ? 'success' : 'skipped'},
+      apple: {result: scope.apple ? 'success' : 'skipped'},
       ...Object.fromEntries(wrapperDependencies.go.map(id => [id, {result}])),
     };
     assert.doesNotThrow(() => assertGate(aggregate));
@@ -3920,4 +3986,75 @@ test('standalone restart job requires both process and checker success', () => {
   contrastStandaloneShell('test-fails');
   contrastStandaloneShell('checker-fails');
   contrastStandaloneShell('cleanup-fails', {cleaned: false});
+});
+
+// A commit that changes only the brochure, the research documents or the WitSelf app has a green
+// run in which the product's own checks did not run. scripts/nearest-application-run.sh tells the
+// two kinds of run apart by one job. That holds only while GitHub reports the job under its key,
+// once per run, and only the application path runs it.
+function assertApplicationJob(ci, name) {
+  const job = ci.jobs[name];
+  assert(job, `ci.yml has no job ${name}`);
+  assert.equal(job.name, undefined, `${name}: GitHub reports the job under its key`);
+  assert.equal(job.strategy, undefined, `${name}: a run has one job of that name`);
+  assert.equal(job.uses, undefined, `${name}: the job runs here, not in a called workflow`);
+  assert.equal(job['continue-on-error'], undefined, `${name}: a failed step fails the job`);
+  assert.equal(expression(job.if), "needs.changes.outputs.application == 'true'", `${name}: only the application path runs it`);
+  assert.deepEqual(Object.keys(ci.jobs).filter(id => (ci.jobs[id].name ?? id) === name), [name], `${name}: no other job is reported under that name`);
+  // The control plane's tests hold every tracked file to the rules of the release snapshot.
+  const tests = job.steps.filter(step => String(step.run ?? '').split('\n').some(line => line.trim() === 'npm --prefix infra/cloudflare/control-plane test'));
+  assert.equal(tests.length, 1, `${name}: runs the control plane's tests`);
+  assert.equal(tests[0].if, undefined, `${name}: the control plane's tests are not conditional`);
+  assert.equal(tests[0]['continue-on-error'], undefined, `${name}: a failed control plane test fails the job`);
+}
+
+test('the nearest application run is told from a lane run by a job only the application path runs', () => {
+  const script = readFileSync(join(root, 'scripts/nearest-application-run.sh'), 'utf8');
+  const names = [...script.matchAll(/^APPLICATION_JOB='([^']*)'$/gm)].map(match => match[1]);
+  assert.deepEqual(names, ['go-rest'], 'scripts/nearest-application-run.sh names the job once');
+  assert.equal(script.split('"$APPLICATION_JOB"').length - 1 > 0, true, 'the script looks for the job it names');
+  assertApplicationJob(workflows['ci.yml'], names[0]);
+  for (const [label, change] of [
+    ['the job gains a display name', ci => { ci.jobs['go-rest'].name = 'Go tests'; }],
+    ['the job becomes a matrix', ci => { ci.jobs['go-rest'].strategy = {matrix: {shard: [1, 2]}}; }],
+    ['the job is renamed', ci => { ci.jobs['go-tests'] = ci.jobs['go-rest']; delete ci.jobs['go-rest']; }],
+    ['another job takes its name', ci => { ci.jobs.docs.name = 'go-rest'; }],
+    ['the job runs in every lane', ci => { delete ci.jobs['go-rest'].if; }],
+    ['the job also runs for the app', ci => { ci.jobs['go-rest'].if = "needs.changes.outputs.application == 'true' || needs.changes.outputs.apple == 'true'"; }],
+    ['the job may fail', ci => { ci.jobs['go-rest']['continue-on-error'] = true; }],
+    ['the control plane tests leave the job', ci => {
+      for (const step of ci.jobs['go-rest'].steps) {
+        if (typeof step.run === 'string') step.run = step.run.replace('npm --prefix infra/cloudflare/control-plane test', 'true');
+      }
+    }],
+    ['the control plane tests may fail', ci => {
+      for (const step of ci.jobs['go-rest'].steps) {
+        if (String(step.run ?? '').includes('npm --prefix infra/cloudflare/control-plane test')) step['continue-on-error'] = true;
+      }
+    }],
+  ]) {
+    const changed = structuredClone(workflows['ci.yml']);
+    change(changed);
+    assert.throws(() => assertApplicationJob(changed, 'go-rest'), assert.AssertionError, label);
+  }
+});
+
+test('the app check and the nearest application run test keep their place in the gates', () => {
+  const makefile = readFileSync(join(root, 'Makefile'), 'utf8').replace(/\r\n/g, '\n');
+  // The whole recipe: the hermetic self-test first, then the check itself.
+  assert.match(makefile, /\ncheck-apple:[^\n]*\n\tbash scripts\/test-check-apple\.sh\n\tbash scripts\/check-apple\.sh\n(?!\t)/,
+    'make check-apple runs the self-test of the app check, then the app check, and nothing else');
+  assert.equal(makefile.split('\tbash scripts/test-release-ops.sh\n\tbash scripts/test-nearest-application-run.sh\n').length, 2,
+    'make check runs the nearest application run test beside the release tests');
+  const command = 'bash scripts/test-nearest-application-run.sh';
+  const owners = Object.entries(workflows['ci.yml'].jobs).filter(([, job]) => (job.steps ?? []).some(step => String(step.run ?? '').includes(command)));
+  assert.deepEqual(owners.map(([id]) => id), ['go-infra'], 'CI runs the nearest application run test in one job');
+  const [id, job] = owners[0];
+  const steps = job.steps.filter(step => String(step.run ?? '').includes(command));
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0].run, command);
+  assert.equal(steps[0].if, undefined);
+  assert.equal(steps[0]['continue-on-error'], undefined);
+  assert.equal(expression(job.if), "needs.changes.outputs.application == 'true'", 'it is a product check');
+  assert.equal(action(job, 'actions/setup-node@', id).with['node-version'], 22, 'the test runs the change classifier, which needs Node');
 });

@@ -10,7 +10,7 @@ make check-local
 
 It fetches `origin`, compares against `origin/main`, and includes the complete
 branch plus staged, unstaged, and untracked files. Do not substitute a narrower
-base or decide eligibility from a short diff. It selects one of four paths:
+base or decide eligibility from a short diff. It selects one of five paths:
 
 - **Brochure only:** the existing positive `website_only` classification installs
   locked website tooling and runs `make check-product-site`. Its exact allowlist
@@ -31,6 +31,15 @@ base or decide eligibility from a short diff. It selects one of four paths:
   with its directory). A name anywhere in code or a comment requires its
   document on the list. The check only finds names that appear as contiguous
   text in the source.
+- **WitSelf app only:** regular files of the kinds `scripts/ci-product-scope.mjs`
+  names, added, edited or deleted below `apps/apple/` and nowhere else, run
+  `make check-apple` with Xcode required. It refuses signing material by name,
+  holds every tracked file to what a product release can take, runs the release
+  script tests, builds the app and runs its UI tests in the iPhone and iPad
+  simulators; on a machine without Xcode it fails. Mode or type changes, links,
+  other kinds of file, and mixed changes stay on the full path, which runs
+  `make check-apple` as well and says `NOT RUN` loudly where there is no Xcode.
+  See [the app's check guide](apps/apple/README.md#checks).
 - **Verified release roll only:** `scripts/local-roll-scope.mjs` must accept an
   existing cell's generated application chart version, image tag, and image
   digest as the only changes. `scripts/check-local-roll.mjs` then verifies the
@@ -50,6 +59,11 @@ when the selected gate passes. If release evidence or artifact verification is
 missing or fails, the selector stops. Passing unrelated application tests does
 not repair bad release evidence; resolve it or use the normal full validation
 and release procedure. See [the rollout gate guide](docs/local-roll-gate.md).
+
+A lane's run is green without the product's own checks having run. A release
+tag therefore also needs the nearest earlier run on main that ran them:
+`scripts/release-tag.sh` requires it through
+`scripts/nearest-application-run.sh` and refuses when it cannot be read.
 
 Shared dependencies, hosting, screenshot tools, workflows, check code, and this
 policy always require the full path. Changes to this policy or any gate
@@ -157,6 +171,9 @@ lane: for a positively classified brochure-only change, they require passed
 website validation and confirm application jobs were intentionally skipped.
 For positively classified research documentation, they require successful docs
 validation and confirm application and website jobs were intentionally skipped.
+For a positively classified WitSelf app change, they require successful app
+validation and confirm application, website and docs jobs were intentionally
+skipped.
 For application or mixed changes, every applicable application gate must pass.
 Brochure-only merges publish automatically after the separate website checks;
 mixed changes retain manual website publication after full CI.

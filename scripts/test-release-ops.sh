@@ -246,6 +246,8 @@ check_runbook_contract
 
 cp "$SOURCE_ROOT/scripts/lib/release-ops.sh" "$REPO/scripts/lib/"
 for script in "$SOURCE_ROOT"/scripts/release-*.sh; do cp "$script" "$REPO/scripts/"; done
+# release-tag.sh asks this for the run that last proved the product's own code.
+cp "$SOURCE_ROOT/scripts/nearest-application-run.sh" "$REPO/scripts/"
 printf 'fixture\n' > "$REPO/infra/cloudflare/control-plane/package.json"
 printf 'select 1;\n' > "$REPO/internal/store/migrations/0001_a.sql"
 "$REAL_GIT" -C "$REPO" init -q
@@ -509,11 +511,24 @@ case "$name" in
               printf '[{"databaseId":64,"headSha":"%s","status":"completed","conclusion":"success"}]\n' "$RO_TEST_HEAD"
             fi
           else
-            printf '[{"databaseId":60,"headSha":"%s","status":"completed","conclusion":"success"},{"databaseId":61,"headSha":"%s","status":"%s","conclusion":"%s"}]\n' "$RO_TEST_HEAD" "$RO_TEST_MERGE" "$status" "$conclusion"
+            parent=success
+            [ "$scenario" != nearest-parent-failed ] || parent=failure
+            printf '[{"databaseId":60,"headSha":"%s","headBranch":"main","event":"push","status":"completed","conclusion":"success"},{"databaseId":61,"headSha":"%s","headBranch":"main","event":"push","status":"%s","conclusion":"%s"},{"databaseId":59,"headSha":"%s","headBranch":"main","event":"push","status":"completed","conclusion":"%s"}]\n' \
+              "$RO_TEST_HEAD" "$RO_TEST_MERGE" "$status" "$conclusion" "$RO_TEST_PARENT" "$parent"
           fi
         fi ;;
       'run view')
-        if [[ " $* " == *' jobs '* ]]; then
+        if [[ " $* " == *' jobs '* ]] && [[ "$3" =~ ^(59|60|61)$ ]]; then
+          # The jobs of a CI run: nearest-application-run.sh looks for go-rest, which only a run
+          # of the product's own checks has run. In these cases the release commit's run took a
+          # lane and skipped it.
+          [ "$scenario" != nearest-jobs-fail ] || { printf 'transport refused\n' >&2; exit 1; }
+          rest=success
+          case "$scenario" in
+            nearest-lane|nearest-stepped|nearest-parent-failed|nearest-unclassified) [ "$3" != 61 ] || rest=skipped ;;
+          esac
+          printf '{"jobs":[{"name":"changes","conclusion":"success"},{"name":"go-rest","conclusion":"%s"},{"name":"go","conclusion":"success"}]}\n' "$rest"
+        elif [[ " $* " == *' jobs '* ]]; then
           printf '{"jobs":[{"name":"release-build-fixture","conclusion":"failure"},{"name":"success-job","conclusion":"success"}]}\n'
         else
           count release_polls
@@ -537,7 +552,16 @@ case "$name" in
       registry-extra) printf 'witself-admin cells: cell is not registered with the control plane\nextra\n' >&2; exit 1 ;;
       *) printf 'witself-admin cells: cell is not registered with the control plane\n' >&2; exit 1 ;;
     esac ;;
-  node|witself|yq|shasum) exit 98 ;;
+  node)
+    # The change classifier, as nearest-application-run.sh asks it about one commit of main.
+    [ "$#" = 3 ] && [ "$1 $2" = 'scripts/ci-product-scope.mjs --commit' ] || exit 98
+    [ "$scenario" != nearest-unclassified ] || exit 1
+    case "$scenario" in
+      nearest-stepped|nearest-parent-failed)
+        if [ "$3" = "$RO_TEST_MERGE" ]; then printf '{"application":false,"reason":"app-only"}\n'; exit 0; fi ;;
+    esac
+    printf '{"application":true,"reason":"application-or-shared-change"}\n' ;;
+  witself|yq|shasum) exit 98 ;;
   *) exec "$RO_TEST_ROOT/real/$name" "$@" ;;
 esac
 STUB
@@ -561,6 +585,9 @@ export RO_TEST_HEAD
 export RO_TEST_MERGE=$TAG_COMMIT
 RO_TEST_OLDER=$("$REAL_GIT" -C "$REPO" rev-parse v1.2.2)
 export RO_TEST_OLDER
+# The first parent of the release commit.
+RO_TEST_PARENT=$("$REAL_GIT" -C "$REPO" rev-parse "$TAG_COMMIT^")
+export RO_TEST_PARENT
 chain_args=(1.2.4 --serving-url https://serving.example.invalid --edge-token-file "$SECRET_DIR/edge" --cloudflare-token-file "$SECRET_DIR/cf" --deploy-env-file "$SECRET_DIR/deploy-env" --fleet-token-file "$SECRET_DIR/fleet" --drill-account-id fixture_account)
 chain_env_args=(1.2.4 --serving-url https://serving.example.invalid --edge-token-file "$SECRET_DIR/edge" --deploy-env-file "$SECRET_DIR/deploy-env" --fleet-token-file "$SECRET_DIR/fleet" --drill-account-id fixture_account)
 deploy_args=(1.2.4 --edge-token-file "$SECRET_DIR/edge" --cloudflare-token-file "$SECRET_DIR/cf" --deploy-env-file "$SECRET_DIR/deploy-env")
@@ -1021,6 +1048,15 @@ contains "$OUT/calls" '<push> <origin> <refs/tags/v1.2.4>'
 contains "$OUT/calls" 'gh <run> <view> <72>'
 absent "$OUT/calls" 'gh <run> <view> <71>'
 contains "$OUT/stdout" 'release run 72 success; assets=2'
+# The run that proves the product's own code is read before the tag is made.
+contains "$OUT/calls" "gh <run> <list> <--repo> <witwave-ai/witself> <--workflow> <ci.yml> <--branch> <main> <--event> <push> <--commit> <$TAG_COMMIT>"
+contains "$OUT/calls" 'gh <run> <view> <61> <--repo> <witwave-ai/witself> <--json> <jobs>'
+# Its own run ran the product's checks, so the change classifier is not asked.
+absent "$OUT/calls" 'node <scripts/ci-product-scope.mjs>'
+contains "$OUT/stdout" "release-tag: product checks proven at ${TAG_COMMIT:0:8} by CI run 61; 0 commits above it change no product file"
+proof_line=$(grep -n -F 'gh <run> <view> <61>' "$OUT/calls" | head -n 1 | cut -d: -f1)
+tag_line=$(grep -n -F '<tag> <-a>' "$OUT/calls" | head -n 1 | cut -d: -f1)
+[ "$proof_line" -lt "$tag_line" ] || fail 'T5 the tag was made before the product checks were proven'
 secret_audit
 pass T5
 "$REAL_GIT" -C "$REPO" tag -d v1.2.4 >/dev/null
@@ -1081,6 +1117,53 @@ expect_rc 1
 contains "$OUT/stdout" "release-tag: FAIL release commit ${RO_TEST_HEAD:0:8} carries a tag that is not a product tag"
 absent "$OUT/calls" 'gh '; absent "$OUT/calls" '<tag> <-a>'; absent "$OUT/calls" '<push>'
 "$REAL_GIT" -C "$REPO" tag -d vendor-9 >/dev/null
+# The product's own checks must be proven for the release commit before it is tagged: by its own
+# run when its change is a product change, else by the nearest earlier run that ran them.
+for scenario in nearest-lane nearest-jobs-fail nearest-unclassified nearest-parent-failed; do
+  CASE="T6 $scenario"
+  reset_case "$scenario"
+  run "$TAG" 1.2.4 --commit "$TAG_COMMIT" --execute
+  expect_rc 1
+  case "$scenario" in
+    nearest-lane) reason="CI run 61 on ${TAG_COMMIT:0:8} skipped go-rest, and its change is an application change (application-or-shared-change)" ;;
+    nearest-jobs-fail) reason='cannot read the jobs of CI run 61' ;;
+    nearest-unclassified) reason="cannot classify the change of ${TAG_COMMIT:0:8}" ;;
+    nearest-parent-failed) reason="ci on ${RO_TEST_PARENT:0:8} is 'completed failure' (run 59)" ;;
+  esac
+  last_line "release-tag: FAIL the product's own checks are not proven for ${TAG_COMMIT:0:8}: $reason"
+  # The proof itself asks GitHub for push runs: the push of the tag is the one to origin.
+  absent "$OUT/calls" '<tag> <-a>'; absent "$OUT/calls" '<push> <origin>'; absent "$OUT/calls" '<release.yml>'
+done
+CASE='T6 nearest-stepped'
+reset_case nearest-stepped
+run "$TAG" 1.2.4 --commit "$TAG_COMMIT" --execute
+expect_rc 0
+contains "$OUT/stdout" "release-tag: product checks proven at ${RO_TEST_PARENT:0:8} by CI run 59; 1 commits above it change no product file"
+contains "$OUT/calls" 'gh <run> <view> <61> <--repo> <witwave-ai/witself> <--json> <jobs>'
+contains "$OUT/calls" "node <scripts/ci-product-scope.mjs> <--commit> <$TAG_COMMIT>"
+contains "$OUT/calls" 'gh <run> <view> <59> <--repo> <witwave-ai/witself> <--json> <jobs>'
+absent "$OUT/calls" "node <scripts/ci-product-scope.mjs> <--commit> <$RO_TEST_PARENT>"
+contains "$OUT/calls" "<tag> <-a> <v1.2.4> <-m> <v1.2.4> <$TAG_COMMIT>"
+"$REAL_GIT" -C "$REPO" tag -d v1.2.4 >/dev/null
+# A checkout without the script that finds that run refuses; it does not go on without the proof.
+CASE='T6 nearest script missing'
+reset_case
+mv "$REPO/scripts/nearest-application-run.sh" "$TEST_ROOT/nearest-application-run.sh"
+run "$TAG" 1.2.4 --commit "$TAG_COMMIT" --execute
+mv "$TEST_ROOT/nearest-application-run.sh" "$REPO/scripts/nearest-application-run.sh"
+expect_rc 1
+last_line "release-tag: FAIL the product's own checks are not proven for ${TAG_COMMIT:0:8}: it could not be read"
+absent "$OUT/calls" '<tag> <-a>'; absent "$OUT/calls" '<push> <origin>'
+# What the script says is taken only in its one known form.
+CASE='T6 nearest script says something else'
+reset_case
+cp "$REPO/scripts/nearest-application-run.sh" "$TEST_ROOT/nearest-application-run.sh"
+printf '#!/usr/bin/env bash\nprintf "nearest-application-run: PASS commit=%%s run=61\\n" "$1"\n' > "$REPO/scripts/nearest-application-run.sh"
+run "$TAG" 1.2.4 --commit "$TAG_COMMIT" --execute
+cp "$TEST_ROOT/nearest-application-run.sh" "$REPO/scripts/nearest-application-run.sh"
+expect_rc 1
+last_line 'release-tag: FAIL cannot read the nearest application run'
+absent "$OUT/calls" '<tag> <-a>'; absent "$OUT/calls" '<push> <origin>'
 CASE='T6 existing different commit'
 reset_case
 "$REAL_GIT" -C "$REPO" tag v1.2.4 "$TAG_COMMIT"

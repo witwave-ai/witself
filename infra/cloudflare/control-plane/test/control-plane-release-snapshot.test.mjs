@@ -66,7 +66,9 @@ test("tagged control-plane inventory refuses 8,193 files", () => {
   });
 });
 
-test("tracked repository stays within 75 percent of the snapshot caps", async (t) => {
+// The tracked files as the Git index holds them: mode, object, bytes and path. Returns nothing
+// after skipping the test where there is no Git work tree for this repository.
+async function trackedInventory(t) {
   const repositoryRoot = await realpath(fileURLToPath(
     new URL("../../../../", import.meta.url),
   ));
@@ -83,12 +85,12 @@ test("tracked repository stays within 75 percent of the snapshot caps", async (t
   if (workTree.error?.code === "ENOENT" ||
       (workTree.status !== 0 && /not a git repository/i.test(workTree.stderr))) {
     t.skip("snapshot headroom requires a Git work tree; Git or repository metadata is unavailable (for example, a tarball checkout)");
-    return;
+    return undefined;
   }
   assert.equal(workTree.status, 0, "could not locate the snapshot Git work tree");
   if (await realpath(workTree.stdout.trim()) !== repositoryRoot) {
     t.skip("snapshot headroom requires this repository's Git work tree; only an enclosing work tree was found");
-    return;
+    return undefined;
   }
   const output = (args, input) => {
     const result = run(args, input);
@@ -98,29 +100,65 @@ test("tracked repository stays within 75 percent of the snapshot caps", async (t
   const files = output(["ls-files", "-z"]).split("\0").filter(Boolean);
   const stagedFiles = output(["ls-files", "-z", "-s"]).split("\0").filter(Boolean);
   assert.equal(stagedFiles.length, files.length, "tracked snapshot inventory count changed");
-  const objectIDs = stagedFiles.map((record) => {
-    const match = /^\d{6} ([0-9a-f]{40}|[0-9a-f]{64}) 0\t/.exec(record);
+  const staged = stagedFiles.map((record) => {
+    const match = /^(\d{6}) ([0-9a-f]{40}|[0-9a-f]{64}) 0\t([\s\S]+)$/.exec(record);
     assert.ok(match, "snapshot headroom requires a resolved Git index");
-    return match[1];
+    return { mode: match[1], oid: match[2], path: match[3] };
   });
   const sizes = output(
     ["cat-file", "--batch-check=%(objecttype) %(objectsize)"],
-    `${objectIDs.join("\n")}\n`,
+    `${staged.map((entry) => entry.oid).join("\n")}\n`,
   ).trim().split("\n");
   assert.equal(sizes.length, files.length, "tracked snapshot blob count changed");
-  const byteCount = sizes.reduce((total, record) => {
-    const match = /^blob ([0-9]+)$/.exec(record);
+  return staged.map((entry, index) => {
+    const match = /^blob ([0-9]+)$/.exec(sizes[index]);
     assert.ok(match, "snapshot headroom requires tracked Git blobs");
-    const size = Number(match[1]);
-    assert.ok(Number.isSafeInteger(size), "tracked snapshot blob size was invalid");
-    return total + size;
-  }, 0);
+    const bytes = Number(match[1]);
+    assert.ok(Number.isSafeInteger(bytes), "tracked snapshot blob size was invalid");
+    return { ...entry, bytes };
+  });
+}
+
+test("tracked repository stays within 75 percent of the snapshot caps", async (t) => {
+  const tracked = await trackedInventory(t);
+  if (!tracked) return;
+  const byteCount = tracked.reduce((total, entry) => total + entry.bytes, 0);
   const guidance = "raise the snapshot cap in control-plane-release-snapshot.mjs in a reviewed change before the next release";
-  t.diagnostic(`tracked snapshot inventory: ${files.length} files, ${byteCount} bytes`);
-  assert.ok(files.length <= MAX_SOURCE_FILES * 0.75,
-    `tracked file count ${files.length} exceeds 75 percent of file cap ${MAX_SOURCE_FILES}; ${guidance}`);
+  t.diagnostic(`tracked snapshot inventory: ${tracked.length} files, ${byteCount} bytes`);
+  assert.ok(tracked.length <= MAX_SOURCE_FILES * 0.75,
+    `tracked file count ${tracked.length} exceeds 75 percent of file cap ${MAX_SOURCE_FILES}; ${guidance}`);
   assert.ok(byteCount <= MAX_SOURCE_BYTES * 0.75,
     `tracked bytes ${byteCount} exceeds 75 percent of byte cap ${MAX_SOURCE_BYTES}; ${guidance}`);
+});
+
+// A release reads every tracked file through parseTaggedTree, which refuses a name, a kind or a
+// size outside its rules. Without this row such a file passes every other check and then stops
+// the next release: one name with a space in it is enough.
+test("tracked repository satisfies the tagged snapshot inventory rules", async (t) => {
+  const tracked = await trackedInventory(t);
+  if (!tracked) return;
+  const record = (entry) => `${entry.mode} blob ${entry.oid} ${entry.bytes}\t${entry.path}\0`;
+  const accepted = (entries) => {
+    try {
+      return parseTaggedTree(Buffer.from(entries.map(record).join(""))).entries.length === entries.length;
+    } catch {
+      return false;
+    }
+  };
+  if (accepted(tracked)) return;
+  // Name the files. Each is read beside the three files an inventory must hold.
+  const required = [
+    ".dockerignore",
+    "images/witself-control-plane/Dockerfile",
+    "infra/cloudflare/control-plane/src/index.js",
+  ].map((path) => tracked.find((entry) => entry.path === path));
+  assert.ok(required.every(Boolean) && accepted(required),
+    "the tracked repository lacks a file the release snapshot requires, or one of them is outside its rules");
+  const refused = tracked.filter((entry) => !required.includes(entry) && !accepted([...required, entry]))
+    .map((entry) => JSON.stringify(entry.path));
+  assert.equal(refused.length, 0,
+    `${refused.length} tracked files are outside the release snapshot's rules for a name (letters, digits and _@+.- only, 16 levels, 512 bytes), a kind or a size (16 MiB): ${refused.slice(0, 10).join(", ")}`);
+  assert.fail("the tracked repository as a whole is outside the release snapshot's limits");
 });
 
 function git(repositoryRoot, args, environment = {}) {
