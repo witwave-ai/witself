@@ -1,28 +1,44 @@
 # WitSelf for iPhone and iPad
 
-One SwiftUI target supports iOS and iPadOS 18 or later. The app has one screen,
-**Now**: one agent at a time, its last 24 hours as a dial of seven rings around
-its picture, the seven counts of those hours, the same hours in the agent's
-own words, and the app version and build number as a footer. Everything it shows is built-in
-sample data, marked "SAMPLE" next to the wordmark. It works offline and has no
-package, account, server or Local Cell dependencies. The look is dark only.
+One SwiftUI target supports iOS and iPadOS 18 or later. The app has two
+screens under a floating tab bar:
+
+- **Now**: one agent at a time, its last 24 hours as a dial of seven rings
+  around its picture, the seven counts of those hours, and the same hours in
+  the agent's own words.
+- **Usage**: the same agent over 24 hours, 7 days or 31 days. The plan and
+  how much of it is used, a row of bars for each of the seven kinds, the AI
+  tools the entries came from, and the app version and build number as a
+  footer. Each kind is on its own scale, and the kinds are never added
+  together.
+
+Everything it shows is built-in sample data, marked "SAMPLE" next to each
+screen's title. It works offline and has no package, account, server or
+Local Cell dependencies. The look is dark only.
 
 ## Run locally
 
 1. Open `WitSelf.xcodeproj` in Xcode and choose the shared **WitSelf** scheme.
 2. Select an iPhone or iPad simulator with an installed iOS runtime and press
-   **⌘R**. Check the layout in portrait and landscape: two columns (dial
-   left, cards right) when the window is wider than it is tall and at least
-   640 points wide, otherwise one column. On a phone the column scrolls where
-   the screen is short; on an iPad held upright it is scaled up to fill the
-   height.
+   **⌘R**. Check both screens in portrait and landscape: two columns when
+   the window is wider than it is tall and at least 640 points wide,
+   otherwise one column, which on an iPad held upright is scaled up to fill
+   the height. The tab bar is a pill along the bottom, or a rail on the
+   leading side of a phone held sideways. A screen fits itself to the height
+   it is given: on the Now screen the dial takes the room the other parts
+   leave, and on the Usage screen the rows of the activity card give a
+   little. It scrolls only where its parts do not fit at their smallest: on
+   a short screen or at a large text size. Check a larger text size too, for
+   example with `xcrun simctl ui booted content_size extra-large`.
 3. Press **⌘U** on each simulator. The shared scheme runs `WitSelfUITests`.
    `testLaunchAndLayout()` checks foreground launch and, in portrait and
-   landscape, that the title and the version are visible and inside the
-   window. The release checks require that test by name; keep the class and
-   the method name. The other tests switch to another agent, check that
-   VoiceOver gets the dial as one element with its seven counts, and wait for
-   a sample entry to arrive.
+   landscape, that the Now title, both tabs, the Usage title and the version
+   are visible and inside the window. The release checks require that test
+   by name; keep the class and the method name. The other tests check that
+   both screens fit an upright screen whole at the standard text size,
+   choose another agent on each screen, check that VoiceOver gets the dial
+   as one element with its seven counts, wait for a sample entry to arrive,
+   and compare the Usage totals of each period with fixed numbers.
 4. For a physical device, choose the development team under **Signing &
    Capabilities**. Keep the registered bundle ID `ai.witwave.witself`.
    The project leaves the team unset.
@@ -46,21 +62,33 @@ than a minute away, it shows a fresh sample day, as a new launch at that
 moment would; after a shorter absence it only brings the clock up to date.
 Reduce Motion stops the pulse and the flashes; the counts still change.
 
-Two launch arguments hold the screen steady for tests and screenshots:
+The Usage screen's 24 hours are the dial's. Its longer periods count local
+days: today is the dial's hours since midnight and yesterday holds the rest
+of them, so the two screens never disagree. The days before that are drawn
+from the agent's seed and the date: they are the same at every launch and
+quieter at weekends. The plan, its limits, what each agent has stored and the
+shares by tool are fixed sample values.
+
+These launch arguments hold the screens steady for tests and screenshots:
 
 - `-WSDemoHour 16.2` pins the clock to that hour of the day (here 16:12).
   A pinned screen stays as it is, also after an absence.
+- `-WSDemoDate 2026-12-30` pins the day.
 - `-WSDemoStill 1` stops the sample entries, the counting seconds and the
   pulse.
+- `-WSDemoTab usage` opens on that tab: `now` or `usage`.
+- `-WSDemoPeriod 31` opens the Usage screen on that period: `24`, `7` or
+  `31`.
 
 ## Source layout
 
 New Swift files go under `WitSelf/Sources/`. The project registers that folder
 once as a file-system-synchronized group, so a file added there joins the app
 target without a project edit: `Theme` (colours, type, the card surface),
-`Model` (the seven kinds), `Sample` (agents, the day generator, launch
-arguments), `Components` (pieces any screen can use) and one folder per
-screen, today `Now`.
+`Model` (the seven kinds, the periods, a calendar day), `Sample` (agents,
+their days and usage, the plan, launch arguments), `Shell` (the tab bar and
+the measures the screens share), `Components` (pieces any screen can use)
+and one folder per screen: `Now` and `Usage`.
 
 ## Releases
 

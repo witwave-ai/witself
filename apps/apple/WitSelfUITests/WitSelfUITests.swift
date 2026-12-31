@@ -1,6 +1,8 @@
 import XCTest
 
 final class WitSelfUITests: XCTestCase {
+    private static let kinds = ["ops", "trn", "fct", "mem", "sec", "eml", "msg"]
+
     /// The release pipeline requires this exact test, by name, on each device.
     @MainActor
     func testLaunchAndLayout() {
@@ -14,32 +16,84 @@ final class WitSelfUITests: XCTestCase {
         for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
             device.orientation = orientation
             let title = app.staticTexts["WitSelf"]
-            let version = app.staticTexts.matching(NSPredicate(
-                format: "label MATCHES %@",
-                #"Version [0-9]+(?:\.[0-9]+){0,2} \([0-9]+(?:\.[0-9]+){0,2}\)"#
-            )).element
+            let nowTab = element("tab.now", in: app)
+            let usageTab = element("tab.usage", in: app)
             XCTAssertTrue(title.waitForExistence(timeout: 5))
-            XCTAssertTrue(version.waitForExistence(timeout: 5))
             XCTAssertEqual(device.orientation, orientation)
 
             // An iPad window can have a different aspect ratio from the device.
             let window = app.windows.firstMatch.frame
-            XCTAssertTrue(title.isHittable, "\(title.label) is obscured")
-            XCTAssertTrue(window.contains(title.frame), "\(title.label) extends outside \(window)")
-            XCTAssertLessThan(title.frame.maxY, version.frame.minY)
 
-            // The version is the footer: on a short screen it is reached by scrolling.
+            // The Now screen, with the tab bar over it.
+            assertOnScreen(title, in: window)
+            assertOnScreen(nowTab, in: window)
+            assertOnScreen(usageTab, in: window)
+            XCTAssertTrue(nowTab.isSelected)
+            XCTAssertFalse(usageTab.isSelected)
+
+            // The Usage screen, from its title down to the version at its foot.
+            usageTab.tap()
+            let usageTitle = element("usage.title", in: app)
+            let version = app.staticTexts.matching(NSPredicate(
+                format: "label MATCHES %@",
+                #"Version [0-9]+(?:\.[0-9]+){0,2} \([0-9]+(?:\.[0-9]+){0,2}\)"#
+            )).element
+            XCTAssertTrue(usageTitle.waitForExistence(timeout: 5))
+            XCTAssertTrue(version.waitForExistence(timeout: 5))
+            XCTAssertTrue(usageTab.isSelected)
+            XCTAssertFalse(nowTab.isSelected)
+            assertOnScreen(usageTitle, in: window)
+            XCTAssertLessThan(usageTitle.frame.maxY, version.frame.minY)
+
+            // On a short screen the version is reached by scrolling.
             var swipes = 0
             while !(version.isHittable && window.contains(version.frame)), swipes < 4 {
                 app.swipeUp()
                 swipes += 1
             }
-            XCTAssertTrue(version.isHittable, "\(version.label) is obscured")
-            XCTAssertTrue(window.contains(version.frame), "\(version.label) extends outside \(window)")
+            assertOnScreen(version, in: window)
             for _ in 0..<swipes {
                 app.swipeDown()
             }
+
+            nowTab.tap()
+            XCTAssertTrue(title.waitForExistence(timeout: 5))
+            XCTAssertTrue(nowTab.isSelected)
         }
+    }
+
+    /// At the standard text size both screens fit an upright screen whole:
+    /// nothing has to be scrolled to, and nothing lies under the tab bar.
+    @MainActor
+    func testScreensFitUpright() throws {
+        continueAfterFailure = false
+        let app = launchApp()
+
+        let device = XCUIDevice.shared
+        let original = device.orientation
+        defer { device.orientation = original }
+        device.orientation = .portrait
+
+        let title = app.staticTexts["WitSelf"]
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        let window = app.windows.firstMatch.frame
+        // A shorter screen than an iPhone 13's scrolls, and may.
+        try XCTSkipIf(window.height < 844, "a screen \(window.height) points tall scrolls")
+        let bar = element("tab.bar", in: app)
+        XCTAssertTrue(bar.exists)
+
+        let words = element("now.ownWords", in: app)
+        XCTAssertTrue(words.exists)
+        assertOnScreen(title, in: window)
+        XCTAssertLessThanOrEqual(words.frame.maxY, bar.frame.minY, "the Now screen runs under the tab bar")
+
+        element("tab.usage", in: app).tap()
+        let usageTitle = element("usage.title", in: app)
+        let version = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Version ")).element
+        XCTAssertTrue(usageTitle.waitForExistence(timeout: 5))
+        XCTAssertTrue(version.exists)
+        assertOnScreen(usageTitle, in: window)
+        XCTAssertLessThanOrEqual(version.frame.maxY, bar.frame.minY, "the Usage screen runs under the tab bar")
     }
 
     @MainActor
@@ -101,14 +155,106 @@ final class WitSelfUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [changed], timeout: 30), .completed, "no sample entry arrived")
     }
 
-    /// Launches on the sample day with the clock pinned to 16:12.
+    /// The day and the hour are pinned by the launch arguments, so every
+    /// total is fixed. The 24 hours are the Now screen's: the dial's seven
+    /// counts.
     @MainActor
-    private func launchApp(still: Bool = true) -> XCUIApplication {
+    func testUsageTotalsForEachPeriod() {
+        continueAfterFailure = false
+        let app = launchApp()
+        element("tab.usage", in: app).tap()
+
+        // The screen opens on 7 days.
+        let week = element("usage.period.7", in: app)
+        XCTAssertTrue(week.waitForExistence(timeout: 5))
+        XCTAssertTrue(week.isSelected)
+        assertRows(in: app, read: ["3,123", "740", "277", "53", "12", "17", "72"], over: "the last 7 days")
+        assertValue("Claude Code 58 percent, Codex 29 percent, Grok Build 13 percent", of: tools(in: app))
+
+        let day = element("usage.period.24", in: app)
+        day.tap()
+        XCTAssertTrue(day.isSelected)
+        XCTAssertFalse(week.isSelected)
+        assertRows(in: app, read: ["574", "126", "48", "10", "2", "3", "12"], over: "the last 24 hours")
+        assertValue("Claude Code 74 percent, Codex 26 percent", of: tools(in: app))
+
+        let month = element("usage.period.31", in: app)
+        month.tap()
+        XCTAssertTrue(month.isSelected)
+        XCTAssertFalse(day.isSelected)
+        assertRows(
+            in: app,
+            read: ["14,226", "3,064", "1,207", "235", "49", "76", "291"],
+            over: "the last 31 days"
+        )
+        assertValue("Claude Code 52 percent, Codex 33 percent, Grok Build 15 percent", of: tools(in: app))
+
+        // The plan does not depend on the period. The pinned day is
+        // December 30: past the 14th, so the plan renews next month.
+        XCTAssertTrue(app.staticTexts["Renews January 14"].exists)
+        assertValue("4 of 100", of: labelled("Agents", in: app))
+        assertValue("7,480 of 10,000", of: labelled("Atlas's memories", in: app))
+        assertValue("1,206 of 10,000", of: labelled("Atlas's facts", in: app))
+        assertValue("61 of 100", of: labelled("Atlas's secrets", in: app))
+    }
+
+    /// The agent chosen on one screen is the agent on the other.
+    @MainActor
+    func testUsageFollowsTheAgent() {
+        continueAfterFailure = false
+        let app = launchApp()
+        element("tab.usage", in: app).tap()
+
+        let menu = element("usage.agentMenu", in: app)
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        assertValue("Atlas", of: menu)
+        assertValue("3,123 in the last 7 days", of: element("usage.row.ops", in: app))
+
+        menu.tap()
+        let juno = app.buttons["Juno"]
+        XCTAssertTrue(juno.waitForExistence(timeout: 5))
+        juno.tap()
+
+        assertValue("Juno", of: menu)
+        assertRows(in: app, read: ["2,215", "471", "208", "43", "22", "43", "99"], over: "the last 7 days")
+        assertValue("3,912 of 10,000", of: labelled("Juno's memories", in: app))
+        assertValue("Codex 71 percent, Claude Code 29 percent", of: tools(in: app))
+
+        element("tab.now", in: app).tap()
+        let name = app.staticTexts["now.agentName"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        XCTAssertEqual(name.label, "Juno")
+        XCTAssertTrue(app.buttons["Juno"].isSelected)
+        XCTAssertFalse(app.buttons["Atlas"].isSelected)
+    }
+
+    /// The launch arguments the screenshots are taken with open the screen
+    /// and the period they name.
+    @MainActor
+    func testLaunchArgumentsOpenUsage() {
+        continueAfterFailure = false
+        let app = launchApp(opening: ["-WSDemoTab", "usage", "-WSDemoPeriod", "31"])
+
+        XCTAssertTrue(element("usage.title", in: app).waitForExistence(timeout: 5))
+        XCTAssertTrue(element("tab.usage", in: app).isSelected)
+        XCTAssertFalse(element("tab.now", in: app).isSelected)
+        XCTAssertTrue(element("usage.period.31", in: app).isSelected)
+        assertValue("14,226 in the last 31 days", of: element("usage.row.ops", in: app))
+    }
+
+    // MARK: Helpers
+
+    /// Launches in US English on the sample day 2026-12-30, a Wednesday,
+    /// with the clock pinned to 16:12.
+    @MainActor
+    private func launchApp(still: Bool = true, opening extra: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
-        app.launchArguments += ["-WSDemoHour", "16.2"]
+        app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchArguments += ["-WSDemoHour", "16.2", "-WSDemoDate", "2026-12-30"]
         if still {
             app.launchArguments += ["-WSDemoStill", "1"]
         }
+        app.launchArguments += extra
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
         return app
@@ -116,6 +262,75 @@ final class WitSelfUITests: XCTestCase {
 
     @MainActor
     private func dial(in app: XCUIApplication) -> XCUIElement {
-        app.descendants(matching: .any).matching(identifier: "now.dial").firstMatch
+        element("now.dial", in: app)
+    }
+
+    /// The card of the AI tools the entries came from.
+    @MainActor
+    private func tools(in app: XCUIApplication) -> XCUIElement {
+        element("usage.tools", in: app)
+    }
+
+    /// The element with an identifier, whatever kind of element it is.
+    @MainActor
+    private func element(_ identifier: String, in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+    }
+
+    /// The element with a label, whatever kind of element it is.
+    @MainActor
+    private func labelled(_ label: String, in app: XCUIApplication) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+
+    /// The element is where a finger reaches it, and whole inside the window.
+    @MainActor
+    private func assertOnScreen(
+        _ element: XCUIElement,
+        in window: CGRect,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertTrue(element.isHittable, "\(element.label) is obscured", file: file, line: line)
+        XCTAssertTrue(
+            window.contains(element.frame),
+            "\(element.label) extends outside \(window)",
+            file: file,
+            line: line
+        )
+    }
+
+    /// The element comes to read `expected`: a change of period or of agent
+    /// is animated.
+    @MainActor
+    private func assertValue(
+        _ expected: String,
+        of element: XCUIElement,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let reads = { element.exists && (element.value as? String) == expected }
+        // An expectation is first looked at after a second: look now.
+        guard !reads() else { return }
+        let waited = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in reads() }, object: nil)
+        guard XCTWaiter.wait(for: [waited], timeout: 5) != .completed else { return }
+        let found = element.exists ? String(describing: element.value) : "nothing: it is missing"
+        XCTFail("expected \(expected), found \(found)", file: file, line: line)
+    }
+
+    /// The seven rows of the activity card read these totals, in the order
+    /// of the kinds.
+    @MainActor
+    private func assertRows(
+        in app: XCUIApplication,
+        read totals: [String],
+        over period: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(totals.count, Self.kinds.count, file: file, line: line)
+        for (kind, total) in zip(Self.kinds, totals) {
+            assertValue("\(total) in \(period)", of: element("usage.row.\(kind)", in: app), file: file, line: line)
+        }
     }
 }
