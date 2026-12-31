@@ -113,7 +113,9 @@ else
   # GoReleaser takes its version from the tags on the commit it builds, and there a tag that
   # is not a product tag can come before the new one: the WitSelf app's witself-ios-* tags do.
   # The release would then stop in its own verification with this version already spent.
-  others=$(git -C "$ROOT" tag --points-at "$SHA" 2>/dev/null) || ro_die 'cannot read the tags on the release commit'
+  # for-each-ref, as highest_local_tag reads tags: `git tag` can print several names on one line (column.ui).
+  others=$(git -C "$ROOT" for-each-ref --points-at "$SHA" --format='%(refname:strip=2)' refs/tags 2>/dev/null) \
+    || ro_die 'cannot read the tags on the release commit'
   while IFS= read -r other; do
     case "$other" in
       ''|v[0-9]*) ;;

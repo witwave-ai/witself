@@ -220,7 +220,7 @@ set -e
   # GIT_DIR, and `git -C` alone would then act on the caller's repository.
   unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
   unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
-  unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS
+  unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_TEMPLATE_DIR
   export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_SYSTEM=/dev/null GIT_CONFIG_GLOBAL=/dev/null
   tag_root=$(cd "$work_dir" && pwd -P)
   tag_repo="$tag_root/tag-repo"
@@ -240,11 +240,11 @@ set -e
     awk '
       $0 == "git:" { in_git = 1; next }
       in_git && /^[^ ]/ { exit }
-      in_git && $0 == "  ignore_tags:" { in_list = 1; next }
+      in_git && /^  [^ ]/ { in_list = ($0 == "  ignore_tags:"); next }
       in_list && /^    - / { print substr($0, 7) }
     ' "$1"
   }
-  tag_git init -q
+  tag_git init -q --template=
   tag_git commit -q --allow-empty -m tagged
   tag_git tag v9.9.9
   tag_git tag witself-ios-9.9.9-beta.1
