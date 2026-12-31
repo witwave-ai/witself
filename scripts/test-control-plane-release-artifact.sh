@@ -208,4 +208,51 @@ set -e
   exit 1
 }
 
+# The WitSelf app's tags (witself-ios-*) share this history with the product's
+# tags, and GoReleaser versions a smoke build from the tag it takes as current.
+# Both derived configurations must tell it to pass over an app tag: by pattern
+# where it looks for the nearest tag, and by its whole name for a tag on the
+# commit being built, where a pattern does not apply. A product tag on the same
+# commit stays the current one.
+tag_repo="$work_dir/tag-repo"
+mkdir -p "$tag_repo"
+cp "$repo_root/.goreleaser.yaml" "$tag_repo/.goreleaser.yaml"
+tag_git() {
+  git -C "$tag_repo" -c user.name=test -c user.email=test@example.invalid \
+    -c commit.gpgsign=false -c tag.gpgsign=false -c core.hooksPath=/dev/null "$@"
+}
+render_tag_configs() {
+  "$repo_root/scripts/render-goreleaser-witself-smoke-config.sh" \
+    "$work_dir/tag-witself.yaml" "$tag_repo/.goreleaser.yaml"
+  "$repo_root/scripts/render-goreleaser-control-plane-smoke-config.sh" \
+    "$work_dir/tag-control-plane.yaml" "$work_dir/tag-dist" "$tag_repo/.goreleaser.yaml"
+}
+ignored_tags() {
+  awk '
+    $0 == "git:" { in_section = 1; next }
+    in_section && /^[^ ]/ { exit }
+    in_section && /^    - / { print substr($0, 7) }
+  ' "$1"
+}
+tag_git init -q
+tag_git add .goreleaser.yaml
+tag_git commit -q -m tagged
+tag_git tag v9.9.9
+tag_git tag witself-ios-9.9.9-beta.1
+render_tag_configs
+for rendered in "$work_dir/tag-witself.yaml" "$work_dir/tag-control-plane.yaml"; do
+  [[ $(ignored_tags "$rendered") == $'"witself-ios-*"\n"witself-ios-9.9.9-beta.1"' ]] || {
+    echo "error: ${rendered##*/} does not pass over exactly the app tag on the commit being built" >&2
+    exit 1
+  }
+done
+tag_git commit -q --allow-empty -m later
+render_tag_configs
+for rendered in "$work_dir/tag-witself.yaml" "$work_dir/tag-control-plane.yaml"; do
+  [[ $(ignored_tags "$rendered") == '"witself-ios-*"' ]] || {
+    echo "error: ${rendered##*/} names an app tag that is not on the commit being built" >&2
+    exit 1
+  }
+done
+
 echo "Control-plane release archive and full-commit tests passed"
