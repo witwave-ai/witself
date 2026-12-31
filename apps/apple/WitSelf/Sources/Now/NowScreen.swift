@@ -1,7 +1,8 @@
 import SwiftUI
 
 /// The Now screen: one agent at a time, its last 24 hours as a dial around
-/// its own picture, today's seven counts, and the day in its own words.
+/// its own picture, the seven counts of those hours, and the same hours in
+/// its own words.
 /// Everything shown is built-in sample data.
 struct NowScreen: View {
     @State private var model = NowModel()
@@ -204,7 +205,9 @@ struct NowScreen: View {
     private func ownWords(_ unit: CGFloat) -> some View {
         let agent = model.selected
         let memories = model.day(for: agent).totalCounts[ActivityKind.memories.rawValue]
-        return OwnWordsCard(agent: agent, notes: Array(agent.notes.prefix(memories)), unit: unit)
+        // The notes come from memories. When the oldest hours leave the
+        // window, the oldest notes leave with them.
+        return OwnWordsCard(agent: agent, notes: Array(agent.notes.suffix(memories)), unit: unit)
             .fixedSize(horizontal: false, vertical: true)
             .background(alignment: .bottomTrailing) {
                 CardGlow()

@@ -146,10 +146,13 @@ private struct DialCell: Shape {
 
 /// The drawn part of the dial: cells, their glow, hour labels and the hand.
 private struct DialFace: View {
-    /// How much of its strength the oldest hour has lost. The loss grows
-    /// with the square of the age, so the newer half of the day keeps most
-    /// of its strength.
-    private static let fading = 0.45
+    /// How much of its strength a cell keeps at an age in hours: all of it
+    /// in the hour the hand is in, 0.55 in the oldest. The loss grows with
+    /// the square of the age, so the newer half of the day keeps most of it.
+    private static func strength(atAge age: Int) -> Double {
+        let older = Double(age) / Double(SampleDay.hours - 1)
+        return 1 - 0.45 * older * older
+    }
 
     let day: SampleDay
     let hour: Double
@@ -163,8 +166,8 @@ private struct DialFace: View {
 
             var lit: [(path: Path, shading: GraphicsContext.Shading)] = []
             var glowing: [(path: Path, shading: GraphicsContext.Shading)] = []
-            var emptyNewer = Path()
-            var emptyOlder = Path()
+            // The cells without an entry, by age.
+            var empty = [Path](repeating: Path(), count: SampleDay.hours)
             for kind in ActivityKind.allCases {
                 for cellHour in 0..<SampleDay.hours {
                     let path = geometry.cell(ring: kind.rawValue, hour: cellHour, center: center)
@@ -173,18 +176,14 @@ private struct DialFace: View {
                     // hand is in, 23 for the one just ahead of it.
                     let age = (currentHour - cellHour + SampleDay.hours) % SampleDay.hours
                     if value > 0 {
-                        let older = Double(age) / Double(SampleDay.hours - 1)
-                        let fade = 1 - Self.fading * older * older
-                        let opacity = (0.28 + 0.72 * value) * fade
+                        let opacity = (0.28 + 0.72 * value) * Self.strength(atAge: age)
                         let shading = GraphicsContext.Shading.color(kind.color.opacity(opacity))
                         lit.append((path, shading))
                         if value > 0.5 {
                             glowing.append((path, shading))
                         }
-                    } else if age < SampleDay.hours / 2 {
-                        emptyNewer.addPath(path)
                     } else {
-                        emptyOlder.addPath(path)
+                        empty[age].addPath(path)
                     }
                 }
             }
@@ -200,8 +199,9 @@ private struct DialFace: View {
                 }
             }
 
-            context.fill(emptyNewer, with: .color(.white.opacity(0.055)))
-            context.fill(emptyOlder, with: .color(.white.opacity(0.04)))
+            for (age, cells) in empty.enumerated() {
+                context.fill(cells, with: .color(.white.opacity(0.055 * Self.strength(atAge: age))))
+            }
             let edge = StrokeStyle(lineWidth: scale, lineJoin: .round)
             for cell in lit {
                 context.fill(cell.path, with: cell.shading)

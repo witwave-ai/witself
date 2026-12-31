@@ -35,7 +35,7 @@ struct SampleAgent: Identifiable, Hashable, Sendable {
     let turns: Int
     /// For a live agent: how long ago its last entry was when the app opened.
     let secondsSinceLastEntry: Int
-    /// Today's notes, in the order they were written.
+    /// The notes of the last 24 hours, in the order they were written.
     let notes: [Note]
 
     // What shapes the agent's sample day (see `SampleDay`).

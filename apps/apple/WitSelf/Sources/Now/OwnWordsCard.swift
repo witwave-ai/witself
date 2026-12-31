@@ -11,19 +11,15 @@ struct OwnWordsCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 6 * unit) {
-                Sparkle()
-                    .fill(Theme.violet)
-                    .frame(width: 12 * unit, height: 12 * unit)
-                    .accessibilityHidden(true)
-                Text("IN \(agent.name.uppercased())'S OWN WORDS")
-                    .conceptFont(10.5, weight: .bold, design: .monospaced, unit: unit, relativeTo: .caption2)
-                    .tracking(1.47 * unit)
-                    .foregroundStyle(Theme.mute)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                    .accessibilityLabel("The last 24 hours, in \(agent.name)'s own words")
-                    .accessibilityAddTraits(.isHeader)
+            // The hours the card covers stand at the end of the title row
+            // where there is room for them; VoiceOver hears them in the title.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6 * unit) {
+                    title
+                    Spacer(minLength: 6 * unit)
+                    window
+                }
+                title
             }
             if notes.isEmpty {
                 Text("Nothing in the last 24 hours. A line appears here when \(agent.name) notes a milestone, a decision or a lesson.")
@@ -51,6 +47,33 @@ struct OwnWordsCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard(cornerRadius: 26 * unit)
         .accessibilityElement(children: .combine)
+    }
+
+    private var title: some View {
+        HStack(spacing: 6 * unit) {
+            Sparkle()
+                .fill(Theme.violet)
+                .frame(width: 12 * unit, height: 12 * unit)
+                .accessibilityHidden(true)
+            Text("IN \(agent.name.uppercased())'S OWN WORDS")
+                .conceptFont(10.5, weight: .bold, design: .monospaced, unit: unit, relativeTo: .caption2)
+                .tracking(1.47 * unit)
+                .foregroundStyle(Theme.mute)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
+                .accessibilityLabel("The last 24 hours, in \(agent.name)'s own words")
+                .accessibilityAddTraits(.isHeader)
+        }
+    }
+
+    private var window: some View {
+        Text("LAST 24 HOURS")
+            .conceptFont(9.5, design: .monospaced, unit: unit, relativeTo: .caption2)
+            .tracking(0.76 * unit)
+            .foregroundStyle(Theme.mute)
+            .lineLimit(1)
+            .fixedSize()
+            .accessibilityHidden(true)
     }
 
     /// What the notes are, and how many memories they come from: on one row
