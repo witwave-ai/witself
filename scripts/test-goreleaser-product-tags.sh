@@ -24,8 +24,8 @@ export GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
 repo=''
 repo_git() { git -C "$repo" "$@"; }
 commit() { repo_git commit -q --allow-empty -m "$1"; repo_git rev-parse HEAD; }
-product() { repo_git tag -a "$1" -m "$1" "$2"; }
-other() { repo_git tag "$1" "$2"; }
+annotated() { repo_git tag -a "$1" -m "$1" "$2"; }
+plain() { repo_git tag "$1" "$2"; }
 
 # tags_at COMMIT EVENT REF_TYPE REF_NAME: run the script as the workflow does, with COMMIT checked out.
 rc=0 out=''
@@ -43,37 +43,56 @@ expect_refusal() {
   [ -z "$out" ] || fail "$1: printed [$out] and then failed"
   grep -Fq -- "goreleaser-product-tags: FAIL $2" "$work/stderr" || fail "$1: missing text: $2"
 }
+# As tags_at, for a run that could go on for ever: it is stopped after 30 s, which no row expects.
+tags_at_bounded() {
+  local run waited=0
+  repo_git checkout -q --detach "$1"
+  rc=0
+  ( cd "$repo" && exec bash "$script" "$2" "$3" "$4" > "$work/stdout" 2> "$work/stderr" ) &
+  run=$!
+  while kill -0 "$run" 2>/dev/null; do
+    if [ "$waited" -ge 300 ]; then kill -KILL "$run" 2>/dev/null || true; break; fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  wait "$run" || rc=$?
+  out=$(cat "$work/stdout")
+}
 
-# One line of history. Product tags are annotated, as release-tag.sh makes them; the app's are not.
+# One line of history. The product's tags are of both kinds, as the published ones are:
+# annotated, as release-tag.sh makes them, and plain. The app's are plain.
 #   c0                    files
-#   c1  v1.0.0
+#   c1  v1.0.0            annotated
 #   c2
 #   c3  witself-ios-1.0.0-beta.1
-#   c4  v1.0.1 and witself-ios-1.0.0-beta.2
-#   c5  v1.0.2-rc.1, v2 and vendor-9, none of them a product tag
+#   c4  v1.0.1            plain, and witself-ios-1.0.0-beta.2
+#   c5  v1.0.2-rc.1 (annotated), v2 and vendor-9, none of them a product tag
 #   c6  witself-ios-1.0.0-beta.3
-#   c7  v1.0.2
+#   c7  v1.0.2            plain
 repo="$work/repo"
 mkdir "$repo"
 repo_git init -q --template=
+# GoReleaser reads the remote's address, and the release's pinned version stops without one.
+# Nothing is fetched from it or sent to it.
+repo_git remote add origin https://example.invalid/example/tags-fixture.git
 goos=linux goarch=amd64
 if command -v go >/dev/null 2>&1; then goos=$(go env GOOS); goarch=$(go env GOARCH); fi
 printf 'module example.invalid/tags-fixture\n\ngo 1.21\n' > "$repo/go.mod"
 printf 'package main\n\nfunc main() {}\n' > "$repo/main.go"
 printf 'dist/\n' > "$repo/.gitignore"
-# The release target is named so that GoReleaser needs no remote; nothing is published.
+# The release target is named, so GoReleaser does not work it out from the remote; nothing is published.
 printf 'version: 2\nproject_name: tags-fixture\nbuilds:\n  - env:\n      - CGO_ENABLED=0\n    goos:\n      - %s\n    goarch:\n      - %s\nrelease:\n  github:\n    owner: example\n    name: tags-fixture\n' \
   "$goos" "$goarch" > "$repo/.goreleaser.yaml"
 repo_git add .
 repo_git commit -q -m files
 c0=$(repo_git rev-parse HEAD)
-c1=$(commit one); product v1.0.0 "$c1"
+c1=$(commit one); annotated v1.0.0 "$c1"
 commit two >/dev/null
-c3=$(commit three); other witself-ios-1.0.0-beta.1 "$c3"
-c4=$(commit four); product v1.0.1 "$c4"; other witself-ios-1.0.0-beta.2 "$c4"
-c5=$(commit five); product v1.0.2-rc.1 "$c5"; other v2 "$c5"; other vendor-9 "$c5"
-c6=$(commit six); other witself-ios-1.0.0-beta.3 "$c6"
-c7=$(commit seven); product v1.0.2 "$c7"
+c3=$(commit three); plain witself-ios-1.0.0-beta.1 "$c3"
+c4=$(commit four); plain v1.0.1 "$c4"; plain witself-ios-1.0.0-beta.2 "$c4"
+c5=$(commit five); annotated v1.0.2-rc.1 "$c5"; plain v2 "$c5"; plain vendor-9 "$c5"
+c6=$(commit six); plain witself-ios-1.0.0-beta.3 "$c6"
+c7=$(commit seven); plain v1.0.2 "$c7"
 
 CASE='a manual run above an app tag'
 tags_at "$c6" workflow_dispatch branch main
@@ -127,10 +146,29 @@ tags_at "$c0" workflow_dispatch branch main
 expect_refusal "$CASE" 'no product tag at or before HEAD'
 
 CASE='a product tag on the first commit of all'
-product v0.9.0 "$c0"
+annotated v0.9.0 "$c0"
 tags_at "$c0" push tag v0.9.0
 expect_refusal "$CASE" 'no commit before tag v0.9.0'
 repo_git tag -d v0.9.0 >/dev/null
+
+# A renamed tag: the tag is called v1.0.2-rc1 and the annotated tag inside it v1.0.2-rc.1. git
+# prints the inner name and excludes by the outer one, so it cannot be passed over. The script
+# must say so and fail, not ask git again for ever.
+repo_git tag v1.0.2-rc1 v1.0.2-rc.1
+repo_git tag -d v1.0.2-rc.1 >/dev/null
+CASE='a release after a renamed tag'
+tags_at_bounded "$c7" push tag v1.0.2
+expect_refusal "$CASE" 'no product tag before v1.0.2'
+grep -Fq 'goreleaser-product-tags: git names a tag v1.0.2-rc.1' "$work/stderr" || fail "$CASE: the renamed tag is not named"
+CASE='a manual run after a renamed tag'
+tags_at_bounded "$c6" workflow_dispatch branch main
+expect_refusal "$CASE" 'no product tag at or before HEAD'
+grep -Fq 'goreleaser-product-tags: git names a tag v1.0.2-rc.1' "$work/stderr" || fail "$CASE: the renamed tag is not named"
+repo_git tag v1.0.2-rc.1 v1.0.2-rc1
+repo_git tag -d v1.0.2-rc1 >/dev/null
+CASE='the renamed tag put back'
+tags_at "$c7" push tag v1.0.2
+expect_tags "$CASE" v1.0.2 v1.0.1
 
 # The release workflow: the tags are named once in each job that builds with the full
 # configuration and reach exactly those two builds, and release-tag.sh looks for this script.
@@ -180,6 +218,10 @@ for job_name, build in (("homebrew-verify", "Build Homebrew archive contract"), 
     require(names.count(naming) == 1 and names.count(build) == 1,
             job_name + ": one step that names the product tags and one build")
     require(names.index(naming) < names.index(build), job_name + ": the tags are named before the build")
+    # Without the whole history the checkout holds no earlier tag, and the naming step stops a
+    # release whose tag is already pushed.
+    require(re.search(r"^      - uses: actions/checkout@[^\n]*\n        with:\n          fetch-depth: 0\n", body, re.M),
+            job_name + ": the checkout does not fetch the whole history")
     named = step(body, naming)
     require(named.startswith(naming_body), job_name + ": the naming step is not the contract's")
     require(all(not line.strip() or line.lstrip().startswith("#") for line in named[len(naming_body):].splitlines()),
@@ -254,18 +296,27 @@ build "$CASE" "$c7" push tag v1.0.2 with release --clean --skip=publish,announce
 expect_built "$CASE" v1.0.2 v1.0.1 '^1\.0\.2$'
 
 # The same three builds without the names: if GoReleaser came to choose the product's tags by
-# itself these rows fail, and the names and this test can go.
+# itself these rows fail, and the names and this test can go. A build that stops must stop over
+# an app tag: one that stops for any other reason says nothing about the tags.
+stopped_on_app_tag() {
+  [ "$built" -ne 0 ] || return 1
+  if ! grep -Fq 'witself-ios-' "$work/goreleaser.log"; then
+    tail -n 20 "$work/goreleaser.log" >&2
+    fail "$1: GoReleaser alone stopped for a reason other than an app tag"
+  fi
+}
+
 CASE='GoReleaser alone, a manual snapshot above an app tag'
 build "$CASE" "$c6" workflow_dispatch branch main without release --snapshot --clean
-[ "$built" -ne 0 ] || [ "$built_tag" != v1.0.1 ] || fail "$CASE: GoReleaser took the product tag by itself"
+stopped_on_app_tag "$CASE" || [ "$built_tag" != v1.0.1 ] || fail "$CASE: GoReleaser took the product tag by itself"
 
 CASE='GoReleaser alone, a release whose commit also carries an app tag'
 build "$CASE" "$c4" push tag v1.0.1 without release --clean --skip=publish,announce
-[ "$built" -ne 0 ] || [ "$built_tag" != v1.0.1 ] || [ "$built_previous" != v1.0.0 ] \
+stopped_on_app_tag "$CASE" || [ "$built_tag" != v1.0.1 ] || [ "$built_previous" != v1.0.0 ] \
   || fail "$CASE: GoReleaser took the product tags by itself"
 
 CASE='GoReleaser alone, a release with an app tag since the release before'
 build "$CASE" "$c7" push tag v1.0.2 without release --clean --skip=publish,announce
-[ "$built" -ne 0 ] || [ "$built_previous" != v1.0.1 ] || fail "$CASE: GoReleaser took the product's previous tag by itself"
+stopped_on_app_tag "$CASE" || [ "$built_previous" != v1.0.1 ] || fail "$CASE: GoReleaser took the product's previous tag by itself"
 
 printf 'GoReleaser product tag tests passed\n'

@@ -25,13 +25,25 @@ product_tag() { [[ "$1" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ 
 
 # The nearest product tag at or before a commit. git is asked for the nearest tag that begins
 # like one, which already passes over the app's tags; a name that is not exactly a product tag
-# (a prerelease, say) is excluded by name and git is asked again.
+# (a prerelease, say) is excluded by name and git is asked again. --tags, because most product
+# tags are not annotated.
+#
+# git excludes a tag by the name of its ref but prints the name inside an annotated tag, and
+# the two differ once a tag has been renamed (git tag NEW OLD; git tag -d OLD). Such a name
+# cannot be excluded, so git would print it for ever: a name seen twice ends the search.
 nearest_product_tag() {
-  local tag
+  local tag seen=$'\n'
   local -a excluded=()
   while :; do
     tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' ${excluded[@]+"${excluded[@]}"} "$1" 2>/dev/null) || return 1
     if product_tag "$tag"; then printf '%s\n' "$tag"; return 0; fi
+    case "$seen" in
+      *$'\n'"$tag"$'\n'*)
+        printf 'goreleaser-product-tags: git names a tag %s that no tag is called (a renamed tag)\n' "$tag" >&2
+        return 1
+        ;;
+    esac
+    seen+="$tag"$'\n'
     excluded+=(--exclude "$tag")
   done
 }

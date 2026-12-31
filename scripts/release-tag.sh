@@ -114,18 +114,22 @@ else
   # a tag that is not a product tag can come before the new one: the WitSelf app's witself-ios-*
   # tags do. The release would then stop in its own verification with this version already spent.
   # A commit that holds scripts/goreleaser-product-tags.sh names the product's tags to GoReleaser
-  # in its own release.yml, so another tag on it does no harm. An older commit is refused.
-  if ! git -C "$ROOT" cat-file -e "$SHA:scripts/goreleaser-product-tags.sh" 2>/dev/null; then
-    # for-each-ref, as highest_local_tag reads tags: `git tag` can print several names on one line (column.ui).
-    others=$(git -C "$ROOT" for-each-ref --points-at "$SHA" --format='%(refname:strip=2)' refs/tags 2>/dev/null) \
-      || ro_die 'cannot read the tags on the release commit'
-    while IFS= read -r other; do
-      case "$other" in
-        ''|v[0-9]*) ;;
-        *) ro_die "release commit ${SHA:0:8} carries a tag that is not a product tag; release a commit without one (git tag --points-at ${SHA:0:8})" ;;
-      esac
-    done <<< "$others"
-  fi
+  # in its own release.yml, so an app tag on it does no harm. An older commit is refused. A name
+  # that begins with v is refused on every commit: release-deploy-control-plane.sh takes each v*
+  # name on the release commit for a release tag and stops, after the release is published.
+  names_its_tags=false
+  if git -C "$ROOT" cat-file -e "$SHA:scripts/goreleaser-product-tags.sh" 2>/dev/null; then names_its_tags=true; fi
+  # for-each-ref, as highest_local_tag reads tags: `git tag` can print several names on one line (column.ui).
+  others=$(git -C "$ROOT" for-each-ref --points-at "$SHA" --format='%(refname:strip=2)' refs/tags 2>/dev/null) \
+    || ro_die 'cannot read the tags on the release commit'
+  while IFS= read -r other; do
+    case "$other" in
+      ''|v[0-9]*) continue ;;
+      v*) ;;
+      *) [ "$names_its_tags" = false ] || continue ;;
+    esac
+    ro_die "release commit ${SHA:0:8} carries a tag that is not a product tag; release a commit without one (git tag --points-at ${SHA:0:8})"
+  done <<< "$others"
   highest=$(highest_local_tag) || ro_die 'cannot read local tags'
   if [ -n "$highest" ] && ! ro_version_lower "$highest" "$VERSION"; then
     ro_die 'VERSION must be strictly greater than the highest valid tag'
