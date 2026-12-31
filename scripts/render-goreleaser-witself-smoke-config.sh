@@ -35,9 +35,26 @@ extract_section() {
   ' "$source_config"
 }
 
+# Only a product tag (v*) names a version. The WitSelf app's tags
+# (witself-ios-*) are on the same history, and GoReleaser takes the nearest
+# tag as the current one: with an app tag nearest, a smoke build would be
+# "witself-ios-...-SNAPSHOT-...", which no installer or contract accepts.
+# The pattern reaches `git describe --exclude`, by which GoReleaser finds the
+# nearest tag. A tag on the very commit being built is compared by its whole
+# name instead, so every app tag on that commit is also named in full.
+ignore_app_tags() {
+  local tag
+  printf '\ngit:\n  ignore_tags:\n    - "witself-ios-*"\n'
+  git -C "$(dirname -- "$source_config")" tag --points-at HEAD --list 'witself-ios-*' 2>/dev/null |
+    while IFS= read -r tag; do
+      [[ $tag =~ ^witself-ios-[0-9A-Za-z.+-]+$ ]] && printf '    - "%s"\n' "$tag"
+    done || true
+}
+
 {
   grep -m1 '^version:' "$source_config"
   grep -m1 '^project_name:' "$source_config"
+  ignore_app_tags
   printf '\nbuilds:\n'
   extract_item builds witself
   printf '\narchives:\n'
@@ -47,6 +64,8 @@ extract_section() {
 } >"$output"
 
 [[ $(grep -c '^  - id: witself$' "$output") -eq 2 ]]
+grep -q '^git:$' "$output"
+grep -Fxq '    - "witself-ios-*"' "$output"
 grep -q '^      - windows$' "$output"
 grep -q '^          - zip$' "$output"
 grep -q '^    files:$' "$output"
