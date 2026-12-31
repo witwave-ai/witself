@@ -19,17 +19,7 @@ struct BrandRow: View {
                 .foregroundStyle(Theme.ink)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.leading, 9 * unit)
-            Text("SAMPLE")
-                .conceptFont(8.5, weight: .semibold, design: .monospaced, unit: unit, relativeTo: .caption2)
-                .tracking(0.9 * unit)
-                .foregroundStyle(Theme.mute)
-                .padding(.horizontal, 5 * unit)
-                .padding(.vertical, 2.5 * unit)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 5 * unit, style: .continuous)
-                        .strokeBorder(.white.opacity(0.16), lineWidth: 1)
-                }
-                .accessibilityLabel("Sample data")
+            SampleTag(unit: unit)
                 .padding(.leading, 8 * unit)
             Spacer(minLength: 8 * unit)
             livePill

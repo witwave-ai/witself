@@ -5,9 +5,8 @@ import SwiftUI
 /// its own words.
 /// Everything shown is built-in sample data.
 struct NowScreen: View {
-    @State private var model = NowModel()
+    let model: SampleModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
 
     /// Whether anything may move by itself: off under Reduce Motion and when
     /// a launch argument asks for a still screen.
@@ -21,45 +20,38 @@ struct NowScreen: View {
             ZStack(alignment: .top) {
                 StageBackground(showsGrid: layout.showsGrid)
                 ScrollView(.vertical) {
-                    Group {
-                        if layout.isWide {
-                            columns(layout)
-                        } else {
-                            column(layout)
+                    // The arrangement is offered the window's height and
+                    // fits itself to it. It scrolls only when its parts do
+                    // not fit at their smallest.
+                    FittedPage(height: window.size.height, startsAtTop: layout.startsAtTop) {
+                        Group {
+                            if layout.isWide {
+                                columns(layout)
+                            } else {
+                                column(layout)
+                            }
                         }
+                        // A fresh sample day is put up as a launch would
+                        // show it: nothing rolls or flashes over from the
+                        // old one.
+                        .id(model.dayNumber)
                     }
-                    // A fresh sample day is put up as a launch would show
-                    // it: nothing rolls or flashes over from the old one.
-                    .id(model.dayNumber)
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: window.size.height)
                 }
                 .scrollBounceBehavior(.basedOnSize)
                 .scrollIndicators(.hidden)
                 .scrollClipDisabled()
-                statusBarShade(height: window.safeAreaInsets.top)
+                StatusBarShade(height: window.safeAreaInsets.top)
             }
         }
         // Larger text than this would crowd the dial off a phone screen.
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-        .task(id: model.dayNumber) {
-            await model.run()
-        }
-        .onChange(of: scenePhase) { previous, phase in
-            if phase == .background {
-                model.didEnterBackground(at: .now)
-            } else if previous == .background {
-                model.willEnterForeground(at: .now)
-            }
-        }
     }
 
     // MARK: Arrangements
 
-    /// One column, as drawn in the concept. The height its tab bar took is
-    /// shared out: a little above the dial, a little above the counts, and
-    /// the rest above the footer. In a window with room to spare the footer
-    /// stays close to the card and the column sits in the middle.
+    /// One column, as drawn in the concept. The dial comes first for height:
+    /// it is as large as the other parts allow. What is then left over opens
+    /// a little room above the dial and above the counts.
     private func column(_ layout: NowLayout) -> some View {
         let unit = layout.unit
         return VStack(spacing: 0) {
@@ -67,35 +59,27 @@ struct NowScreen: View {
                 .padding(.horizontal, 2 * unit)
             switcher(unit)
                 .padding(.top, 12 * unit)
-            Spacer(minLength: 0)
-                .frame(maxHeight: 18 * unit)
-            dial(layout.dialScale)
+            gap(18 * unit)
+            fittedDial(layout)
                 .zIndex(-2)
             headline(layout.titleScale)
                 .padding(.top, 5 * unit)
-            Spacer(minLength: 0)
-                .frame(maxHeight: 12 * unit)
+            gap(12 * unit)
             counts(unit)
                 .padding(.top, 9 * unit)
             ownWords(unit)
                 .padding(.top, 9 * unit)
                 .zIndex(-1)
-            footerGap(layout)
-            VersionLabel(unit: unit)
         }
         .frame(width: layout.contentWidth)
         .padding(.top, layout.topPadding)
         .padding(.bottom, layout.bottomPadding)
     }
 
-    /// The room between the card and the version line.
-    @ViewBuilder private func footerGap(_ layout: NowLayout) -> some View {
-        if let most = layout.footerGapMax {
-            Spacer(minLength: 14 * layout.unit)
-                .frame(maxHeight: most)
-        } else {
-            Spacer(minLength: 14 * layout.unit)
-        }
+    /// Room that opens, up to `most`, where the window has height to spare.
+    private func gap(_ most: CGFloat) -> some View {
+        Spacer(minLength: 0)
+            .frame(maxHeight: most)
     }
 
     /// Two columns: the dial with the agent's name on the left, the cards on
@@ -111,7 +95,7 @@ struct NowScreen: View {
                 .frame(maxHeight: layout.leadMax)
             HStack(alignment: .center, spacing: layout.columnGap) {
                 VStack(spacing: 0) {
-                    dial(layout.dialScale)
+                    fittedDial(layout)
                     headline(layout.titleScale)
                         .padding(.top, 5 * layout.titleScale)
                 }
@@ -129,11 +113,11 @@ struct NowScreen: View {
                     ownWords(unit)
                         .padding(.top, 9 * unit)
                         .zIndex(-1)
-                    VersionLabel(unit: unit)
-                        .padding(.top, 12 * unit)
                 }
                 .frame(width: layout.rightWidth)
             }
+            // The columns take their height before the room around them.
+            .layoutPriority(1)
             Spacer(minLength: 0)
         }
         .frame(width: layout.contentWidth)
@@ -158,6 +142,23 @@ struct NowScreen: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// The dial at the size the arrangement has room for, between the
+    /// layout's floor and its full scale. In a stack it is offered height
+    /// before the parts beside it.
+    private func fittedDial(_ layout: NowLayout) -> some View {
+        let side = DialGeometry(scale: 1).boxSide
+        return GeometryReader { room in
+            dial(min(room.size.width, room.size.height) / side)
+                .frame(width: room.size.width, height: room.size.height)
+        }
+        .frame(
+            minHeight: side * layout.dialFloor,
+            idealHeight: side * layout.dialFloor,
+            maxHeight: side * layout.dialScale
+        )
+        .layoutPriority(1)
     }
 
     private func dial(_ scale: CGFloat) -> some View {
@@ -215,26 +216,9 @@ struct NowScreen: View {
                     .offset(x: 160 * unit, y: 152 * unit)
             }
     }
-
-    /// Keeps scrolled content from showing through the status bar.
-    private func statusBarShade(height: CGFloat) -> some View {
-        LinearGradient(
-            stops: [
-                .init(color: Theme.background, location: 0),
-                .init(color: Theme.background, location: 0.7),
-                .init(color: Theme.background.opacity(0), location: 1),
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
-        .frame(height: height)
-        .offset(y: -height)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
 }
 
 #Preview("Now") {
-    NowScreen()
+    NowScreen(model: SampleModel())
         .preferredColorScheme(.dark)
 }

@@ -4,7 +4,7 @@ import SwiftUI
 /// tool, and how fresh its last entry is.
 struct AgentHeadline: View {
     let agent: SampleAgent
-    let session: NowModel.Session
+    let session: SampleModel.Session
     /// Hours back to the agent's last entry; `nil` when its day is empty.
     let hoursSinceLastEntry: Int?
     let scale: CGFloat

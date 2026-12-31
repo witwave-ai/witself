@@ -14,7 +14,7 @@ struct ActivityDial: View {
     let hour: Double
     let scale: CGFloat
     /// The sample entry that has just arrived, if any.
-    let event: NowModel.SampleEvent?
+    let event: SampleModel.SampleEvent?
     /// Whether the dial may move: the pulse round the picture and the flash
     /// of a cell that has just received an entry.
     let animates: Bool
