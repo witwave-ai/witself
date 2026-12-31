@@ -6,6 +6,7 @@ import SwiftUI
 struct NowScreen: View {
     @State private var model = NowModel()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     /// Whether anything may move by itself: off under Reduce Motion and when
     /// a launch argument asks for a still screen.
@@ -26,6 +27,9 @@ struct NowScreen: View {
                             column(layout)
                         }
                     }
+                    // A fresh sample day is put up as a launch would show
+                    // it: nothing rolls or flashes over from the old one.
+                    .id(model.dayNumber)
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: window.size.height)
                 }
@@ -37,8 +41,15 @@ struct NowScreen: View {
         }
         // Larger text than this would crowd the dial off a phone screen.
         .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-        .task {
+        .task(id: model.dayNumber) {
             await model.run()
+        }
+        .onChange(of: scenePhase) { previous, phase in
+            if phase == .background {
+                model.didEnterBackground(at: .now)
+            } else if previous == .background {
+                model.willEnterForeground(at: .now)
+            }
         }
     }
 

@@ -4,6 +4,11 @@ import Observation
 /// What the Now screen shows: the sample agents, the local clock and each
 /// agent's last 24 hours. While it runs, sample events arrive for the agents
 /// that are working.
+///
+/// A sample day lasts while the app stays on screen. When the app comes back
+/// after more than a minute away, in the background or not running at all,
+/// a fresh day starts, as a launch at that moment would show: the hours
+/// that passed meanwhile would otherwise all stand empty.
 @MainActor
 @Observable
 final class NowModel {
@@ -29,11 +34,22 @@ final class NowModel {
     private(set) var days: [SampleAgent.ID: SampleDay] = [:]
     private(set) var sessions: [SampleAgent.ID: Session] = [:]
     private(set) var lastEvent: SampleEvent?
+    /// Counts the sample days started since launch. `run()` serves one of
+    /// them; the screen calls it again when this changes.
+    private(set) var dayNumber = 0
 
-    @ObservationIgnored private var random = SampleRandom(seed: 0x57A6E)
+    /// The longest absence, in seconds, after which the sample day goes on.
+    private static let longestAbsence: TimeInterval = 60
+    private static let eventSeed: UInt32 = 0x57A6E
+
+    @ObservationIgnored private var random = SampleRandom(seed: NowModel.eventSeed)
     @ObservationIgnored private var serial = 0
-    /// How many hours the clock has moved on since the app opened, at most a day.
+    /// How many hours the clock has moved on since the sample day started,
+    /// at most a day.
     @ObservationIgnored private var hoursSinceLaunch = 0
+    /// When the clock was last read with the app on screen.
+    @ObservationIgnored private var lastLook: Date
+    @ObservationIgnored private var isInBackground = false
 
     init(agents: [SampleAgent] = SampleAgent.all, options: DemoOptions = .launch, now: Date = .now) {
         precondition(!agents.isEmpty)
@@ -41,13 +57,8 @@ final class NowModel {
         self.options = options
         self.selectedID = agents[0].id
         self.hour = options.pinnedHour ?? Self.localHour(at: now)
-        for agent in agents {
-            days[agent.id] = SampleDay(agent: agent, currentHour: Int(hour))
-            sessions[agent.id] = Session(
-                turns: agent.turns,
-                lastEntry: now.addingTimeInterval(-Double(agent.secondsSinceLastEntry))
-            )
-        }
+        self.lastLook = now
+        openSampleDay(at: now)
     }
 
     var selected: SampleAgent {
@@ -71,22 +82,84 @@ final class NowModel {
         sessions[agent.id] ?? Session(turns: agent.turns, lastEntry: .now)
     }
 
-    /// Keeps the clock and the sample events going until the task is cancelled.
+    /// Keeps the clock and the sample events going until the task is
+    /// cancelled or a fresh sample day has started.
     func run() async {
+        let day = dayNumber
         await withTaskGroup(of: Void.self) { group in
-            group.addTask { await self.runClock() }
+            group.addTask { await self.runClock(for: day) }
             if !options.isStill {
-                group.addTask { await self.runSampleEvents() }
+                group.addTask { await self.runSampleEvents(for: day) }
             }
         }
     }
 
-    private func runClock() async {
+    // MARK: The clock
+
+    /// The app has left the screen.
+    func didEnterBackground(at date: Date) {
+        guard !isInBackground else { return }
+        readClock(at: date)
+        isInBackground = true
+    }
+
+    /// The app is coming back on screen.
+    func willEnterForeground(at date: Date) {
+        guard isInBackground else { return }
+        isInBackground = false
+        readClock(at: date)
+    }
+
+    /// The regular look at the clock. It counts only while the app is on
+    /// screen, so that time in the background shows as an absence.
+    func clockTicked(at date: Date) {
+        guard !isInBackground else { return }
+        readClock(at: date)
+    }
+
+    private func runClock(for day: Int) async {
         guard options.pinnedHour == nil else { return }
-        while !Task.isCancelled {
+        while true {
             try? await Task.sleep(for: .seconds(15))
-            guard !Task.isCancelled else { return }
-            advanceClock(to: .now)
+            guard !Task.isCancelled, day == dayNumber else { return }
+            clockTicked(at: .now)
+        }
+    }
+
+    /// Brings the clock up to date. More than a minute since the last look
+    /// means the app was away, and a fresh sample day starts. A pinned
+    /// clock stays as it is.
+    private func readClock(at date: Date) {
+        guard options.pinnedHour == nil else { return }
+        if date.timeIntervalSince(lastLook) > Self.longestAbsence {
+            startSampleDay(at: date)
+        } else {
+            advanceClock(to: date)
+        }
+        lastLook = date
+    }
+
+    /// Starts the sample day again as a launch at `date` would, for the
+    /// agent already on screen: nothing recorded is kept, the sessions and
+    /// the sample events begin again.
+    private func startSampleDay(at date: Date) {
+        hour = Self.localHour(at: date)
+        hoursSinceLaunch = 0
+        random = SampleRandom(seed: Self.eventSeed)
+        serial = 0
+        lastEvent = nil
+        openSampleDay(at: date)
+        dayNumber += 1
+    }
+
+    /// Each agent's day and session as they are when the app opens at `date`.
+    private func openSampleDay(at date: Date) {
+        for agent in agents {
+            days[agent.id] = SampleDay(agent: agent, currentHour: currentHour)
+            sessions[agent.id] = Session(
+                turns: agent.turns,
+                lastEntry: date.addingTimeInterval(-Double(agent.secondsSinceLastEntry))
+            )
         }
     }
 
@@ -107,18 +180,20 @@ final class NowModel {
         }
     }
 
-    private func runSampleEvents() async {
-        while !Task.isCancelled {
+    // MARK: Sample events
+
+    private func runSampleEvents(for day: Int) async {
+        while true {
             let pause = 2.6 + 2.8 * random.next()
             try? await Task.sleep(for: .seconds(pause))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, day == dayNumber else { return }
             recordSampleEvents(at: .now)
         }
     }
 
     /// One beat: an entry for the agent on screen if it is working, and
     /// for most of the other working agents.
-    private func recordSampleEvents(at date: Date) {
+    func recordSampleEvents(at date: Date) {
         for agent in agents where agent.isLive {
             if agent.id != selectedID, random.next() > 0.66 { continue }
             let kind = nextKind()

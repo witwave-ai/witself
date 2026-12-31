@@ -40,12 +40,16 @@ xcodebuild -project WitSelf.xcodeproj -scheme WitSelf -configuration Debug \
 The four sample agents and their days are generated in the app from a fixed
 seed each, relative to the current hour: the dial looks right at any time of
 day, and the same hour always gives the same picture. While the app is open,
-a sample entry arrives every few seconds for the agents that are working.
+a sample entry arrives every few seconds for the agents that are working, and
+an hour the clock reaches starts empty. When the app comes back after more
+than a minute away, it shows a fresh sample day, as a new launch at that
+moment would; after a shorter absence it only brings the clock up to date.
 Reduce Motion stops the pulse and the flashes; the counts still change.
 
 Two launch arguments hold the screen steady for tests and screenshots:
 
 - `-WSDemoHour 16.2` pins the clock to that hour of the day (here 16:12).
+  A pinned screen stays as it is, also after an absence.
 - `-WSDemoStill 1` stops the sample entries, the counting seconds and the
   pulse.
 
