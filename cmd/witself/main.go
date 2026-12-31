@@ -167,6 +167,8 @@ func run(args []string) int {
 	case "version", "--version", "-v":
 		fmt.Println(version.String("witself"))
 		return 0
+	case "update":
+		return updateCmd(args[1:])
 	case "gen-bootstrap-token":
 		return genBootstrapToken(args[1:])
 	case "auth":
@@ -4827,6 +4829,7 @@ func usage(w io.Writer) {
 	cliout.Line(w)
 	cliout.Line(w, "Usage:")
 	cliout.Line(w, "  witself version              Print version information")
+	cliout.Line(w, "  witself update [--check]     Update this program to the newest release")
 	cliout.Line(w, "  witself gen-bootstrap-token  Generate an operator bootstrap token")
 	cliout.Line(w, "  witself auth login           Exchange a bootstrap token for an operator token")
 	cliout.Line(w, "  witself account create       Create a Witself Cloud account")

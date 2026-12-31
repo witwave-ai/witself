@@ -1038,6 +1038,28 @@ reset_case
 run "$TAG" 1.2.4 --commit "$TAG_COMMIT" --execute
 expect_rc 1; absent "$OUT/calls" '<tag> <-a>'; absent "$OUT/calls" '<push>'
 "$REAL_GIT" -C "$REPO" tag -d v2.0.0 >/dev/null
+# A tag that is not a product tag on the release commit: refused before GitHub is asked.
+# An app tag is the known case; a name that only begins with v is no product tag either.
+for other in witself-ios-9.9.9-beta.1 vendor-9; do
+  CASE="T6 other tag on the release commit ($other)"
+  reset_case
+  "$REAL_GIT" -C "$REPO" tag "$other" "$TAG_COMMIT"
+  run "$TAG" 1.2.4 --commit "$TAG_COMMIT" --execute
+  expect_rc 1
+  contains "$OUT/stdout" "release-tag: FAIL release commit ${TAG_COMMIT:0:8} carries a tag that is not a product tag"
+  absent "$OUT/calls" 'gh '; absent "$OUT/calls" '<tag> <-a>'; absent "$OUT/calls" '<push>'
+  "$REAL_GIT" -C "$REPO" tag -d "$other" >/dev/null
+done
+# The same tag on an earlier commit of main, and a second product tag on the release commit, do not refuse.
+CASE='T6 other tag elsewhere'
+reset_case
+"$REAL_GIT" -C "$REPO" tag witself-ios-9.9.9-beta.1 "$RO_TEST_OLDER"
+"$REAL_GIT" -C "$REPO" tag v1.2.3-rc.1 "$TAG_COMMIT"
+run "$TAG" 1.2.4 --commit "$TAG_COMMIT" --execute
+expect_rc 0
+contains "$OUT/calls" "<tag> <-a> <v1.2.4> <-m> <v1.2.4> <$TAG_COMMIT>"
+contains "$OUT/calls" '<push> <origin> <refs/tags/v1.2.4>'
+"$REAL_GIT" -C "$REPO" tag -d witself-ios-9.9.9-beta.1 v1.2.3-rc.1 v1.2.4 >/dev/null
 CASE='T6 existing different commit'
 reset_case
 "$REAL_GIT" -C "$REPO" tag v1.2.4 "$TAG_COMMIT"

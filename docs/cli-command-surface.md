@@ -144,6 +144,7 @@ Under a command heading in an implemented family that is not marked target, tabl
 | `witself` | `transcript` | implemented | — |
 | `witself` | `tui` | implemented | — |
 | `witself` | `uninstall` | implemented | — |
+| `witself` | `update` | implemented | — |
 | `witself` | `usage` | implemented | — |
 | `witself` | `vault` | implemented | — |
 | `witself` | `version` | implemented | `--version`, `-v` |
@@ -810,6 +811,43 @@ Target flags (not implemented):
 | Target flag | Description |
 |---|---|
 | `--short` | Print only the version string in human mode. |
+
+## `witself update`
+
+**Family status: implemented.**
+
+Update the program to the newest release. It needs no account.
+
+```sh
+witself update
+witself update --check
+```
+
+| Flag | Description |
+|---|---|
+| `--check` | Only say whether a newer version exists. Nothing is changed. |
+
+The command changes only a copy that `install.sh` or `install.ps1` installed,
+in the directory where that copy is. It runs the same installer, which is built
+into the program: the release checksum and the new program are checked before
+anything is replaced, and the previous version comes back if the new one does
+not run. The directory may need administrator rights on macOS and Linux; then
+`sudo` asks, as at the installation. No second copy is installed elsewhere.
+
+Another program manager keeps its own files. When a copy from Homebrew is out of
+date, the command prints `brew upgrade witself`; for any other copy it says to
+update it the way it was installed. In both cases it changes nothing and ends
+with code 1. A development build has no update.
+
+A program that is running keeps its version until its next start. Windows
+cannot delete the file of a running program, so that file stays beside the new
+one, usually as `.witself.replaced.*`, which a later update or installation
+removes. If it could not be renamed either, the command names the file to delete.
+`witself-admin` and `witself-infra` are separate programs; this command does not
+update them.
+
+The command ends with code 0 when the program was updated, when it is up to
+date, and after a finished `--check`.
 
 ## `witself capabilities`
 
