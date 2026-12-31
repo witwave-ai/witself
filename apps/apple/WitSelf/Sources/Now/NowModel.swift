@@ -167,7 +167,7 @@ final class NowModel {
         let previous = currentHour
         hour = Self.localHour(at: date)
         guard currentHour != previous else { return }
-        // A new hour: it starts empty today, and what was recorded stays.
+        // A new hour: it starts empty, and what was recorded stays.
         let step = (currentHour - previous + SampleDay.hours) % SampleDay.hours
         hoursSinceLaunch = min(hoursSinceLaunch + step, SampleDay.hours)
         for agent in agents {

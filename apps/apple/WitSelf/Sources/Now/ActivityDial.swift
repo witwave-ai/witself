@@ -3,9 +3,10 @@ import SwiftUI
 /// The dial: an agent's last 24 hours as seven rings around its picture.
 ///
 /// Noon is at the top and the day runs clockwise. A hand marks the current
-/// local time; the hours after it are yesterday's and are drawn dimmer. Each
-/// ring is one kind of activity on its own scale. To VoiceOver the dial is a
-/// single element that speaks today's seven counts.
+/// local time: the hour it is in is the newest, and the hours fade a little
+/// as they get older, round to the one just ahead of the hand. Each ring is
+/// one kind of activity on its own scale. To VoiceOver the dial is a single
+/// element that speaks the seven counts of those 24 hours.
 struct ActivityDial: View {
     let agent: SampleAgent
     let day: SampleDay
@@ -85,11 +86,11 @@ struct ActivityDial: View {
         }
     }
 
-    /// Today's seven counts, in the fixed order, for VoiceOver.
+    /// The seven counts of the 24 hours, in the fixed order, for VoiceOver.
     private var summary: String {
-        let counts = day.todayCounts(through: Int(hour))
+        let counts = day.totalCounts
         let parts = ActivityKind.allCases.map { $0.spoken(counts[$0.rawValue]) }
-        return "Today so far: " + parts.joined(separator: ", ") + "."
+        return "Last 24 hours: " + parts.joined(separator: ", ") + "."
     }
 }
 
@@ -145,6 +146,11 @@ private struct DialCell: Shape {
 
 /// The drawn part of the dial: cells, their glow, hour labels and the hand.
 private struct DialFace: View {
+    /// How much of its strength the oldest hour has lost. The loss grows
+    /// with the square of the age, so the newer half of the day keeps most
+    /// of its strength.
+    private static let fading = 0.45
+
     let day: SampleDay
     let hour: Double
     let geometry: DialGeometry
@@ -157,29 +163,34 @@ private struct DialFace: View {
 
             var lit: [(path: Path, shading: GraphicsContext.Shading)] = []
             var glowing: [(path: Path, shading: GraphicsContext.Shading)] = []
-            var emptyToday = Path()
-            var emptyYesterday = Path()
+            var emptyNewer = Path()
+            var emptyOlder = Path()
             for kind in ActivityKind.allCases {
                 for cellHour in 0..<SampleDay.hours {
                     let path = geometry.cell(ring: kind.rawValue, hour: cellHour, center: center)
                     let value = day.intensity(kind, at: cellHour)
-                    let isYesterday = cellHour > currentHour
+                    // How many hours back the cell lies: 0 for the hour the
+                    // hand is in, 23 for the one just ahead of it.
+                    let age = (currentHour - cellHour + SampleDay.hours) % SampleDay.hours
                     if value > 0 {
-                        let opacity = (0.28 + 0.72 * value) * (isYesterday ? 0.5 : 1)
+                        let older = Double(age) / Double(SampleDay.hours - 1)
+                        let fade = 1 - Self.fading * older * older
+                        let opacity = (0.28 + 0.72 * value) * fade
                         let shading = GraphicsContext.Shading.color(kind.color.opacity(opacity))
                         lit.append((path, shading))
-                        if !isYesterday, value > 0.5 {
+                        if value > 0.5 {
                             glowing.append((path, shading))
                         }
-                    } else if isYesterday {
-                        emptyYesterday.addPath(path)
+                    } else if age < SampleDay.hours / 2 {
+                        emptyNewer.addPath(path)
                     } else {
-                        emptyToday.addPath(path)
+                        emptyOlder.addPath(path)
                     }
                 }
             }
 
-            // The busiest cells of today glow: one soft layer under everything.
+            // The busiest cells glow: one soft layer under everything. An
+            // older cell is fainter, and so is its glow.
             var glow = context
             glow.opacity = 0.8
             glow.addFilter(.blur(radius: 5 * scale))
@@ -189,8 +200,8 @@ private struct DialFace: View {
                 }
             }
 
-            context.fill(emptyToday, with: .color(.white.opacity(0.055)))
-            context.fill(emptyYesterday, with: .color(.white.opacity(0.03)))
+            context.fill(emptyNewer, with: .color(.white.opacity(0.055)))
+            context.fill(emptyOlder, with: .color(.white.opacity(0.04)))
             let edge = StrokeStyle(lineWidth: scale, lineJoin: .round)
             for cell in lit {
                 context.fill(cell.path, with: cell.shading)

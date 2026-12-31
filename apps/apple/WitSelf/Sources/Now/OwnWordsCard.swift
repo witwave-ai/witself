@@ -1,10 +1,11 @@
 import SwiftUI
 
-/// "Today, in <agent>'s own words": the notes the agent wrote today when it
-/// reached a milestone, a decision or a lesson. No model runs for this.
+/// "In <agent>'s own words": the notes the agent wrote in the last 24 hours
+/// when it reached a milestone, a decision or a lesson. No model runs for
+/// this.
 struct OwnWordsCard: View {
     let agent: SampleAgent
-    /// The notes written so far today.
+    /// The notes written in the last 24 hours.
     let notes: [SampleAgent.Note]
     let unit: CGFloat
 
@@ -15,17 +16,17 @@ struct OwnWordsCard: View {
                     .fill(Theme.violet)
                     .frame(width: 12 * unit, height: 12 * unit)
                     .accessibilityHidden(true)
-                Text("TODAY, IN \(agent.name.uppercased())'S OWN WORDS")
+                Text("IN \(agent.name.uppercased())'S OWN WORDS")
                     .conceptFont(10.5, weight: .bold, design: .monospaced, unit: unit, relativeTo: .caption2)
                     .tracking(1.47 * unit)
                     .foregroundStyle(Theme.mute)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
-                    .accessibilityLabel("Today, in \(agent.name)'s own words")
+                    .accessibilityLabel("The last 24 hours, in \(agent.name)'s own words")
                     .accessibilityAddTraits(.isHeader)
             }
             if notes.isEmpty {
-                Text("Nothing yet today. A line appears here when \(agent.name) notes a milestone, a decision or a lesson.")
+                Text("Nothing in the last 24 hours. A line appears here when \(agent.name) notes a milestone, a decision or a lesson.")
                     .conceptFont(14.5, unit: unit)
                     .lineSpacing(2.2 * unit)
                     .foregroundStyle(Theme.mute)

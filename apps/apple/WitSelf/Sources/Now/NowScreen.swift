@@ -185,7 +185,6 @@ struct NowScreen: View {
             agent: agent,
             session: model.session(for: agent),
             hoursSinceLastEntry: hoursBack,
-            lastEntryWasYesterday: (hoursBack ?? 0) > model.currentHour,
             scale: scale,
             counts: !model.options.isStill,
             pulses: moves
@@ -195,7 +194,7 @@ struct NowScreen: View {
 
     private func counts(_ unit: CGFloat) -> some View {
         CountsStrip(
-            counts: model.day(for: model.selected).todayCounts(through: model.currentHour),
+            counts: model.day(for: model.selected).totalCounts,
             unit: unit,
             rolls: !reduceMotion
         )
@@ -204,7 +203,7 @@ struct NowScreen: View {
 
     private func ownWords(_ unit: CGFloat) -> some View {
         let agent = model.selected
-        let memories = model.day(for: agent).todayCounts(through: model.currentHour)[ActivityKind.memories.rawValue]
+        let memories = model.day(for: agent).totalCounts[ActivityKind.memories.rawValue]
         return OwnWordsCard(agent: agent, notes: Array(agent.notes.prefix(memories)), unit: unit)
             .fixedSize(horizontal: false, vertical: true)
             .background(alignment: .bottomTrailing) {

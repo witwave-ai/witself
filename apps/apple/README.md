@@ -2,8 +2,8 @@
 
 One SwiftUI target supports iOS and iPadOS 18 or later. The app has one screen,
 **Now**: one agent at a time, its last 24 hours as a dial of seven rings around
-its picture, today's seven counts, the day in the agent's own words, and the
-app version and build number as a footer. Everything it shows is built-in
+its picture, the seven counts of those hours, the same hours in the agent's
+own words, and the app version and build number as a footer. Everything it shows is built-in
 sample data, marked "SAMPLE" next to the wordmark. It works offline and has no
 package, account, server or Local Cell dependencies. The look is dark only.
 

@@ -80,7 +80,7 @@ final class WitSelfUITests: XCTestCase {
         // The sample day is pinned by the launch arguments, so its counts are fixed.
         XCTAssertEqual(
             dial.value as? String,
-            "Today so far: 412 operations, 96 transcripts, 38 facts, 7 memories, 2 secrets, 3 email, 11 messages."
+            "Last 24 hours: 574 operations, 126 transcripts, 48 facts, 10 memories, 2 secrets, 3 email, 12 messages."
         )
     }
 

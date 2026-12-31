@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// Today's seven counts, side by side and never added together.
+/// The seven counts of the last 24 hours, side by side and never added
+/// together.
 struct CountsStrip: View {
-    /// Today's count for each kind, in `ActivityKind` order.
+    /// The count for each kind, in `ActivityKind` order.
     let counts: [Int]
     let unit: CGFloat
     /// Whether a count rolls to its new value.
@@ -29,7 +30,7 @@ struct CountsStrip: View {
                 .frame(maxWidth: .infinity)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(kind.title)
-                .accessibilityValue("\(count) today")
+                .accessibilityValue("\(count) in the last 24 hours")
             }
         }
         .padding(.top, 9 * unit)

@@ -7,8 +7,6 @@ struct AgentHeadline: View {
     let session: NowModel.Session
     /// Hours back to the agent's last entry; `nil` when its day is empty.
     let hoursSinceLastEntry: Int?
-    /// Whether the last entry lies before midnight, in yesterday's hours.
-    let lastEntryWasYesterday: Bool
     let scale: CGFloat
     /// Whether the seconds since the last entry count up on screen.
     let counts: Bool
@@ -93,9 +91,6 @@ struct AgentHeadline: View {
     private var idleLastEntry: (shown: String, spoken: String) {
         guard let hours = hoursSinceLastEntry else {
             return ("no entry in 24 hours", "no entry in 24 hours")
-        }
-        if lastEntryWasYesterday {
-            return ("last entry yesterday", "last entry yesterday")
         }
         if hours == 0 {
             return ("last entry this hour", "last entry this hour")

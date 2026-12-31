@@ -1,15 +1,14 @@
 /// One agent's last 24 hours, by kind and by hour of the day (0 ... 23).
 ///
-/// The dial shows the hours up to the current one as today and the hours
-/// after it as yesterday's. The day is drawn from the agent's seed and day
+/// The hour the clock is in is the newest of the 24, the hour after it on
+/// the dial the oldest. The day is drawn from the agent's seed and day
 /// shape, so it is the same at every launch and plausible at any hour. An
 /// hour the clock reaches while the app is open starts empty and holds only
 /// the sample events recorded in it.
 struct SampleDay: Equatable, Sendable {
     static let hours = 24
 
-    /// Entries in one hour at full brightness, by `ActivityKind`. The values
-    /// make Atlas show the approved concept's counts at 16:12.
+    /// Entries in one hour at full brightness, by `ActivityKind`.
     private static let peaks: [Double] = [69.9, 18.14, 10, 3.7, 4, 2, 3]
 
     /// How bright each cell is, 0 ... 1; 0 means no entry in that hour.
@@ -73,8 +72,8 @@ struct SampleDay: Equatable, Sendable {
             intensity[transcripts][launchHour] = max(intensity[transcripts][launchHour], 0.25)
         }
 
-        // The hours reached since then are today's now: what the dial showed
-        // there was yesterday's, and they start empty.
+        // The hours reached since then are new: what the dial showed there
+        // was a day old, and they start empty.
         for back in 0..<min(max(hoursSinceLaunch, 0), Self.hours) {
             let hour = (currentHour - back + Self.hours) % Self.hours
             for kind in kinds {
@@ -104,9 +103,9 @@ struct SampleDay: Equatable, Sendable {
         intensity[kind.rawValue][hour]
     }
 
-    /// Today's counts by kind: the hours from midnight to the current one.
-    func todayCounts(through currentHour: Int) -> [Int] {
-        counts.map { $0[...currentHour].reduce(0, +) }
+    /// The counts of the whole 24 hours, by kind.
+    var totalCounts: [Int] {
+        counts.map { $0.reduce(0, +) }
     }
 
     /// How many hours back from `currentHour` the last entry lies: 0 for the
