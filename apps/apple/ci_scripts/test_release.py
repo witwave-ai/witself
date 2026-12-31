@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -79,6 +80,25 @@ class ReleaseTests(unittest.TestCase):
                                (["", main + f"\n{SHA}\trefs/tags/{TAG}"], "already exists")]:
             with patch.object(release, "command", side_effect=output), self.assertRaisesRegex(ValueError, reason):
                 release.check_candidate(TAG, SHA)
+
+    def test_cloud_prepares_only_the_disposable_project(self):
+        with self.assertRaisesRegex(ValueError, "requires Xcode Cloud"):
+            release.prepare_archive(CLOUD)
+        with tempfile.TemporaryDirectory() as root:
+            env = dict(CLOUD, CI_XCODE_CLOUD="TRUE", CI_PRIMARY_REPOSITORY_PATH=root)
+            with self.assertRaisesRegex(ValueError, "wrong Cloud project"):
+                release.prepare_archive(env)
+            apple = Path(root) / "apps/apple"
+            project = Path("WitSelf.xcodeproj/project.pbxproj")
+            (apple / project.parent).mkdir(parents=True)
+            shutil.copyfile(release.APPLE / project, apple / project)
+            with patch.object(release, "APPLE", apple):
+                release.prepare_archive(env)
+                self.assertEqual(str(release.app_settings()["CURRENT_PROJECT_VERSION"]), "12")
+                self.assertEqual(release.app_settings()["MARKETING_VERSION"], SETTINGS["MARKETING_VERSION"])
+                (apple / "Other.xcodeproj").mkdir()
+                with self.assertRaisesRegex(ValueError, "single WitSelf project"):
+                    release.prepare_archive(env)
 
     def test_archive_metadata(self):
         with tempfile.TemporaryDirectory() as folder:

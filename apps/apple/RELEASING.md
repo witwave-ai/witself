@@ -69,7 +69,10 @@ Repeat preflight if main moved. Never move or reuse an issued tag.
 
 The [post-clone hook](ci_scripts/ci_post_clone.sh) checks the Cloud identity,
 checkout and tag. Before archiving it independently verifies that this SHA
-passed main CI, even if main has since advanced. The read-only GitHub queries
+passed main CI, even if main has since advanced. It then uses Apple's
+`agvtool` to set the build number in the temporary Cloud project to
+`CI_BUILD_NUMBER` before archiving. Local preflight leaves the project
+untouched. The read-only GitHub queries
 use the public API. Missing results or API errors stop the release. Review
 `REQUIRED_JOBS` when changing the repository's checks.
 

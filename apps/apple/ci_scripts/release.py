@@ -1,4 +1,4 @@
-"""Read-only release checks for the WitSelf Xcode Cloud workflow."""
+"""WitSelf release preflight and Xcode Cloud hooks."""
 
 import argparse
 import json
@@ -63,6 +63,21 @@ def check_cloud(env, tag, version, sha):
     require(re.fullmatch("[1-9][0-9]*", number), "invalid Cloud build number")
     # The manual TestFlight upload already used 0.1.0 (2).
     require(version != "0.1.0" or int(number) > 2, "raise Next Build Number above 2")
+
+
+def prepare_archive(env):
+    # Distribution may stamp an exported copy after the archive hook runs.
+    # Use the same number for the archive itself, only in Cloud's checkout.
+    require(env.get("CI_XCODE_CLOUD", "").upper() in {"TRUE", "YES", "1"},
+            "archive preparation requires Xcode Cloud")
+    require((Path(env["CI_PRIMARY_REPOSITORY_PATH"]) / "apps/apple").resolve() == APPLE.resolve(),
+            "wrong Cloud project directory")
+    require(list(APPLE.glob("*.xcodeproj")) == [APPLE / "WitSelf.xcodeproj"],
+            "agvtool needs a single WitSelf project")
+    number = env["CI_BUILD_NUMBER"]  # Already validated by check_cloud.
+    command("xcrun", "agvtool", "new-version", number)
+    require(str(app_settings()["CURRENT_PROJECT_VERSION"]) == number,
+            "failed to set the archive build number")
 
 
 def check_archive(path, version, number):
@@ -170,6 +185,8 @@ def main():
             return
         require(action == "archive", "unexpected CI_XCODEBUILD_ACTION")
     run_id = check_ci(sha)
+    if args.mode == "cloud":
+        prepare_archive(os.environ)
     print(f"Checked {tag} at {sha} against main CI run {run_id}.")
 
 
