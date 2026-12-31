@@ -11,9 +11,11 @@ package, account, server or Local Cell dependencies. The look is dark only.
 
 1. Open `WitSelf.xcodeproj` in Xcode and choose the shared **WitSelf** scheme.
 2. Select an iPhone or iPad simulator with an installed iOS runtime and press
-   **⌘R**. Check the layout in portrait and landscape: one scrolling column,
-   or two columns (dial left, cards right) when the window is at least 700
-   points wide or wider than it is tall.
+   **⌘R**. Check the layout in portrait and landscape: two columns (dial
+   left, cards right) when the window is wider than it is tall and at least
+   640 points wide, otherwise one column. On a phone the column scrolls where
+   the screen is short; on an iPad held upright it is scaled up to fill the
+   height.
 3. Press **⌘U** on each simulator. The shared scheme runs `WitSelfUITests`.
    `testLaunchAndLayout()` checks foreground launch and, in portrait and
    landscape, that the title and the version are visible and inside the

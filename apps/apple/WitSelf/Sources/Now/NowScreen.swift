@@ -17,7 +17,7 @@ struct NowScreen: View {
         GeometryReader { window in
             let layout = NowLayout(size: window.size, safeAreaTop: window.safeAreaInsets.top)
             ZStack(alignment: .top) {
-                StageBackground(showsGrid: layout.isWide)
+                StageBackground(showsGrid: layout.showsGrid)
                 ScrollView(.vertical) {
                     Group {
                         if layout.isWide {
@@ -46,7 +46,8 @@ struct NowScreen: View {
 
     /// One column, as drawn in the concept. The height its tab bar took is
     /// shared out: a little above the dial, a little above the counts, and
-    /// the rest above the footer.
+    /// the rest above the footer. In a window with room to spare the footer
+    /// stays close to the card and the column sits in the middle.
     private func column(_ layout: NowLayout) -> some View {
         let unit = layout.unit
         return VStack(spacing: 0) {
@@ -67,12 +68,22 @@ struct NowScreen: View {
             ownWords(unit)
                 .padding(.top, 9 * unit)
                 .zIndex(-1)
-            Spacer(minLength: 14 * unit)
+            footerGap(layout)
             VersionLabel(unit: unit)
         }
         .frame(width: layout.contentWidth)
         .padding(.top, layout.topPadding)
         .padding(.bottom, layout.bottomPadding)
+    }
+
+    /// The room between the card and the version line.
+    @ViewBuilder private func footerGap(_ layout: NowLayout) -> some View {
+        if let most = layout.footerGapMax {
+            Spacer(minLength: 14 * layout.unit)
+                .frame(maxHeight: most)
+        } else {
+            Spacer(minLength: 14 * layout.unit)
+        }
     }
 
     /// Two columns: the dial with the agent's name on the left, the cards on
