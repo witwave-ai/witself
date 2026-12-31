@@ -59,15 +59,15 @@ struct OwnWordsCard: View {
             HStack(spacing: 6 * unit) {
                 chips
                 Spacer(minLength: 8 * unit)
-                memoriesLink
+                memoriesCount
             }
             VStack(alignment: .leading, spacing: 6 * unit) {
                 HStack(spacing: 6 * unit) { chips }
-                memoriesLink
+                memoriesCount
             }
             VStack(alignment: .leading, spacing: 6 * unit) {
                 chips
-                memoriesLink
+                memoriesCount
             }
         }
     }
@@ -84,12 +84,15 @@ struct OwnWordsCard: View {
         }
     }
 
-    private var memoriesLink: some View {
-        Text(notes.count == 1 ? "1 memory ›" : "\(notes.count) memories ›")
+    /// How many memories the notes come from. Plain text: nothing opens
+    /// from here.
+    private var memoriesCount: some View {
+        let count = notes.count == 1 ? "1 memory" : "\(notes.count) memories"
+        return Text(count)
             .conceptFont(11.5, unit: unit, relativeTo: .caption)
             .foregroundStyle(Theme.mute)
             .lineLimit(1)
-            .accessibilityLabel(notes.count == 1 ? "1 memory" : "\(notes.count) memories")
+            .accessibilityLabel(count)
     }
 
     /// "1 milestone", "2 decisions", "1 lesson": one per kind present.
