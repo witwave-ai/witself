@@ -110,6 +110,16 @@ git -C "$ROOT" merge-base --is-ancestor "$SHA" origin/main 2>/dev/null || ro_die
 if [ "$EXISTING" = true ]; then
   printf '%s: tag v%s already at %s; not re-tagging\n' "$RO_NAME" "$VERSION" "${SHA:0:8}"
 else
+  # GoReleaser takes its version from the tags on the commit it builds, and there a tag that
+  # is not a product tag can come before the new one: the WitSelf app's witself-ios-* tags do.
+  # The release would then stop in its own verification with this version already spent.
+  others=$(git -C "$ROOT" tag --points-at "$SHA" 2>/dev/null) || ro_die 'cannot read the tags on the release commit'
+  while IFS= read -r other; do
+    case "$other" in
+      ''|v[0-9]*) ;;
+      *) ro_die "release commit ${SHA:0:8} carries a tag that is not a product tag; release a commit without one (git tag --points-at ${SHA:0:8})" ;;
+    esac
+  done <<< "$others"
   highest=$(highest_local_tag) || ro_die 'cannot read local tags'
   if [ -n "$highest" ] && ! ro_version_lower "$highest" "$VERSION"; then
     ro_die 'VERSION must be strictly greater than the highest valid tag'
