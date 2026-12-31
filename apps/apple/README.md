@@ -20,25 +20,32 @@ Local Cell dependencies. The look is dark only.
 
 1. Open `WitSelf.xcodeproj` in Xcode and choose the shared **WitSelf** scheme.
 2. Select an iPhone or iPad simulator with an installed iOS runtime and press
-   **⌘R**. Check both screens in portrait and landscape: two columns when
-   the window is wider than it is tall and at least 640 points wide,
-   otherwise one column, which on an iPad held upright is scaled up to fill
-   the height. The tab bar is a pill along the bottom, or a rail on the
-   leading side of a phone held sideways. A screen fits itself to the height
-   it is given: on the Now screen the dial takes the room the other parts
-   leave, and on the Usage screen the rows of the activity card give a
-   little. It scrolls only where its parts do not fit at their smallest: on
-   a short screen or at a large text size. Check a larger text size too, for
-   example with `xcrun simctl ui booted content_size extra-large`.
+   **⌘R**. Check both screens in portrait and landscape. The tab bar is a
+   pill along the bottom, or a rail on the leading side of a window that is
+   wider than it is tall and under 560 points high, such as a phone held
+   sideways. A screen has two columns when the room the tab bar leaves it
+   is wider than it is tall and at least 590 points wide, otherwise one
+   column, which on an iPad held upright is scaled up to fill the height.
+   The smallest phone held sideways has 597. A screen fits itself to the
+   height it is given: on the Now screen the dial takes the room the other
+   parts leave, and on the Usage screen the rows of the activity card give
+   a little. It scrolls only where its parts do not fit at their smallest:
+   on a short screen or at a large text size. Check a larger text size too,
+   for example with `xcrun simctl ui booted content_size extra-large`.
 3. Press **⌘U** on each simulator. The shared scheme runs `WitSelfUITests`.
    `testLaunchAndLayout()` checks foreground launch and, in portrait and
    landscape, that the Now title, both tabs, the Usage title and the version
    are visible and inside the window. The release checks require that test
    by name; keep the class and the method name. The other tests check that
-   both screens fit an upright screen whole at the standard text size,
-   choose another agent on each screen, check that VoiceOver gets the dial
-   as one element with its seven counts, wait for a sample entry to arrive,
-   and compare the Usage totals of each period with fixed numbers.
+   both screens fit an upright screen whole and do not scroll there, choose
+   another agent on each screen, check that VoiceOver gets the dial as one
+   element with its seven counts, wait for a sample entry to arrive, compare
+   the Usage totals of each period with fixed numbers, on a Wednesday and,
+   for a quiet Sunday as yesterday, on a Monday, open the app on the Usage
+   tab by launch arguments, and start it with hours beyond the clock's 24,
+   with numbers no clock has and with dates the calendar lacks. Every test
+   starts the app at the standard text size, whatever the simulator is set
+   to.
 4. For a physical device, choose the development team under **Signing &
    Capabilities**. Keep the registered bundle ID `ai.witwave.witself`.
    The project leaves the team unset.
@@ -64,15 +71,17 @@ Reduce Motion stops the pulse and the flashes; the counts still change.
 
 The Usage screen's 24 hours are the dial's. Its longer periods count local
 days: today is the dial's hours since midnight and yesterday holds the rest
-of them, so the two screens never disagree. The days before that are drawn
-from the agent's seed and the date: they are the same at every launch and
-quieter at weekends. The plan, its limits, what each agent has stored and the
-shares by tool are fixed sample values.
+of them, so the two screens never disagree. The days before that, and the
+hours of yesterday that have left the dial, are drawn from the agent's seed
+and the date: they are the same at every launch and quieter at weekends. The
+plan, its limits, what each agent has stored and the shares by tool are fixed
+sample values.
 
 These launch arguments hold the screens steady for tests and screenshots:
 
 - `-WSDemoHour 16.2` pins the clock to that hour of the day (here 16:12).
-  A pinned screen stays as it is, also after an absence.
+  A number beyond the clock's 24 is the hour of the day it comes to: 40.2 is
+  16:12 as well. A pinned screen stays as it is, also after an absence.
 - `-WSDemoDate 2026-12-30` pins the day.
 - `-WSDemoStill 1` stops the sample entries, the counting seconds and the
   pulse.

@@ -63,7 +63,8 @@ final class WitSelfUITests: XCTestCase {
     }
 
     /// At the standard text size both screens fit an upright screen whole:
-    /// nothing has to be scrolled to, and nothing lies under the tab bar.
+    /// nothing lies under the tab bar, and a swipe moves nothing, because
+    /// there is nothing to scroll to.
     @MainActor
     func testScreensFitUpright() throws {
         continueAfterFailure = false
@@ -77,8 +78,9 @@ final class WitSelfUITests: XCTestCase {
         let title = app.staticTexts["WitSelf"]
         XCTAssertTrue(title.waitForExistence(timeout: 5))
         let window = app.windows.firstMatch.frame
-        // A shorter screen than an iPhone 13's scrolls, and may.
-        try XCTSkipIf(window.height < 844, "a screen \(window.height) points tall scrolls")
+        // A shorter screen than an iPhone 13 mini's scrolls, and may. A
+        // larger phone with its display zoomed is as tall as the mini.
+        try XCTSkipIf(window.height < 812, "a screen \(window.height) points tall scrolls")
         let bar = element("tab.bar", in: app)
         XCTAssertTrue(bar.exists)
 
@@ -86,6 +88,7 @@ final class WitSelfUITests: XCTestCase {
         XCTAssertTrue(words.exists)
         assertOnScreen(title, in: window)
         XCTAssertLessThanOrEqual(words.frame.maxY, bar.frame.minY, "the Now screen runs under the tab bar")
+        assertStaysPut(title, in: app, "the Now screen scrolls")
 
         element("tab.usage", in: app).tap()
         let usageTitle = element("usage.title", in: app)
@@ -94,6 +97,7 @@ final class WitSelfUITests: XCTestCase {
         XCTAssertTrue(version.exists)
         assertOnScreen(usageTitle, in: window)
         XCTAssertLessThanOrEqual(version.frame.maxY, bar.frame.minY, "the Usage screen runs under the tab bar")
+        assertStaysPut(usageTitle, in: app, "the Usage screen scrolls")
     }
 
     @MainActor
@@ -242,14 +246,63 @@ final class WitSelfUITests: XCTestCase {
         assertValue("14,226 in the last 31 days", of: element("usage.row.ops", in: app))
     }
 
+    /// An hour beyond the clock's 24 is the hour of the day it comes to, and
+    /// a number no clock has does no harm.
+    @MainActor
+    func testHoursBeyondTheClock() {
+        continueAfterFailure = false
+
+        // 09:30 a day later, and a day earlier. At 09:30 the week reads
+        // 2,785 operations; at the hour every launch names first, 3,123.
+        for hour in ["33.5", "-14.5"] {
+            let app = launchApp(opening: ["-WSDemoHour", hour, "-WSDemoTab", "usage"])
+            XCTAssertTrue(element("usage.title", in: app).waitForExistence(timeout: 5), hour)
+            assertValue("2,785 in the last 7 days", of: element("usage.row.ops", in: app))
+        }
+
+        for hour in ["-1e-16", "3e100", "7e25"] {
+            let app = launchApp(opening: ["-WSDemoHour", hour, "-WSDemoTab", "usage"])
+            XCTAssertTrue(element("usage.row.ops", in: app).waitForExistence(timeout: 5), hour)
+            element("tab.now", in: app).tap()
+            XCTAssertTrue(dial(in: app).waitForExistence(timeout: 5), hour)
+        }
+    }
+
+    /// A date the calendar does not have is passed over: the day stays the
+    /// one every launch names first.
+    @MainActor
+    func testDatesTheCalendarLacks() {
+        continueAfterFailure = false
+
+        for date in ["2026-02-30", "2026-13-01", "2026-9223372036854775807-1"] {
+            let app = launchApp(opening: ["-WSDemoDate", date, "-WSDemoTab", "usage"])
+            XCTAssertTrue(element("usage.title", in: app).waitForExistence(timeout: 5), date)
+            assertValue("3,123 in the last 7 days", of: element("usage.row.ops", in: app))
+        }
+    }
+
+    /// Yesterday is drawn as the day it is: on a Monday the week holds a
+    /// quiet Sunday.
+    @MainActor
+    func testYesterdayAtTheWeekend() {
+        continueAfterFailure = false
+        let app = launchApp(opening: ["-WSDemoDate", "2026-12-28", "-WSDemoTab", "usage"])
+
+        XCTAssertTrue(element("usage.title", in: app).waitForExistence(timeout: 5))
+        assertRows(in: app, read: ["3,117", "684", "260", "51", "11", "17", "64"], over: "the last 7 days")
+    }
+
     // MARK: Helpers
 
-    /// Launches in US English on the sample day 2026-12-30, a Wednesday,
-    /// with the clock pinned to 16:12.
+    /// Launches in US English at the standard text size, whatever the
+    /// device is set to, on the sample day 2026-12-30, a Wednesday, with the
+    /// clock pinned to 16:12. Where `extra` names an option again, it
+    /// counts.
     @MainActor
     private func launchApp(still: Bool = true, opening extra: [String] = []) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryL"]
         app.launchArguments += ["-WSDemoHour", "16.2", "-WSDemoDate", "2026-12-30"]
         if still {
             app.launchArguments += ["-WSDemoStill", "1"]
@@ -298,6 +351,21 @@ final class WitSelfUITests: XCTestCase {
             file: file,
             line: line
         )
+    }
+
+    /// A swipe up leaves the element where it is: the screen it is on has
+    /// nothing to scroll to.
+    @MainActor
+    private func assertStaysPut(
+        _ element: XCUIElement,
+        in app: XCUIApplication,
+        _ message: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let before = element.frame
+        app.swipeUp()
+        XCTAssertEqual(element.frame.minY, before.minY, accuracy: 0.5, message, file: file, line: line)
     }
 
     /// The element comes to read `expected`: a change of period or of agent
