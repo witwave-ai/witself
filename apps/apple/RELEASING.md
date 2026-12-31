@@ -61,6 +61,10 @@ sequence for the example. These commands make no Git or Apple changes.
 /usr/bin/python3 -B ci_scripts/release.py preflight witself-ios-0.1.0-beta.3
 ```
 
+The tests need `agvtool` from the full Xcode. If `xcode-select -p` shows the
+Command Line Tools, first run
+`export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
+
 Preflight checks the Release settings, current upstream tip, unused remote
 tag, exact GitHub `ci.yml` main push and six required job results. After the
 regular repository checks and explicit approval of **both tag and SHA**, the
