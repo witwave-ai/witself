@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	witself "github.com/witwave-ai/witself"
 )
 
 func updateTestDirectory(t *testing.T) string {
@@ -52,7 +54,7 @@ func TestUpdateCommand(t *testing.T) {
 		{name: "check", args: []string{"--check"}, path: installed, version: "0.0.8", newest: "v0.0.10", asks: true, out: "Update it with: witself update"},
 		{name: "check without update", args: []string{"--check"}, path: installed, version: "0.0.10", newest: "v0.0.10", asks: true, out: "Witself 0.0.10 is up to date."},
 		{name: "check Homebrew", args: []string{"--check"}, path: brewed, version: "0.0.8", newest: "v0.0.10", asks: true, out: "Update it with: brew upgrade witself"},
-		{name: "check other copy", args: []string{"--check"}, path: alone, version: "0.0.8", newest: "v0.0.10", asks: true, out: "Witself 0.0.10 is available. This is 0.0.8."},
+		{name: "check other copy", args: []string{"--check"}, path: alone, version: "0.0.8", newest: "v0.0.10", asks: true, out: "Update it the way it was installed."},
 		{name: "Homebrew", path: brewed, version: "0.0.8", newest: "v0.0.10", asks: true, code: 1, errOut: "Update it with: brew upgrade witself"},
 		{name: "other copy", path: alone, version: "0.0.8", newest: "v0.0.10", asks: true, code: 1, errOut: "Update it the way it was installed."},
 		{name: "development build", path: installed, version: "dev", newest: "v0.0.10", code: 1, errOut: "development build (dev)"},
@@ -123,6 +125,9 @@ func TestUpdateReleaseVersion(t *testing.T) {
 }
 
 func TestUpdateNewestRelease(t *testing.T) {
+	if !strings.Contains(witself.InstallPS1, "'"+newestReleaseURL+"'") {
+		t.Fatal("the command and the installers ask different addresses")
+	}
 	for _, row := range []struct {
 		name, body, want string
 		status           int
@@ -153,7 +158,7 @@ func TestUpdateInstallerEnvironment(t *testing.T) {
 	}, "/opt/tools", "v0.0.10")
 	want := []string{
 		"PATH=/bin", "HOME=/home/x", "HTTPS_PROXY=http://proxy", "WITSELF_HOME=/home/x/.witself",
-		"WS_INSTALL_DIR=/opt/tools", "WS_INSTALL_DIR_ONLY=1", "WS_VERSION=v0.0.10",
+		"WS_INSTALL_DIR=/opt/tools", "WS_UPDATE=1", "WS_VERSION=v0.0.10",
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("installer environment %q, want %q", got, want)

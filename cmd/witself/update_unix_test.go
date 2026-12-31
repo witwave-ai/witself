@@ -6,6 +6,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"os"
@@ -49,6 +50,14 @@ func TestUpdateOriginNeedsTheInstallersLink(t *testing.T) {
 			}
 		})
 	}
+	t.Run("Homebrew with its Cellar elsewhere", func(t *testing.T) {
+		keg := filepath.Join(updateTestDirectory(t), "kegs", "witself", "0.0.8")
+		path := updateTestInstallation(t, filepath.Join(keg, "bin"))
+		updateTestFile(t, filepath.Join(keg, "INSTALL_RECEIPT.json"))
+		if got := originOf(path); got != updateOriginHomebrew {
+			t.Fatalf("origin %d, want %d", got, updateOriginHomebrew)
+		}
+	})
 }
 
 // TestUpdateRunsTheInstaller runs the built-in installer for real. Its
@@ -121,14 +130,32 @@ cp "$RELEASE_FIXTURE/${url##*/}" "$destination"
 		return strings.Fields(string(answer))[1]
 	}
 
+	// The whole command, started through a link to the alias. Only the version,
+	// the path and the answer of GitHub are stand-ins.
 	t.Run("updated", func(t *testing.T) {
 		root, dir, environ := setup(t)
-		var progress bytes.Buffer
-		if err := runInstaller(t.Context(), dir, tag, &progress, environ); err != nil {
-			t.Fatalf("installer: %v\n%s", err, progress.String())
+		for _, entry := range environ {
+			name, value, _ := strings.Cut(entry, "=")
+			t.Setenv(name, value)
+		}
+		link := filepath.Join(root, "link")
+		if err := os.Symlink(filepath.Join(dir, "ws"), link); err != nil {
+			t.Fatal(err)
+		}
+		var out, progress bytes.Buffer
+		updater := newProgramUpdater()
+		updater.version = "9.9.8"
+		updater.executable = func() (string, error) { return link, nil }
+		updater.newest = func(context.Context) (string, error) { return tag, nil }
+		updater.out, updater.errOut = &out, &progress
+		if code := updater.run(t.Context(), nil); code != 0 {
+			t.Fatalf("exit code %d\n%s", code, progress.String())
 		}
 		if got := installed(t, dir); got != "9.9.9" {
 			t.Fatalf("installed version %s", got)
+		}
+		if !strings.Contains(out.String(), "Updated Witself from 9.9.8 to 9.9.9.") || strings.Contains(progress.String(), "Next:") {
+			t.Fatalf("the command said %q and %q", out.String(), progress.String())
 		}
 		if _, err := os.Lstat(filepath.Join(root, "elsewhere")); !os.IsNotExist(err) {
 			t.Fatal("a leftover setting chose the directory")

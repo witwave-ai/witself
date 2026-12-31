@@ -43,6 +43,10 @@ type programUpdater struct {
 }
 
 func updateCmd(args []string) int {
+	return newProgramUpdater().run(context.Background(), args)
+}
+
+func newProgramUpdater() programUpdater {
 	return programUpdater{
 		version:    version.Version,
 		executable: os.Executable,
@@ -54,7 +58,7 @@ func updateCmd(args []string) int {
 		},
 		out:    os.Stdout,
 		errOut: os.Stderr,
-	}.run(context.Background(), args)
+	}
 }
 
 func (u programUpdater) run(ctx context.Context, args []string) int {
@@ -112,6 +116,8 @@ func (u programUpdater) run(ctx context.Context, args []string) int {
 			u.say(u.out, "Update it with: brew upgrade witself")
 		case updateOriginInstaller:
 			u.say(u.out, "Update it with: witself update")
+		default:
+			u.say(u.out, "Update it the way it was installed.")
 		}
 		return 0
 	}
@@ -197,14 +203,19 @@ func newestRelease(ctx context.Context, url string) (string, error) {
 	return release.Tag, nil
 }
 
-// originOf tells who owns the program at a path without symbolic links. Only
-// the installers put their ws alias beside it, so a copy from anywhere else
-// stays unknown and is not touched.
+// originOf tells who owns the program at a path without symbolic links. The
+// installers put their ws alias beside it. Homebrew does too, so it is asked
+// first: by its directory, or by the receipt it leaves in every version's
+// directory, because the Cellar itself may be a link to another place.
 func originOf(path string) updateOrigin {
 	for _, element := range strings.Split(filepath.ToSlash(path), "/") {
 		if element == "Cellar" || element == "Caskroom" {
 			return updateOriginHomebrew
 		}
+	}
+	receipt := filepath.Join(filepath.Dir(filepath.Dir(path)), "INSTALL_RECEIPT.json")
+	if _, err := os.Lstat(receipt); !errors.Is(err, os.ErrNotExist) {
+		return updateOriginHomebrew
 	}
 	if installerOwns(path) {
 		return updateOriginInstaller
@@ -235,5 +246,5 @@ func installerEnvironment(environ []string, dir, tag string) []string {
 		}
 		kept = append(kept, entry)
 	}
-	return append(kept, "WS_INSTALL_DIR="+dir, "WS_INSTALL_DIR_ONLY=1", "WS_VERSION="+tag)
+	return append(kept, "WS_INSTALL_DIR="+dir, "WS_UPDATE=1", "WS_VERSION="+tag)
 }

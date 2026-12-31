@@ -171,7 +171,7 @@ func main() {
 		t.Fatal(err)
 	}
 
-	if said := update("9.9.9"); !strings.Contains(said, "is still running") {
+	if said := update("9.9.9"); !strings.Contains(said, "still in use") || strings.Contains(said, "Next:") || strings.Contains(said, "PATH") {
 		t.Fatalf("installer said %q", said)
 	}
 	kept(1)

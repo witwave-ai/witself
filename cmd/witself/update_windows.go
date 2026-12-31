@@ -15,7 +15,7 @@ import (
 
 // The script comes from standard input, as in the documented installation, so
 // no script file is written and no execution policy is changed.
-const installerCommand = `& ([scriptblock]::Create([Console]::In.ReadToEnd())) -NoPathUpdate`
+const installerCommand = `& ([scriptblock]::Create([Console]::In.ReadToEnd()))`
 
 // installerOwns recognizes the pair of equal programs that install.ps1 makes.
 func installerOwns(path string) bool {

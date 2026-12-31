@@ -11,7 +11,8 @@ Installs the native Windows x64 Witself CLI from a checksummed release archive.
 
 .NOTES
 WS_INSTALL_LOCK_TIMEOUT_MS may bound how long concurrent installers wait for
-the per-install-directory transaction lock (default: 30000).
+the per-install-directory transaction lock (default: 30000). "witself update"
+sets WS_UPDATE to 1, which leaves out the user PATH and the first steps.
 #>
 [CmdletBinding()]
 param(
@@ -568,9 +569,9 @@ function Remove-ReplacedFile {
         $kept = Join-Path (Split-Path -Parent $Path) ('.witself.replaced.' + [Guid]::NewGuid().ToString('N'))
         try {
             [IO.File]::Move($Path, $kept)
-            Write-Host "The previous version is still running. The next install removes its file: $kept"
+            Write-Host "The file of the previous version is still in use. The next install removes it: $kept"
         } catch {
-            Write-Host "The previous version is still running. Delete its file when it has ended: $Path"
+            Write-Host "The file of the previous version is still in use. Delete it later: $Path"
         }
     }
 }
@@ -1111,6 +1112,7 @@ try {
         }
     }
 
+    if ($env:WS_UPDATE -eq '1') { return }
     if (-not $NoPathUpdate) {
         Ensure-UserPath $InstallDir
     } else {

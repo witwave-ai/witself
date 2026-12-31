@@ -21,8 +21,8 @@
 #   WITSELF_BINARY   back-compat binary selector; positional BINARY wins
 #   WS_VERSION       version to install (e.g. v0.0.1); default: latest release
 #   WS_INSTALL_DIR   install directory; default: /usr/local/bin (sudo if needed)
-#   WS_INSTALL_DIR_ONLY    1 stops when that directory cannot be written, instead
-#                    of installing to ~/.local/bin; "witself update" sets it
+#   WS_UPDATE        1 when "witself update" runs this: never install to another
+#                    directory than WS_INSTALL_DIR, and leave out the first steps
 #   WS_RELEASE_DIR   absolute directory for offline installation. Normally supply
 #                    an explicit version, its archive and checksums.txt. With
 #                    WS_COMPONENT_SET_DIR only the signed app archive is needed.
@@ -947,7 +947,7 @@ select_destination() {
     return 0
   fi
 
-  [ "${WS_INSTALL_DIR_ONLY:-}" != 1 ] || return 1
+  [ "${WS_UPDATE:-}" != 1 ] || return 1
   [ -n "${HOME:-}" ] || return 1
   fallback_dir="${HOME}/.local/bin"
   if mkdir -p "$fallback_dir" 2>/dev/null && [ -d "$fallback_dir" ] && [ -w "$fallback_dir" ]; then
@@ -1022,7 +1022,7 @@ acquire_install_lock() {
 }
 
 if ! select_destination; then
-  [ "${WS_INSTALL_DIR_ONLY:-}" != 1 ] || err "could not write to ${INSTALL_DIR}"
+  [ "${WS_UPDATE:-}" != 1 ] || err "could not write to ${INSTALL_DIR}"
   err "could not install to ${INSTALL_DIR} or ~/.local/bin"
 fi
 dest=$(CDPATH='' cd -P "$dest" 2>/dev/null && pwd) \
@@ -1167,7 +1167,7 @@ fi
 if [ -n "$component_scratch" ]; then printf 'accepted\n'; else printf '%s\n' "$installed_version"; fi
 # Only someone without a local account is told how to sign up; an update says
 # nothing new. Under sudo the account may be in another home, so say nothing.
-if [ "$BINARY" = "witself" ] && [ -z "${SUDO_USER:-}" ] && [ ! -e "${WITSELF_HOME:-${HOME:-}/.witself}/config.json" ]; then
+if [ "$BINARY" = "witself" ] && [ "${WS_UPDATE:-}" != 1 ] && [ -z "${SUDO_USER:-}" ] && [ ! -e "${WITSELF_HOME:-${HOME:-}/.witself}/config.json" ]; then
   info "Next: create your account with  witself account create --email YOU@EXAMPLE.COM --accept-terms"
   info "      (the terms: https://self.witwave.ai/legal)"
 fi

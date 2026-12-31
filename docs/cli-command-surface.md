@@ -834,14 +834,15 @@ anything is replaced, and the previous version comes back if the new one does
 not run. The directory may need administrator rights on macOS and Linux; then
 `sudo` asks, as at the installation. No second copy is installed elsewhere.
 
-Another program manager keeps its own files. For a copy from Homebrew the
-command prints `brew upgrade witself`, and for any other copy it says so. In
-both cases it changes nothing and ends with code 1. A development build has no
-update.
+Another program manager keeps its own files. When a copy from Homebrew is out of
+date, the command prints `brew upgrade witself`; for any other copy it says to
+update it the way it was installed. In both cases it changes nothing and ends
+with code 1. A development build has no update.
 
 A program that is running keeps its version until its next start. Windows
 cannot delete the file of a running program, so that file stays beside the new
-one as `.witself.replaced.*` until a later update or installation removes it.
+one, usually as `.witself.replaced.*`, which a later update or installation
+removes. If it could not be renamed either, the command names the file to delete.
 `witself-admin` and `witself-infra` are separate programs; this command does not
 update them.
 
