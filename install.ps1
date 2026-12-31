@@ -558,6 +558,36 @@ function Invoke-StagedFileMutation {
     }
 }
 
+function Remove-ReplacedFile {
+    param([string]$Path)
+    try {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch {
+        # Windows renames a program that is still running, but does not delete
+        # it. The new version is already in place, so this is not a failure.
+        $kept = Join-Path (Split-Path -Parent $Path) ('.witself.replaced.' + [Guid]::NewGuid().ToString('N'))
+        try {
+            [IO.File]::Move($Path, $kept)
+            Write-Host "The previous version is still running. The next install removes its file: $kept"
+        } catch {
+            Write-Host "The previous version is still running. Delete its file when it has ended: $Path"
+        }
+    }
+}
+
+function Remove-EarlierReplacedFile {
+    param([string]$Directory)
+    foreach ($file in @(Get-ChildItem -LiteralPath $Directory -Filter '.witself.replaced.*' -File -Force)) {
+        if ($file.Name -cnotmatch '^\.witself\.replaced\.[0-9a-f]{32}$') { continue }
+        try {
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+        } catch {
+            # Still running; a later install removes it.
+            $null = $_
+        }
+    }
+}
+
 function Install-StagedFile {
     param(
         [string]$Stage,
@@ -905,6 +935,7 @@ try {
         $installLockPath = Join-Path $InstallDir '.witself-install.lock'
         $installLock = Open-InstallDirectoryLock $installLockPath
         try {
+        Remove-EarlierReplacedFile $InstallDir
         $destination = Join-Path $InstallDir 'witself.exe'
         $alias = Join-Path $InstallDir 'ws.exe'
         Assert-ReplaceableTarget $destination
@@ -1060,7 +1091,7 @@ try {
             if (-not $preserveBackups) {
                 foreach ($path in @($primaryBackup, $aliasBackup)) {
                     if (Test-Path -LiteralPath $path) {
-                        Remove-Item -LiteralPath $path -Force
+                        Remove-ReplacedFile $path
                     }
                 }
             }

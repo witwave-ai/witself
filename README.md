@@ -51,6 +51,9 @@ a signed-in provider model completed an end-to-end MCP invocation.
 witself version
 ```
 
+To update later, run `witself update`, or `brew upgrade witself` if Homebrew
+installed it.
+
 ## Agent Runtime Integration
 
 Once an agent token exists under the normal `~/.witself` account layout, one

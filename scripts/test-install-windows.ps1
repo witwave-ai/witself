@@ -998,6 +998,18 @@ try {
         throw 'exact GoReleaser archive smoke changed user PATH despite -NoPathUpdate'
     }
 
+    # The installer also replaces a program that is running. "witself update"
+    # always does, because it starts the installer itself; its tests cover both.
+    Push-Location $repositoryRoot
+    try {
+        & go test ./cmd/witself -run '^TestUpdate(Command|RunsTheInstaller|OriginNeedsTheInstallersPair|InstallerEnvironment)$' -count=1 -timeout=10m
+        if ($LASTEXITCODE -ne 0) {
+            throw "the update command's tests exited $LASTEXITCODE"
+        }
+    } finally {
+        Pop-Location
+    }
+
     $alternateBinary = Join-Path $temporaryRoot 'witself-alternate.exe'
     New-StampedWitselfBinary $repositoryRoot $alternateBinary '9.9.13'
 
