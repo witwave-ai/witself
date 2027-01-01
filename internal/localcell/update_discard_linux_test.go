@@ -1543,12 +1543,10 @@ func TestCommandAbortRejectsReentrantRead(t *testing.T) {
 		before := updateHoldTree(t, f.cell)
 		err = local.DecideAbort(ctx, f.want.Subject, func(port.Switch) (update.HandoffSelection, error) {
 			seen, err := local.ReadSwitch(ctx, f.want.Subject)
-			if err != errUpdateCommandUnavailable || seen != (port.Switch{}) {
-				t.Fatal("abort judge could reenter the command scope")
-			}
+			switchTestRefused(t, seen, err, update.ReasonLockLost, errUpdateCommandUnavailable)
 			return update.HandoffSelection{}, err
 		})
-		if err != errUpdateCommandUnavailable {
+		if !errors.Is(err, errUpdateCommandUnavailable) {
 			t.Fatalf("abort step returned %v, want the nested read refusal", err)
 		}
 		updateHoldUnchanged(t, f.cell, before)
