@@ -817,12 +817,18 @@ jobs:
 
   go-rest-localcell:
     # The one package internal/localcell, split out of go-rest by whole
-    # package (CI-WALL ruling W5): it takes about twenty minutes alone and
-    # slowed every other package that shared its runner. The packages below
-    # it stay in go-rest. Same condition, runner, service, environment and
-    # flags as go-rest; scripts/ci-go-rest-packages.sh lists both sides.
+    # package (CI-WALL ruling W5): it slowed every other package that shared
+    # its runner. Its top-level tests run in four parts, one per matrix entry:
+    # undivided it took 27 to 41 minutes, and it is growing past the 60-minute
+    # limit. The packages below it stay in go-rest. Same condition, runner,
+    # service, environment and flags as go-rest; scripts/ci-go-rest-packages.sh
+    # lists both sides and scripts/ci-localcell-tests.sh the tests of each part.
     needs: changes
     if: needs.changes.outputs.application == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -878,22 +884,27 @@ jobs:
           # fails this gate before any test runs.
           bash scripts/ci-go-rest-packages.sh localcell > "$RUNNER_TEMP/go-test-packages.txt"
           mapfile -t packages < "$RUNNER_TEMP/go-test-packages.txt"
-          # The limit is per package. The Local Cell package alone takes 27 to
-          # 41 minutes here under the race detector and coverage.
+          # The pattern names the tests of this part, one of the matrix's four. A
+          # plain assignment: a helper that fails ends the step here, before any
+          # test runs.
+          part=${{ matrix.part }}
+          pattern=$(bash scripts/ci-localcell-tests.sh "$part" 4)
+          # The limit is per part.
           go test "${packages[@]}" \
+            -run "$pattern" \
             -race \
             -shuffle=on \
             -timeout=60m \
             -covermode=atomic \
-            -coverprofile="$RUNNER_TEMP/go-coverage-rest-localcell.out"
-          go tool cover -func="$RUNNER_TEMP/go-coverage-rest-localcell.out"
+            -coverprofile="$RUNNER_TEMP/go-coverage-rest-localcell-$part.out"
+          go tool cover -func="$RUNNER_TEMP/go-coverage-rest-localcell-$part.out"
 
       - name: Upload Go Local Cell coverage
         # yamllint disable-line rule:line-length
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
-          name: go-coverage-rest-localcell
-          path: ${{ runner.temp }}/go-coverage-rest-localcell.out
+          name: go-coverage-rest-localcell-${{ matrix.part }}
+          path: ${{ runner.temp }}/go-coverage-rest-localcell-${{ matrix.part }}.out
           if-no-files-found: error
 
   go-capture-principals:
@@ -1798,6 +1809,10 @@ jobs:
       - name: non-store Go package split offline contract checks
         timeout-minutes: 10
         run: bash scripts/test-ci-go-rest-packages.sh
+
+      - name: Local Cell test parts offline contract checks
+        timeout-minutes: 10
+        run: bash scripts/test-ci-localcell-tests.sh
 
       - name: store step offline contract checks
         timeout-minutes: 10
