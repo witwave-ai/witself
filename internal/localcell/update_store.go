@@ -907,10 +907,13 @@ func (s updateStore) updateLandingScope(ticket update.MoveTicket, writing bool) 
 			return errUpdateLandScope
 		}
 		fence, fenceErr := s.cell.readMaintenanceFence(ctx)
-		raw, err := readUpdateStoreBytes(ctx, s.cell.path("journal", "updates", ticket.OperationID, "move.json"))
+		original, prepErr := readUpdateStoreBytes(ctx, s.cell.path("journal", "updates", ticket.OperationID, updatePreparationName))
+		prep, prepDecodeErr := s.decodeUpdatePreparation(original)
+		raw, err := readUpdateStoreBytes(ctx, s.cell.path("journal", "updates", ticket.OperationID, updateMoveTicketName))
 		observed, decodeErr := update.ReadMoveTicket(raw)
 		if fenceErr != nil || fence == nil && writing ||
-			fence != nil && (fence.OperationID != ticket.OperationID || fence.Generation != ticket.Generation) ||
+			prepErr != nil || prepDecodeErr != nil || prep.OperationID != ticket.OperationID || prep.Fence.Generation != ticket.Generation ||
+			fence != nil && *fence != prep.Fence ||
 			err != nil || decodeErr != nil || observed != ticket || !s.checkUpdateStore(ctx) {
 			return errUpdateLandScope
 		}
@@ -918,11 +921,21 @@ func (s updateStore) updateLandingScope(ticket update.MoveTicket, writing bool) 
 	}
 }
 
-func (s updateStore) landUpdateData(ctx context.Context, ticket update.MoveTicket, inventory updateLandInventory, hooks updateLandHooks) error {
-	err := runUpdateLanding(ctx, ticket, inventory, s.updateLandingScope(ticket, true), hooks)
+type updateLandingProof struct {
+	hold         *UpdateHold
+	ticket       update.MoveTicket
+	root, source os.FileInfo
+	oldDiffers   bool
+}
+
+func (s updateStore) landUpdateData(ctx context.Context, ticket update.MoveTicket, inventory updateLandInventory, hooks updateLandHooks) (*updateLandingProof, error) {
+	files, oldDiffers, err := runUpdateLanding(ctx, ticket, inventory, s.updateLandingScope(ticket, true), hooks)
 	if errors.Is(err, errUpdateLandSync) || errors.Is(err, errUpdateLandRename) {
 		// A second sync by this holder could report a lost write as durable.
 		s.hold.failUpdatePublication(err)
 	}
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return &updateLandingProof{s.hold, ticket, files[landRoot], files[landSource], oldDiffers}, nil
 }

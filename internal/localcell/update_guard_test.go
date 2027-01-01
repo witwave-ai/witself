@@ -153,6 +153,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["SQLEvidence"] = true
 	helpers["SQLReading"] = true
 	helpers["SQLStart"] = true
+	helpers["MoveSourceExact"] = true
+	helpers["MoveSourceDiffers"] = true
 	for _, name := range []string{"HandoffRow", "HandoffProjection", "HandoffMeaning", "HandoffSelection",
 		"HandoffOld", "HandoffPreStaged", "HandoffOwnStaged", "HandoffActivating", "HandoffCommitted", "HandoffFaulted"} {
 		helpers[name] = true
@@ -363,6 +365,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		}
 		for _, declaration := range file.Decls {
 			violations = append(violations, updateExitProofViolations(name, declaration)...)
+			violations = append(violations, updateLandingProofViolations(name, declaration)...)
 			violations = append(violations, updateRemovalFoundationViolations(name, declaration)...)
 			switch declaration := declaration.(type) {
 			case *ast.FuncDecl:
@@ -705,6 +708,40 @@ func updateExitProofViolations(name string, declaration ast.Decl) []string {
 			}
 			if identifier, ok := child.(*ast.Ident); ok && identifier.Name == proof {
 				violations = append(violations, name+": "+owner+" can author an update departure proof")
+			}
+			return true
+		})
+	})
+	return violations
+}
+
+// A landing authors the proof. Publication can only borrow it as a parameter.
+func updateLandingProofViolations(name string, declaration ast.Decl) []string {
+	const store, proof = "update_store.go", "updateLandingProof"
+	var violations []string
+	referencesDeclarations(declaration, func(owner string, node ast.Node) {
+		if name == store && owner == "(updateStore).landUpdateData" {
+			return
+		}
+		var allowed ast.Node
+		switch node := node.(type) {
+		case *ast.TypeSpec:
+			if name == store && owner == proof {
+				allowed = node.Name
+			}
+		case *ast.FuncDecl:
+			if name == "update_manifest_linux.go" && (owner == "(updateStore).withUpdateLandingNames" || owner == "(updateStore).publishUpdateManifest") ||
+				name == "update_reference.go" && owner == "(updateStore).publishUpdateReference" {
+				for _, field := range node.Type.Params.List {
+					if pointer, ok := field.Type.(*ast.StarExpr); ok && len(field.Names) == 1 && field.Names[0].Name == "proof" {
+						allowed = pointer.X
+					}
+				}
+			}
+		}
+		ast.Inspect(node, func(child ast.Node) bool {
+			if id, ok := child.(*ast.Ident); ok && id.Name == proof && id != allowed {
+				violations = append(violations, name+": "+owner+" can author an update landing proof")
 			}
 			return true
 		})
@@ -1122,6 +1159,41 @@ func (s updateStore) proveUpdateExitWithMode() updateExitResult { return updateE
 				violations := updateFoundationViolations(referencesEnding(sources, ending))
 				if !slices.Equal(violations, want) {
 					t.Fatalf("want departure proof guard findings %v, got %v", want, violations)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateFoundationGuardLandingProof(t *testing.T) {
+	const store = `package localcell
+type updateStore struct{}
+type updateLandingProof struct{}
+func (updateStore) landUpdateData() *updateLandingProof { return &updateLandingProof{} }
+`
+	for _, row := range []struct{ name, file, source, want string }{
+		{"manifest_consumer", "update_manifest_linux.go", "func (updateStore) publishUpdateManifest(proof *updateLandingProof) {}", ""},
+		{"reference_consumer", "update_reference.go", "func (updateStore) publishUpdateReference(proof *updateLandingProof) {}", ""},
+		{"manifest_forge", "update_manifest_linux.go", "func (updateStore) publishUpdateManifest(proof *updateLandingProof) { _ = &updateLandingProof{} }",
+			"update_manifest_linux.go: (updateStore).publishUpdateManifest can author an update landing proof"},
+		{"reference_forge", "update_reference.go", "func (updateStore) publishUpdateReference(proof *updateLandingProof) { _ = new(updateLandingProof) }",
+			"update_reference.go: (updateStore).publishUpdateReference can author an update landing proof"},
+		{"other_dark_author", "update_land_linux.go", "func forge() { _ = new(updateLandingProof) }",
+			"update_land_linux.go: forge can author an update landing proof"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				sources := referencesEnding(map[string]string{
+					"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+					"update_store.go": store,
+					row.file:          "package localcell\n" + row.source + "\n",
+				}, ending)
+				var want []string
+				if row.want != "" {
+					want = []string{row.want}
+				}
+				if got := updateFoundationViolations(sources); !slices.Equal(got, want) {
+					t.Fatalf("line ending %q: got %v, want %v", ending, got, want)
 				}
 			}
 		})

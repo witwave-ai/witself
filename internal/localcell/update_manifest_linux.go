@@ -64,9 +64,12 @@ const (
 	updateNamesComplete
 )
 
-func (s updateStore) withUpdateLandingNames(ctx context.Context, ticket update.MoveTicket, original []byte, writing bool, hooks updateLandHooks, use func(updateLanding, []byte, bool) error) error {
+func (s updateStore) withUpdateLandingNames(ctx context.Context, ticket update.MoveTicket, proof *updateLandingProof, original []byte, writing bool, hooks updateLandHooks, use func(updateLanding, []byte, bool) error) error {
 	if !ticket.Valid() {
 		return update.ErrMoveTicket
+	}
+	if writing && (proof == nil || proof.hold != s.hold || proof.ticket != ticket) {
+		return errUpdateLandScope
 	}
 	next, err := updateManifestBytes(original, ticket.Target)
 	if err != nil {
@@ -82,14 +85,26 @@ func (s updateStore) withUpdateLandingNames(ctx context.Context, ticket update.M
 		return err
 	}
 	l := updateLanding{ticket: ticket, hooks: hooks, parents: dirs, check: func(ctx context.Context) error {
+		var trees [3]*os.File
+		defer closeUpdateLandDirs(trees[:])
 		for i, parent := range dirs[:3] {
 			if parent == nil {
 				return errUpdateLandDirectory
 			}
 			pg, err := openUpdateLandDir(parent, "pg")
-			closeUpdateLandDirs([]*os.File{pg})
+			trees[i] = pg
 			if i == landCopy && !errors.Is(err, unix.ENOENT) || i != landCopy && err != nil {
 				return errUpdateLandDirectory
+			}
+		}
+		if writing {
+			root, rootErr := trees[landRoot].Stat()
+			source, sourceErr := trees[landSource].Stat()
+			if rootErr != nil || sourceErr != nil || !os.SameFile(proof.root, root) || !os.SameFile(proof.source, source) {
+				return errUpdateLandIdentity
+			}
+			if _, err := readUpdateLandOldControl(ctx, trees[landSource], ticket.OldControl); err != nil {
+				return err
 			}
 		}
 		return scope(ctx)
@@ -105,8 +120,8 @@ func (s updateStore) withUpdateLandingNames(ctx context.Context, ticket update.M
 	return use(l, next, advanced)
 }
 
-func (s updateStore) publishUpdateManifest(ctx context.Context, ticket update.MoveTicket, original []byte, hooks updateLandHooks) error {
-	return s.withUpdateLandingNames(ctx, ticket, original, true, hooks, func(l updateLanding, next []byte, advanced bool) error {
+func (s updateStore) publishUpdateManifest(ctx context.Context, ticket update.MoveTicket, proof *updateLandingProof, original []byte, hooks updateLandHooks) error {
+	return s.withUpdateLandingNames(ctx, ticket, proof, original, true, hooks, func(l updateLanding, next []byte, advanced bool) error {
 		path := s.cell.path("manifest.json")
 		match := func(want []byte) bool {
 			got, err := readUpdateStoreBytes(ctx, path)

@@ -19,13 +19,21 @@ type ManifestTuple struct {
 	LastVerifiedSchemaVersion int    `json:"last_verified_schema_version"`
 }
 
-// MoveTicket binds both inventories to one installation and operation.
+// MoveSourceExact and MoveSourceDiffers describe the retained tree at issuance.
+const (
+	MoveSourceExact   = "exact"
+	MoveSourceDiffers = "differs"
+)
+
+// MoveTicket binds the retained source and selected inventory to one operation.
 type MoveTicket struct {
-	Version, Generation                          int
-	InstallationID, OperationID, Root, Lineage   string
-	OldMove, NewMove                             DataMove
-	OldData, NewData, OldInventory, NewInventory string
-	Target                                       ManifestTuple
+	Version, Generation                        int
+	InstallationID, OperationID, Root, Lineage string
+	OldMove, NewMove                           DataMove
+	OldData, NewData, OldControl, OldState     string
+	OldInventory                               string `json:",omitempty"`
+	NewInventory                               string
+	Target                                     ManifestTuple
 }
 
 // Valid checks the ticket's format and requires distinguishable databases.
@@ -33,8 +41,10 @@ func (t MoveTicket) Valid() bool {
 	if t.Version != 1 || !path.IsAbs(t.Root) || t.Root == "/" ||
 		path.Clean(t.Root) != t.Root || strings.ContainsRune(t.Root, 0) || !utf8.ValidString(t.Root) ||
 		t.OldMove != (DataMove{"pg", "source/pg"}) || t.NewMove != (DataMove{"copy/pg", "pg"}) ||
-		t.OldData == t.NewData || t.OldInventory == t.NewInventory ||
-		!ValidDigest(t.OldInventory) || !ValidDigest(t.NewInventory) || t.Target.LastVerifiedSchemaVersion < 0 {
+		t.OldData == t.NewData || !ValidDigest(t.OldControl) ||
+		t.OldState == MoveSourceExact && (!ValidDigest(t.OldInventory) || t.OldInventory == t.NewInventory) ||
+		t.OldState != MoveSourceExact && (t.OldState != MoveSourceDiffers || t.OldInventory != "") ||
+		!ValidDigest(t.NewInventory) || t.Target.LastVerifiedSchemaVersion < 0 {
 		return false
 	}
 	for _, id := range [...]string{t.InstallationID, t.OperationID, t.Lineage, t.OldData, t.NewData} {

@@ -1031,7 +1031,7 @@ func TestUpdateStorePreparationRereadsSyncedRecords(t *testing.T) {
 }
 
 func TestUpdateStoreLandingRequiresBoundTicket(t *testing.T) {
-	for _, name := range []string{"host", "installation", "root", "fence", "operation", "generation", "missing_ticket", "different_ticket", "noncanonical_ticket"} {
+	for _, name := range []string{"host", "installation", "root", "fence", "operation", "generation", "since", "missing_ticket", "different_ticket", "noncanonical_ticket"} {
 		t.Run(name, func(t *testing.T) {
 			f := newUpdateLandFixture(t)
 			ticket := f.ticket
@@ -1057,11 +1057,14 @@ func TestUpdateStoreLandingRequiresBoundTicket(t *testing.T) {
 				updateHoldCheck(t, os.WriteFile(movePath, raw, 0o600))
 			case "fence":
 				updateHoldCheck(t, os.Remove(fencePath))
-			case "operation", "generation":
-				if name == "operation" {
+			case "operation", "generation", "since":
+				switch name {
+				case "operation":
 					fence.OperationID = "other-operation"
-				} else {
+				case "generation":
 					fence.Generation++
+				case "since":
+					fence.Since = fence.Since.Add(time.Second)
 				}
 				updateHoldCheck(t, os.WriteFile(fencePath, updateMaintenanceBytes(*fence), 0o600))
 			case "missing_ticket":
@@ -1075,7 +1078,7 @@ func TestUpdateStoreLandingRequiresBoundTicket(t *testing.T) {
 			case "noncanonical_ticket":
 				updateHoldCheck(t, os.WriteFile(movePath, append(bytes.Clone(f.ticketBytes), '\n'), 0o600))
 			}
-			err = f.store.landUpdateData(t.Context(), ticket, updateLandFixtureInventory, updateLandHooks{
+			_, err = f.store.landUpdateData(t.Context(), ticket, updateLandFixtureInventory, updateLandHooks{
 				apply: func(string, func() error) error {
 					t.Fatal("unbound ticket reached a filesystem effect")
 					return nil

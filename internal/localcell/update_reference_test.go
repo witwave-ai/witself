@@ -340,7 +340,7 @@ func cutUpdateReferenceEffect(t *testing.T, f *updateManifestFixture, name strin
 			panic(stopped)
 		}
 	}()
-	err := f.store.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+	err := f.store.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{
 		apply: func(site string, run func() error) error {
 			if err := run(); err != nil {
 				return err
@@ -370,7 +370,7 @@ func TestUpdateReferencePendingCutsAndClose(t *testing.T) {
 			f := newUpdateManifestFixture(t, row.prior)
 			f.finish(t, 0)
 			s, c := f.store, f.store.cell
-			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.proof, f.original, updateLandHooks{}))
 			prepPath := filepath.Join(f.parent, "preparation.json")
 			prepFile, err := os.Open(prepPath)
 			updateHoldCheck(t, err)
@@ -406,6 +406,7 @@ func TestUpdateReferencePendingCutsAndClose(t *testing.T) {
 					updateReapAbsent(t, ref)
 				}
 				f.fresh(t)
+				f.reland(t)
 				s = f.store
 			}
 			if pending := updateReferencePendingNames(t, s); len(pending) > 0 {
@@ -418,7 +419,7 @@ func TestUpdateReferencePendingCutsAndClose(t *testing.T) {
 				}
 				updateHoldUnchanged(t, c, before)
 			}
-			updateHoldCheck(t, s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{}))
+			updateHoldCheck(t, s.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{}))
 			if got, err := s.readUpdateLandingNames(t.Context(), f.ticket, f.original, f.source, f.prep); err != nil || got != updateNamesComplete {
 				t.Fatal("recovered publication did not prove the landing named the candidate")
 			}
@@ -480,11 +481,11 @@ func TestUpdateReferencePendingRefusals(t *testing.T) {
 			f := newUpdateManifestFixture(t, true)
 			f.finish(t, 0)
 			s, c := f.store, f.store.cell
-			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.proof, f.original, updateLandHooks{}))
 			updateReferenceTestWrite(t, s, ".pending-1", []byte("{"))
 			row.plant(t, c, c.path("journal", "updates", ".pending-2"))
 			before := updateHoldTree(t, c)
-			err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+			err := s.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{
 				apply: func(site string, _ func() error) error {
 					t.Fatalf("invalid pending name reached the %s effect", site)
 					return nil
@@ -502,12 +503,12 @@ func TestUpdateReferencePendingIdentityRechecked(t *testing.T) {
 	f := newUpdateManifestFixture(t, true)
 	f.finish(t, 0)
 	s, c := f.store, f.store.cell
-	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.proof, f.original, updateLandHooks{}))
 	raw := []byte("{")
 	updateReferenceTestWrite(t, s, ".pending-1", raw)
 	path, saved := c.path("journal", "updates", ".pending-1"), c.path("journal", "saved-pending")
 	exchanged := false
-	err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+	err := s.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{
 		before: func(site string) {
 			if site == "pending-remove" && !exchanged {
 				exchanged = true
@@ -528,14 +529,14 @@ func TestUpdateReferencePendingNameBoundary(t *testing.T) {
 	f := newUpdateManifestFixture(t, false)
 	f.finish(t, 0)
 	s, c := f.store, f.store.cell
-	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.proof, f.original, updateLandHooks{}))
 	raw := []byte("{")
 	lookalikes := []string{".pending-01", ".pending-4294967296", ".pending-other"}
 	for _, name := range lookalikes {
 		updateReferenceTestWrite(t, s, name, raw)
 	}
 	updateReferenceTestWrite(t, s, ".pending-1", raw)
-	updateHoldCheck(t, s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{}))
+	updateHoldCheck(t, s.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{}))
 	updateReapAbsent(t, c.path("journal", "updates", ".pending-1"))
 	for _, name := range lookalikes {
 		updateReapFileUnchanged(t, c.path("journal", "updates", name), raw)
@@ -546,7 +547,7 @@ func TestUpdateReferenceRechecksManifestBeforeEffects(t *testing.T) {
 	t.Run("manifest_not_published", func(t *testing.T) {
 		f := newUpdateManifestFixture(t, true)
 		f.finish(t, 0)
-		err := f.store.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+		err := f.store.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{
 			before: func(site string) {
 				t.Fatalf("reference reached %s before the manifest was published", site)
 			},
@@ -560,13 +561,13 @@ func TestUpdateReferenceRechecksManifestBeforeEffects(t *testing.T) {
 			f := newUpdateManifestFixture(t, true)
 			f.finish(t, 0)
 			s, c := f.store, f.store.cell
-			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.proof, f.original, updateLandHooks{}))
 			if site == "pending-remove" {
 				updateReferenceTestWrite(t, s, ".pending-1", []byte("{"))
 			}
 			changed := false
 			manifest := c.path("manifest.json")
-			err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+			err := s.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{
 				before: func(got string) {
 					if got == site {
 						updateHoldCheck(t, os.WriteFile(manifest, f.original, 0o600))
@@ -596,10 +597,10 @@ func TestUpdateReferenceRechecksJournalDirectory(t *testing.T) {
 	f := newUpdateManifestFixture(t, true)
 	f.finish(t, 0)
 	s, c := f.store, f.store.cell
-	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.proof, f.original, updateLandHooks{}))
 	dir, displaced := c.path("journal", "updates"), c.path("journal", "displaced-updates")
 	exchanged := false
-	err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+	err := s.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{
 		before: func(site string) {
 			if site != "record-create" {
 				return
@@ -629,13 +630,13 @@ func TestUpdateReferenceRejectsExchangedSettledInode(t *testing.T) {
 	f := newUpdateManifestFixture(t, true)
 	f.finish(t, 0)
 	s, c := f.store, f.store.cell
-	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
-	updateHoldCheck(t, s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{}))
+	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.proof, f.original, updateLandHooks{}))
+	updateHoldCheck(t, s.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{}))
 	current, displaced := c.path("journal", "updates", updateReferenceName), c.path("journal", "displaced-reference")
 	raw, err := os.ReadFile(current)
 	updateHoldCheck(t, err)
 	exchanged := false
-	err = s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+	err = s.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{
 		before: func(site string) {
 			if site == "record-sync" && !exchanged {
 				updateHoldCheck(t, os.Rename(current, displaced))
@@ -663,9 +664,9 @@ func TestUpdateReferenceRejectsExchangedPendingInode(t *testing.T) {
 			f := newUpdateManifestFixture(t, true)
 			f.finish(t, 0)
 			s, c := f.store, f.store.cell
-			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+			updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.proof, f.original, updateLandHooks{}))
 			exchanged := false
-			err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+			err := s.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{
 				before: func(site string) {
 					if site != "record-rename" {
 						return
@@ -700,11 +701,11 @@ func TestUpdateReferencePendingSyncFailureEndsHold(t *testing.T) {
 	f := newUpdateManifestFixture(t, true)
 	f.finish(t, 0)
 	s, c := f.store, f.store.cell
-	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.original, updateLandHooks{}))
+	updateHoldCheck(t, s.publishUpdateManifest(t.Context(), f.ticket, f.proof, f.original, updateLandHooks{}))
 	updateReferenceTestWrite(t, s, ".pending-1", []byte("{"))
 	syncFailure := errors.New("injected pending directory sync failure")
 	atSync := false
-	err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{
+	err := s.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{
 		apply: func(site string, run func() error) error {
 			if site == "pending-sync" {
 				atSync = true
@@ -719,10 +720,11 @@ func TestUpdateReferencePendingSyncFailureEndsHold(t *testing.T) {
 	updateReapAbsent(t, c.path("journal", "updates", ".pending-1"))
 	updateReapFileUnchanged(t, c.path("journal", "updates", updateReferenceName), f.prior)
 	before := updateHoldTree(t, c)
-	if err := s.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{}); err == nil {
+	if err := s.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{}); err == nil {
 		t.Fatal("the same hold published after the pending directory sync failed")
 	}
 	updateHoldUnchanged(t, c, before)
 	f.fresh(t)
-	updateHoldCheck(t, f.store.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, updateLandHooks{}))
+	f.reland(t)
+	updateHoldCheck(t, f.store.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, updateLandHooks{}))
 }

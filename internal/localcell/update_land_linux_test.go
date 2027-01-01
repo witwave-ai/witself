@@ -254,6 +254,7 @@ type updateLandFixture struct {
 	places      [3]string
 	inputs      [2]os.FileInfo
 	manifest    []byte
+	proof       *updateLandingProof
 }
 
 func newUpdateLandFixture(t *testing.T) *updateLandFixture {
@@ -290,11 +291,15 @@ func (f *updateLandFixture) setUpDisk(t *testing.T, root, operation string) {
 	updateHoldCheck(t, os.MkdirAll(filepath.Dir(f.places[2]), 0o700))
 	f.inputs[0] = updateLandFixtureTree(t, f.places[0], updateLandOldPayload)
 	f.inputs[1] = updateLandFixtureTree(t, f.places[2], updateLandNewPayload)
+	oldControl := updateLandFixtureControl(t, f.places[0], updateLandOldPayload)
+	updateLandFixtureControl(t, f.places[2], updateLandNewPayload)
 	f.ticket = update.MoveTicket{
 		Version: 1, InstallationID: "landing-installation", Root: root, OperationID: operation, Generation: 2,
 		Lineage: "lineage", OldData: "old-data", NewData: "new-data",
 		OldMove:      update.DataMove{From: "pg", To: "source/pg"},
 		NewMove:      update.DataMove{From: "copy/pg", To: "pg"},
+		OldState:     update.MoveSourceExact,
+		OldControl:   oldControl,
 		OldInventory: updateLandFixtureDigest([]byte(updateLandOldPayload)),
 		NewInventory: updateLandFixtureDigest([]byte(updateLandNewPayload)),
 		Target: update.ManifestTuple{
@@ -306,7 +311,10 @@ func (f *updateLandFixture) setUpDisk(t *testing.T, root, operation string) {
 
 func (f *updateLandFixture) land(ctx context.Context, t *testing.T, inventory updateLandInventory, hooks updateLandHooks) error {
 	t.Helper()
-	err := f.store.landUpdateData(ctx, f.ticket, inventory, hooks)
+	proof, err := f.store.landUpdateData(ctx, f.ticket, inventory, hooks)
+	if err == nil {
+		f.proof = proof
+	}
 	file := filepath.Join(f.parent, "move.json")
 	info, readErr := os.Lstat(file)
 	updateHoldCheck(t, readErr)
@@ -347,6 +355,16 @@ func updateLandFixtureTree(t *testing.T, path, payload string) os.FileInfo {
 	info, err := os.Lstat(path)
 	updateHoldCheck(t, err)
 	return info
+}
+
+func updateLandFixtureControl(t *testing.T, dir, payload string) string {
+	t.Helper()
+	raw := make([]byte, 8192)
+	copy(raw, payload)
+	global := filepath.Join(dir, "global")
+	updateHoldCheck(t, os.Mkdir(global, 0o700))
+	updateHoldCheck(t, os.WriteFile(filepath.Join(global, "pg_control"), raw, 0o600))
+	return updateLandFixtureDigest(raw)
 }
 
 func updateLandFixtureDigest(payload []byte) string {
@@ -692,56 +710,56 @@ func TestUpdateLandNativeDestinationRace(t *testing.T) {
 	}
 }
 
-func TestUpdateLandNativeRenameReadback(t *testing.T) {
-	for _, effect := range []string{"first-rename", "second-rename"} {
-		t.Run(effect, func(t *testing.T) {
-			t.Run("failed_and_moved", func(t *testing.T) {
+func TestUpdateLandNativeRenameFailure(t *testing.T) {
+	for move, effect := range []string{"first-rename", "second-rename"} {
+		for _, moved := range []bool{false, true} {
+			name := "failed_and_unmoved"
+			if moved {
+				name = "failed_and_moved"
+			}
+			t.Run(effect+"/"+name, func(t *testing.T) {
 				f := newUpdateLandFixture(t)
 				var trace []string
-				updateHoldCheck(t, f.land(t.Context(), t, updateLandFixtureInventory, updateLandHooks{
-					apply: func(name string, run func() error) error {
-						trace = append(trace, name)
-						err := run()
-						if name == effect && err == nil {
-							return unix.EIO
-						}
-						return err
-					},
-				}))
-				updateLandAssertTrace(t, trace, updateLandEffectOrder)
-				f.assertArrangement(t, updateLandFixtureArrangements[2])
-			})
-			t.Run("failed_and_unmoved", func(t *testing.T) {
-				f := newUpdateLandFixture(t)
-				var readsAfterRename, attempts int
+				var failed bool
 				err := f.land(t.Context(), t, func(dir *os.File) (string, error) {
-					if attempts > 0 {
-						readsAfterRename++
+					if failed {
+						t.Fatal("failed rename was followed by another inventory")
 					}
 					return updateLandFixtureInventory(dir)
 				}, updateLandHooks{
 					apply: func(name string, run func() error) error {
-						if name == effect {
-							attempts++
-							if attempts > 1 {
-								t.Fatal("same failed rename was repeated without returning")
-							}
-							return unix.EIO
+						trace = append(trace, name)
+						if name != effect {
+							return run()
 						}
-						return run()
+						if moved {
+							updateHoldCheck(t, run())
+						}
+						failed = true
+						return unix.EIO
 					},
 				})
-				if !errors.Is(err, errUpdateLandRename) || readsAfterRename < 2 {
-					t.Fatalf("failed rename = %v with %d readback inventories, want rename refusal after readback", err, readsAfterRename)
+				if !failed || !errors.Is(err, errUpdateLandRename) || f.proof != nil {
+					t.Fatalf("failed rename returned %v, want refusal without proof", err)
 				}
-				arrangement := 0
-				if effect == "second-rename" {
-					arrangement = 1
+				updateLandAssertTrace(t, trace, updateLandEffectOrder[:slices.Index(updateLandEffectOrder, effect)+1])
+				arrangement := move
+				if moved {
+					arrangement++
 				}
 				f.assertArrangement(t, updateLandFixtureArrangements[arrangement])
+				err = f.land(t.Context(), t, updateLandFixtureInventory, updateLandHooks{
+					apply: func(name string, _ func() error) error {
+						t.Fatalf("holder of a failed rename reached %s", name)
+						return nil
+					},
+				})
+				if !errors.Is(err, errUpdateLandScope) {
+					t.Fatalf("failed holder returned %v, want scope refusal", err)
+				}
 				f.finish(t, arrangement)
 			})
-		})
+		}
 	}
 }
 
@@ -788,18 +806,18 @@ func TestUpdateLandNativeMovedIdentity(t *testing.T) {
 
 func TestUpdateLandNativeInventoryTiming(t *testing.T) {
 	f := newUpdateLandFixture(t)
-	seen := map[string]bool{}
+	seen := map[string]int{}
 	read := func(dir *os.File) (string, error) {
 		digest, err := updateLandFixtureInventory(dir)
 		if err == nil {
-			seen[digest] = true
+			seen[digest]++
 		}
 		return digest, err
 	}
 	checkInventories := func(stage string) {
 		t.Helper()
-		if !seen[f.ticket.OldInventory] || !seen[f.ticket.NewInventory] {
-			t.Fatalf("%s did not verify both inventories", stage)
+		if seen[f.ticket.OldInventory] != 1 || seen[f.ticket.NewInventory] != 1 {
+			t.Fatalf("%s did not read each inventory once", stage)
 		}
 		clear(seen)
 	}
@@ -843,6 +861,140 @@ func TestUpdateLandNativeParentIdentity(t *testing.T) {
 	f.assertArrangement(t, updateLandFixtureArrangements[0])
 }
 
+// Install a different inode under the same name, including originally absent names.
+func (f *updateLandFixture) exchangePlace(t *testing.T, place int) func() {
+	t.Helper()
+	name := f.places[place]
+	err := os.Rename(name, name+"-held")
+	absent := errors.Is(err, os.ErrNotExist)
+	if !absent {
+		updateHoldCheck(t, err)
+	}
+	updateLandFixtureTree(t, name, "substituted database")
+	return func() {
+		updateHoldCheck(t, os.Remove(filepath.Join(name, "payload")))
+		updateHoldCheck(t, os.Remove(name))
+		if !absent {
+			updateHoldCheck(t, os.Rename(name+"-held", name))
+		}
+	}
+}
+
+func TestUpdateLandNativeBeforeMoveIdentity(t *testing.T) {
+	for move, rename := range []string{"first-rename", "second-rename"} {
+		for _, place := range []int{landRoot, landCopy} {
+			t.Run(rename+"/"+[]string{"root", "source", "copy"}[place], func(t *testing.T) {
+				f := newUpdateLandFixture(t)
+				var trace []string
+				var restore func()
+				err := f.land(t.Context(), t, updateLandFixtureInventory, updateLandHooks{
+					before: func(name string) {
+						if name == rename {
+							restore = f.exchangePlace(t, place)
+						}
+					},
+					apply: func(name string, run func() error) error {
+						trace = append(trace, name)
+						return run()
+					},
+				})
+				if restore == nil || !errors.Is(err, errUpdateLandIdentity) {
+					t.Fatalf("changed pg name = %v, want identity refusal before rename", err)
+				}
+				updateLandAssertTrace(t, trace, updateLandEffectOrder[:slices.Index(updateLandEffectOrder, rename)])
+				restore()
+				f.assertArrangement(t, updateLandFixtureArrangements[move])
+			})
+		}
+	}
+}
+
+func TestUpdateLandNativeBeforeMoveControl(t *testing.T) {
+	for move, rename := range []string{"first-rename", "second-rename"} {
+		t.Run(rename, func(t *testing.T) {
+			f := newUpdateLandFixture(t)
+			var changed bool
+			err := f.land(t.Context(), t, updateLandFixtureInventory, updateLandHooks{
+				before: func(name string) {
+					if name == rename {
+						path := filepath.Join(f.places[move], "global", "pg_control")
+						raw, err := os.ReadFile(path)
+						updateHoldCheck(t, err)
+						raw[0] ^= 1
+						updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+						changed = true
+					}
+				},
+				apply: func(name string, run func() error) error {
+					if name == rename {
+						t.Fatal("old control changed before rename, but the move ran")
+					}
+					return run()
+				},
+			})
+			if !changed || !errors.Is(err, errUpdateLandOldControlDiffers) {
+				t.Fatalf("control changed before rename: %v, want control refusal", err)
+			}
+			f.assertArrangement(t, updateLandFixtureArrangements[move])
+		})
+	}
+}
+
+func TestUpdateLandNativeLastInventory(t *testing.T) {
+	for _, change := range []string{"root", "copy", "pair", "host"} {
+		t.Run(change, func(t *testing.T) {
+			f := newUpdateLandFixture(t)
+			var last, changed bool
+			var restore func()
+			want := errUpdateLandIdentity
+			err := f.land(t.Context(), t, func(dir *os.File) (string, error) {
+				digest, err := updateLandFixtureInventory(dir)
+				if !last || changed || digest != f.ticket.OldInventory {
+					return digest, err
+				}
+				changed = true
+				switch change {
+				case "root":
+					restore = f.exchangePlace(t, landRoot)
+				case "copy":
+					restore = f.exchangePlace(t, landCopy)
+				case "pair":
+					want = errUpdateLandScope
+					updateHoldCheck(t, f.store.hold.Close())
+				case "host":
+					want = errUpdateLandScope
+					updateHoldCheck(t, f.host.Close())
+				}
+				return digest, err
+			}, updateLandHooks{apply: func(name string, run func() error) error {
+				last = name == "copy-sync"
+				return run()
+			}})
+			if !changed || !errors.Is(err, want) || f.proof != nil {
+				t.Fatalf("change during last inventory = %v, want %v without proof", err, want)
+			}
+			if restore != nil {
+				restore()
+			}
+			f.assertArrangement(t, updateLandFixtureArrangements[2])
+		})
+	}
+}
+
+func TestUpdateLandNativeRejectsSecondNewDatabase(t *testing.T) {
+	f := newUpdateLandFixture(t)
+	updateHoldCheck(t, os.WriteFile(filepath.Join(f.places[landRoot], "payload"), []byte(updateLandNewPayload), 0o600))
+	err := f.land(t.Context(), t, updateLandFixtureInventory, updateLandHooks{
+		apply: func(name string, _ func() error) error {
+			t.Fatalf("duplicate new inventory reached %s", name)
+			return nil
+		},
+	})
+	if !errors.Is(err, update.ErrLandingArrangement) || f.proof != nil {
+		t.Fatalf("duplicate new inventory = %v, want arrangement refusal", err)
+	}
+}
+
 func TestUpdateLandNativeWitnessRefusals(t *testing.T) {
 	for _, row := range []struct {
 		name, candidate string
@@ -863,7 +1015,7 @@ func TestUpdateLandNativeWitnessRefusals(t *testing.T) {
 				row.edit(&f.ticket)
 			}
 			moves := 0
-			err := runUpdateLanding(t.Context(), f.ticket, row.read, func(context.Context) error { return nil }, updateLandHooks{
+			_, _, err := runUpdateLanding(t.Context(), f.ticket, row.read, func(context.Context) error { return nil }, updateLandHooks{
 				apply: func(name string, run func() error) error {
 					if name == "first-rename" || name == "second-rename" {
 						moves++
@@ -932,7 +1084,7 @@ func TestUpdateLandNativeUnsafePlaces(t *testing.T) {
 						updateLandNativeMount(t, loc, loc, "", "", unix.MS_BIND)
 					}
 					moves := 0
-					err := runUpdateLanding(t.Context(), f.ticket, updateLandFixtureInventory,
+					_, _, err := runUpdateLanding(t.Context(), f.ticket, updateLandFixtureInventory,
 						func(context.Context) error { return nil }, updateLandHooks{
 							apply: func(name string, run func() error) error {
 								if name == "first-rename" || name == "second-rename" {
@@ -956,7 +1108,7 @@ func TestUpdateLandNativeIntermediateLink(t *testing.T) {
 	updates := filepath.Dir(f.parent)
 	updateHoldCheck(t, os.Rename(updates, updates+"-held"))
 	updateHoldCheck(t, os.Symlink(filepath.Base(updates)+"-held", updates))
-	err := runUpdateLanding(t.Context(), f.ticket, updateLandFixtureInventory, func(context.Context) error { return nil },
+	_, _, err := runUpdateLanding(t.Context(), f.ticket, updateLandFixtureInventory, func(context.Context) error { return nil },
 		updateLandHooks{apply: func(string, func() error) error {
 			t.Fatal("intermediate symlink was followed to a filesystem effect")
 			return nil

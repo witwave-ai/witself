@@ -218,14 +218,19 @@ func (f *updateManifestFixture) writeTicket(t *testing.T) {
 	updateHoldCheck(t, err)
 }
 
+func (f *updateManifestFixture) reland(t *testing.T) {
+	t.Helper()
+	updateHoldCheck(t, f.land(t.Context(), t, updateLandFixtureInventory, updateLandHooks{}))
+}
+
 func (f *updateManifestFixture) publishManifest(t *testing.T, hooks updateLandHooks) error {
 	t.Helper()
-	return f.store.publishUpdateManifest(t.Context(), f.ticket, f.original, hooks)
+	return f.store.publishUpdateManifest(t.Context(), f.ticket, f.proof, f.original, hooks)
 }
 
 func (f *updateManifestFixture) publishReference(t *testing.T, hooks updateLandHooks) error {
 	t.Helper()
-	return f.store.publishUpdateReference(t.Context(), f.ticket, f.original, f.source, f.prep, hooks)
+	return f.store.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, hooks)
 }
 
 func (f *updateManifestFixture) assertNames(t *testing.T, want updateLandingNames) {
@@ -298,6 +303,7 @@ func TestUpdateManifestPublicationCuts(t *testing.T) {
 			trace := updateManifestCut(t, f, cut, f.publishManifest)
 			updateLandAssertTrace(t, trace, updateManifestPublishEffects[:i+1])
 			f.fresh(t)
+			f.reland(t)
 			want := updateNamesNeither
 			wantBytes, wantEffects := f.original, updateManifestPublishEffects
 			if i >= 3 {
@@ -329,6 +335,7 @@ func TestUpdateReferencePublicationCuts(t *testing.T) {
 				trace := updateManifestCut(t, f, cut, f.publishReference)
 				updateLandAssertTrace(t, trace, updateManifestPublishEffects[:i+1])
 				f.fresh(t)
+				f.reland(t)
 				want := updateNamesManifest
 				wantRef, wantEffects := f.prior, updateManifestPublishEffects
 				if i >= 3 {
@@ -367,8 +374,10 @@ func TestUpdateManifestRepeatedSettlementCuts(t *testing.T) {
 				before, err := os.Lstat(path)
 				updateHoldCheck(t, err)
 				f.fresh(t)
+				f.reland(t)
 				updateManifestCut(t, f, cut, publish)
 				f.fresh(t)
+				f.reland(t)
 				var trace []string
 				updateHoldCheck(t, publish(t, updateManifestTrace(&trace)))
 				updateLandAssertTrace(t, trace, updateManifestSettleEffects)
@@ -410,6 +419,7 @@ func TestUpdateManifestPublicationEndsHold(t *testing.T) {
 					t.Fatal("holder retained publication authority after an uncertain effect")
 				}
 				f.fresh(t)
+				f.reland(t)
 				updateHoldCheck(t, publish(t, updateLandHooks{}))
 				updateHoldCheck(t, f.publishReference(t, updateLandHooks{}))
 				f.assertNames(t, updateNamesComplete)
@@ -600,10 +610,60 @@ func TestUpdateManifestPublicationScope(t *testing.T) {
 			f.assertRecords(t, f.target, f.prior)
 			if fault == "lost_host_hold" {
 				f.fresh(t)
+				f.reland(t)
 				updateHoldCheck(t, f.publishReference(t, updateLandHooks{}))
 				f.assertNames(t, updateNamesComplete)
 			}
 		})
+	}
+}
+
+func TestUpdatePublicationRequiresLandingProof(t *testing.T) {
+	for _, phase := range []string{"manifest", "reference"} {
+		for _, fault := range []string{"missing_proof", "earlier_hold", "other_ticket", "different_time", "swapped", "root_replaced", "source_replaced"} {
+			t.Run(phase+"/"+fault, func(t *testing.T) {
+				f := newUpdateManifestFixture(t, true)
+				f.finish(t, 0)
+				publish, manifest := f.publishManifest, f.original
+				if phase == "reference" {
+					updateHoldCheck(t, f.publishManifest(t, updateLandHooks{}))
+					publish, manifest = f.publishReference, f.target
+				}
+				want := errUpdateLandScope
+				switch fault {
+				case "missing_proof":
+					f.proof = nil
+				case "earlier_hold":
+					f.fresh(t)
+				case "other_ticket":
+					f.ticket.Target.WorkerVersion = "another worker"
+					f.writeTicket(t)
+				case "different_time":
+					fence := f.prep.Fence
+					fence.Since = fence.Since.Add(time.Nanosecond)
+					updateHoldCheck(t, os.WriteFile(f.store.cell.path("journal", "maintenance.json"), updateMaintenanceBytes(fence), 0o600))
+				case "swapped":
+					want = errUpdateLandIdentity
+					saved := f.places[0] + ".saved"
+					updateHoldCheck(t, os.Rename(f.places[0], saved))
+					updateHoldCheck(t, os.Rename(f.places[1], f.places[0]))
+					updateHoldCheck(t, os.Rename(saved, f.places[1]))
+				case "root_replaced", "source_replaced":
+					want = errUpdateLandIdentity
+					place := f.places[landRoot]
+					if fault == "source_replaced" {
+						place = f.places[landSource]
+					}
+					updateHoldCheck(t, os.Rename(place, place+".saved"))
+					updateHoldCheck(t, os.Mkdir(place, 0o700))
+					copyUpdateCheckpointPG(t, place+".saved", place)
+				}
+				if err := publish(t, updateManifestRejectEffects(t)); !errors.Is(err, want) {
+					t.Fatalf("publication returned %v, want %v", err, want)
+				}
+				f.assertRecords(t, manifest, f.prior)
+			})
+		}
 	}
 }
 
@@ -650,8 +710,14 @@ func TestUpdateManifestCheckpoints(t *testing.T) {
 	target.LastVerifiedSchemaVersion = original.LastVerifiedSchemaVersion + 1
 	f := prepareUpdateManifestFixture(t, openUpdateStoreFixture(t, cell), original, target, false)
 	for _, place := range []string{f.places[0], f.places[2]} {
+		updateHoldCheck(t, os.Remove(filepath.Join(place, "global", "pg_control")))
+		updateHoldCheck(t, os.Remove(filepath.Join(place, "global")))
 		copyUpdateCheckpointPG(t, saved, place)
 	}
+	control, err := os.ReadFile(filepath.Join(saved, "global", "pg_control"))
+	updateHoldCheck(t, err)
+	f.ticket.OldControl = update.Digest(control)
+	f.writeTicket(t)
 	updateHoldCheck(t, f.land(t.Context(), t, updateLandFixtureInventory, updateLandHooks{}))
 	updateHoldCheck(t, f.publishManifest(t, updateLandHooks{}))
 	updateHoldCheck(t, f.publishReference(t, updateLandHooks{}))

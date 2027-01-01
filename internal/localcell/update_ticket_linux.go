@@ -2,9 +2,12 @@ package localcell
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"maps"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
@@ -12,12 +15,14 @@ import (
 )
 
 const (
-	updateMoveTicketName                 = "move.json"
-	errUpdateTicketEvidence   fixedCause = "update_ticket_evidence_missing"
-	errUpdateTicketSource     fixedCause = "update_ticket_source_differs"
-	errUpdateTicketCandidate  fixedCause = "update_ticket_candidate_not_clean"
-	errUpdateTicketHeld       fixedCause = "update_ticket_held"
-	errUpdateTicketUnreadable fixedCause = "update_ticket_unreadable"
+	updateMoveTicketName                         = "move.json"
+	errUpdateTicketEvidence           fixedCause = "update_ticket_evidence_missing"
+	errUpdateTicketSource             fixedCause = "update_ticket_source_differs"
+	errUpdateTicketCandidate          fixedCause = "update_ticket_candidate_not_clean"
+	errUpdateTicketHeld               fixedCause = "update_ticket_held"
+	errUpdateTicketUnreadable         fixedCause = "update_ticket_unreadable"
+	errUpdateLandOldControlUnreadable fixedCause = "update_land_old_control_unreadable"
+	errUpdateLandOldControlDiffers    fixedCause = "update_land_old_control_differs"
 )
 
 var updateTicketEffect = func(_ string, effect func() error) error { return effect() }
@@ -34,7 +39,8 @@ func (s updateStore) prepareUpdateMoveTicket(ctx context.Context, key updateTxnK
 		return update.MoveTicket{}, errUpdateTicketHeld
 	}
 	switch err {
-	case nil, errUpdateTicketEvidence, errUpdateTicketSource, errUpdateTicketCandidate, errUpdateTicketHeld, errUpdateTicketUnreadable:
+	case nil, errUpdateTicketEvidence, errUpdateTicketSource, errUpdateTicketCandidate, errUpdateTicketHeld, errUpdateTicketUnreadable,
+		errUpdateLandOldControlUnreadable, errUpdateLandOldControlDiffers:
 		return ticket, err
 	default:
 		return update.MoveTicket{}, errUpdateTicketUnreadable
@@ -60,6 +66,7 @@ func (s updateStore) prepareUpdateMoveTicketAt(ctx context.Context, parent *os.F
 	if repeat {
 		prior, err := update.ReadMoveTicket(raw)
 		ticket.OldInventory, ticket.NewInventory, ticket.Target = prior.OldInventory, prior.NewInventory, prior.Target
+		ticket.OldControl, ticket.OldState = prior.OldControl, prior.OldState
 		if err != nil || prior != ticket {
 			return update.MoveTicket{}, errUpdateTicketUnreadable
 		}
@@ -67,11 +74,23 @@ func (s updateStore) prepareUpdateMoveTicketAt(ctx context.Context, parent *os.F
 		return update.MoveTicket{}, errUpdateTicketUnreadable
 	}
 	retained, err := openUpdateLandDir(parent, "source/pg")
-	if retained != nil {
-		_ = retained.Close()
-		if repeat && check() {
+	closeUpdateLandDirs([]*os.File{retained})
+	if err == nil && repeat {
+		dirs, err := openUpdateLandParents(ticket, nil)
+		defer closeUpdateLandDirs(dirs[:])
+		if err != nil {
+			return update.MoveTicket{}, errUpdateTicketUnreadable
+		}
+		l := updateLanding{ticket: ticket, parents: dirs, inventory: func(f *os.File) (string, error) { return digestUpdateLandTree(ctx, f) }}
+		view, err := l.observeUpdateLand(ctx, 0)
+		defer closeUpdateLandDirs(view.trees[:])
+		if err != nil {
+			return update.MoveTicket{}, err
+		}
+		if step, err := update.DecideLanding(ticket, view.places); err == nil && step != update.LandMoveFirst && check() {
 			return ticket, nil
 		}
+		return update.MoveTicket{}, errUpdateTicketCandidate
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return update.MoveTicket{}, errUpdateTicketUnreadable
@@ -87,27 +106,29 @@ func (s updateStore) prepareUpdateMoveTicketAt(ctx context.Context, parent *os.F
 		}
 	}
 	source, copyDir, candidate := trees[0], trees[1], trees[2]
+	if sameUpdateLandDir(source, candidate) {
+		return update.MoveTicket{}, errUpdateTicketSource
+	}
 	held := func() bool {
 		return check() && updateCopyNamed(root, "pg", source, true) &&
 			updateCopyNamed(parent, "copy", copyDir, true) && updateCopyNamed(copyDir, "pg", candidate, true)
 	}
 	if !repeat {
-		target, err := s.proveUpdateTicket(ctx, parent, prep, gone, source, candidate, copyDir)
+		target, err := s.proveUpdateTicket(ctx, parent, prep, gone, source, candidate, copyDir, &ticket)
 		if err != nil {
 			return update.MoveTicket{}, err
 		}
 		ticket.Target = update.ManifestTuple{PostgreSQLVersion: versions[0], ServerVersion: versions[1],
 			WorkerVersion: versions[2], LastVerifiedSchemaVersion: target}
 	}
-	oldDigest, err := digestUpdateLandTree(ctx, source)
-	if err != nil || repeat && ticket.OldInventory != oldDigest {
-		return update.MoveTicket{}, errUpdateTicketSource
-	}
 	newDigest, err := digestUpdateLandTree(ctx, candidate)
 	if err != nil || repeat && ticket.NewInventory != newDigest {
 		return update.MoveTicket{}, errUpdateTicketCandidate
 	}
-	ticket.OldInventory, ticket.NewInventory = oldDigest, newDigest
+	if _, err := readUpdateLandOldControl(ctx, source, ticket.OldControl); err != nil {
+		return update.MoveTicket{}, err
+	}
+	ticket.NewInventory = newDigest
 	raw, err = ticket.Canonical()
 	if err != nil {
 		return update.MoveTicket{}, errUpdateTicketUnreadable
@@ -121,7 +142,7 @@ func (s updateStore) prepareUpdateMoveTicketAt(ctx context.Context, parent *os.F
 	return ticket, nil
 }
 
-func (s updateStore) proveUpdateTicket(ctx context.Context, parent *os.File, prep updatePreparation, gone *updateAllGone, source, candidate, copyDir *os.File) (int, error) {
+func (s updateStore) proveUpdateTicket(ctx context.Context, parent *os.File, prep updatePreparation, gone *updateAllGone, source, candidate, copyDir *os.File, ticket *update.MoveTicket) (int, error) {
 	key := updateTxnKey{s.scope.InstallationID, prep.OperationID, prep.Fence.Generation}
 	scope := updatePermitScope{key.installation, key.operation, key.generation, prep.Data}
 	if gone == nil || gone.scope != scope || gone.hold != s.hold || gone.reason != updateExitCommit || gone.lastPG.State != updatePermitPermitted {
@@ -151,7 +172,10 @@ func (s updateStore) proveUpdateTicket(ctx context.Context, parent *os.File, pre
 		flush("copy-sync", copyDir) != nil || flush("operation-sync", parent) != nil {
 		return 0, errUpdateTicketUnreadable
 	}
-	system, err := s.verifyUpdateTicketTrees(ctx, key, source, candidate)
+	if !updateProcessHolds(ctx, s) {
+		return 0, errUpdateTicketHeld
+	}
+	system, err := s.proveUpdateTicketData(ctx, prep, key, source, candidate, copyDir, ticket)
 	if err != nil {
 		return 0, err
 	}
@@ -165,4 +189,60 @@ func (s updateStore) proveUpdateTicket(ctx context.Context, parent *os.File, pre
 		return 0, errUpdateTicketUnreadable
 	}
 	return evidence.Reading.Schemas.Core, nil
+}
+
+func readUpdateLandOldControl(ctx context.Context, dir *os.File, want string) ([]byte, error) {
+	data, err := (&updateCopySession{ctx: ctx, dir: dir}).readCopyMember("global/pg_control", 8192, nil)
+	if err != nil {
+		return nil, errUpdateLandOldControlUnreadable
+	}
+	if update.Digest(data) != want {
+		return nil, errUpdateLandOldControlDiffers
+	}
+	return data, nil
+}
+
+func (s updateStore) proveUpdateTicketData(ctx context.Context, prep updatePreparation, key updateTxnKey, source, candidate, copyDir *os.File, ticket *update.MoveTicket) (string, error) {
+	c := updateCopySession{ctx: ctx, store: s, key: key, prep: prep, dir: copyDir}
+	inventory, raw, total, err := c.readCopyInventory()
+	i := slices.IndexFunc(inventory.Entries, func(e checkpointInventoryEntry) bool { return e.Path == "pg/global/pg_control" })
+	if err != nil || i < 0 {
+		return "", errUpdateTicketUnreadable
+	}
+	ticket.OldControl = inventory.Entries[i].SHA256
+	control, err := readUpdateLandOldControl(ctx, source, ticket.OldControl)
+	if err != nil {
+		return "", err
+	}
+	c.witness.initial.pg.controlDigest = sha256.Sum256(control)
+	if state, _, err := c.readCopyWitness(raw, total); err != nil || state != updateTxnPresent || len(control) != 8192 {
+		return "", errUpdateTicketUnreadable
+	}
+	// Read the witnessed control's system identifier without touching the old database.
+	dir, err := os.MkdirTemp("", "uc-")
+	if err != nil {
+		return "", errUpdateTicketUnreadable
+	}
+	defer func() {
+		for _, name := range [...]string{"pg/global/pg_control", "pg/global", "pg", "."} {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}()
+	if os.MkdirAll(filepath.Join(dir, "pg", "global"), 0o700) != nil || os.WriteFile(filepath.Join(dir, "pg", "global", "pg_control"), control, 0o600) != nil {
+		return "", errUpdateTicketUnreadable
+	}
+	cfg := s.cell.cfg
+	cfg.Root = dir
+	pg, err := (&Cell{cfg: cfg}).checkpointControl(ctx)
+	if err != nil || pg.State != "shut down" {
+		return "", errUpdateLandOldControlUnreadable
+	}
+	if err := s.cell.verifyUpdateTicketCold(ctx, copyDir, candidate, inventory, pg.SystemIdentifier); err != nil {
+		return "", err
+	}
+	ticket.OldState = update.MoveSourceDiffers
+	if digest, err := digestUpdateLandTree(ctx, source); err == nil && c.compareCopyTree(inventory, true) == nil {
+		ticket.OldState, ticket.OldInventory = update.MoveSourceExact, digest
+	}
+	return pg.SystemIdentifier, nil
 }

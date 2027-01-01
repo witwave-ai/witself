@@ -32,6 +32,7 @@ func newUpdateTicketFixture(t *testing.T, cell *Cell, working uint64, version in
 		prep.plan.SchemaTo.Core++
 		prep.plan.Migration = updatePlanMigration{Digest: strings.Repeat("c", 64)}
 		prep.plan.TargetPostgreSQL = "16." + strconv.Itoa(version%10000)
+		prep.Initial.Lineage, prep.Initial.Data = update.FirstReference(prep.Initial.Scope.InstallationID, prep.plan.SourceGeneration, prep.plan.SourceReceipt)
 	})
 	updateHoldCheck(t, copyFixture.store.copyUpdateCold(t.Context(), copyFixture.key, copyFixture.witness))
 	publishUpdateWitnessFixture(t, copyFixture)
@@ -267,9 +268,6 @@ func TestUpdateMoveTicketProofs(t *testing.T) {
 			final.Start.Birth = updateExitOldBoot + ":13"
 			writeUpdateTicketEvidence(t, f.finalPath(), final)
 		}},
-		{"source_changed", errUpdateTicketSource, func(t *testing.T, f *updateTicketFixture) {
-			updateHoldCheck(t, os.WriteFile(filepath.Join(f.source(), "base", "100"), []byte("changed!"), 0o600))
-		}},
 		{"source_lost", errUpdateTicketSource, func(t *testing.T, f *updateTicketFixture) {
 			updateHoldCheck(t, os.Rename(f.source(), f.source()+".gone"))
 		}},
@@ -346,12 +344,15 @@ func TestUpdateMoveTicketLanding(t *testing.T) {
 	updateHoldCheck(t, os.WriteFile(filepath.Join(f.candidate(), path), candidate, 0o600))
 	copyDigest := updateLandTreeDigest(t, f.candidate())
 	oldDigest := updateLandTreeDigest(t, f.source())
+	control, err := os.ReadFile(filepath.Join(f.source(), "global", "pg_control"))
+	updateHoldCheck(t, err)
 	ticket := f.ready(t)
 	want := update.MoveTicket{
 		Version: 1, InstallationID: f.key.installation, Root: f.store.scope.Root, OperationID: f.key.operation,
 		Generation: f.key.generation, Lineage: f.preparation.Initial.Lineage, OldData: f.preparation.Initial.Data, NewData: f.preparation.Data,
-		OldInventory: oldDigest, NewInventory: copyDigest,
-		OldMove: update.DataMove{From: "pg", To: "source/pg"}, NewMove: update.DataMove{From: "copy/pg", To: "pg"},
+		OldInventory: oldDigest, NewInventory: copyDigest, OldState: update.MoveSourceExact,
+		OldControl: update.Digest(control),
+		OldMove:    update.DataMove{From: "pg", To: "source/pg"}, NewMove: update.DataMove{From: "copy/pg", To: "pg"},
 		Target: update.ManifestTuple{
 			PostgreSQLVersion: updateTicketVersions[0], ServerVersion: updateTicketVersions[1], WorkerVersion: updateTicketVersions[2],
 			LastVerifiedSchemaVersion: f.plan.SchemaTo.Core,
@@ -409,9 +410,10 @@ func TestUpdateMoveTicketLanding(t *testing.T) {
 
 func (f *updateTicketFixture) land(t *testing.T, ticket update.MoveTicket, hooks updateLandHooks) error {
 	t.Helper()
-	return f.store.landUpdateData(t.Context(), ticket, func(dir *os.File) (string, error) {
+	_, err := f.store.landUpdateData(t.Context(), ticket, func(dir *os.File) (string, error) {
 		return digestUpdateLandTree(t.Context(), dir)
 	}, hooks)
+	return err
 }
 
 func TestUpdateMoveTicketRechecksUnmovedTrees(t *testing.T) {
@@ -420,16 +422,54 @@ func TestUpdateMoveTicketRechecksUnmovedTrees(t *testing.T) {
 			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 			f.progress(t, 17)
 			updateHoldCheck(t, os.WriteFile(filepath.Join(f.candidate(), "base", "100"), []byte("changed"), 0o600))
-			f.ready(t)
+			prior := f.ready(t)
 			path := f.source()
-			want := errUpdateTicketSource
 			if side == "candidate" {
 				path = f.candidate()
-				want = errUpdateTicketCandidate
 			}
 			updateHoldCheck(t, os.WriteFile(filepath.Join(path, "base", "100"), []byte("damaged"), 0o600))
-			if ticket, err := f.prepare(t); !errors.Is(err, want) || ticket != (update.MoveTicket{}) {
+			ticket, err := f.prepare(t)
+			if side == "source" {
+				if err != nil || ticket != prior {
+					t.Fatal("damaged old data prevented recovery of the immutable ticket")
+				}
+				return
+			}
+			if !errors.Is(err, errUpdateTicketCandidate) || ticket != (update.MoveTicket{}) {
 				t.Fatalf("readback did not refuse the changed unmoved tree: %v", err)
+			}
+		})
+	}
+}
+
+func TestUpdateMoveTicketRechecksMovedCandidate(t *testing.T) {
+	for _, moves := range []string{"first", "both"} {
+		t.Run(moves, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			ticket := f.ready(t)
+			candidate := f.source()
+			if moves == "first" {
+				err := f.land(t, ticket, updateLandHooks{apply: func(site string, work func() error) error {
+					if site == "source-sync" {
+						return errors.New("cut after moving the old data")
+					}
+					return work()
+				}})
+				if err != errUpdateLandSync {
+					t.Fatalf("could not cut between the moves: %v", err)
+				}
+				f.fresh(t)
+				candidate = f.candidate()
+			} else {
+				updateHoldCheck(t, f.land(t, ticket, updateLandHooks{}))
+			}
+			if f.ready(t) != ticket {
+				t.Fatal("untouched candidate prevented reading the immutable ticket")
+			}
+			updateHoldCheck(t, os.WriteFile(filepath.Join(candidate, "base", "100"), []byte("damaged"), 0o600))
+			if ticket, err := f.prepare(t); err != errUpdateTicketCandidate || ticket != (update.MoveTicket{}) {
+				t.Fatalf("moved ticket readback accepted a changed candidate: %v", err)
 			}
 		})
 	}
@@ -612,7 +652,7 @@ func TestUpdateMoveTicketProvesTreesAfterSync(t *testing.T) {
 		want error
 	}{
 		{"candidate", errUpdateTicketCandidate},
-		{"source", errUpdateTicketSource},
+		{"source", nil},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
@@ -627,10 +667,75 @@ func TestUpdateMoveTicketProvesTreesAfterSync(t *testing.T) {
 				}
 				return nil
 			})
-			if ticket, err := f.prepare(t); err != row.want || ticket != (update.MoveTicket{}) {
+			ticket, err := f.prepare(t)
+			if row.want == nil {
+				if err != nil || ticket.OldState != update.MoveSourceDiffers || ticket.OldInventory != "" {
+					t.Fatalf("source change at the final sync did not issue a differs ticket: %v", err)
+				}
+				return
+			}
+			if err != row.want || ticket != (update.MoveTicket{}) {
 				t.Fatalf("change at the final sync returned %v, want %v", err, row.want)
 			}
 			f.missing(t)
+		})
+	}
+}
+
+func TestUpdateMoveTicketRetainedSource(t *testing.T) {
+	changeByte := func(t *testing.T, path string) {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		updateHoldCheck(t, err)
+		data[0] ^= 1
+		updateHoldCheck(t, os.WriteFile(path, data, 0o600))
+	}
+	for _, row := range []struct {
+		name, member string
+		edit         func(*testing.T, string)
+		want         error
+	}{
+		{"changed_table", "base/100", changeByte, nil},
+		{"missing_table", "base/100", func(t *testing.T, path string) { updateHoldCheck(t, os.Remove(path)) }, nil},
+		{"unreadable_table", "base/100", func(t *testing.T, path string) { updateHoldCheck(t, os.Chmod(path, 0)) }, nil},
+		{"changed_control", "global/pg_control", changeByte, errUpdateLandOldControlDiffers},
+		{"unreadable_control", "global/pg_control", func(t *testing.T, path string) { updateHoldCheck(t, os.Chmod(path, 0)) }, errUpdateLandOldControlUnreadable},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 16)
+			source, err := openUpdateLandDir(nil, f.source())
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { updateHoldCheck(t, source.Close()) })
+			candidate, err := openUpdateLandDir(nil, f.candidate())
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { updateHoldCheck(t, candidate.Close()) })
+			_, err = f.store.verifyUpdateTicketTrees(t.Context(), f.key, source, candidate)
+			updateHoldCheck(t, err)
+			row.edit(t, filepath.Join(f.source(), row.member))
+			if _, err := f.store.verifyUpdateTicketTrees(t.Context(), f.key, source, candidate); err != errUpdateTicketSource {
+				t.Fatalf("before commitment the strict source proof returned %v", err)
+			}
+			if ticket, err := f.prepare(t); err == nil || ticket != (update.MoveTicket{}) {
+				t.Fatal("before commitment the source damage acquired a ticket")
+			}
+			f.missing(t)
+			f.progress(t, 17)
+			candidateBefore := updateLandTreeDigest(t, f.candidate())
+			ticket, err := f.prepare(t)
+			if row.want != nil {
+				if err != row.want || ticket != (update.MoveTicket{}) {
+					t.Fatalf("retained control returned %v, want %v", err, row.want)
+				}
+				f.missing(t)
+				return
+			}
+			if err != nil || ticket.OldState != update.MoveSourceDiffers || ticket.OldInventory != "" || ticket.NewInventory != candidateBefore {
+				t.Fatalf("damaged old data prevented an exact candidate ticket with a differs report: %v", err)
+			}
+			if f.ready(t) != ticket {
+				t.Fatal("damaged source ticket readback changed its immutable report")
+			}
 		})
 	}
 }

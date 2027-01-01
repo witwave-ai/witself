@@ -903,6 +903,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != pairBudget
 					case "ReservePieces":
 						referenced = path != pairBudget && path != reserve
+					case "MoveSourceExact", "MoveSourceDiffers":
+						ticketState := path == "internal/localcell/update_ticket_linux.go" && owner == "(updateStore).proveUpdateTicketData"
+						landingState := path == "internal/localcell/update_land_linux.go" && owner == "(updateLanding).observeUpdateLand" && id.Name == "MoveSourceDiffers"
+						referenced = !ticketState && !landingState && (path != land || owner != id.Name && owner != "(MoveTicket).Valid")
 					case "ValidOperationIdentifier", "ValidAttemptIdentifier", "ValidProcessNumber":
 						if path == identifier && isFunction && function.Recv == nil && id == function.Name {
 							return true
@@ -2214,7 +2218,7 @@ func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 			fields, fieldName = declaration.Type.Params.List, "preparedHold"
 		}
 	case *ast.TypeSpec:
-		if structure, ok := declaration.Type.(*ast.StructType); ok && (path == "internal/localcell/update_store.go" && owner == "updateStore" ||
+		if structure, ok := declaration.Type.(*ast.StructType); ok && (path == "internal/localcell/update_store.go" && (owner == "updateStore" || owner == "updateLandingProof") ||
 			path == "internal/localcell/update_log.go" && owner == "updateLogClosure" ||
 			path == "internal/localcell/update_terminal.go" && owner == "updateTerminalRemoval" ||
 			path == "internal/localcell/update_exit_linux.go" && owner == "updateAllGone") {

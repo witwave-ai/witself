@@ -12,6 +12,7 @@ func moveTicketFixture() MoveTicket {
 		Version: 1, InstallationID: "lc_1", OperationID: "update_1", Generation: 5, Root: "/local/cell",
 		OldMove: DataMove{From: "pg", To: "source/pg"}, NewMove: DataMove{From: "copy/pg", To: "pg"},
 		Lineage: "lineage_1", OldData: "data_a", NewData: "data_b", OldInventory: strings.Repeat("a", 64),
+		OldState: MoveSourceExact, OldControl: strings.Repeat("c", 64),
 		NewInventory: strings.Repeat("b", 64), Target: ManifestTuple{"postgres (PostgreSQL) 16.10", "witself-server 1.2.3", "witself-worker 1.2.3", 24},
 	}
 }
@@ -20,7 +21,7 @@ func TestMoveTicketCanonical(t *testing.T) {
 	ticket := moveTicketFixture()
 	want := `{"Version":1,"Generation":5,"InstallationID":"lc_1","OperationID":"update_1","Root":"/local/cell","Lineage":"lineage_1",` +
 		`"OldMove":{"From":"pg","To":"source/pg"},"NewMove":{"From":"copy/pg","To":"pg"},` +
-		`"OldData":"data_a","NewData":"data_b","OldInventory":"` + ticket.OldInventory +
+		`"OldData":"data_a","NewData":"data_b","OldControl":"` + ticket.OldControl + `","OldState":"exact","OldInventory":"` + ticket.OldInventory +
 		`","NewInventory":"` + ticket.NewInventory + `","Target":{"postgresql_version":"postgres (PostgreSQL) 16.10",` +
 		`"server_version":"witself-server 1.2.3","worker_version":"witself-worker 1.2.3","last_verified_schema_version":24}}`
 	raw, err := ticket.Canonical()
@@ -62,6 +63,8 @@ func TestMoveTicketRefuses(t *testing.T) {
 		{"identical_data_ids", func(m *MoveTicket) { m.NewData = m.OldData }},
 		{"identical_inventory_digests", func(m *MoveTicket) { m.NewInventory = m.OldInventory }},
 		{"invalid_old_digest", func(m *MoveTicket) { m.OldInventory = "missing" }},
+		{"invalid_old_control", func(m *MoveTicket) { m.OldControl = "" }},
+		{"invalid_old_state", func(m *MoveTicket) { m.OldState = "unknown" }},
 		{"invalid_new_digest", func(m *MoveTicket) { m.NewInventory = strings.Repeat("B", 64) }},
 		{"missing_postgres_version", func(m *MoveTicket) { m.Target.PostgreSQLVersion = "" }},
 		{"long_postgres_version", func(m *MoveTicket) { m.Target.PostgreSQLVersion = strings.Repeat("x", 1025) }},
@@ -78,6 +81,36 @@ func TestMoveTicketRefuses(t *testing.T) {
 				t.Fatalf("invalid ticket encoded: %v", err)
 			}
 		})
+	}
+}
+
+func TestReadMoveTicketOldState(t *testing.T) {
+	ticket := moveTicketFixture()
+	exact, err := ticket.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	digestMember := []byte(`,"OldInventory":"` + ticket.OldInventory + `"`)
+	for _, row := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"exact_without_inventory", bytes.Replace(exact, digestMember, nil, 1)},
+		{"differs_with_inventory", bytes.Replace(exact, []byte(`"OldState":"exact"`), []byte(`"OldState":"differs"`), 1)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if got, err := ReadMoveTicket(row.raw); err != ErrMoveTicket || got != (MoveTicket{}) {
+				t.Fatal("reader accepted a contradictory retained-source inventory")
+			}
+		})
+	}
+	ticket.OldState, ticket.OldInventory = MoveSourceDiffers, ""
+	raw, err := ticket.Canonical()
+	if err != nil || bytes.Contains(raw, []byte(`"OldInventory"`)) {
+		t.Fatal("differs did not encode as a ticket without an old digest")
+	}
+	if got, err := ReadMoveTicket(raw); err != nil || got != ticket {
+		t.Fatal("reader refused the canonical differs ticket")
 	}
 }
 

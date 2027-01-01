@@ -55,6 +55,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"update_hold_linux.go":               {4, 0}, // Linux compares the pinned directories during partial acquisition and revalidation, and each lock against its before-open and current name.
 	"update_land_linux.go":               {1, 0}, // Linux compares two open directory handles for parent and moved-tree continuity.
 	"update_log.go":                      {5, 0}, // Linux-only journal file and directory checks, including terminal closure settlement.
+	"update_manifest_linux.go":           {2, 0}, // Linux binds both published database names to the landing proof.
 	"update_postgres_linux.go":           {1, 0}, // Linux compares held directories with the descriptors reopened without following links.
 	"update_reap.go":                     {6, 0}, // Linux pins the paged listing and rechecks the updates parent, tickets and operation directories before removals.
 	"update_record.go":                   {2, 1},

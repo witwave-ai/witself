@@ -172,9 +172,9 @@ github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witw
 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep
 (updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).removeUpdateCopy (updateStore).withUpdateCopy (updateStore).withUpdateCopyReader (*updateCopySession).admitCopyEffects
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
-(updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).proveUpdateTicket
+(updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData readUpdateLandOldControl
 (updateStore).verifyUpdateTicketTrees (*Cell).verifyUpdateTicketCold lastUpdatePostgres
-openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData (updateStore).updateLandingScope
+openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData (updateStore).updateLandingScope (updateLanding).recheckUpdateLandTrees (updateLanding).observeUpdateLand
 digestUpdateLandTree walkUpdateTree
 publishUpdateRecordTemp
 (updateStore).withUpdateLandingNames (updateStore).publishUpdateLandingRecord (updateStore).updateLandingReference clearUpdateReferenceTemps
@@ -934,10 +934,11 @@ update_hold_linux.go
 	(*UpdateHold).RevalidatePair (*UpdateHold).check
 update_land_linux.go
 	import context crypto/sha256 encoding/hex errors fmt github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io maps os path slices
-	(updateLanding).finishUpdateLanding golang.org/x/sys/unix.Mkdirat golang.org/x/sys/unix.Renameat2 openUpdateLandDir
-	(updateLanding).observeUpdateLand openUpdateLandDir
+	(updateLanding).finishUpdateLanding (updateLanding).observeUpdateLand x2 (updateLanding).recheckUpdateLandTrees x3 golang.org/x/sys/unix.Mkdirat golang.org/x/sys/unix.Renameat2 openUpdateLandDir x2 readUpdateLandOldControl readUpdateStoreBytes
+	(updateLanding).observeUpdateLand digestUpdateLandTree x2 openUpdateLandDir readUpdateLandOldControl
 	(updateLanding).recheckUpdateLandParents openUpdateLandParents
-	(updateLanding).updateLandEffect openUpdateLandDir readUpdateStoreBytes
+	(updateLanding).recheckUpdateLandTrees (updateLanding).recheckUpdateLandTrees openUpdateLandDir x2 readUpdateLandOldControl x2 readUpdateStoreBytes
+	(updateLanding).updateLandEffect (updateLanding).recheckUpdateLandTrees openUpdateLandDir readUpdateLandOldControl readUpdateStoreBytes
 	digestUpdateLandTree walkUpdateTree
 	openUpdateLandDir golang.org/x/sys/unix.Openat2 os.NewFile
 	openUpdateLandParents openUpdateLandDir
@@ -1021,8 +1022,8 @@ update_prole_linux.go
 update_manifest_linux.go
 	import bytes context encoding/json encoding/json/v2 errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path/filepath
 	updateManifestBytes readManifestBy
-	(updateStore).withUpdateLandingNames (updateStore).updateLandingScope openUpdateLandDir x3 openUpdateLandParents readUpdateStoreBytes x3
-	(updateStore).publishUpdateManifest (updateStore).publishUpdateLandingRecord (updateStore).withUpdateLandingNames openUpdateLandDir readUpdateStoreBytes x2
+	(updateStore).withUpdateLandingNames (updateLanding).recheckUpdateLandTrees x2 (updateStore).updateLandingScope openUpdateLandDir x3 openUpdateLandParents readUpdateLandOldControl x3 readUpdateStoreBytes x3
+	(updateStore).publishUpdateManifest (updateLanding).recheckUpdateLandTrees (updateStore).publishUpdateLandingRecord (updateStore).withUpdateLandingNames openUpdateLandDir readUpdateLandOldControl readUpdateStoreBytes x2
 	(updateStore).publishUpdateLandingRecord golang.org/x/sys/unix.Renameat openUpdateOwnerRecord publishUpdateRecordTemp
 update_reap.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath slices strconv strings
@@ -1040,8 +1041,8 @@ update_reference.go
 	(updateStore).currentUpdateReference (updateStore).checkReadUpdateStore x2 (updateStore).readUpdateReference readUpdateStoreBytes
 	(updateStore).readUpdateReference readUpdateStoreBytes
 	(updateStore).updateLandingReference (updateStore).currentUpdateReference
-	(updateStore).readUpdateLandingNames (updateStore).updateLandingReference (updateStore).withUpdateLandingNames openUpdateLandDir readUpdateStoreBytes
-	(updateStore).publishUpdateReference clearUpdateReferenceTemps (updateStore).publishUpdateLandingRecord (updateStore).updateLandingReference x3 (updateStore).withUpdateLandingNames openUpdateLandDir x4 readUpdateStoreBytes x4
+	(updateStore).readUpdateLandingNames (updateLanding).recheckUpdateLandTrees (updateStore).updateLandingReference (updateStore).withUpdateLandingNames openUpdateLandDir readUpdateLandOldControl readUpdateStoreBytes
+	(updateStore).publishUpdateReference (updateLanding).recheckUpdateLandTrees x3 clearUpdateReferenceTemps (updateStore).publishUpdateLandingRecord (updateStore).updateLandingReference x3 (updateStore).withUpdateLandingNames openUpdateLandDir x4 readUpdateLandOldControl x3 readUpdateStoreBytes x4
 	clearUpdateReferenceTemps golang.org/x/sys/unix.Unlinkat
 update_helper_entry_linux.go
 	import context os
@@ -1099,7 +1100,7 @@ update_store.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath reflect strconv strings time
 	(updateStore).canInitializeUpdateCounter (updateStore).canInitializeUpdateJournalNames os.ReadDir
 	(updateStore).canInitializeUpdateJournalNames os.ReadDir
-	(updateStore).updateLandingScope (updateStore).checkUpdateStore readUpdateStoreBytes
+	(updateStore).updateLandingScope (updateStore).checkUpdateStore readUpdateStoreBytes x2
 	(updateStore).checkUpdateSQLRecord readUpdatePermit readUpdateStoreBytes x2
 	(updateStore).checkReadUpdateStore (updateColdSource).checkUpdateColdHolds (updateInstallationHold).RevalidateInstallation newUpdateStore privateDir
 	(updateStore).checkUpdateStore (updateStore).checkReadUpdateStore
@@ -1129,10 +1130,11 @@ update_store.go
 	readUpdateStoreFileLimited openPrivateReader openRegularBy
 	readUpdateDisposalRecord readUpdateStoreBytes
 update_ticket_linux.go
-	import context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os strconv
+	import context crypto/sha256 errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path/filepath slices strconv
 	(updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).withUpdateOperation
-	(updateStore).prepareUpdateMoveTicketAt (*Cell).updateProgressFenceAllows (updateStore).proveUpdateTicket (updateStore).saveUpdatePrivateRecord digestUpdateLandTree x2 openUpdateLandDir x2 readUpdateStoreBytes
-	(updateStore).proveUpdateTicket (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).readUpdatePreparationSet (updateStore).verifyUpdateTicketTrees readUpdatePermits walkUpdateTree
+	(updateStore).prepareUpdateMoveTicketAt (*Cell).updateProgressFenceAllows (updateLanding).observeUpdateLand (updateStore).proveUpdateTicket (updateStore).saveUpdatePrivateRecord digestUpdateLandTree x3 openUpdateLandDir x2 openUpdateLandParents readUpdateLandOldControl readUpdateStoreBytes
+	(updateStore).proveUpdateTicket (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).proveUpdateTicketData (updateStore).readUpdatePreparationSet readUpdatePermits walkUpdateTree
+	(updateStore).proveUpdateTicketData (*Cell).verifyUpdateTicketCold digestUpdateLandTree os.MkdirAll os.MkdirTemp os.Remove os.WriteFile readUpdateLandOldControl
 update_terminal.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update os time
 	(updateStore).advanceUpdateTerminal (*Cell).closeUpdateLog (*Cell).observeUpdateProgressPrefix (*Cell).readUpdateLog (*Cell).settleUpdateLog (*Cell).updateFenceAbsent (updateStore).checkUpdateMaintenancePreparation (updateStore).checkUpdateStore x3 (updateStore).publishUpdateMaintenance (updateStore).settleUpdateStoreRecord (updateStore).writeUpdateStoreRecord readUpdateStoreBytes x3 readUpdateTerminal removePrivateFile syncDirectory

@@ -11,7 +11,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/witwave-ai/witself/internal/localcell/hostentry"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
@@ -97,7 +96,7 @@ func removeMarkFixtureEntry(t *testing.T, root string) {
 	const program = "payload/stable-1-0123456789abcdef/service_host/witself-service-host"
 	removeWrite(t, root, program, []byte("service host"))
 	removeMust(t, os.Chmod(filepath.Join(root, program), 0700))
-	removeMust(t, os.Symlink(program, hostentry.EntryPath(root)))
+	removeMust(t, os.Symlink(program, filepath.Join(root, "witself-service-host")))
 }
 
 func TestRemoveResumesMarkedCuts(t *testing.T) {

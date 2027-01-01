@@ -189,6 +189,24 @@ func (l updateLanding) recheckUpdateLandParents() bool {
 	return err == nil
 }
 
+func (l updateLanding) recheckUpdateLandTrees(ctx context.Context, view updateLandView) error {
+	for i, parent := range l.parents[:3] {
+		if parent == nil { // The preceding parent check proved this absence.
+			continue
+		}
+		pg, err := openUpdateLandDir(parent, "pg")
+		same := (err == nil || errors.Is(err, unix.ENOENT)) && sameUpdateLandDir(view.trees[i], pg)
+		closeUpdateLandDirs([]*os.File{pg})
+		if !same {
+			return errUpdateLandIdentity
+		}
+	}
+	if _, err := readUpdateLandOldControl(ctx, view.old, l.ticket.OldControl); err != nil {
+		return err
+	}
+	return l.check(ctx)
+}
+
 func (l updateLanding) updateLandEffect(ctx context.Context, name string, failure error, work func() error) error {
 	if l.hooks.before != nil {
 		l.hooks.before(name)
@@ -213,11 +231,13 @@ func (l updateLanding) updateLandEffect(ctx context.Context, name string, failur
 }
 
 type updateLandView struct {
-	places update.LandingObservation
-	trees  [3]*os.File
+	places     update.LandingObservation
+	trees      [3]*os.File
+	old        *os.File
+	oldDiffers bool
 }
 
-func (l updateLanding) observeUpdateLand(proof update.LandingSync) (v updateLandView) {
+func (l updateLanding) observeUpdateLand(ctx context.Context, proof update.LandingSync) (v updateLandView, _ error) {
 	places := [3]*update.LandingPlace{&v.places.Root, &v.places.Source, &v.places.Copy}
 	v.places.Synced = proof
 	for i, parent := range l.parents[:3] {
@@ -227,53 +247,88 @@ func (l updateLanding) observeUpdateLand(proof update.LandingSync) (v updateLand
 		}
 		tree, err := openUpdateLandDir(parent, "pg")
 		v.trees[i] = tree
-		if err != nil {
-			if errors.Is(err, unix.ENOENT) {
-				*places[i] = update.LandAbsent
-			}
-			continue
-		}
-		digest, err := l.inventory(tree)
-		switch {
-		case err != nil:
-			*places[i] = update.LandUnreadable
-		case digest == l.ticket.OldInventory:
-			*places[i] = update.LandOld
-		case digest == l.ticket.NewInventory:
-			*places[i] = update.LandNew
-		default:
+		if errors.Is(err, unix.ENOENT) {
+			*places[i] = update.LandAbsent
+		} else if err == nil {
 			*places[i] = update.LandOther
 		}
 	}
-	return v
+	old, candidate := landSource, landCopy
+	switch {
+	case v.places.Source == update.LandAbsent:
+		old = landRoot
+	case v.places.Copy == update.LandAbsent:
+		candidate = landRoot
+	case v.places.Root != update.LandAbsent:
+		return v, nil
+	}
+	v.old = v.trees[old]
+	if v.old == nil || v.trees[candidate] == nil || sameUpdateLandDir(v.old, v.trees[candidate]) {
+		return v, nil
+	}
+	if digest, err := l.inventory(v.trees[candidate]); err != nil {
+		*places[candidate] = update.LandUnreadable
+	} else if digest == l.ticket.NewInventory {
+		*places[candidate] = update.LandNew
+	}
+	if _, err := readUpdateLandOldControl(ctx, v.old, l.ticket.OldControl); err != nil {
+		return v, err
+	}
+	digest, err := l.inventory(v.old)
+	if err == nil && digest == l.ticket.NewInventory {
+		return v, nil
+	}
+	*places[old] = update.LandOld
+	v.oldDiffers = err != nil || digest != l.ticket.OldInventory || l.ticket.OldState == update.MoveSourceDiffers
+	return v, nil
 }
 
-func runUpdateLanding(ctx context.Context, ticket update.MoveTicket, inventory updateLandInventory, check func(context.Context) error, hooks updateLandHooks) error {
+func runUpdateLanding(ctx context.Context, ticket update.MoveTicket, inventory updateLandInventory, check func(context.Context) error, hooks updateLandHooks) (identities [2]os.FileInfo, oldDiffers bool, err error) {
 	if !ticket.Valid() {
-		return update.ErrMoveTicket
+		return identities, false, update.ErrMoveTicket
 	}
 	if inventory == nil || check == nil {
-		return errUpdateLandScope
+		return identities, false, errUpdateLandScope
 	}
 	dirs, err := openUpdateLandParents(ticket, nil)
 	defer closeUpdateLandDirs(dirs[:])
 	if err != nil {
-		return err
+		return identities, false, err
 	}
-	return (updateLanding{ticket, inventory, check, hooks, dirs}).finishUpdateLanding(ctx)
+	err = (updateLanding{ticket, inventory, check, hooks, dirs}).finishUpdateLanding(ctx, &identities, &oldDiffers)
+	return identities, oldDiffers, err
 }
 
-func (l updateLanding) finishUpdateLanding(ctx context.Context) error {
-	view := l.observeUpdateLand(0)
+func (l updateLanding) finishUpdateLanding(ctx context.Context, identities *[2]os.FileInfo, oldDiffers *bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	view, err := l.observeUpdateLand(ctx, 0)
 	initial := view.trees
 	defer closeUpdateLandDirs(initial[:])
+	if err != nil {
+		return err
+	}
 	for {
+		*oldDiffers = *oldDiffers || view.oldDiffers
 		step, err := update.DecideLanding(l.ticket, view.places)
 		if err != nil {
 			return err
 		}
 		if step == update.Landed {
-			return ctx.Err()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			for i := range identities {
+				identities[i], err = view.trees[i].Stat()
+				if err != nil {
+					return errUpdateLandIdentity
+				}
+			}
+			if !l.recheckUpdateLandParents() {
+				return errUpdateLandIdentity
+			}
+			return l.recheckUpdateLandTrees(ctx, view)
 		}
 		if step == update.LandMoveFirst {
 			if l.parents[landSource] == nil {
@@ -308,17 +363,11 @@ func (l updateLanding) finishUpdateLanding(ctx context.Context) error {
 		}
 		syncCtx := ctx
 		if step != syncStep {
-			err := l.updateLandEffect(ctx, rename, errUpdateLandRename, func() error {
+			move := l
+			move.check = func(ctx context.Context) error { return l.recheckUpdateLandTrees(ctx, view) }
+			if err := move.updateLandEffect(ctx, rename, errUpdateLandRename, func() error {
 				return unix.Renameat2(int(l.parents[from].Fd()), "pg", int(l.parents[to].Fd()), "pg", unix.RENAME_NOREPLACE)
-			})
-			if err == errUpdateLandRename {
-				moved := l.observeUpdateLand(0)
-				defer closeUpdateLandDirs(moved.trees[:])
-				next, err := update.DecideLanding(l.ticket, moved.places)
-				if next != syncStep {
-					return errors.Join(errUpdateLandRename, err)
-				}
-			} else if err != nil {
+			}); err != nil {
 				return err
 			}
 			view.trees[to], view.trees[from] = view.trees[from], nil
@@ -331,10 +380,13 @@ func (l updateLanding) finishUpdateLanding(ctx context.Context) error {
 		if err := l.updateLandEffect(syncCtx, syncOld, errUpdateLandSync, l.parents[from].Sync); err != nil {
 			return err
 		}
-		fresh := l.observeUpdateLand(proof)
+		fresh, err := l.observeUpdateLand(syncCtx, proof)
 		defer closeUpdateLandDirs(fresh.trees[:])
 		if !l.recheckUpdateLandParents() || !sameUpdateLandDir(view.trees[to], fresh.trees[to]) || !sameUpdateLandDir(view.trees[idle], fresh.trees[idle]) {
 			return errUpdateLandIdentity
+		}
+		if err != nil {
+			return err
 		}
 		view = fresh
 	}

@@ -199,10 +199,10 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).readUpdateStableOwner", "(*Cell).loadUpdateStableOwner", "openUpdateOwnerRecord", "(*Cell).matchesUpdatePreparation",
 	"newUpdateStore", "(updateStore).checkUpdateStore", "(updateStore).checkReadUpdateStore", "readUpdateStoreBytes", "readUpdateStoreFile", "readUpdateStoreFileLimited", "(updateStore).canInitializeUpdateCounter", "(*updateStore).spendUpdateGeneration",
 	"(updateStore).withUpdateLandingNames", "(updateStore).publishUpdateLandingRecord", "(updateStore).updateLandingReference", "clearUpdateReferenceTemps",
-	"digestUpdateLandTree", "walkUpdateTree",
+	"digestUpdateLandTree", "walkUpdateTree", "readUpdateLandOldControl", "(updateLanding).recheckUpdateLandTrees",
 	"(updateStore).publishUpdateManifest", "(updateStore).publishUpdateReference", "(updateStore).readUpdateLandingNames",
 	"(updateStore).writeUpdateStoreRecord", "(updateStore).ensureUpdateStoreRecord", "(updateStore).readUpdatePreparationSet", "(updateStore).observeUpdatePreparation", "(*updateStore).publishUpdatePreparation",
-	"(updateStore).prepareUpdateMoveTicket", "(updateStore).prepareUpdateMoveTicketAt", "(updateStore).proveUpdateTicket",
+	"(updateStore).prepareUpdateMoveTicket", "(updateStore).prepareUpdateMoveTicketAt", "(updateStore).proveUpdateTicket", "(updateStore).proveUpdateTicketData",
 	"(updateStore).verifyUpdateTicketTrees", "(*Cell).verifyUpdateTicketCold",
 	"(updateStore).recordUpdateAbort", "(updateStore).readUpdateDisposalProgress", "(updateStore).readUpdateDisposalRecords", "(updateStore).writeUpdateDisposalRecord", "(updateStore).syncUpdateDisposalRecord", "(updateStore).saveUpdatePrivateRecord", "readUpdateDisposalRecord",
 	"(updateStore).checkUpdateSQLRecord", "(updateStore).readUpdateSQL", "(updateStore).publishUpdateSQL", "(updateStore).useUpdateSQL",
@@ -327,7 +327,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_owner.go:openUpdateOwnerRecord":                       "openRegularBy",
 	"update_store.go:(updateStore).checkUpdateStore":              "checkReadUpdateStore",
 	"update_store.go:(updateStore).checkReadUpdateStore":          "RevalidateInstallation checkUpdateColdHolds newUpdateStore",
-	"update_store.go:(updateStore).updateLandingScope":            "checkUpdateStore readMaintenanceFence readUpdateStoreBytes",
+	"update_store.go:(updateStore).updateLandingScope":            "checkUpdateStore readMaintenanceFence readUpdateStoreBytes readUpdateStoreBytes",
 	"update_store.go:(updateStore).ensureUpdateStoreRecord":       "checkUpdateStore checkUpdateStore checkUpdateStore readUpdateStoreBytes readUpdateStoreBytes writeUpdateStoreRecord",
 	"update_store.go:(*updateStore).publishUpdatePreparation":     "checkUpdateStore checkUpdateStore checkUpdateStore readUpdatePreparationSet readUpdateStoreBytes",
 	"update_store.go:(*updateStore).spendUpdateGeneration":        "canInitializeUpdateCounter checkUpdateStore checkUpdateStore checkUpdateStore readUpdateStoreBytes writeUpdateStoreRecord writeUpdateStoreRecord",
@@ -413,13 +413,16 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_exit_linux.go:(updateStore).proveUpdateRestrictedExit": "proveUpdateDeparture",
 
 	"update_manifest_linux.go:updateManifestBytes":                      "readManifestBy",
-	"update_manifest_linux.go:(updateStore).withUpdateLandingNames":     "readUpdateStoreBytes",
+	"update_manifest_linux.go:(updateStore).withUpdateLandingNames":     "readUpdateLandOldControl readUpdateStoreBytes",
 	"update_manifest_linux.go:(updateStore).publishUpdateManifest":      "publishUpdateLandingRecord readManifest readUpdateStoreBytes withUpdateLandingNames",
 	"update_manifest_linux.go:(updateStore).publishUpdateLandingRecord": "openUpdateOwnerRecord",
 	"update_reference.go:(updateStore).updateLandingReference":          "currentUpdateReference",
 	"update_land_linux.go:walkUpdateTree":                               "walkUpdateTree",
 	"update_cold_linux.go:walkUpdateColdPG":                             "openUpdateColdReader walkUpdateTree",
 	"update_land_linux.go:digestUpdateLandTree":                         "walkUpdateTree",
+	"update_land_linux.go:(updateLanding).observeUpdateLand":            "readUpdateLandOldControl",
+	"update_land_linux.go:(updateLanding).recheckUpdateLandTrees":       "readUpdateLandOldControl",
+	"update_land_linux.go:(updateLanding).finishUpdateLanding":          "recheckUpdateLandTrees recheckUpdateLandTrees",
 	"update_reference.go:(updateStore).readUpdateLandingNames":          "updateLandingReference withUpdateLandingNames",
 	"update_reference.go:(updateStore).publishUpdateReference":          "clearUpdateReferenceTemps publishUpdateLandingRecord readUpdateStoreBytes updateLandingReference updateLandingReference updateLandingReference withUpdateLandingNames",
 
@@ -480,8 +483,9 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_sql_linux.go:(updateStore).checkUpdateSQLShutdown":        "updateProcessHolds updateSQLVersions",
 
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicket":           "prepareUpdateMoveTicketAt updateProcessHolds updateProcessHolds withUpdateOperation",
-	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicketAt":         "digestUpdateLandTree digestUpdateLandTree proveUpdateTicket readUpdateStoreBytes saveUpdatePrivateRecord updateProcessHolds updateProgressFenceAllows",
-	"update_ticket_linux.go:(updateStore).proveUpdateTicket":                 "readUpdateLog readUpdatePermits readUpdatePreparationSet readUpdateSQL settleUpdateProgress verifyUpdateTicketTrees walkUpdateTree",
+	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicketAt":         "digestUpdateLandTree digestUpdateLandTree proveUpdateTicket readUpdateLandOldControl readUpdateStoreBytes saveUpdatePrivateRecord updateProcessHolds updateProgressFenceAllows",
+	"update_ticket_linux.go:(updateStore).proveUpdateTicket":                 "proveUpdateTicketData readUpdateLog readUpdatePermits readUpdatePreparationSet readUpdateSQL settleUpdateProgress updateProcessHolds walkUpdateTree",
+	"update_ticket_linux.go:(updateStore).proveUpdateTicketData":             "digestUpdateLandTree readUpdateLandOldControl verifyUpdateTicketCold",
 	"update_witness_linux.go:(updateStore).verifyUpdateTicketTrees":          "rebuildUpdateCopyPlan verifyUpdateTicketCold withUpdateCopyReader",
 	"update_cold_linux.go:(*Cell).verifyUpdateTicketCold":                    "readUpdateColdPG",
 	"update_store.go:(updateStore).recordUpdateAbort":                        "readUpdateDisposalProgress withUpdateOperation writeUpdateDisposalRecord",
@@ -925,8 +929,10 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 					case "update_store.go:(updateStore).updateLandingScope/checkUpdateStore",
 						"update_store.go:(updateStore).updateLandingScope/readMaintenanceFence",
 						"update_store.go:(updateStore).updateLandingScope/readUpdateStoreBytes",
-						"update_reference.go:(updateStore).publishUpdateReference/readUpdateStoreBytes":
-						own = false
+						"update_reference.go:(updateStore).publishUpdateReference/readUpdateStoreBytes",
+						"update_manifest_linux.go:(updateStore).withUpdateLandingNames/readUpdateLandOldControl",
+						"update_land_linux.go:(updateLanding).finishUpdateLanding/recheckUpdateLandTrees":
+						own = own && use.target == "recheckUpdateLandTrees"
 						ast.Inspect(holder.Body, func(node ast.Node) bool {
 							literal, ok := node.(*ast.FuncLit)
 							if ok && literal.Pos() < call.Pos() && call.End() < literal.End() {
@@ -1730,8 +1736,14 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_copy_session_detached", "update_copy_linux.go", "c := updateCopySession{ctx: ctx,", "c := updateCopySession{ctx: context.Background(),", "lease_wait_carry"},
 		{"update_copy_fence_detached", "update_copy_linux.go", "return readUpdateColdRecord(ctx, name, dst)", "return readUpdateColdRecord(context.Background(), name, dst)", "lease_wait_placeholder:update_copy_linux.go:(*updateCopySession).checkCopyHolds"},
 		{"update_reserve_pin_detached", "update_reserve_linux.go", "r.pinReserveFile(ctx, name, settle)", "r.pinReserveFile(context.Background(), name, settle)", "lease_wait_placeholder:update_reserve_linux.go:(*updateReserveSession).observeReserve"},
-		{"update_landing_ticket_detached", "update_store.go", `readUpdateStoreBytes(ctx, s.cell.path("journal", "updates", ticket.OperationID, "move.json"))`,
-			`readUpdateStoreBytes(context.Background(), s.cell.path("journal", "updates", ticket.OperationID, "move.json"))`, "lease_wait_live:update_store.go:(updateStore).updateLandingScope"},
+		{"update_landing_ticket_detached", "update_store.go", `readUpdateStoreBytes(ctx, s.cell.path("journal", "updates", ticket.OperationID, updateMoveTicketName))`,
+			`readUpdateStoreBytes(context.Background(), s.cell.path("journal", "updates", ticket.OperationID, updateMoveTicketName))`, "lease_wait_live:update_store.go:(updateStore).updateLandingScope"},
+		{"update_landing_preparation_detached", "update_store.go", `readUpdateStoreBytes(ctx, s.cell.path("journal", "updates", ticket.OperationID, updatePreparationName))`,
+			`readUpdateStoreBytes(context.Background(), s.cell.path("journal", "updates", ticket.OperationID, updatePreparationName))`, "lease_wait_live:update_store.go:(updateStore).updateLandingScope"},
+		{"update_landing_control_detached", "update_land_linux.go", "readUpdateLandOldControl(ctx, view.old,", "readUpdateLandOldControl(context.Background(), view.old,",
+			"lease_wait_live:update_land_linux.go:(updateLanding).recheckUpdateLandTrees"},
+		{"update_publication_control_detached", "update_manifest_linux.go", "readUpdateLandOldControl(ctx, trees[landSource],", "readUpdateLandOldControl(context.Background(), trees[landSource],",
+			"lease_wait_live:update_manifest_linux.go:(updateStore).withUpdateLandingNames"},
 		{"update_landing_digest_detached", "update_land_linux.go", "walkUpdateTree(ctx, dir,", "walkUpdateTree(context.Background(), dir,", "lease_wait_live:update_land_linux.go:digestUpdateLandTree"},
 		{"update_ticket_evidence_detached", "update_ticket_linux.go", "s.readUpdateSQL(ctx, key, start, true, true)", "s.readUpdateSQL(context.Background(), key, start, true, true)", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicket"},
 		{"update_manifest_readback_detached", "update_manifest_linux.go", "readManifest(ctx, s.scope.Root)",

@@ -128,7 +128,7 @@ func (s updateStore) updateLandingReference(ctx context.Context, ticket update.M
 }
 
 func (s updateStore) readUpdateLandingNames(ctx context.Context, ticket update.MoveTicket, original []byte, source updateReferenceSource, prep updatePreparation) (state updateLandingNames, err error) {
-	err = s.withUpdateLandingNames(ctx, ticket, original, false, updateLandHooks{}, func(l updateLanding, _ []byte, manifest bool) error {
+	err = s.withUpdateLandingNames(ctx, ticket, nil, original, false, updateLandHooks{}, func(l updateLanding, _ []byte, manifest bool) error {
 		ref, err := s.updateLandingReference(ctx, ticket, source, prep)
 		if err != nil || ref && !manifest || !l.recheckUpdateLandParents() {
 			return errUpdateStoreRecord
@@ -148,8 +148,8 @@ func (s updateStore) readUpdateLandingNames(ctx context.Context, ticket update.M
 	return state, err
 }
 
-func (s updateStore) publishUpdateReference(ctx context.Context, ticket update.MoveTicket, original []byte, source updateReferenceSource, prep updatePreparation, hooks updateLandHooks) error {
-	return s.withUpdateLandingNames(ctx, ticket, original, true, hooks, func(l updateLanding, image []byte, manifest bool) error {
+func (s updateStore) publishUpdateReference(ctx context.Context, ticket update.MoveTicket, proof *updateLandingProof, original []byte, source updateReferenceSource, prep updatePreparation, hooks updateLandHooks) error {
+	return s.withUpdateLandingNames(ctx, ticket, proof, original, true, hooks, func(l updateLanding, image []byte, manifest bool) error {
 		advanced, err := s.updateLandingReference(ctx, ticket, source, prep)
 		if err != nil || !manifest {
 			return errUpdateStoreRecord

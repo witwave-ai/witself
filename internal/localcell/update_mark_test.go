@@ -72,7 +72,8 @@ func (f markFixture) moveTicket(change func(*update.MoveTicket)) {
 		Version: 1, Generation: 2, InstallationID: f.manifest.InstallationID,
 		OperationID: journalUpdateTestID, Root: f.cell.cfg.Root, Lineage: "lineage",
 		OldMove: update.DataMove{From: "pg", To: "source/pg"}, NewMove: update.DataMove{From: "copy/pg", To: "pg"},
-		OldData: "old_data", NewData: "new_data", OldInventory: strings.Repeat("a", 64), NewInventory: strings.Repeat("b", 64),
+		OldData: "old_data", NewData: "new_data", OldInventory: strings.Repeat("a", 64),
+		OldControl: strings.Repeat("c", 64), OldState: update.MoveSourceExact, NewInventory: strings.Repeat("b", 64),
 		Target: update.ManifestTuple{PostgreSQLVersion: "16.10", ServerVersion: "1.2.3", WorkerVersion: "1.2.3"},
 	}
 	if change != nil {

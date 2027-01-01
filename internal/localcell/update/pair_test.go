@@ -607,11 +607,13 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	`) {
 		entries[name] = []string{landing, landRunner, landStore, "internal/localcell/update_manifest_linux.go", "internal/localcell/update_reference.go"}
 	}
-	for _, name := range []string{"MoveTicket", "DataMove", "ManifestTuple", "ReadMoveTicket"} {
+	for _, name := range strings.Fields("MoveTicket DataMove ManifestTuple ReadMoveTicket DecideLanding LandMoveFirst") {
 		entries[name] = append(entries[name], ticket)
 	}
 	entries["ReadMoveTicket"] = append(entries["ReadMoveTicket"], "internal/localcell/update_mark.go")
 	entries["ManifestTuple"] = append(entries["ManifestTuple"], "internal/localcell/update_cold_linux.go")
+	entries["MoveSourceExact"] = []string{landing, ticket, landRunner}
+	entries["MoveSourceDiffers"] = []string{landing, ticket, landRunner}
 	repo := os.DirFS("../../..")
 	fset := token.NewFileSet()
 	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
