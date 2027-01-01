@@ -279,6 +279,9 @@ func (s updateStore) readUpdateReserve(ctx context.Context, key updateTxnKey) (u
 }
 
 func (s updateStore) createUpdateReserve(ctx context.Context, key updateTxnKey, blockSize, workingBytes, settlementBytes uint64) error {
+	if s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	return s.withUpdateReserve(ctx, key, false, func(r *updateReserveSession, seen updateReserveState) error {
 		layout, reason := update.ReserveAllocation(workingBytes, settlementBytes, blockSize)
 		record := updateReserveRecord{key.operation, key.generation, blockSize, layout.WorkingBytes, layout.SettlementBytes, update.ReservePieces}
@@ -359,6 +362,9 @@ func (s updateStore) shrinkUpdateReserve(ctx context.Context, key updateTxnKey, 
 		want := total - returned
 		if !present || returned > total || returned%r.block != 0 || want > size {
 			return errUpdateReserveInvalid
+		}
+		if returned != total && s.heldByStartingHost() {
+			return errUpdateStartingHost
 		}
 		if len(guard) != 0 {
 			r.guard = guard[0]

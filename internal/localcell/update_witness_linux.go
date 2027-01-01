@@ -216,6 +216,9 @@ func (c *updateCopySession) readWitnessedCopy() (checkpointInventory, error) {
 }
 
 func (s updateStore) publishUpdateCopyWitness(ctx context.Context, key updateTxnKey, w updateColdWitness) (digest string, err error) {
+	if s.heldByStartingHost() {
+		return "", errUpdateStartingHost
+	}
 	if w.plan == nil {
 		return "", errUpdateCopyInvalid
 	}

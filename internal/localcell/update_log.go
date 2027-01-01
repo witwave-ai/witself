@@ -207,6 +207,9 @@ func currentUpdateEvaluator() (update.EvaluatorIdentity, error) {
 }
 
 func (s updateStore) acknowledgeUpdateMaintenance(ctx context.Context, prep updatePreparation, revision uint64, subject updateTxnSubject) (updateFenceAcknowledgment, error) {
+	if s.heldByStartingHost() {
+		return updateFenceAcknowledgment{}, errUpdateStartingHost
+	}
 	var ack updateFenceAcknowledgment
 	if s.cold == nil ||
 		subject.key != (updateTxnKey{s.scope.InstallationID, prep.OperationID, prep.Fence.Generation}) || subject.owner.fence != prep.Fence ||
@@ -321,6 +324,9 @@ var writeUpdateOpenBytes = (*os.File).Write
 // The caller serializes reap, spend, preparation and opening under the
 // command scope. This reservation covers the journal effects.
 func (s *updateStore) openUpdateLog(ctx context.Context, input updatePreparationInput, seen updateLog) (_ updateLog, err error) {
+	if s.heldByStartingHost() {
+		return updateLog{}, errUpdateStartingHost
+	}
 	if s == nil || s.cell == nil || s.hold == nil || s.cold == nil || missingUpdateColdHold(ctx) {
 		return updateLog{}, errUpdateStoreScope
 	}

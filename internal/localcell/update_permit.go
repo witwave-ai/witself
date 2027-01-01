@@ -323,6 +323,9 @@ func (s updateStore) reapUpdatePermit(ctx context.Context, dir, attempt, tempora
 }
 
 func (s updateStore) beginUpdatePermit(ctx context.Context, intent updatePermitIntent) error {
+	if intent.Role != updatePGPermitRole(true) && s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	raw, _ := json.Marshal(intent)
 	scope := intent.Scope
 	dir := updatePermitDir(s.cell.cfg.Root, scope.Operation)

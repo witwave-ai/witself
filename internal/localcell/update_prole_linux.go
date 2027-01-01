@@ -180,6 +180,9 @@ func pollUpdateMigrationSessions(ctx context.Context, live func() bool, inquire 
 }
 
 func (s updateStore) createUpdateProofRole(ctx context.Context, start updatePGStart, p updateLaunchedProcess, inc updatePGIncarnation, deadline time.Time) (string, error) {
+	if s.heldByStartingHost() {
+		return "", errUpdateStartingHost
+	}
 	if !time.Now().Before(deadline) {
 		return "", errUpdateProofRole
 	}

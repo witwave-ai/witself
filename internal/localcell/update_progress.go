@@ -343,6 +343,9 @@ func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log u
 // The caller supplies the subject authenticated by preparation and serializes
 // use of its operation pair. Event six requires the held acknowledgment.
 func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEvent, line, kind string, body []byte, ack updateFenceAcknowledgment) (err error) {
+	if event.link.revision != 17 && event.link.revision != 18 && s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	if event.link.revision == 0 || event.link.revision > updateTxnEventLimit || event.link.revision >= 6 && s.cold == nil {
 		return errUpdateProgress
 	}
@@ -484,6 +487,9 @@ func (c *Cell) readUpdateDerivedIntent(ctx context.Context, key updateTxnKey) (*
 }
 
 func (s updateStore) writeUpdateDerived(ctx context.Context, subject updateTxnSubject) error {
+	if s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	key := subject.key
 	if !s.checkUpdateStore(ctx) || key.installation != s.scope.InstallationID {
 		return errUpdateStoreScope

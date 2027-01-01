@@ -20,6 +20,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
@@ -433,6 +434,33 @@ func TestUpdateEventContinuationCuts(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestStartingUpdateAppendFinalProgress(t *testing.T) {
+	for _, number := range []uint64{17, 18} {
+		t.Run(strconv.FormatUint(number, 10), func(t *testing.T) {
+			f := newUpdateEventTestFixture(t, number, update.HandoffCommitted)
+			f.close(t)
+			startingUpdateTestGuard(t, f.cell, updateHoldMarker)
+			places := trust.InstallationFenceLocations(f.cell.cfg.Root)
+			for _, place := range places[:len(places)-1] {
+				guard, err := lockfile.AcquireExisting(t.Context(), place.Dir, place.Name)
+				updateHoldCheck(t, err)
+				t.Cleanup(func() { updateHoldCheck(t, guard.Close()) })
+			}
+			seedStartingUpdateStage(t, f.cell, f.key.operation)
+			staging := startingUpdateStageTree(t, f.cell)
+			store, _ := startingUpdateTestStore(t, f.updateStore, nil, false)
+			if number == 18 {
+				updateEventTestSettleLanding(t, store, f.key)
+			}
+			event := f.events[number-1]
+			updateHoldCheck(t, store.appendUpdateProgress(t.Context(), event, progressTestLine(event), update.ProgressEvidenceKind(int(number)), f.body, updateFenceAcknowledgment{}))
+			f.assertCompletion(t, number, f.image(t, number))
+			assertStartingUpdateStoreUsable(t, store)
+			assertStartingUpdateStageUnchanged(t, f.cell, staging)
+		})
 	}
 }
 
@@ -1099,5 +1127,24 @@ func TestUpdateEventContinuationLosesHold(t *testing.T) {
 				}
 			})
 		}
+	}
+	for _, name := range []string{"pair", "host"} {
+		t.Run("starting/"+name+"/before_settlement", func(t *testing.T) {
+			f := newUpdateEventTestFixture(t, 17, update.HandoffCommitted)
+			f.close(t)
+			store, host := startingUpdateTestStore(t, f.updateStore, nil, false)
+			ctx := t.Context()
+			before := updateHoldTree(t, f.cell)
+			if name == "pair" {
+				updateHoldCheck(t, store.hold.Close())
+			} else {
+				updateHoldCheck(t, host.Close())
+			}
+			err := store.continueUpdateProgress(ctx, f.key, 17, nil, updateEventTestReader(t, f.cell, false, nil), nil)
+			if err != errUpdateStoreScope || store.hold.RevalidatePair(ctx, f.cell.cfg.Root) == nil {
+				t.Fatalf("continuation did not refuse and invalidate the lost starting %s hold: %v", name, err)
+			}
+			updateHoldUnchanged(t, f.cell, before)
+		})
 	}
 }

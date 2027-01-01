@@ -49,6 +49,9 @@ type updateMigrationProofLogin struct {
 
 // runUpdateMigration completes event 12 only for this command's first attempt.
 func (s updateStore) runUpdateMigration(ctx context.Context, input updateMigrationInput) (updateMigrationProofLogin, error) {
+	if s.heldByStartingHost() {
+		return updateMigrationProofLogin{}, errUpdateStartingHost
+	}
 	attempt, departed, err := s.proveUpdateMigrationDeparture(ctx, input)
 	if err != nil {
 		return updateMigrationProofLogin{}, err
@@ -204,6 +207,9 @@ func (input updateMigrationInput) checkUpdateMigrationPair() bool {
 
 // The writing store is serialized by the caller. Copies share the hold's one turn.
 func (s updateStore) runUpdateMigrationAttempt(ctx context.Context, input updateMigrationInput) (_ updateMigrationAttempt, err error) {
+	if s.heldByStartingHost() {
+		return updateMigrationAttempt{}, errUpdateStartingHost
+	}
 	if err := ctx.Err(); err != nil {
 		return updateMigrationAttempt{}, err
 	}

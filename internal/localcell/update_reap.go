@@ -75,6 +75,9 @@ func readUpdateHistoryNames(ctx context.Context, dir string, want os.FileInfo) (
 }
 
 func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateReapInventory, err error) {
+	if s.heldByStartingHost() {
+		return view, errUpdateStartingHost
+	}
 	if !s.checkReadUpdateStore(ctx) {
 		return view, errUpdateStoreScope
 	}
@@ -304,6 +307,9 @@ func sameUpdateReapDir(path string, want os.FileInfo) bool {
 
 // reapUpdatePreparations clears the reaping prerequisite for the next spend.
 func (s updateStore) reapUpdatePreparations(ctx context.Context) error {
+	if s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	if !s.checkUpdateStore(ctx) {
 		return errUpdateStoreRecord
 	}

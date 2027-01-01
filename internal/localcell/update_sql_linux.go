@@ -124,6 +124,9 @@ func updateSQLLive(p updateLaunchedProcess, inc updatePGIncarnation, socket *os.
 }
 
 func (s updateStore) recordUpdateSQL(ctx context.Context, start updatePGStart, p updateLaunchedProcess, inc updatePGIncarnation, final bool, departed func() bool) (update.SQLEvidence, error) {
+	if !final && s.heldByStartingHost() {
+		return update.SQLEvidence{}, errUpdateStartingHost
+	}
 	scope := start.intent.Scope
 	key := updateTxnKey{scope.Installation, scope.Operation, scope.Generation}
 	op := filepath.Dir(updatePermitDir(s.scope.Root, scope.Operation))

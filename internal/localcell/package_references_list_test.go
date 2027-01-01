@@ -1129,7 +1129,7 @@ update_owner.go
 	openUpdateOwnerRecord openPrivateReader openRegularBy
 update_permit.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io io/fs os path/filepath slices strconv strings
-	(updateStore).beginUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).ensureUpdateStoreRecord (updateStore).reapUpdatePermit isUpdatePGPermitRole os.Mkdir x2 privateDir x2 readUpdatePermits syncDirectory x2 updateOperation updatePermitNextNumber updateProcessHolds x4
+	(updateStore).beginUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).ensureUpdateStoreRecord (updateStore).reapUpdatePermit isUpdatePGPermitRole os.Mkdir x2 privateDir x2 readUpdatePermits syncDirectory x2 updateOperation updatePGPermitRole updatePermitNextNumber updateProcessHolds x4
 	(updateStore).checkUpdatePermitScope readUpdateStoreBytes
 	(updateStore).reapUpdatePermit golang.org/x/sys/unix.Openat golang.org/x/sys/unix.Openat2 golang.org/x/sys/unix.Unlinkat x2 os.NewFile updateProcessHolds x3
 	(updateStore).writeUpdatePermit (updateStore).ensureUpdateStoreRecord readUpdatePermit

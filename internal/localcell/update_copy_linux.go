@@ -446,6 +446,9 @@ func (c *updateCopySession) verifySource() error {
 }
 
 func (s updateStore) copyUpdateCold(ctx context.Context, key updateTxnKey, w updateColdWitness) error {
+	if s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	return s.withUpdateCopy(ctx, key, w, func(c *updateCopySession) error {
 		if err := c.admitCopyEffects(ctx); err != nil {
 			return err

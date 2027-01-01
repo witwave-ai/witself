@@ -32,6 +32,9 @@ func (s *updateCommandScope) readCommandCopyEvent(ctx context.Context, number ui
 }
 
 func (s *updateCommandScope) startCommandCopy(ctx context.Context) error {
+	if s.store.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	return s.withCommandRead(ctx, func() error {
 		const number = 9
 		_, subject, seen, err := s.readCommandCopyEvent(ctx, number)
@@ -54,6 +57,9 @@ func (s *updateCommandScope) startCommandCopy(ctx context.Context) error {
 }
 
 func (s *updateCommandScope) copyCommandCold(ctx context.Context) error {
+	if s.store.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	return s.withCommandRead(ctx, func() error {
 		s.mu.Lock()
 		var cold *updateColdAdmission

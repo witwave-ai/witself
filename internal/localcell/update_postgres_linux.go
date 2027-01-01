@@ -69,6 +69,9 @@ func (s updateStore) recoverUpdatePostgres(ctx context.Context, start updatePGSt
 }
 
 func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart, gone *updateAllGone) (p updateLaunchedProcess, ready updatePGIncarnation, err error) {
+	if gone == nil && s.heldByStartingHost() {
+		return p, ready, errUpdateStartingHost
+	}
 	if s.cell == nil || s.cold == nil || !updateProcessHolds(ctx, s) {
 		return p, ready, errUpdateStoreScope
 	}

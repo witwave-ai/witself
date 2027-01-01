@@ -21,6 +21,9 @@ type updateSourceAdmission struct {
 }
 
 func (s *updateCommandScope) readUpdateSource(ctx context.Context, source port.Source) (port.Layouts, error) {
+	if s.store.heldByStartingHost() {
+		return port.Layouts{}, errUpdateStartingHost
+	}
 	s.mu.Lock()
 	s.sourceRead++
 	attempt := s.sourceRead
@@ -93,6 +96,9 @@ func (s *updateCommandScope) readUpdateSource(ctx context.Context, source port.S
 }
 
 func (s *updateCommandScope) admitUpdateCold(ctx context.Context, adapter *systemdUserAdapter, registration func(context.Context) (string, string, error)) error {
+	if s.store.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	s.mu.Lock()
 	if s.closed || s.failed || s.reader != nil || s.coldAdmitting || missingUpdateColdHold(ctx) {
 		s.mu.Unlock()

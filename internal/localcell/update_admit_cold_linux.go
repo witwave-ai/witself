@@ -42,6 +42,9 @@ type updateColdAdmission struct {
 }
 
 func (s *updateCommandScope) admitCommandCold(ctx context.Context, earlierBoot bool, service updateAdmissionServiceReader) (updateColdAdmission, error) {
+	if s.store.heldByStartingHost() {
+		return updateColdAdmission{}, errUpdateStartingHost
+	}
 	var admission updateColdAdmission
 	err := s.withCommandRead(ctx, func() error {
 		source := s.store.cold

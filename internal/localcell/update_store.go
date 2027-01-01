@@ -23,6 +23,7 @@ import (
 
 const (
 	errUpdateStoreScope      fixedCause = "update_store_scope"
+	errUpdateStartingHost    fixedCause = "update_starting_host"
 	errUpdateHistoryMissing  fixedCause = "update_history_missing"
 	errUpdateCounterBackward fixedCause = "update_counter_regressed"
 	errUpdateCounterFull     fixedCause = "update_counter_exhausted"
@@ -87,6 +88,11 @@ func (s updateStore) underUpdateTarget(controlDigest string) (updateStore, error
 	}
 	s.targetControlDigest = controlDigest
 	return s, nil
+}
+
+// Refusing the effect leaves the step to the next command without failing the update.
+func (s *updateStore) heldByStartingHost() bool {
+	return s != nil && s.hold != nil && s.hold.starting
 }
 
 func (s updateStore) checkStartingHold() bool {
@@ -225,6 +231,9 @@ func (s updateStore) canInitializeUpdateJournalNames() bool {
 
 // minimum is the greatest spent value proved by the history and binding readers.
 func (s *updateStore) spendUpdateGeneration(ctx context.Context, minimum int) (int, error) {
+	if s.heldByStartingHost() {
+		return 0, errUpdateStartingHost
+	}
 	s.issued, s.operation = 0, ""
 	if !s.checkUpdateStore(ctx) {
 		return 0, errUpdateStoreScope
@@ -784,6 +793,9 @@ func (s updateStore) readUpdatePreparationSet(ctx context.Context, dir string) (
 // An existing folder can be an interrupted prefix. An independent holder
 // settles and rereads a complete set before treating it as present.
 func (s updateStore) observeUpdatePreparation(ctx context.Context, dir string, expected [3][]byte) (updateTxnPresence, updatePreparation, error) {
+	if s.heldByStartingHost() {
+		return updateTxnUnknown, updatePreparation{}, errUpdateStartingHost
+	}
 	parent := s.cell.path("journal", "updates")
 	if filepath.Dir(dir) != parent || privateDir(parent, false) != nil || !s.checkUpdateStore(ctx) {
 		return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
@@ -843,6 +855,9 @@ func (s updateStore) observeUpdatePreparation(ctx context.Context, dir string, e
 var afterUpdatePreparationEffect func(string, string) error
 
 func (s *updateStore) publishUpdatePreparation(ctx context.Context, input updatePreparationInput) (err error) {
+	if s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	p := input.updatePreparation
 	if s.issued != p.Initial.Counter || s.operation != p.OperationID {
 		return errUpdateStoreRecord

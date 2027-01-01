@@ -186,6 +186,9 @@ type updateHealthRunInput struct {
 // withUpdateHealth lends the gate and both launches for the lifetime of use.
 func (s updateStore) withUpdateHealth(ctx context.Context, input updateHealthRunInput, limits updateHealthLimits,
 	use func(*probe.SwitchGate, update.Binding, updateLaunchedProcess, updateLaunchedProcess) error, cut func(string)) error {
+	if s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	_, err := s.checkHeldUpdateProgress(ctx, input.prep, input.plan, input.subject, input.progress, 12, input.start, input.postmaster)
 	if err != nil {
 		return err

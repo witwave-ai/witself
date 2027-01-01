@@ -48,6 +48,9 @@ func readUpdateStageNames(ctx context.Context, dir string) ([]string, error) {
 }
 
 func (s updateStore) readUpdateStageClaims(ctx context.Context) (map[string]update.StageMember, error) {
+	if s.heldByStartingHost() {
+		return nil, errUpdateStartingHost
+	}
 	if !s.checkReadUpdateStore(ctx) {
 		return nil, errUpdateStageClaim
 	}
@@ -209,6 +212,9 @@ func (s updateStore) ensureUpdateStageDir(ctx context.Context, dir string) bool 
 }
 
 func (s updateStore) writeUpdateStageClaim(ctx context.Context, c update.StageClaim) (err error) {
+	if s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	if s.cold == nil || !s.checkUpdateStore(ctx) || !c.Valid() || c.Installation != s.scope.InstallationID ||
 		c.Operation != s.operation || int(c.Maintenance) != s.issued {
 		return errUpdateStageClaim
@@ -256,6 +262,9 @@ func (s updateStore) settleUpdateStageOpener(ctx context.Context, operation stri
 }
 
 func (s updateStore) writeUpdateStageTicket(ctx context.Context, t update.StageTicket, o update.StageObservation, abort bool) (err error) {
+	if s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	if abort || !t.Valid() || t.Operation != s.operation || t.Claims[0].Installation != s.scope.InstallationID || o.Digest != t.Digest {
 		return errUpdateStageClaim
 	}
@@ -291,6 +300,9 @@ func (s updateStore) writeUpdateStageTicket(ctx context.Context, t update.StageT
 
 // settleUpdateStageTicket returns the sweep callback's durable read under the command hold.
 func (s updateStore) settleUpdateStageTicket(ctx context.Context, object string) (m update.StageMember, err error) {
+	if s.heldByStartingHost() {
+		return m, errUpdateStartingHost
+	}
 	members, ok := s.updateStageWriteView(ctx)
 	if !ok {
 		return m, errUpdateStageClaim
@@ -329,6 +341,9 @@ func (s updateStore) updateStageWriteView(ctx context.Context) (map[string]updat
 }
 
 func (s updateStore) sweepUpdateStageTemporary(ctx context.Context, path string, o update.StageObservation, abort bool) error {
+	if s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	if abort {
 		return errUpdateStageClaim
 	}
@@ -375,6 +390,9 @@ func (s updateStore) removeUpdateStageRecord(ctx context.Context, path string, r
 }
 
 func (s updateStore) consumeUpdateStageClaim(ctx context.Context, c update.StageClaim, o update.StageObservation, abort bool) (err error) {
+	if s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	if abort {
 		return errUpdateStageClaim
 	}
@@ -411,6 +429,9 @@ func (s updateStore) consumeUpdateStageClaim(ctx context.Context, c update.Stage
 }
 
 func (s updateStore) advanceUpdateStageTicket(ctx context.Context, id string, o update.StageObservation, abort bool) (err error) {
+	if s.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
 	if abort || !validUpdateOperationID(id) || o.Object == "" || !o.StageAbsence(o.Object, id) || o.Needed || o.Retained {
 		return errUpdateStageClaim
 	}
