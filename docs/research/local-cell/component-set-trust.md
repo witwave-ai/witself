@@ -304,6 +304,11 @@ Check the installed names against `install.txt` and run
 to review `timezoneCount` in `install.go`. Read the new source again before
 updating `notices.json` and the approved names in `archive.go`. If notices
 change, recompute each size and SHA-256 over the concatenated byte ranges.
+The package leaves out `euc_tw_and_big5.so`. Its source `big5.c` is partly
+copied from the program lv, which is published under the GPL, and we know of no
+permission for other terms. Keep it excluded. A cell stores text as UTF-8 and
+still talks to clients in both encodings; only a direct conversion between EUC_TW,
+BIG5 and the Mule code is missing, and a call of it fails.
 Then update the counts and both fingerprints (paths in `archive_test.go`,
 paths and digests in `pins_test.go`). Under `tools/component-release`, update
 `commandNotices` in `main_test.go` and the member count there and in
