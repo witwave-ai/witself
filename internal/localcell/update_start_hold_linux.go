@@ -40,10 +40,13 @@ func (c *Cell) WithStartingUpdate(ctx context.Context, hold *UpdateHold, guard *
 		// trims only a proved torn suffix and replays or syncs the exact fence. It
 		// appends no line and chooses no direction. ReadPhysical only syncs the
 		// already settled log and its directory. Both stay within A2.1 and A2.2.
+		// Settle removes the reserve, writes the terminal record, removes the fence
+		// and closes the line (A2.4 and A2.11). It refuses the asker of a command.
 		return use(port.Recovery{
 			ReadPrefix:         scope.readCommandPrefix,
 			Normalize:          scope.normalizeCommandOpening,
 			ReadPhysical:       scope.readCommandPhysical,
+			Settle:             scope.settleCommandUpdate,
 			ReadTargetVersions: scope.readCommandTargetVersions,
 			UseTarget:          scope.useCommandTarget,
 		})

@@ -89,6 +89,7 @@ var hostEffectLimits = []hostEffectCheck{
 	{hostEffectName{"update_postgres_linux.go", "runUpdatePostgres"}, "gone == nil && s.heldByStartingHost()", "p, ready, errUpdateStartingHost"},
 	{hostEffectName{"update_permit.go", "beginUpdatePermit"}, "intent.Role != updatePGPermitRole(true) && s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_sql_linux.go", "recordUpdateSQL"}, "!final && s.heldByStartingHost()", "update.SQLEvidence{}, errUpdateStartingHost"},
+	{hostEffectName{updateSettlementSourceFile, "finishCommandUpdate"}, "given.Asker == update.NextCommand && s.store.heldByStartingHost()", "port.Settlement{}, errUpdateStartingHost"},
 	{hostEffectName{"update_reserve_linux.go", "shrinkUpdateReserve"}, "returned != total && s.heldByStartingHost()", "errUpdateStartingHost"},
 }
 
@@ -332,8 +333,9 @@ var hostEffectOpenByFile = map[string]string{
 		updateLandingScope
 		landUpdateData
 	`,
-	"update_target_linux.go": "withUpdateTargetPostgres useCommandTarget keptTargetVersions",
-	"update_terminal.go":     "advanceUpdateTerminal",
+	updateSettlementSourceFile: "settleCommandUpdate",
+	"update_target_linux.go":   "withUpdateTargetPostgres useCommandTarget keptTargetVersions",
+	"update_terminal.go":       "advanceUpdateTerminal",
 	"update_ticket_linux.go": `
 		prepareUpdateMoveTicket
 		prepareUpdateMoveTicketAt
@@ -373,6 +375,7 @@ var hostEffectOpenEdges = []hostEffectEdge{
 	{hostEffectName{"update_postgres_linux.go", "recoverUpdatePostgres"}, "runUpdatePostgres"},
 	{hostEffectName{"update_port_linux.go", "readCommandClaims"}, "readUpdateStageClaims"},
 	{hostEffectName{"update_reference.go", "currentUpdateReference"}, "readUpdateReapInventory"},
+	{hostEffectName{updateSettlementSourceFile, "settleCommandUpdate"}, "finishCommandUpdate"},
 	{hostEffectName{"update_evidence.go", "readUpdateIdleEvidence"}, "readUpdateReapInventory"},
 }
 

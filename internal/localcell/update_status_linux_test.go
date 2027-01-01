@@ -667,7 +667,7 @@ func TestReadUpdateStatusBesidePeers(t *testing.T) {
 	f.expect(t, updateStatusWant{phase: update.StatusStopped, known: "all", calls: 1})
 	if err := errors.Join(marker.RevalidateInstallation(t.Context(), root), f.hold.RevalidatePair(updateOperation(t.Context()), root),
 		host.RevalidateAt(t.Context(), root, updateHoldHostFile)); err != nil {
-		t.Fatal("the reading disturbed a holder:", err)
+		t.Fatalf("the reading disturbed a holder: %v", err)
 	}
 }
 

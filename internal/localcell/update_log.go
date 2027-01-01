@@ -249,8 +249,8 @@ func (s updateStore) acknowledgeUpdateMaintenance(ctx context.Context, prep upda
 	return updateFenceAcknowledgment{s.scope.InstallationID, prep.Fence, evaluator, revision, updateProgressLink{head.id, head.revision}, s.cold}, nil
 }
 
-// updateSettled attests the terminal settlement of one operation. The step
-// that settles will be its only maker.
+// updateSettled attests the terminal settlement of one operation.
+// finishCommandUpdate is its only maker.
 type updateSettled struct{ operationID string }
 
 // The caller supplies this after terminal settlement and durable fence

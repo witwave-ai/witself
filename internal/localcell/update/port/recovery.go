@@ -32,8 +32,8 @@ type Versions struct {
 	PostgreSQL, Server, Worker string
 }
 
-// Recovery provides the shared prefix reader, opening settlement and physical
-// facts for a command and for a starting host.
+// Recovery provides the shared prefix reader, opening settlement, physical facts
+// and closing steps for a command and for a starting host.
 type Recovery struct {
 	ReadPrefix func(context.Context) (Prefix, error)
 	// Normalize reads with a zero subject or performs one due normalization
@@ -41,7 +41,15 @@ type Recovery struct {
 	Normalize func(context.Context, Subject) (Opening, error)
 	// An error of the call means that the whole reading failed and there are no facts.
 	// A single fact that could not be read is no error of the call.
-	ReadPhysical       func(context.Context, Subject, update.NextSelection, Shortage) (Physical, error)
+	ReadPhysical func(context.Context, Subject, update.NextSelection, Shortage) (Physical, error)
+	// Settle takes at most one step of the last stage. Of the facts it reads only
+	// Selection, Admission, Entry, Binding and Asker. The caller took them under
+	// the same holds after its last effect: for a command from ObserveNames after
+	// SettleHandoff, for a host from the sync and second reading of WithUpdateHost.
+	// A step that is not its own comes back with Changed false, and then no byte
+	// was written. After an error nothing is known about an effect, and the next
+	// reading says what stands.
+	Settle             func(context.Context, Subject, update.NextFacts) (Settlement, error)
 	ReadTargetVersions func(context.Context) (Versions, error)
 	// UseTarget is called once per scope before the first private start. The same
 	// four values may be passed again. The version lines may all be empty until

@@ -228,6 +228,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).WithCommandUpdate", "(*Cell).WithStartingUpdate", "(*Cell).withUpdateStore", "(*updateCommandScope).checkCommandScope", "(*updateCommandScope).withCommandRead",
 	"(*Cell).readUpdateOpening", "(*updateCommandScope).normalizeCommandOpening", "(*updateCommandScope).settleCommandOpening",
 	"(*updateCommandScope).readCommandPhysical", "(*updateCommandScope).observeCommandPhysical", "(*updateCommandScope).readClosedUpdateDirection", "(*updateDisposalSession).readUpdatePhysicalTerminal",
+	"(*updateCommandScope).settleCommandUpdate", "(*updateCommandScope).finishCommandUpdate",
 	"(*updateCommandScope).readCommandSwitch", "(updateStore).readCommandSwitchPreparation",
 	"(*Cell).ReadUpdateStatus", "(*Cell).readUpdateStatusOnce", "(*Cell).readUpdateStatusRecords", "(*Cell).updateStatusServer", "(*updateCommandScope).readCommandFinal",
 	"(*updateDisposalSession).readUpdatePhysicalData", "(*updateDisposalSession).readUpdatePhysicalLayout", "(*updateDisposalSession).readUpdatePhysicalCandidate",
@@ -738,6 +739,9 @@ var leaseWaitServiceCalls = map[string]string{
 	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalNames":     "readUpdateLandingNames readUpdatePhysicalReference readUpdateStoreBytes",
 	leaseWaitPhysicalFile + ":(updateStore).readUpdatePhysicalReserve":              "checkUpdateStore useUpdateReserve",
 
+	updateSettlementSourceFile + ":(*updateCommandScope).settleCommandUpdate": "finishCommandUpdate withCommandRead",
+	leaseWaitSettlementSite: "advanceUpdateTerminal disposeUpdateReserve observeCommandPhysical readUpdateOpening",
+
 	"update_recovery_source_linux.go:(*updateCommandScope).readUpdateRecoverySource":          "withCommandRead withUpdateOperation",
 	"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource":    "observeUpdateStoppedProcesses readMaintenanceFence readUpdatePreparationSet readUpdateTerminal",
 	"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoveryCommitted": "updateColdFenceMatches",
@@ -945,6 +949,7 @@ var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\
 
 const leaseWaitUpdateContextFile = "update_context_linux.go"
 const leaseWaitPhysicalFile = "update_physical_read_linux.go"
+const leaseWaitSettlementSite = updateSettlementSourceFile + ":" + updateSettlementOwner
 const leaseWaitPhysicalSession = "disposal := updateDisposalSession{ctx: ctx, store: *store, parent: parent, prep: prep}"
 const leaseWaitPhysicalTicketReader = "(&updateCopySession{ctx: ctx, dir: parent}).readCopyMember(updateMoveTicketName, updateStoreMaxBytes, nil)"
 const updatePrivatePGOriginSite = updatePrivatePGOriginFile + ":" + updatePrivatePGOriginOwner
@@ -1029,6 +1034,7 @@ var leaseWaitUpdateContextReaders = map[string]string{
 	"update_store.go:(updateStore).useUpdateSQL":                     "ctx = updateOperation(ctx)",
 	"update_store.go:(updateStore).writeUpdateStoreRecord":           "ctx = updateOperation(ctx)",
 	"update_terminal.go:(updateStore).advanceUpdateTerminal":         "ctx = updateOperation(ctx)",
+	leaseWaitSettlementSite:                                          "ctx = updateOperation(ctx)",
 	"update_witness_linux.go:(updateStore).publishUpdateCopyWitness": "c.ctx = updateOperation(c.ctx)",
 }
 
@@ -1308,7 +1314,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		}`,
 		`return c.withUpdateStore(ctx, hold, installation, host, "", func(scope *updateCommandScope) error {
 			return use(port.Local{ Recovery: port.Recovery{
-				ReadPrefix: scope.readCommandPrefix, Normalize: scope.normalizeCommandOpening, ReadPhysical: scope.readCommandPhysical,
+				ReadPrefix: scope.readCommandPrefix, Normalize: scope.normalizeCommandOpening, ReadPhysical: scope.readCommandPhysical, Settle: scope.settleCommandUpdate,
 				ReadTargetVersions: scope.readCommandTargetVersions, UseTarget: scope.useCommandTarget,
 			}, ReadSwitch: scope.readCommandSwitch, ReadFinal: scope.readCommandFinal,
 				DecideAbort: scope.decideCommandAbort, BackOut: scope.backOutCommandAbort, DisposeAbortReserve: scope.releaseCommandAbort,
@@ -1333,7 +1339,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		`authority := &startingUpdateHold{root: c.cfg.Root, guard: guard, pair: hold, starting: true}
 		return c.withUpdateStore(ctx, hold, authority, authority, expectedID, func(scope *updateCommandScope) error {
 			return use(port.Recovery{
-				ReadPrefix: scope.readCommandPrefix, Normalize: scope.normalizeCommandOpening, ReadPhysical: scope.readCommandPhysical,
+				ReadPrefix: scope.readCommandPrefix, Normalize: scope.normalizeCommandOpening, ReadPhysical: scope.readCommandPhysical, Settle: scope.settleCommandUpdate,
 				ReadTargetVersions: scope.readCommandTargetVersions, UseTarget: scope.useCommandTarget,
 			})
 		})`,
@@ -1724,6 +1730,11 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		if os.Mkdir(dir, 0o700)`,
 		`stored, _, err := s.readUpdatePreparationSet(ctx, dir)`,
 	},
+	leaseWaitSettlementSite: {
+		`if err := ctx.Err(); err != nil { return port.Settlement{}, err }
+		ctx = updateOperation(ctx)
+		if settlement.Step == update.NextDisposeReserve {`,
+	},
 	"update_terminal.go:(updateStore).advanceUpdateTerminal": {
 		`if ctx.Err() != nil || !absent && (fenceErr != nil || !bytes.Equal(fence, expected)) ||`,
 		`suffix = closing
@@ -1877,11 +1888,11 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
-	"update_port_linux.go:(*Cell).WithCommandUpdate":                 36,
+	"update_port_linux.go:(*Cell).WithCommandUpdate":                 37,
 	updateDiscardFile + ":(*updateCommandScope).decideCommandAbort":  1,
 	updateDiscardFile + ":(*updateCommandScope).backOutCommandAbort": 1,
 	updateDiscardFile + ":(*updateCommandScope).releaseCommandAbort": 1,
-	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":           5,
+	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":           6,
 	leaseWaitUpdateAdmissionSource:                                   1,
 	"update_owner.go:openUpdateOwnerRecord":                          1,
 	"update_store.go:readUpdateStoreFileLimited":                     1,
@@ -4033,6 +4044,12 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_physical_session_detached", leaseWaitPhysicalFile, leaseWaitPhysicalSession, strings.Replace(leaseWaitPhysicalSession, "ctx: ctx", "ctx: context.Background()", 1), "lease_wait_scope:" + leaseWaitPhysicalFile + ":observeCommandPhysical:held"},
 		{"update_physical_original_detached", leaseWaitPhysicalFile, leaseWaitLandStepReader, "&updateCopySession{ctx: context.Background(), dir: copyDir}", "lease_wait_scope:" + leaseWaitPhysicalFile + ":readUpdatePhysicalNames:reader"},
 		{"update_physical_ticket_reader_detached", "update_ticket_linux.go", leaseWaitPhysicalTicketReader, strings.Replace(leaseWaitPhysicalTicketReader, "ctx: ctx", "ctx: context.Background()", 1), "lease_wait_scope:update_ticket_linux.go:readPhysicalUpdateMoveTicket:reader"},
+		{"update_settle_entrance_detached", updateSettlementSourceFile, "s.withCommandRead(ctx,", "s.withCommandRead(context.Background(),", "lease_wait_live:" + updateSettlementSourceFile + ":(*updateCommandScope).settleCommandUpdate"},
+		{"update_settle_step_detached", updateSettlementSourceFile, "s.finishCommandUpdate(ctx,", "s.finishCommandUpdate(context.Background(),", "lease_wait_live:" + updateSettlementSourceFile + ":(*updateCommandScope).settleCommandUpdate"},
+		{"update_settle_reading_detached", updateSettlementSourceFile, "s.observeCommandPhysical(ctx,", "s.observeCommandPhysical(context.Background(),", "lease_wait_live:" + leaseWaitSettlementSite},
+		{"update_settle_opening_detached", updateSettlementSourceFile, "readUpdateOpening(ctx,", "readUpdateOpening(context.Background(),", "lease_wait_live:" + leaseWaitSettlementSite},
+		{"update_settle_reserve_detached", updateSettlementSourceFile, "disposeUpdateReserve(ctx,", "disposeUpdateReserve(context.Background(),", "lease_wait_live:" + leaseWaitSettlementSite},
+		{"update_settle_terminal_detached", updateSettlementSourceFile, "advanceUpdateTerminal(ctx,", "advanceUpdateTerminal(context.Background(),", "lease_wait_live:" + leaseWaitSettlementSite},
 		{"update_disposal_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).proveDisposalSource"},
 		{"update_disposal_ticket_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{control: source.control})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{control: source.control})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).recheckDisposalSource"},
 		{"update_remainder_socket_detached", leaseWaitRemainderFile, "reapUpdatePGStopEntries(d.ctx,", "reapUpdatePGStopEntries(nil,", "lease_wait_live:" + leaseWaitRemainderSite},
@@ -4310,7 +4327,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 					row.name == "command_swept_measure_detached" || row.name == "command_finish_copy_detached" || row.name == "command_cold_source_detached" || row.name == "command_migration_copy_detached" || row.name == "command_candidate_start_detached" ||
 					strings.HasPrefix(row.name, "update_source_admission_") || strings.HasPrefix(row.name, "update_command_cold_") || row.name == "update_admission_reap_detached" || row.name == "update_command_abort_step_detached" ||
 					strings.HasPrefix(row.name, "update_status_") ||
-					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
+					strings.HasPrefix(row.name, "update_settle_") || strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
 					strings.HasPrefix(row.name, "update_attempt_") || strings.HasPrefix(row.name, "update_ticket_") ||
 					strings.HasPrefix(row.name, "update_forward_pg_") || row.name == "update_remainder_socket_detached" || strings.HasPrefix(row.name, "update_forward_sql_") ||

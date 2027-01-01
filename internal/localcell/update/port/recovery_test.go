@@ -15,6 +15,7 @@ func TestPortRecoveryDeclarations(t *testing.T) {
 		"Recovery": {"struct", "ReadPrefix func(context.Context) (Prefix, error)",
 			"Normalize func(context.Context, Subject) (Opening, error)",
 			"ReadPhysical func(context.Context, Subject, update.NextSelection, Shortage) (Physical, error)",
+			"Settle func(context.Context, Subject, update.NextFacts) (Settlement, error)",
 			"ReadTargetVersions func(context.Context) (Versions, error)", "UseTarget func(context.Context, Target) error"},
 	})
 }

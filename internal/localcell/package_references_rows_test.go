@@ -787,6 +787,49 @@ func updateNextPhysicalReference(path, owner, name string) bool {
 	}
 }
 
+// The settling step takes the judge's answer. Only its own four steps are named.
+func updateNextSettlementReference(path, owner, name string) bool {
+	switch {
+	case path == updateCommandPortLocal && owner == "Settlement":
+		return name == "NextStep" || name == "NextReason"
+	case path == updateRecoveryPortFile && owner == "Recovery", path == updateSettlementFile && owner == "(*updateCommandScope).settleCommandUpdate":
+		return name == "NextFacts"
+	case path == updateSettlementFile && owner == updateSettlementOwner:
+		return slices.Contains([]string{"NextFacts", "NextUpdateStep", "NextCommand", "NextCommit", "NextDisposeReserve",
+			"NextPublishForwardTerminal", "NextPublishAbortTerminal", "NextRemoveFence"}, name)
+	default:
+		return false
+	}
+}
+
+// updateSettledLiteral finds the one literal that the settling step passes on
+// directly, as the fourth argument of its one call. Every other maker stays a
+// production reference, and a second call allows none.
+func updateSettledLiteral(path, owner string, function *ast.FuncDecl) *ast.Ident {
+	if path != updateSettlementFile || owner != updateSettlementOwner || function == nil {
+		return nil
+	}
+	var found *ast.Ident
+	calls := 0
+	ast.Inspect(function, func(node ast.Node) bool {
+		call, ok := node.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if selector, ok := call.Fun.(*ast.SelectorExpr); ok && selector.Sel.Name == "advanceUpdateTerminal" && len(call.Args) == 6 {
+			calls++
+			if literal, ok := call.Args[3].(*ast.CompositeLit); ok {
+				found, _ = literal.Type.(*ast.Ident)
+			}
+		}
+		return true
+	})
+	if calls != 1 {
+		return nil
+	}
+	return found
+}
+
 func updateNextOpeningReference(path, owner, name string) bool {
 	switch {
 	case path == updateCommandPortLocal && owner == "Opening":
@@ -1005,6 +1048,97 @@ func TestUpdatePhysicalNextReferenceFixtures(t *testing.T) {
 		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextPhysicalReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("physical classifier reference allowed = %v, want %v", got, row.allowed)
+			}
+		})
+	}
+}
+
+func TestUpdateSettlementNextReferenceFixtures(t *testing.T) {
+	const entrance = "(*updateCommandScope).settleCommandUpdate"
+	for _, row := range []struct {
+		path, owner, name string
+		allowed           bool
+	}{
+		{updateCommandPortLocal, "Settlement", "NextStep", true},
+		{updateCommandPortLocal, "Settlement", "NextReason", true},
+		{updateCommandPortLocal, "Settlement", "NextFacts", false},
+		{updateCommandPortLocal, "Local", "NextStep", false},
+		{updateRecoveryPortFile, "Recovery", "NextFacts", true},
+		{updateRecoveryPortFile, "Recovery", "NextStep", false},
+		{updateSettlementFile, updateSettlementOwner, "NextUpdateStep", true},
+		{updateSettlementFile, updateSettlementOwner, "NextRemoveFence", true},
+		{updateSettlementFile, updateSettlementOwner, "NextReplayFence", false},
+		{updateSettlementFile, updateSettlementOwner, "NextCloseOperation", false},
+		{updateSettlementFile, updateSettlementOwner, "NextHost", false},
+		{updateSettlementFile, entrance, "NextFacts", true},
+		{updateSettlementFile, entrance, "NextUpdateStep", false},
+		{updateCommandFile, updateSettlementOwner, "NextUpdateStep", false},
+	} {
+		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+			if got := updateNextSettlementReference(row.path, row.owner, row.name); got != row.allowed {
+				t.Fatalf("settlement classifier reference allowed = %v, want %v", got, row.allowed)
+			}
+		})
+	}
+}
+
+// The product source with one change each. The count is that of the makers that
+// stay production references.
+func TestUpdateSettledLiteralFixtures(t *testing.T) {
+	const literal = "updateSettled{operationID: named.ID}"
+	const loop = "	for range 2 {\n"
+	for _, row := range []struct {
+		name, path, old, new string
+		refused              int
+	}{
+		{"product", updateSettlementFile, "", "", 0},
+		{"second_literal", updateSettlementFile, loop, "	_ = " + literal + "\n" + loop, 1},
+		{"entrance_literal", updateSettlementFile, "	var settlement port.Settlement\n", "	var settlement port.Settlement\n	_ = updateSettled{}\n", 1},
+		{"saved_literal", updateSettlementFile, loop, "	settled := " + literal + "\n" + loop, 1},
+		{"made_by_new", updateSettlementFile, literal, "*new(updateSettled)", 1},
+		{"second_call", updateSettlementFile, loop, "	_, _ = s.store.advanceUpdateTerminal(ctx, opening.prep, opening.subject, " + literal + ", direction, nil)\n" + loop, 2},
+		{"port_method", updateCommandFile, "", "\nfunc (s *updateCommandScope) otherEnd(ctx context.Context) {\n	_, _ = s.store.advanceUpdateTerminal(ctx, updatePreparation{}, updateTxnSubject{}, updateSettled{}, \"\", nil)\n}\n", 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			raw, err := os.ReadFile(filepath.Base(row.path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			source := strings.ReplaceAll(string(raw), "\r\n", "\n")
+			if row.old == "" {
+				source += row.new
+			} else {
+				if strings.Count(source, row.old) != 1 {
+					t.Fatalf("fixture anchor occurs %d times", strings.Count(source, row.old))
+				}
+				source = strings.Replace(source, row.old, row.new, 1)
+			}
+			if row.name == "saved_literal" {
+				source = strings.Replace(source, "opening.subject, "+literal, "opening.subject, settled", 1)
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				var parses sourceParses
+				file, err := parses.parse(row.path, strings.ReplaceAll(source, "\n", ending), parser.SkipObjectResolution)
+				if err != nil {
+					t.Fatal(err)
+				}
+				refused := 0
+				for _, declaration := range file.Decls {
+					referencesDeclarations(declaration, func(owner string, node ast.Node) {
+						function, _ := node.(*ast.FuncDecl)
+						allowed := updateSettledLiteral(row.path, owner, function)
+						ast.Inspect(node, func(node ast.Node) bool {
+							if id, ok := node.(*ast.Ident); ok && id.Name == "updateSettled" && id != allowed {
+								refused++
+							}
+							return true
+						})
+					})
+				}
+				parses.close()
+				if refused != row.refused {
+					t.Errorf("line ending %q: %d settled makers refused, want %d", ending, refused, row.refused)
+				}
 			}
 		})
 	}
@@ -1367,6 +1501,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					path == stableLock && owner == "(*Guard).RevalidateAt"
 				function, isFunction := node.(*ast.FuncDecl)
 				startingGuardCheck := updateStartingGuardSelector(path, owner, function)
+				settledLiteral := updateSettledLiteral(path, owner, function)
 				originComparisons := updatePGDepartureOriginComparisons(path, owner, node)
 				typeSpec, isTypeSpec := node.(*ast.TypeSpec)
 				var registrationAdmission *ast.Ident
@@ -1663,7 +1798,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "RevalidateAt":
 						referenced = id != startingGuardCheck && (path != host || owner != "withUpdateHost")
 					case "updateSettled":
-						// Recovery borrows settled evidence. Only the log may attest it.
+						// Recovery borrows settled evidence. Only the settling step attests it, in its one call.
 						settledParameter := path == terminal && owner == "(updateStore).advanceUpdateTerminal" && isFunction &&
 							slices.ContainsFunc(function.Type.Params.List, func(field *ast.Field) bool { return field.Type == id })
 						borrowed := false
@@ -1674,7 +1809,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 								})
 							}
 						}
-						referenced = !settledParameter && !borrowed && (path != log || owner != "updateSettled" && owner != "updateLogClosure")
+						referenced = id != settledLiteral && !settledParameter && !borrowed && (path != log || owner != "updateSettled" && owner != "updateLogClosure")
 					case "holdUpdate":
 						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
 					case "RevalidateInstallation":
@@ -1892,7 +2027,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							path == namesReader && owner == "updateNameVersion" && slices.Contains([]string{"NextVersion", "NextOriginal", "NextResult", "NextMissingVersion", "NextNotApplicable", "NextOtherVersion"}, id.Name)
 						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) &&
 							!updateNextMarkReference(path, owner, id.Name) && !updateNextOpeningReference(path, owner, id.Name) && !updateNextPhysicalReference(path, owner, id.Name) &&
-							!updateDiscardRunReference(path, owner, id.Name) && !updateStatusNameReference(path, owner, id.Name) &&
+							!updateNextSettlementReference(path, owner, id.Name) && !updateDiscardRunReference(path, owner, id.Name) && !updateStatusNameReference(path, owner, id.Name) &&
 							!updateNextPrivatePGReference(path, owner, id.Name) && !originComparisons[id] ||
 							updateSweepProductionReference(path, owner, id.Name, isFunction && id == function.Name) || updateInputProductionReference(path, owner, id.Name)
 					}
@@ -3302,6 +3437,8 @@ const (
 	updateOpeningTest       = "internal/localcell/update_prefix_linux_test.go"
 	updatePhysicalFile      = "internal/localcell/" + updatePhysicalSourceFile
 	updatePhysicalTest      = "internal/localcell/update_physical_read_linux_test.go"
+	updateSettlementFile    = "internal/localcell/" + updateSettlementSourceFile
+	updateSettlementTest    = "internal/localcell/update_settle_linux_test.go"
 	updateCommandSwitchFile = "internal/localcell/" + updateDiscardFile
 	updateCommandSwitchTest = "internal/localcell/update_discard_linux_test.go"
 	updateCandidateFile     = "internal/localcell/" + updateCandidateSourceFile
@@ -3441,7 +3578,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
 		path == updateRunQuiesceFile || path == updateRunQuiesceTest ||
 		path == updateRunCandidateFile || path == updateRunCandidateTest || path == updateQuiesceTest ||
-		path == updatePhysicalFile || path == updatePhysicalTest || path == updateReserveTest || path == updateRunFactsFile || path == updateRunFactsTest ||
+		path == updatePhysicalFile || path == updatePhysicalTest || path == updateSettlementFile || path == updateSettlementTest || path == updateReserveTest || path == updateRunFactsFile || path == updateRunFactsTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
 		path == updateStageCandidateFile || path == updateStageCandidateTest ||
@@ -3574,6 +3711,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"physical_reserve_test_port_import", updateReserveTest, "import \"" + updateCommandPort + "\"", ""},
 		{"physical_reserve_product_port_import", "internal/localcell/update_reserve_linux.go", "import \"" + updateCommandPort + "\"", "command update port import"},
 		{"physical_renamed_port_import", updatePhysicalFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"settlement_port_import", updateSettlementFile, "import \"" + updateCommandPort + "\"", ""},
+		{"settlement_test_port_import", updateSettlementTest, "import \"" + updateCommandPort + "\"", ""},
+		{"settlement_renamed_port_import", updateSettlementFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"run_facts_port_import", updateRunFactsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_facts_test_port_import", updateRunFactsTest, "import \"" + updateCommandPort + "\"", ""},
 		{"switch_import", updateCommandSwitchFile, "import \"" + updateCommandPort + "\"", ""},

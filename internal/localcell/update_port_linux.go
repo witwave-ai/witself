@@ -53,6 +53,7 @@ func (c *Cell) WithCommandUpdate(
 				ReadPrefix:         scope.readCommandPrefix,
 				Normalize:          scope.normalizeCommandOpening,
 				ReadPhysical:       scope.readCommandPhysical,
+				Settle:             scope.settleCommandUpdate,
 				ReadTargetVersions: scope.readCommandTargetVersions,
 				UseTarget:          scope.useCommandTarget,
 			},

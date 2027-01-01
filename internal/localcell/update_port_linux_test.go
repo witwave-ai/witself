@@ -663,6 +663,16 @@ func TestCommandUpdateNormalize(t *testing.T) {
 			if physical != want {
 				t.Fatalf("command physical reading = %+v, want %+v", physical, want)
 			}
+			if local.Settle == nil {
+				t.Fatal("command port has no settlement member")
+			}
+			updateHoldCheck(t, os.Remove(c.path("pg", "PG_VERSION")))
+			settled, err := local.Settle(ctx, subject, update.NextFacts{Selection: update.NextUntouched, Admission: update.NextExact,
+				Entry: update.NextOriginal, Binding: update.NextNotApplicable, Asker: update.NextCommand})
+			updateHoldCheck(t, err)
+			if settled != (port.Settlement{Step: update.NextNotOurs, Reason: "removal mark"}) {
+				t.Fatalf("command settlement = %+v, want a begun removal", settled)
+			}
 			return nil
 		})
 	}))
