@@ -189,6 +189,8 @@ updatePermitNextNumber (updateStore).readUpdateFinalSQL updateSQLPrincipals
 (updateStore).runUpdateMigration (updateStore).proveUpdateMigrationDeparture (updateStore).waitUpdateMigrationSessions (updateStore).createUpdateProofRole (updateStore).withUpdateProofAdmin
 (updateStore).checkUpdateMigrationStart
 compareUpdateMigrationExitLaunches updateMigrationExitExpectations validUpdateExitProofMode updateMigrationExitObservation updateProcessCompletion updateExitMigration updateExitObserve
+(updateStore).departUpdatePostgres (updatePGDeparture).checkUpdatePGDepartureFinal (updatePGDeparture).readUpdatePGDepartureAttempts (updatePGDeparture).readUpdatePGDepartureFinal (updatePGDeparture).finishUpdatePGDeparture updateExitFinalCheck
+(updateStore).proveUpdateRestrictedExit (updateStore).stopUpdatePostgres (updateStore).hardAbortUpdatePostgres (updateStore).checkUpdateSQLShutdown
 updateTxnScan updateTxnSelect updateProcessHolds validUpdatePermitAttempt updatePGPermitRole isUpdatePGPermitRole
 (*Cell).processSurvey (*processSurvey).updateNamespace (*processSurvey).runUpdatePass (*processSurvey).look (*processSurvey).isUpdatePostgres
 updateExitOrder openUpdateExitProcess (updateStore).updateExitInertHelper classifyUpdateExit
@@ -1002,11 +1004,12 @@ update_dispose_linux.go
 	walkUpdateDisposalChildren (*updateDisposalSession).disposalEffect statUpdateDisposal x2 walkUpdateDisposal
 update_exit_linux.go
 	import cmp context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath slices strconv strings time
-	(updateStore).observeUpdateExitAttempt openUpdateExitProcess x3 updateExitObserve
+	(updateStore).observeUpdateExitAttempt openUpdateExitProcess x3 updateExitObserve updateExitFinalCheck
 	(updateStore).observeUpdateMigrationExit (*Cell).processSurvey updateExitMigration updateExitObserve updateMigrationExitObservation
-	(updateStore).proveUpdateDeparture (*Cell).processSurvey golang.org/x/sys/unix.PidfdSendSignal
-	(updateStore).proveUpdateExitStage (*processSurvey).runUpdatePass classifyUpdateExit openUpdateExitProcess updateExitObserve updateProcessHolds
-	(updateStore).proveUpdateExitWithMode (*processSurvey).updateNamespace (updateStore).checkUpdatePermitScope (updateStore).updateExitInertHelper compareUpdateExitExpectations compareUpdateMigrationExitLaunches openUpdateExitProcess readUpdatePermits updateExitObserve updateExitOrder updateMigrationExitObservation updateProcessHolds validUpdateExitProofMode validUpdatePermitAttempt
+	(updateStore).proveUpdateDeparture (*Cell).processSurvey golang.org/x/sys/unix.PidfdSendSignal updateExitFinalCheck
+	(updateStore).proveUpdateExit updateExitFinalCheck
+	(updateStore).proveUpdateExitStage (*processSurvey).runUpdatePass classifyUpdateExit updateExitFinalCheck openUpdateExitProcess updateExitObserve updateProcessHolds
+	(updateStore).proveUpdateExitWithMode (*processSurvey).updateNamespace (updateStore).checkUpdatePermitScope (updateStore).updateExitInertHelper compareUpdateExitExpectations compareUpdateMigrationExitLaunches openUpdateExitProcess readUpdatePermits updateExitObserve updateExitFinalCheck updateExitOrder updateMigrationExitObservation updateProcessHolds validUpdateExitProofMode validUpdatePermitAttempt
 	(updateStore).stopUpdateExitProcess updateProcessHolds
 	(updateStore).updateExitInertHelper openUpdateExitProcess
 	compareUpdateExitExpectations updateExitOrder validUpdatePermitAttempt
@@ -1125,15 +1128,21 @@ update_postgres_linux.go
 	withUpdatePGSession (*net.UnixListener).Close
 	sameUpdatePGDir openUpdatePGDir
 update_pgdepart_linux.go
-	import bytes context golang.org/x/sys/unix maps os reflect slices
+	import bytes context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os reflect slices
 	(updateStore).checkUpdatePGDeparture (updatePGDeparture).readUpdatePGDeparture x2 (updateStore).syncUpdateDisposalRecord (updateStore).withUpdateOperation updateAttemptExpectations updateOperation updateTxnScan
+	(updateStore).departUpdatePostgres (updatePGDeparture).checkUpdatePGDepartureFinal x9 (updatePGDeparture).finishUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureAttempts x3 (updateStore).checkUpdatePGDeparture (updateStore).hardAbortUpdatePostgres (updateStore).proveUpdateRestrictedExit (updateStore).stopUpdatePostgres x2 updateExitFinalCheck updateOperation
+	(updatePGDeparture).checkUpdatePGDepartureFinal (updatePGDeparture).readUpdatePGDepartureFinal (updatePGDeparture).recheckUpdatePGDeparture (updatePGDeparture).updatePGDepartureHeld (updateStore).checkUpdateSQLShutdown (updateStore).updatePrivatePGOrigin
+	(updatePGDeparture).finishUpdatePGDeparture (updatePGDeparture).checkUpdatePGDepartureFinal x5 (updatePGDeparture).readUpdatePGDepartureFinal (updatePGDeparture).recheckUpdatePGDeparture (updatePGDeparture).updatePGDepartureHeld x2 readUpdatePermits
 	(updatePGDeparture).readUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateDisposalRecords compareUpdateExitExpectations readUpdatePermits statUpdateDisposal x4 updateAttemptExpectations updateTxnScan updateTxnSelect
+	(updatePGDeparture).readUpdatePGDepartureAttempts (updatePGDeparture).recheckUpdatePGDeparture (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateAttempts compareUpdateExitExpectations
+	(updatePGDeparture).readUpdatePGDepartureFinal (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateFinalSQL
 	(updatePGDeparture).readUpdatePGDepartureProgress (*Cell).observeUpdateProgress (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdatePreparationSet readUpdateStoreBytes statUpdateDisposal
 	(updatePGDeparture).recheckUpdatePGDeparture (updatePGDeparture).readUpdatePGDeparture (updateStore).withUpdateOperation
 	(updatePGDeparture).updatePGDepartureHeld (*UpdateHold).PublicationUnproved updateProcessHolds
 update_pgstop_linux.go
 	import context errors golang.org/x/sys/unix io os path/filepath slices strconv strings
-	(updateStore).finishUpdatePGStop updateProcessHolds
+	(updateStore).finishUpdatePGStop (updatePGDeparture).checkUpdatePGDepartureFinal updateProcessHolds
+	(updateStore).stopUpdatePostgres updateExitFinalCheck
 	(updateStore).readStoppedUpdatePostgres (*Cell).readUpdatePGControl openUpdatePGDir x4 updatePGStopEntry x3 updateProcessHolds
 	(updateStore).reapUpdatePGStopEntries golang.org/x/sys/unix.Unlinkat updateProcessHolds x2
 	updatePGStopEntry golang.org/x/sys/unix.Openat

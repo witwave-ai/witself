@@ -3,11 +3,13 @@ package localcell
 import (
 	"bytes"
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"reflect"
 	"slices"
 
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
 )
 
@@ -55,7 +57,7 @@ func (s updateStore) checkUpdatePGDeparture(ctx context.Context, in updatePGDepa
 	ctx = updateOperation(ctx)
 	scanned, ok := updateTxnScan(in.subject, in.progress.progress)
 	if !ok || in.progress.preparation == nil || !reflect.DeepEqual(*in.progress.preparation, in.prep) ||
-		in.readSelection == nil || in.source.location != updateRecoveryAtRoot || in.attempts.attempts == nil {
+		in.readSelection == nil || in.source.location != updateRecoveryAtRoot || in.attempts.processes == nil {
 		return updatePGDeparture{}, errUpdateProgress
 	}
 	expected, _, ok := updateAttemptExpectations(in.progress, scanned.head.revision)
@@ -239,4 +241,149 @@ func (d updatePGDeparture) readUpdatePGDepartureProgress(ctx context.Context, pa
 func (d updatePGDeparture) updatePGDepartureHeld(ctx context.Context) bool {
 	s := d.store
 	return s.cold != nil && updateProcessHolds(ctx, s) && !s.hold.PublicationUnproved()
+}
+
+type updatePGDepartureResult struct {
+	restricted    updateExitResult
+	stopped       updatePGStopResult
+	last          updatePermitObservation
+	final         update.SQLEvidence
+	needsRecovery bool
+}
+
+// departUpdatePostgres ends only the processes authorized by this open update.
+// A successful commit-side result carries the evidence for the next step.
+func (s updateStore) departUpdatePostgres(ctx context.Context, in updatePGDepartureInput,
+	retained *updateLaunchedProcess, incarnation *updatePGIncarnation) (result updatePGDepartureResult, err error) {
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	ctx = updateOperation(ctx)
+	d, err := s.checkUpdatePGDeparture(ctx, in)
+	if err != nil {
+		return result, err
+	}
+	result.restricted = s.proveUpdateRestrictedExit(ctx, d.scope, d.reason, d.expected)
+	if !result.restricted.restrictedGone {
+		return result, errUpdateProcess
+	}
+	facts, err := d.readUpdatePGDepartureAttempts(ctx)
+	if err != nil {
+		return result, err
+	}
+	var final updateExitFinalCheck
+	if d.reason == updateExitCommit {
+		final = func(ctx context.Context, intent updatePermitIntent, binding updatePermitBinding) bool {
+			return d.checkUpdatePGDepartureFinal(ctx, facts, retained, incarnation, intent, binding)
+		}
+	}
+	result.stopped = s.stopUpdatePostgres(ctx, d.scope, d.reason, d.expected, final)
+	if result.stopped.restrictedGone {
+		// A declined live callback is neither a stopped result nor permission
+		// to retry a live process. Prove departure afresh if it has since died.
+		switch {
+		case d.reason == updateExitCommit && result.stopped.state == updateExitNeedsFinalEvidence:
+			seen, err := d.readUpdatePGDepartureAttempts(ctx)
+			if err != nil {
+				return result, err
+			}
+			if seen.state != updateAttemptDeparted || seen.processes[result.stopped.attempt] != updateExitDeparted || !maps.Equal(seen.attempts, facts.attempts) {
+				return result, errUpdateSQL
+			}
+			result.stopped = s.stopUpdatePostgres(ctx, d.scope, d.reason, d.expected, final)
+		case d.reason == updateExitAbort && result.stopped.state == updateExitStillThere:
+			seen, err := d.readUpdatePGDepartureAttempts(ctx)
+			if err != nil {
+				return result, err
+			}
+			if seen.state != updateAttemptPostgresLive || seen.attempt != result.stopped.attempt || !maps.Equal(seen.attempts, facts.attempts) {
+				return result, errUpdateProcess
+			}
+			result.stopped = s.hardAbortUpdatePostgres(ctx, d.scope, d.expected)
+		}
+	}
+	return d.finishUpdatePGDeparture(ctx, result, facts)
+}
+
+func (d updatePGDeparture) readUpdatePGDepartureAttempts(ctx context.Context) (updateAttemptFacts, error) {
+	if err := d.recheckUpdatePGDeparture(ctx); err != nil {
+		return updateAttemptFacts{}, err
+	}
+	facts, err := d.store.readUpdateAttempts(ctx, d.input.subject, d.input.progress, d.reason == updateExitCommit)
+	if err != nil {
+		return updateAttemptFacts{}, err
+	}
+	if _, ok := compareUpdateExitExpectations(facts.attempts, d.expected); !ok || !d.updatePGDepartureHeld(ctx) {
+		return updateAttemptFacts{}, errUpdateStoreRecord
+	}
+	return facts, nil
+}
+
+func (d updatePGDeparture) checkUpdatePGDepartureFinal(ctx context.Context, facts updateAttemptFacts,
+	retained *updateLaunchedProcess, incarnation *updatePGIncarnation, intent updatePermitIntent, binding updatePermitBinding) bool {
+	last := facts.lastPG
+	if d.reason != updateExitCommit || last.State != updatePermitPermitted || last.Intent.Scope != d.scope ||
+		last.Intent != intent || last.Binding != binding || d.recheckUpdatePGDeparture(ctx) != nil {
+		return false
+	}
+	s, in := d.store, d.input
+	origin, permitted := s.updatePrivatePGOrigin(ctx, in.subject, in.progress, facts, retained)
+	if permitted != last || origin != update.NextExact && origin != update.NextAbsent {
+		return false
+	}
+	final, err := d.readUpdatePGDepartureFinal(ctx, last)
+	if err != nil {
+		return false
+	}
+	if origin == update.NextAbsent {
+		return true
+	}
+	return retained != nil && incarnation != nil && retained.Attempt == last.Intent.Attempt && final.Final &&
+		s.checkUpdateSQLShutdown(ctx, d.scope, *retained, *incarnation) == nil && d.updatePGDepartureHeld(ctx)
+}
+
+func (d updatePGDeparture) readUpdatePGDepartureFinal(ctx context.Context, last updatePermitObservation) (update.SQLEvidence, error) {
+	final, err := d.store.readUpdateFinalSQL(ctx, d.input.subject.key, last.Intent.Attempt)
+	if !d.updatePGDepartureHeld(ctx) {
+		return update.SQLEvidence{}, errUpdateStoreScope
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return update.SQLEvidence{}, nil
+	}
+	if err != nil || final.Previous != d.input.target.digest || final.Candidate != d.scope.Candidate ||
+		final.Start.PID != last.Binding.PID || final.Start.Birth != last.Binding.Identity {
+		return update.SQLEvidence{}, errUpdateSQL
+	}
+	return final, nil
+}
+
+func (d updatePGDeparture) finishUpdatePGDeparture(ctx context.Context, result updatePGDepartureResult,
+	facts updateAttemptFacts) (updatePGDepartureResult, error) {
+	gone := result.stopped.allGone
+	if gone == nil || gone.hold != d.store.hold || gone.scope != d.scope || gone.reason != d.reason ||
+		!maps.Equal(gone.permits, facts.attempts) || !d.updatePGDepartureHeld(ctx) {
+		return result, errUpdateProcess
+	}
+	if d.reason == updateExitAbort {
+		return result, nil
+	}
+	last := gone.lastPG
+	if last.State != updatePermitPermitted || last != facts.lastPG || last.Intent.Scope != d.scope ||
+		(result.stopped.state != updatePGStopDirty && result.stopped.state != updatePGStopClean) {
+		return result, errUpdatePGForeign
+	}
+	if err := d.recheckUpdatePGDeparture(ctx); err != nil {
+		return result, err
+	}
+	final, err := d.readUpdatePGDepartureFinal(ctx, last)
+	if err != nil {
+		return result, err
+	}
+	permits, err := readUpdatePermits(ctx, d.store.scope.Root, d.scope)
+	if err != nil || !maps.Equal(permits, gone.permits) || !d.updatePGDepartureHeld(ctx) {
+		return result, errUpdateStoreRecord
+	}
+	result.last, result.final = last, final
+	result.needsRecovery = result.stopped.state == updatePGStopDirty || !final.Final
+	return result, nil
 }

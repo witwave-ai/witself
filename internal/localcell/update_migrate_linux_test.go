@@ -206,25 +206,9 @@ func newMigrationAttemptFixtureWithRange(t *testing.T, approval string, differen
 		p.SchemaFrom, p.SchemaTo = source, target
 		p.Migration = updatePlanMigration{None: approval == "", Digest: approval}
 	})
-	scope := pg.start.intent.Scope
-	dir := pg.store.cell.path("journal", "updates", scope.Operation)
-	prep, plan, err := pg.store.readUpdatePreparationSet(pg.ctx, dir)
-	updateHoldCheck(t, err)
-	pf := updateProgressFixture{updateStore: pg.store, open: journalUpdateTestOpen(scope.Operation), dir: dir,
-		events: updateTxnFixture(updateTxnEventLimit).progress.entries, preparation: prep}
-	subject := updateTxnSubject{plan.IntentID, updateTxnKey{scope.Installation, scope.Operation, scope.Generation}, prep.updateTxnOwner()}
-	for i := range pf.events {
-		pf.events[i].subject = subject
-		pf.events[i].proof = ""
-	}
-	updateHoldCheck(t, os.WriteFile(pg.store.cell.path("journal", "maintenance.json"), updateMaintenanceBytes(prep.Fence), 0o600))
-	prefix := pf.open
-	for _, event := range pf.events[:11] {
-		line := progressTestLine(event)
-		pf.seed(t, event, line, true)
-		prefix += line
-	}
-	repairSeed(t, pg.store.cell, prefix)
+	pf, prep, plan := pg.progress, pg.progress.preparation, pg.plan
+	subject := pf.events[0].subject
+	prefix := updateLogContents(t, pg.store.cell.path(repairLog))
 	seen := settleMigrationAttemptFixture(t, pf, subject)
 	if seen.progress.head != pf.events[10].link || seen.progress.tail != updateTxnCleanTail {
 		t.Fatal("fixture did not settle event 11 on the native preparation")

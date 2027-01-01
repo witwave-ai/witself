@@ -56,6 +56,12 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:updateContextProbe:WithUpdateOperation"}},
 	{"update_pg_departure_saved_method", [][4]string{{"process_linux.go", "append", "", "\nvar savePGDirection = (updateStore).checkUpdatePGDeparture\n"}},
 		[]string{"ref:process_linux.go:savePGDirection:(updateStore).checkUpdatePGDeparture"}},
+	{"update_pg_active_departure_saved_method", [][4]string{{"process_linux.go", "append", "", "\nvar savePGDeparture = (updateStore).departUpdatePostgres\n"}},
+		[]string{"ref:process_linux.go:savePGDeparture:(updateStore).departUpdatePostgres"}},
+	{"update_pg_departure_other_stop_owner", [][4]string{{"update_pgdepart_linux.go", "append", "", "\nvar misplacedPGStop = (updateStore).stopUpdatePostgres\n"}},
+		[]string{"ref:update_pgdepart_linux.go:misplacedPGStop:(updateStore).stopUpdatePostgres"}},
+	{"update_pg_departure_saved_final_check", [][4]string{{"update_pgdepart_linux.go", "append", "", "\nvar savedPGFinal = (updatePGDeparture).checkUpdatePGDepartureFinal\n"}},
+		[]string{"ref:update_pgdepart_linux.go:savedPGFinal:(updatePGDeparture).checkUpdatePGDepartureFinal"}},
 	{"update_pg_departure_other_settlement_owner", [][4]string{{"update_pgdepart_linux.go", "append", "", "\nvar misplacedPGSettlement = (updateStore).syncUpdateDisposalRecord\n"}},
 		[]string{"ref:update_pgdepart_linux.go:misplacedPGSettlement:(updateStore).syncUpdateDisposalRecord"}},
 	{"update_pg_departure_other_publication_owner", [][4]string{{"update_pgdepart_linux.go", "append", "", "\nfunc misplacedPGPublication(h *UpdateHold) bool { return h.PublicationUnproved() }\n"}},
@@ -492,6 +498,8 @@ const (
 	updatePrivatePGOriginFile  = "update_private_pg_linux.go"
 	updatePrivatePGOriginOwner = "(updateStore).updatePrivatePGOrigin"
 	updateLandStepPath         = "internal/localcell/" + updateLandStepFile
+	updatePGDepartureFile      = "update_pgdepart_linux.go"
+	updatePGDepartureFinal     = "(updatePGDeparture).checkUpdatePGDepartureFinal"
 )
 
 // Reserve the classifier's declarations in both source guards.
@@ -608,6 +616,27 @@ func updateNextPrivatePGReference(path, owner, name string) bool {
 		return false
 	}
 	return slices.Contains([]string{"NextProof", "NextExact", "NextAbsent", "NextOther"}, name)
+}
+
+// The departure callback may compare the origin reader's result. It must
+// neither name its type nor produce another classifier value.
+func updatePGDepartureOriginComparisons(path, owner string, node ast.Node) map[*ast.Ident]bool {
+	if path != "internal/localcell/"+updatePGDepartureFile || owner != updatePGDepartureFinal {
+		return nil
+	}
+	comparisons := map[*ast.Ident]bool{}
+	for child := range ast.Preorder(node) {
+		comparison, ok := child.(*ast.BinaryExpr)
+		if !ok || types.ExprString(comparison.X) != "origin" {
+			continue
+		}
+		constant, ok := comparison.Y.(*ast.SelectorExpr)
+		if ok && (comparison.Op == token.NEQ && (constant.Sel.Name == "NextExact" || constant.Sel.Name == "NextAbsent") ||
+			comparison.Op == token.EQL && constant.Sel.Name == "NextAbsent") {
+			comparisons[constant.Sel] = true
+		}
+	}
+	return comparisons
 }
 
 func TestUpdateMarkNextReferenceFixtures(t *testing.T) {
@@ -845,7 +874,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const claimStore = "internal/localcell/update_claim.go"
 	const plan = "internal/localcell/update_plan.go"
 	const store = "internal/localcell/update_store.go"
-	const pgDeparture = "internal/localcell/update_pgdepart_linux.go"
+	const pgDeparture = "internal/localcell/" + updatePGDepartureFile
 	const recoverySource = "internal/localcell/update_recovery_source_linux.go"
 	const sqlEvidence = "internal/localcell/update/sql_evidence.go"
 	const evidenceJoin = "internal/localcell/update_evidence.go"
@@ -918,6 +947,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					path == stableLock && owner == "(*Guard).RevalidateAt"
 				function, isFunction := node.(*ast.FuncDecl)
 				startingGuardCheck := updateStartingGuardSelector(path, owner, function)
+				originComparisons := updatePGDepartureOriginComparisons(path, owner, node)
 				typeSpec, isTypeSpec := node.(*ast.TypeSpec)
 				var registrationAdmission *ast.Ident
 				if path == registration && owner == "recordRegistration" && isFunction {
@@ -1402,7 +1432,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 								path == reader && owner == "UpdateObservation" || path == namesReader && slices.Contains([]string{"(UpdateObservation).ObserveNames", "(*updateSession).observeNames", "readUpdateNames"}, owner)) ||
 							path == namesReader && owner == "updateNameVersion" && slices.Contains([]string{"NextVersion", "NextOriginal", "NextResult", "NextMissingVersion", "NextNotApplicable", "NextOtherVersion"}, id.Name)
 						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) &&
-							!updateNextMarkReference(path, owner, id.Name) && !updateNextPrivatePGReference(path, owner, id.Name) ||
+							!updateNextMarkReference(path, owner, id.Name) && !updateNextPrivatePGReference(path, owner, id.Name) && !originComparisons[id] ||
 							updateSweepProductionReference(path, owner, id.Name, isFunction && id == function.Name) || updateInputProductionReference(path, owner, id.Name)
 					}
 					if referenced {

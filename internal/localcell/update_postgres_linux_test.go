@@ -706,9 +706,14 @@ func TestUpdatePGDescriptorPath(t *testing.T) {
 	}
 }
 
+const updatePGNativeHostImage = "#!/bin/sh\nexit 0\n"
+
 type updatePGNativeFixture struct {
 	ctx                            context.Context
 	store                          updateStore
+	holds                          *updatePGNativeHolds
+	progress                       updateProgressFixture
+	plan                           updatePlan
 	start                          updatePGStart
 	process                        updateLaunchedProcess
 	inc                            updatePGIncarnation
@@ -716,6 +721,71 @@ type updatePGNativeFixture struct {
 	prove                          func(updateExitReason) *updateAllGone
 	register                       func(updateLaunchedProcess)
 	poison                         map[string]string
+}
+
+type updatePGNativeHolds struct {
+	cell  *Cell
+	store updateStore
+	host  *lockfile.Guard
+}
+
+func (h *updatePGNativeHolds) acquire(ctx context.Context) error {
+	pair, err := h.cell.HoldUpdate(ctx)
+	if err != nil {
+		return err
+	}
+	store, err := newUpdateStore(ctx, h.cell, pair)
+	if err != nil {
+		return errors.Join(err, pair.Close())
+	}
+	host, err := lockfile.AcquireExisting(ctx, store.scope.Root, updateHoldHostFile)
+	if err != nil {
+		return errors.Join(err, pair.Close())
+	}
+	revalidate := func(ctx context.Context, root string) error {
+		return host.RevalidateAt(ctx, root, updateHoldHostFile)
+	}
+	store.installation = updateStoreTestInstallation(revalidate)
+	bound, err := store.underUpdateColdSource(updateColdSource{
+		cell: h.cell, hold: pair, installationID: store.scope.InstallationID, hostSession: updateColdTestHost(revalidate),
+	})
+	if err != nil {
+		return errors.Join(err, host.Close(), pair.Close())
+	}
+	h.store, h.host = bound, host
+	return nil
+}
+
+func (h *updatePGNativeHolds) release() error {
+	if h.host == nil {
+		return nil
+	}
+	err := errors.Join(h.host.Close(), h.store.hold.Close())
+	h.store, h.host = updateStore{}, nil
+	return err
+}
+
+func (f *updatePGNativeFixture) reacquire(t *testing.T) {
+	t.Helper()
+	updateHoldCheck(t, f.holds.release())
+	updateHoldCheck(t, f.holds.acquire(f.ctx))
+	f.store = f.holds.store
+	f.progress.updateStore = f.store
+}
+
+func (f *updatePGNativeFixture) appendProgress(t *testing.T, number int, kind string, body []byte) {
+	t.Helper()
+	event := f.progress.events[number-1]
+	var ack updateFenceAcknowledgment
+	if number == 6 {
+		var err error
+		ack, err = f.store.acknowledgeUpdateMaintenance(f.ctx, f.progress.preparation, f.progress.preparation.StopEpoch, event.subject)
+		updateHoldCheck(t, err)
+	}
+	updateHoldCheck(t, f.store.appendUpdateProgress(f.ctx, event, progressTestLine(event), kind, body, ack))
+	if number == 1 {
+		updateHoldCheck(t, f.store.publishUpdateMaintenance(f.ctx, f.progress.preparation, updateLogObserve(t, f.store.cell)))
+	}
 }
 
 func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...update.Schemas) updatePGNativeFixture {
@@ -752,15 +822,10 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 	}
 	const installation = "native-pg-installation"
 	writeUpdateStoreFixtureOwner(t, cell, installation)
-	store := openUpdateStoreFixture(t, cell)
-	host, err := lockfile.AcquireExisting(t.Context(), root, updateHoldHostFile)
-	updateHoldCheck(t, err)
-	t.Cleanup(func() { updateHoldCheck(t, host.Close()) })
-	store, err = store.underUpdateColdSource(updateColdSource{cell: cell, hold: store.hold,
-		installationID: installation, hostSession: updateColdTestHost(func(ctx context.Context, root string) error {
-			return host.RevalidateAt(ctx, root, updateHoldHostFile)
-		})})
-	updateHoldCheck(t, err)
+	holds := &updatePGNativeHolds{cell: cell}
+	updateHoldCheck(t, holds.acquire(t.Context()))
+	t.Cleanup(func() { updateHoldCheck(t, holds.release()) })
+	store := holds.store
 	prep := updateStorePreparationFixture(t, &store)
 	versionProgram := exec.CommandContext(t.Context(), filepath.Join(bin, "postgres"), "--version")
 	versionProgram.Env = []string{"LC_ALL=C", "LANG=C"}
@@ -770,6 +835,9 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 		t.Fatal("could not measure the PostgreSQL fixture version")
 	}
 	prep.plan.SourcePostgreSQL, prep.plan.TargetPostgreSQL = fields[2], fields[2]
+	prep.plan.TargetMember.Size = uint64(len(updatePGNativeHostImage))
+	prep.plan.TargetMember.Digest = update.Digest([]byte(updatePGNativeHostImage))
+	prep.Entry = prep.plan.TargetMember.EntryIdentity(prep.Generation, prep.plan.TargetAnchor.Document)
 	plan(&prep.plan)
 	scope := updatePermitScope{store.scope.InstallationID, prep.OperationID, prep.Initial.Counter, prep.Data}
 	op := cell.path("journal", "updates", scope.Operation)
@@ -782,7 +850,7 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	t.Cleanup(cancel)
 	const fixturePassword = "native-pg-only-fixture-password"
-	source := filepath.Join(base, "source")
+	source := cell.path("pg")
 	run := func(tool, input string, args ...string) {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, filepath.Join(bin, tool), args...)
@@ -800,8 +868,31 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 		t.Fatal("fixture source has no clean measured PostgreSQL control state")
 	}
 	prep.SourceSystem = control.SystemIdentifier
+	evaluator, err := currentUpdateEvaluator()
+	updateHoldCheck(t, err)
+	prep.Witness = update.PreparationWitness(evaluator)
+	prep.Barrier.Observer = prep.Witness
+	prep.Barrier.BootID = "linux:" + strings.TrimPrefix(evaluator.BootID, "linux-")
 	bindUpdatePlanFixture(t, &prep.updatePreparation, prep.plan, prep.journal)
 	updateHoldCheck(t, store.publishUpdatePreparation(ctx, prep))
+	prep.updatePreparation, prep.plan, err = store.readUpdatePreparationSet(ctx, op)
+	updateHoldCheck(t, err)
+	holds.store = store
+	progress := updateProgressFixture{
+		updateStore: store, preparation: prep.updatePreparation, dir: op,
+		events: updateTxnFixture(updateTxnEventLimit).progress.entries,
+		intent: updateRecord{
+			OperationID: scope.Operation, InstallationID: scope.Installation, MaintenanceGeneration: scope.Generation,
+			Target: prep.Target, Channel: "unmanaged", LayoutVersion: LayoutVersion, PGMajor: 16, State: updatePrepared,
+		},
+	}
+	progress.events[0].previous.id = prep.plan.IntentID
+	for i := range progress.events {
+		progress.events[i].subject = updateTxnSubject{prep.plan.IntentID,
+			updateTxnKey{scope.Installation, scope.Operation, scope.Generation}, prep.updateTxnOwner()}
+		progress.events[i].proof = ""
+	}
+	updateHoldCheck(t, beginUpdateRecordFixture(t, cell, &progress.intent))
 	updateHoldCheck(t, os.Mkdir(filepath.Dir(copyDir), 0o700))
 	updateHoldCheck(t, filepath.WalkDir(source, func(name string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -845,7 +936,7 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 	prove := func(reason updateExitReason) *updateAllGone {
 		t.Helper()
 		for {
-			if done := store.proveUpdateExit(ctx, scope, reason, nil, nil); done.allGone != nil {
+			if done := holds.store.proveUpdateExit(ctx, scope, reason, nil, nil); done.allGone != nil {
 				return done.allGone
 			}
 			select {
@@ -865,27 +956,14 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 			cleanupCtx, stop := context.WithTimeout(context.Background(), 25*time.Second)
 			defer stop()
 			defer func() { updateHoldCheck(t, process.Handle.Close()) }()
-			cleanupStore := store
-			if !updateProcessHolds(cleanupCtx, cleanupStore) {
-				updateHoldCheck(t, host.Close())
-				updateHoldCheck(t, store.hold.Close())
-				hold, err := cell.HoldUpdate(cleanupCtx)
-				updateHoldCheck(t, err)
-				defer func() { updateHoldCheck(t, hold.Close()) }()
-				nextHost, err := lockfile.AcquireExisting(cleanupCtx, root, updateHoldHostFile)
-				updateHoldCheck(t, err)
-				defer func() { updateHoldCheck(t, nextHost.Close()) }()
-				cleanupStore, err = newUpdateStore(cleanupCtx, cell, hold)
-				updateHoldCheck(t, err)
-				cleanupStore.installation = store.installation
-				cleanupStore, err = cleanupStore.underUpdateColdSource(updateColdSource{cell: cell, hold: hold,
-					installationID: installation, hostSession: updateColdTestHost(func(ctx context.Context, root string) error {
-						return nextHost.RevalidateAt(ctx, root, updateHoldHostFile)
-					})})
-				updateHoldCheck(t, err)
+			if holds.host != nil && !updateProcessHolds(cleanupCtx, holds.store) {
+				updateHoldCheck(t, holds.release())
+			}
+			if holds.host == nil {
+				updateHoldCheck(t, holds.acquire(cleanupCtx))
 			}
 			for {
-				if result := cleanupStore.proveUpdateExit(cleanupCtx, scope, updateExitAbort, nil, nil); result.allGone != nil {
+				if result := holds.store.proveUpdateExit(cleanupCtx, scope, updateExitAbort, nil, nil); result.allGone != nil {
 					break
 				}
 				select {
@@ -898,13 +976,18 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 			}
 		})
 	}
-	first, firstID, err := store.startUpdatePostgres(ctx, start)
-	register(first)
-	updateHoldCheck(t, err)
-	return updatePGNativeFixture{
-		ctx: ctx, store: store, start: start, process: first, inc: firstID,
+	f := updatePGNativeFixture{
+		ctx: ctx, store: store, holds: holds, progress: progress, plan: prep.plan, start: start,
 		copyDir: copyDir, profileDir: profileDir, socketDir: socketDir, prove: prove, register: register, poison: poison,
 	}
+	for number := 1; number <= 11; number++ {
+		kind, body := progressTestBody(uint64(number))
+		f.appendProgress(t, number, kind, body)
+	}
+	f.process, f.inc, err = store.startUpdatePostgres(ctx, start)
+	register(f.process)
+	updateHoldCheck(t, err)
+	return f
 }
 
 func TestUpdatePostgresNativeLifecycle(t *testing.T) {

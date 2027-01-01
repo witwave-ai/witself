@@ -262,6 +262,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*processSurvey).look",
 	"(updateStore).checkUpdatePGDeparture", "(updatePGDeparture).recheckUpdatePGDeparture",
 	"(updatePGDeparture).readUpdatePGDeparture", "(updatePGDeparture).readUpdatePGDepartureProgress", "(updatePGDeparture).updatePGDepartureHeld",
+	"(updateStore).departUpdatePostgres", "(updatePGDeparture).readUpdatePGDepartureAttempts", "(updatePGDeparture).readUpdatePGDepartureFinal", "(updatePGDeparture).finishUpdatePGDeparture", updatePrivatePGOriginOwner,
 	"(updateStore).stopUpdatePostgres", "(updateStore).hardAbortUpdatePostgres", "(updateStore).finishUpdatePGStop", "(updateStore).readStoppedUpdatePostgres", "(updateStore).reapUpdatePGStopEntries",
 	"(updateStore).removeUpdatePGSettings", "removeUpdatePGProfile",
 	"(*Cell).step", "(*Cell).begin", "(*Cell).syncLifecycleJournalPrefix", "(*Cell).finish", "(*Cell).discardJournalTail", "(*Cell).finishRemoval", "(*Cell).finishRetainedRemoval",
@@ -466,6 +467,11 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_pgdepart_linux.go:(updatePGDeparture).readUpdatePGDeparture":         "readUpdateDisposalRecords readUpdatePGDepartureProgress readUpdatePermits updatePGDepartureHeld",
 	"update_pgdepart_linux.go:(updatePGDeparture).readUpdatePGDepartureProgress": "observeUpdateProgress readUpdateLog readUpdatePreparationSet readUpdateStoreBytes updatePGDepartureHeld",
 	"update_pgdepart_linux.go:(updatePGDeparture).updatePGDepartureHeld":         "updateProcessHolds",
+	updatePGDepartureFile + ":(updateStore).departUpdatePostgres":                "checkUpdatePGDeparture finishUpdatePGDeparture hardAbortUpdatePostgres proveUpdateRestrictedExit readUpdatePGDepartureAttempts readUpdatePGDepartureAttempts readUpdatePGDepartureAttempts stopUpdatePostgres stopUpdatePostgres",
+	updatePGDepartureFile + ":" + updatePGDepartureFinal:                         "checkUpdateSQLShutdown readUpdatePGDepartureFinal recheckUpdatePGDeparture updatePGDepartureHeld updatePrivatePGOrigin",
+	updatePGDepartureFile + ":(updatePGDeparture).readUpdatePGDepartureAttempts": "readUpdateAttempts recheckUpdatePGDeparture updatePGDepartureHeld",
+	updatePGDepartureFile + ":(updatePGDeparture).readUpdatePGDepartureFinal":    "readUpdateFinalSQL updatePGDepartureHeld",
+	updatePGDepartureFile + ":(updatePGDeparture).finishUpdatePGDeparture":       "readUpdatePGDepartureFinal readUpdatePermits recheckUpdatePGDeparture updatePGDepartureHeld updatePGDepartureHeld",
 
 	"update_exit_linux.go:(updateStore).observeUpdateMigrationExit": "proveUpdateExitWithMode",
 
@@ -840,6 +846,7 @@ var leaseWaitUpdateContextReaders = map[string]string{
 	"update_log.go:(updateStore).settleUpdateStoreRecord":            "ctx = updateOperation(ctx)",
 	"update_owner.go:(*Cell).readUpdateStableOwner":                  "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
 	"update_pgdepart_linux.go:(updateStore).checkUpdatePGDeparture":  "ctx = updateOperation(ctx)",
+	updatePGDepartureFile + ":(updateStore).departUpdatePostgres":    "ctx = updateOperation(ctx)",
 	"update_permit.go:(updateStore).beginUpdatePermit":               "ctx = updateOperation(ctx)",
 	"update_port_linux.go:(*Cell).withUpdateStore":                   "scope.checkCommandScope(updateOperation(ctx))",
 	"update_port_linux.go:(*updateCommandScope).checkCommandScope":   "operation := updateOperation(ctx); operation = updateOperation(s.ctx); updateOperation(parent)",
@@ -1239,6 +1246,52 @@ var leaseWaitUpdateContextPins = map[string][]string{
 	},
 	"update_pgdepart_linux.go:(updatePGDeparture).updatePGDepartureHeld": {
 		`updateProcessHolds(ctx, s) && !s.hold.PublicationUnproved()`,
+	},
+	updatePGDepartureFile + ":(updateStore).departUpdatePostgres": {
+		`if err := ctx.Err(); err != nil { return result, err }
+		ctx = updateOperation(ctx)`,
+		`s.checkUpdatePGDeparture(ctx, in)`,
+		`s.proveUpdateRestrictedExit(ctx, d.scope, d.reason, d.expected)`,
+		`facts, err := d.readUpdatePGDepartureAttempts(ctx)`,
+		`if d.reason == updateExitCommit {
+			final = func(ctx context.Context, intent updatePermitIntent, binding updatePermitBinding) bool {
+				return d.checkUpdatePGDepartureFinal(ctx, facts, retained, incarnation, intent, binding)
+			}
+		}`,
+		`result.stopped = s.stopUpdatePostgres(ctx, d.scope, d.reason, d.expected, final)
+		if result.stopped.restrictedGone`,
+		`case d.reason == updateExitCommit && result.stopped.state == updateExitNeedsFinalEvidence:
+			seen, err := d.readUpdatePGDepartureAttempts(ctx)`,
+		`result.stopped = s.stopUpdatePostgres(ctx, d.scope, d.reason, d.expected, final)
+		case d.reason == updateExitAbort`,
+		`case d.reason == updateExitAbort && result.stopped.state == updateExitStillThere:
+			seen, err := d.readUpdatePGDepartureAttempts(ctx)`,
+		`s.hardAbortUpdatePostgres(ctx, d.scope, d.expected)`,
+		`d.finishUpdatePGDeparture(ctx, result, facts)`,
+	},
+	updatePGDepartureFile + ":(updatePGDeparture).readUpdatePGDepartureAttempts": {
+		`d.recheckUpdatePGDeparture(ctx)`,
+		`d.store.readUpdateAttempts(ctx, d.input.subject, d.input.progress, d.reason == updateExitCommit)`,
+		`d.updatePGDepartureHeld(ctx)`,
+	},
+	updatePGDepartureFile + ":" + updatePGDepartureFinal: {
+		`d.recheckUpdatePGDeparture(ctx)`,
+		`origin, permitted := s.updatePrivatePGOrigin(ctx, in.subject, in.progress, facts, retained)
+		if permitted != last || origin != update.NextExact && origin != update.NextAbsent`,
+		`d.readUpdatePGDepartureFinal(ctx, last)`,
+		`if origin == update.NextAbsent { return true }`,
+		`s.checkUpdateSQLShutdown(ctx, d.scope, *retained, *incarnation) == nil && d.updatePGDepartureHeld(ctx)`,
+	},
+	updatePGDepartureFile + ":(updatePGDeparture).readUpdatePGDepartureFinal": {
+		`d.store.readUpdateFinalSQL(ctx, d.input.subject.key, last.Intent.Attempt)`,
+		`d.updatePGDepartureHeld(ctx)`,
+	},
+	updatePGDepartureFile + ":(updatePGDeparture).finishUpdatePGDeparture": {
+		`!maps.Equal(gone.permits, facts.attempts) || !d.updatePGDepartureHeld(ctx)`,
+		`d.recheckUpdatePGDeparture(ctx)`,
+		`d.readUpdatePGDepartureFinal(ctx, last)`,
+		`readUpdatePermits(ctx, d.store.scope.Root, d.scope)`,
+		`!maps.Equal(permits, gone.permits) || !d.updatePGDepartureHeld(ctx)`,
 	},
 	"update_process_linux.go:updateProcessHolds": {
 		`return s.checkUpdateStore(op) && s.hold.RevalidatePair(op, s.cell.cfg.Root) == nil && ctx.Err() == nil`,
@@ -2995,6 +3048,40 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			t.Run(name, func(t *testing.T) { check(t, name, sources[name]) })
 		}
 	})
+	t.Run("pg_departure_detached_calls", func(t *testing.T) {
+		source := sources[updatePGDepartureFile]
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, updatePGDepartureFile, source, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || !slices.Contains([]string{"departUpdatePostgres", "readUpdatePGDepartureAttempts",
+				"checkUpdatePGDepartureFinal", "readUpdatePGDepartureFinal", "finishUpdatePGDeparture"}, fn.Name.Name) {
+				continue
+			}
+			counts := map[string]int{}
+			for node := range ast.Preorder(fn.Body) {
+				call, ok := node.(*ast.CallExpr)
+				if !ok || len(call.Args) == 0 || types.ExprString(call.Args[0]) != "ctx" {
+					continue
+				}
+				callee := types.ExprString(call.Fun)
+				if callee == "updateOperation" {
+					continue // The OPERATION admission rows exercise this read.
+				}
+				counts[callee]++
+				t.Run(fn.Name.Name+"/"+callee+"/"+strconv.Itoa(counts[callee]), func(t *testing.T) {
+					arg := call.Args[0]
+					start, end := fset.Position(arg.Pos()).Offset, fset.Position(arg.End()).Offset
+					owner := "(" + updateReceiverName(fn) + ")." + fn.Name.Name
+					check(t, updatePGDepartureFile, source[:start]+"context.WithoutCancel(ctx)"+source[end:],
+						"lease_wait_update_context:"+updatePGDepartureFile+":"+owner)
+				})
+			}
+		}
+	})
 
 	for _, site := range slices.Sorted(maps.Keys(leaseWaitUpdateContextReaders)) {
 		name, owner, _ := strings.Cut(site, ":")
@@ -3201,6 +3288,8 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			[]string{"lease_wait_update_context:update_permit.go:(updateStore).beginUpdatePermit"}},
 		{"pg_departure_unbound_settlement", pgDeparture, "view.abort, check)", "view.abort, func() bool { return check != nil })",
 			[]string{"lease_wait_update_context:" + pgDeparture + ":(updateStore).checkUpdatePGDeparture"}},
+		{"pg_departure_unbound_final", pgDeparture, "return d.checkUpdatePGDepartureFinal(ctx, facts, retained, incarnation, intent, binding)", "return ctx.Err() == nil",
+			[]string{"lease_wait_update_context:" + pgDeparture + ":(updateStore).departUpdatePostgres"}},
 		{"pg_departure_detached_saved_operation", pgDeparture, "operation: ctx, input: in", "operation: context.WithoutCancel(ctx), input: in",
 			[]string{"lease_wait_update_context:" + pgDeparture + ":(updateStore).checkUpdatePGDeparture"}},
 		{"pg_departure_detached_recheck_operation", pgDeparture, "ctx = d.operation", "ctx = context.WithoutCancel(d.operation)",
