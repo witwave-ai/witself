@@ -624,7 +624,7 @@ func (f updateHealthNativeFixture) permitFor(t *testing.T, role string) updatePe
 	t.Helper()
 	permits, err := readUpdatePermits(f.ctx, f.store.scope.Root, f.start.intent.Scope)
 	updateHoldCheck(t, err)
-	var found updatePermitObservation
+	found := updatePermitObservation{State: updatePermitNone}
 	for _, p := range permits {
 		if p.Intent.Role == role {
 			if found.State != updatePermitNone {
