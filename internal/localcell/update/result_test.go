@@ -7,10 +7,14 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"regexp"
 	"testing"
 )
 
-func TestResultReasons(t *testing.T) {
+// resultConstants reads every typed constant of result.go, so that a word that
+// no list here has is seen.
+func resultConstants(t *testing.T, typeName string) map[string]string {
+	t.Helper()
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "result.go", nil, parser.SkipObjectResolution)
 	if err != nil {
@@ -22,46 +26,165 @@ func TestResultReasons(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := pkg.Scope()
-	reasonType := scope.Lookup("ResultReason")
-	if reasonType == nil || reasonType.Type().Underlying() != types.Typ[types.String] {
-		t.Fatal("ResultReason must be a string type")
+	wordType := scope.Lookup(typeName)
+	if wordType == nil || wordType.Type().Underlying() != types.Typ[types.String] {
+		t.Fatalf("%s must be a string type", typeName)
 	}
 	declared := map[string]string{}
 	for _, name := range scope.Names() {
-		if c, ok := scope.Lookup(name).(*types.Const); ok && types.Identical(c.Type(), reasonType.Type()) {
+		if c, ok := scope.Lookup(name).(*types.Const); ok && types.Identical(c.Type(), wordType.Type()) {
 			declared[name] = constant.StringVal(c.Val())
 		}
 	}
-	for name, want := range map[string]ResultReason{
-		"ReasonDevelopmentBuild":        "development_build",
-		"ReasonSetNotAccepted":          "set_not_accepted",
-		"ReasonAlreadyInstalled":        "already_installed",
-		"ReasonTargetNotNewer":          "target_not_newer",
-		"ReasonReleasePairNotSupported": "release_pair_not_supported",
-		"ReasonNamesNotOurs":            "names_not_ours",
-		"ReasonNotEnoughSpace":          "not_enough_space",
-		"ReasonFileSystemNotSupported":  "file_system_not_supported",
-		"ReasonCellNeverStarted":        "cell_never_started",
-		"ReasonCellDiffers":             "cell_differs",
-		"ReasonHistoryMissing":          "history_missing",
-		"ReasonLeftoverUnexplained":     "leftover_unexplained",
-		"ReasonProcessesNotVisible":     "processes_not_visible",
-		"ReasonBusy":                    "busy",
-		"ReasonStopped":                 "stopped",
-		"ReasonLockLost":                "lock_lost",
-		"ReasonRecordsNotReadable":      "records_not_readable",
-		"ReasonStateUnclear":            "state_unclear",
-		"ReasonStepFailed":              "step_failed",
+	return declared
+}
+
+func TestResultWords(t *testing.T) {
+	for _, table := range []struct {
+		typeName string
+		count    int
+		words    map[string]string
+	}{
+		{"ResultToken", 7, map[string]string{
+			"ResultUpdated":            "updated",
+			"ResultUpdatedNotReady":    "updated_not_ready",
+			"ResultNotUpdated":         "not_updated",
+			"ResultNotUpdatedNotReady": "not_updated_not_ready",
+			"ResultHeld":               "held",
+			"ResultRefused":            "refused",
+			"ResultUnfinished":         "unfinished",
+		}},
+		{"ResultReason", 28, map[string]string{
+			"ReasonDevelopmentBuild":        "development_build",
+			"ReasonSetNotAccepted":          "set_not_accepted",
+			"ReasonAlreadyInstalled":        "already_installed",
+			"ReasonTargetNotNewer":          "target_not_newer",
+			"ReasonReleasePairNotSupported": "release_pair_not_supported",
+			"ReasonNamesNotOurs":            "names_not_ours",
+			"ReasonNotEnoughSpace":          "not_enough_space",
+			"ReasonFileSystemNotSupported":  "file_system_not_supported",
+			"ReasonCellNeverStarted":        "cell_never_started",
+			"ReasonCellDiffers":             "cell_differs",
+			"ReasonHistoryMissing":          "history_missing",
+			"ReasonLeftoverUnexplained":     "leftover_unexplained",
+			"ReasonProcessesNotVisible":     "processes_not_visible",
+			"ReasonBusy":                    "busy",
+			"ReasonStopped":                 "stopped",
+			"ReasonLockLost":                "lock_lost",
+			"ReasonRecordsNotReadable":      "records_not_readable",
+			"ReasonStateUnclear":            "state_unclear",
+			"ReasonStepFailed":              "step_failed",
+			"ReasonNothingPending":          "nothing_pending",
+			"ReasonNothingToDiscard":        "nothing_to_discard",
+			"ReasonOperationMismatch":       "operation_mismatch",
+			"ReasonUpdateCommitted":         "update_committed",
+			"ReasonDiscarded":               "discarded",
+			"ReasonActivationPending":       "activation_pending",
+			"ReasonSettlementUnfinished":    "settlement_unfinished",
+			"ReasonDataHeld":                "data_held",
+			"ReasonProcessAlive":            "process_alive",
+		}},
 	} {
-		t.Run(name, func(t *testing.T) {
-			if got := declared[name]; got != string(want) {
-				t.Errorf("reason = %q, want %q", got, want)
+		t.Run(table.typeName, func(t *testing.T) {
+			if len(table.words) != table.count {
+				t.Fatalf("the list has %d words, want %d", len(table.words), table.count)
+			}
+			declared := resultConstants(t, table.typeName)
+			for name, want := range table.words {
+				if got := declared[name]; got != want {
+					t.Errorf("%s = %q, want %q", name, got, want)
+				}
+				delete(declared, name)
+			}
+			for name := range declared {
+				t.Errorf("unexpected result word %s", name)
 			}
 		})
-		delete(declared, name)
 	}
-	for name := range declared {
-		t.Errorf("unexpected result reason %s", name)
+}
+
+func TestResultWordSpelling(t *testing.T) {
+	spelling := regexp.MustCompile(`^[a-z]+(_[a-z]+)*$`)
+	for _, typeName := range []string{"ResultToken", "ResultReason"} {
+		for name, word := range resultConstants(t, typeName) {
+			t.Run(name, func(t *testing.T) {
+				if !spelling.MatchString(word) {
+					t.Errorf("%q is not lowercase words with single underscores", word)
+				}
+			})
+		}
+	}
+}
+
+func TestResultReasonFits(t *testing.T) {
+	outcomes := [...]ResultToken{
+		"updated", "updated_not_ready", "not_updated", "not_updated_not_ready", "held", "refused", "unfinished",
+		"", "not updated",
+	}
+	reasons := [...]ResultReason{
+		"already_installed", "target_not_newer", "nothing_pending", "nothing_to_discard", "operation_mismatch",
+		"update_committed", "release_pair_not_supported", "development_build", "set_not_accepted",
+		"cell_never_started", "cell_differs", "history_missing", "names_not_ours", "leftover_unexplained",
+		"not_enough_space", "file_system_not_supported", "processes_not_visible", "busy", "stopped",
+		"step_failed", "discarded", "activation_pending", "settlement_unfinished", "data_held",
+		"lock_lost", "records_not_readable", "process_alive", "state_unclear",
+		"", "other",
+	}
+	type pair struct {
+		outcome ResultToken
+		reason  ResultReason
+	}
+	// M640 point 10.
+	pairs := map[pair]bool{
+		{"refused", "already_installed"}:               true,
+		{"refused", "target_not_newer"}:                true,
+		{"refused", "nothing_pending"}:                 true,
+		{"refused", "nothing_to_discard"}:              true,
+		{"refused", "operation_mismatch"}:              true,
+		{"refused", "update_committed"}:                true,
+		{"refused", "release_pair_not_supported"}:      true,
+		{"refused", "development_build"}:               true,
+		{"refused", "set_not_accepted"}:                true,
+		{"refused", "cell_never_started"}:              true,
+		{"refused", "cell_differs"}:                    true,
+		{"refused", "history_missing"}:                 true,
+		{"refused", "names_not_ours"}:                  true,
+		{"refused", "leftover_unexplained"}:            true,
+		{"refused", "not_enough_space"}:                true,
+		{"refused", "file_system_not_supported"}:       true,
+		{"refused", "processes_not_visible"}:           true,
+		{"refused", "busy"}:                            true,
+		{"refused", "stopped"}:                         true,
+		{"not_updated", "step_failed"}:                 true,
+		{"not_updated", "stopped"}:                     true,
+		{"not_updated", "discarded"}:                   true,
+		{"not_updated_not_ready", "step_failed"}:       true,
+		{"not_updated_not_ready", "stopped"}:           true,
+		{"not_updated_not_ready", "discarded"}:         true,
+		{"held", "activation_pending"}:                 true,
+		{"updated", ""}:                                true,
+		{"updated_not_ready", "settlement_unfinished"}: true,
+		{"updated_not_ready", "data_held"}:             true,
+		{"unfinished", "busy"}:                         true,
+		{"unfinished", "lock_lost"}:                    true,
+		{"unfinished", "records_not_readable"}:         true,
+		{"unfinished", "process_alive"}:                true,
+		{"unfinished", "state_unclear"}:                true,
+	}
+	asked, found := 0, 0
+	for _, outcome := range outcomes {
+		for _, reason := range reasons {
+			asked++
+			if pairs[pair{outcome, reason}] {
+				found++
+			}
+			if got, want := ResultReasonFits(outcome, reason), pairs[pair{outcome, reason}]; got != want {
+				t.Errorf("outcome %q with reason %q fits = %t, want %t", outcome, reason, got, want)
+			}
+		}
+	}
+	if asked != 9*30 || found != 34 || len(pairs) != 34 {
+		t.Fatalf("asked %d pairs and found %d of %d, want 270 and 34 of 34", asked, found, len(pairs))
 	}
 }
 
@@ -93,16 +216,16 @@ func TestFinalUpdateResultProduct(t *testing.T) {
 	// seen during settlement. Unlisted combinations are unfinished.
 	table := map[ResultDirection]map[ResultDirection]tableCell{
 		ResultDirectionAbort: {
-			ResultDirectionUnknown: {"not updated, not ready", "not updated, not ready"},
-			ResultDirectionAbort:   {"not updated, not ready", "not updated"},
+			ResultDirectionUnknown: {"not_updated_not_ready", "not_updated_not_ready"},
+			ResultDirectionAbort:   {"not_updated_not_ready", "not_updated"},
 		},
 		ResultDirectionHeld: {
 			ResultDirectionUnknown: {"held", "held"},
 			ResultDirectionHeld:    {"held", "held"},
 		},
 		ResultDirectionForward: {
-			ResultDirectionUnknown: {"updated, not ready", "updated, not ready"},
-			ResultDirectionForward: {"updated, not ready", "updated"},
+			ResultDirectionUnknown: {"updated_not_ready", "updated_not_ready"},
+			ResultDirectionForward: {"updated_not_ready", "updated"},
 		},
 		ResultDirectionRefused: {
 			ResultDirectionUnknown: {"refused", "refused"},
@@ -151,7 +274,7 @@ func TestFinalUpdateResultProduct(t *testing.T) {
 					for _, command := range commands {
 						for _, ownDiscard := range discards {
 							wantSuccess := want == "updated" && command == ResultApply ||
-								want == "not updated" && command == ResultDiscard && ownDiscard
+								want == "not_updated" && command == ResultDiscard && ownDiscard
 							got, success := FinalUpdateResult(command, journal, settlement, ownDiscard)
 							if string(got) != want || success != wantSuccess {
 								t.Fatalf("row %d, command %d, own discard %t, journal %v, settlement %v: got (%q, %t), want (%q, %t)",
@@ -215,23 +338,23 @@ func TestFinalUpdateResultRules(t *testing.T) {
 		}, "unfinished", false},
 		{"journal-comparison-unknown", committed, func(o *observed) { o.journal.Comparison = ResultUnknown }, "unfinished", false},
 		{"journal-comparison-absent", committed, func(o *observed) { o.journal.Comparison = ResultAbsent }, "unfinished", false},
-		{"settlement-direction-unknown", committed, func(o *observed) { o.settlement.Direction = ResultDirectionUnknown }, "updated, not ready", false},
-		{"pending-unknown", committed, func(o *observed) { o.settlement.NoPendingUpdateFenceOrActivatingRow = ResultUnknown }, "updated, not ready", false},
-		{"selection-unknown", committed, func(o *observed) { o.settlement.Selection = ResultUnknown }, "updated, not ready", false},
-		{"entry-and-binding-unknown", committed, func(o *observed) { o.settlement.EntryAndApplicableBinding = ResultUnknown }, "updated, not ready", false},
-		{"database-and-manifest-unknown", committed, func(o *observed) { o.settlement.DatabaseAndManifest = ResultUnknown }, "updated, not ready", false},
-		{"reference-and-terminal-unknown", committed, func(o *observed) { o.settlement.RetainedReferenceAndTerminalEvidence = ResultUnknown }, "updated, not ready", false},
-		{"candidate-departure-unknown", committed, func(o *observed) { o.settlement.CandidateDeparture = ResultUnknown }, "updated, not ready", false},
-		{"stopped-unknown", committed, func(o *observed) { o.settlement.Stopped = ResultUnknown }, "updated, not ready", false},
-		{"stopped-outside", committed, func(o *observed) { o.settlement.Stopped = 255 }, "updated, not ready", false},
-		{"open-forward", committed, func(o *observed) { o.settlement.Stopped = ResultAbsent }, "updated, not ready", false},
+		{"settlement-direction-unknown", committed, func(o *observed) { o.settlement.Direction = ResultDirectionUnknown }, "updated_not_ready", false},
+		{"pending-unknown", committed, func(o *observed) { o.settlement.NoPendingUpdateFenceOrActivatingRow = ResultUnknown }, "updated_not_ready", false},
+		{"selection-unknown", committed, func(o *observed) { o.settlement.Selection = ResultUnknown }, "updated_not_ready", false},
+		{"entry-and-binding-unknown", committed, func(o *observed) { o.settlement.EntryAndApplicableBinding = ResultUnknown }, "updated_not_ready", false},
+		{"database-and-manifest-unknown", committed, func(o *observed) { o.settlement.DatabaseAndManifest = ResultUnknown }, "updated_not_ready", false},
+		{"reference-and-terminal-unknown", committed, func(o *observed) { o.settlement.RetainedReferenceAndTerminalEvidence = ResultUnknown }, "updated_not_ready", false},
+		{"candidate-departure-unknown", committed, func(o *observed) { o.settlement.CandidateDeparture = ResultUnknown }, "updated_not_ready", false},
+		{"stopped-unknown", committed, func(o *observed) { o.settlement.Stopped = ResultUnknown }, "updated_not_ready", false},
+		{"stopped-outside", committed, func(o *observed) { o.settlement.Stopped = 255 }, "updated_not_ready", false},
+		{"open-forward", committed, func(o *observed) { o.settlement.Stopped = ResultAbsent }, "updated_not_ready", false},
 		{"committed-apply", committed, nil, "updated", true},
 		{"committed-status", committed, func(o *observed) { o.command = ResultStatus }, "updated", false},
 		{"committed-discard", committed, func(o *observed) { o.command = ResultDiscard }, "updated", false},
-		{"own-completed-discard", aborted, nil, "not updated", true},
-		{"completed-abort-apply", aborted, func(o *observed) { o.command = ResultApply }, "not updated", false},
-		{"other-discard", aborted, func(o *observed) { o.ownDiscard = false }, "not updated", false},
-		{"open-abort", aborted, func(o *observed) { o.settlement.Stopped = ResultAbsent }, "not updated, not ready", false},
+		{"own-completed-discard", aborted, nil, "not_updated", true},
+		{"completed-abort-apply", aborted, func(o *observed) { o.command = ResultApply }, "not_updated", false},
+		{"other-discard", aborted, func(o *observed) { o.ownDiscard = false }, "not_updated", false},
+		{"open-abort", aborted, func(o *observed) { o.settlement.Stopped = ResultAbsent }, "not_updated_not_ready", false},
 		{"exact-hold", committed, func(o *observed) {
 			o.journal.Direction = ResultDirectionHeld
 			o.settlement = SettlementObservation{}

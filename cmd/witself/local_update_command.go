@@ -1,11 +1,16 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"io"
 	"path/filepath"
 	"slices"
+	"strings"
+
+	"github.com/witwave-ai/witself/internal/localcell/install"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 const localUpdateDiscardConfirmation = "discard-pending-update"
@@ -86,4 +91,151 @@ func localUpdateCommand(args []string, adapter func(localUpdateRequest) int, std
 		return 0
 	}
 	return 2
+}
+
+// localUpdateReceipt leaves the reason out only for updated, which has none.
+type localUpdateReceipt struct {
+	Operation       string `json:"operation"`
+	Outcome         string `json:"outcome"`
+	Reason          string `json:"reason,omitempty"`
+	InstallationID  string `json:"installation_id,omitempty"`
+	UpdateOperation string `json:"update_operation,omitempty"`
+	Message         string `json:"message,omitempty"`
+}
+
+// localUpdateAnswer makes the adapter that runs update once and prints its
+// answer. A development build never reaches update.
+func localUpdateAnswer(update func(localUpdateRequest) install.UpdateResult, out io.Writer) func(localUpdateRequest) int {
+	return func(r localUpdateRequest) int {
+		if r.releaseTag == "" {
+			return localUpdatePrint(r, localUpdateDevelopmentBuild(), out)
+		}
+		return localUpdatePrint(r, update(r), out)
+	}
+}
+
+func localUpdateDevelopmentBuild() install.UpdateResult {
+	return install.UpdateResult{Token: update.ResultRefused, Reason: update.ReasonDevelopmentBuild}
+}
+
+// localUpdatePrint closes the answer, prints its one line and gives the exit
+// code. Only here is the pair of outcome and reason judged.
+func localUpdatePrint(r localUpdateRequest, got install.UpdateResult, out io.Writer) int {
+	if !update.ResultReasonFits(got.Token, got.Reason) || got.Token == update.ResultHeld && got.Operation == "" {
+		got.Token, got.Reason, got.Success = update.ResultUnfinished, update.ReasonStateUnclear, false
+	}
+	message, next := localUpdateSentences(got)
+	if got.Stopped && got.Reason != update.ReasonStopped {
+		message += " The command was stopped while it worked."
+	}
+	if got.SetUnused {
+		target := got.Target
+		if target == "" {
+			target = "the new release"
+		}
+		message += " The component set given with --set was not used, because the update to " + target + " was already open. When that one is finished, run this command again for the set."
+	}
+	err := json.NewEncoder(out).Encode(localUpdateReceipt{
+		Operation: "update_" + r.operation, Outcome: string(got.Token), Reason: string(got.Reason),
+		InstallationID: got.InstallationID, UpdateOperation: got.Operation, Message: message + " " + next,
+	})
+	completed := r.operation == "apply" && got.Token == update.ResultUpdated ||
+		r.operation == "discard" && got.Token == update.ResultNotUpdated && got.Reason == update.ReasonDiscarded
+	if err != nil || !got.Success || !completed {
+		return 1
+	}
+	return 0
+}
+
+// localUpdateSentences says what stands now and the one next step. Both are
+// empty for a pair that has no row here. A refusal can follow the correction
+// of an earlier update's name, so no row says that nothing was changed there.
+func localUpdateSentences(got install.UpdateResult) (now, next string) {
+	const (
+		begin   = "No update was started. The installed release and its data are as before. "
+		renew   = "Renew this program with witself update, then run witself local update apply with the component set of its new release."
+		finish  = "Run witself local update apply without --set to finish this before you start the cell."
+		once    = "Run witself local update apply without --set once more. If it says the same, run witself local status."
+		keep    = " The data is kept inside the installation's folder; do not delete journal/."
+		unknown = " It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/."
+		folder  = "Keep the installation's folder as it is, and do not delete journal/."
+		plain   = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789./-_"
+	)
+	// A tag that nobody has read gets a name, and another one where it begins a sentence.
+	target, firstTarget, thisRelease := got.Target, got.Target, got.Target
+	reader := "Run witself local update apply without --set with the witself program of " + got.Target + "."
+	if got.Target == "" {
+		target, firstTarget, thisRelease = "the new release", "The new release", "This release"
+		reader = "Renew this program with witself update, then run witself local update apply without --set."
+	}
+	installed, firstInstalled := got.Installed, got.Installed
+	if got.Installed == "" {
+		installed, firstInstalled = "the earlier release", "The earlier release"
+	}
+	start := "Start it with witself local start, or with witself local register if a unit is registered."
+	stop := "Stop it or wait until it has ended, then run this command again."
+	if got.Registration != "" {
+		record := install.RepairResult{Registration: got.Registration, Unit: got.Unit, DesiredState: got.DesiredState}
+		start, stop = localRepairNext(record), localRepairStopHost(record)
+	}
+	// Anybody can have made the name, so only a plain one is printed.
+	leftover, move := got.Object+" in the installation's folder", "Move only this one out of the installation's folder, then run this command again."
+	if got.Object == "" || len(got.Object) > 200 || strings.Trim(got.Object, plain) != "" {
+		leftover, move = "A name in journal/updates", folder
+	}
+	again := "Run witself local update apply without --set once more. If it says the same, keep the installation's folder as it is."
+	if got.NoSpace {
+		again = "Free some space on its file system, then run witself local update apply without --set."
+	}
+	back := firstInstalled + " is still installed, with its own database. The cell is stopped."
+	open := firstInstalled + " is still the selected release, with its own database. Taking the update back is not finished." + keep
+	row := map[update.ResultToken]map[update.ResultReason][2]string{
+		update.ResultRefused: {
+			update.ReasonAlreadyInstalled:        {begin + thisRelease + " is already installed.", renew},
+			update.ReasonTargetNotNewer:          {begin + "The component set is not newer than the newest one that this installation has ever accepted, and that one can be newer than the installed release.", renew},
+			update.ReasonReleasePairNotSupported: {begin + "This program cannot update " + installed + " to " + target + ". A release whose update was discarded once cannot be installed by a second update either.", renew},
+			update.ReasonSetNotAccepted:          {begin + "The component set given with --set is incomplete, damaged, or not the set of this program's release for this system.", "Get the component set of this program's release again, then run this command again."},
+			update.ReasonCellNeverStarted:        {begin + "No finished start is recorded for this cell, so there is no database to carry over.", start + " Stop it when it is ready, then run this command again."},
+			update.ReasonCellDiffers:             {begin + "The cell is not in a state from which an update can begin.", "Run witself local repair with the same --root. If it finds no fault, start the cell once, stop it, and run this command again."},
+			update.ReasonHistoryMissing:          {begin + "The records of earlier updates in journal/ are missing or do not belong to the installed release, and no command of this release restores them.", folder},
+			update.ReasonNamesNotOurs:            {begin + "The name witself-service-host or the record service/binding.json is not this installation's own.", "Run witself local repair with the same --root; it checks both."},
+			update.ReasonLeftoverUnexplained:     {begin + leftover + " belongs to no update that this command knows, and it was not deleted.", move},
+			update.ReasonNotEnoughSpace:          {begin + "There is too little room in this installation for a copy of the database and the new release.", "Free some space on its file system, then run this command again."},
+			update.ReasonFileSystemNotSupported:  {begin + "An installation can be updated only on one ext4 file system with nothing else mounted inside its folder.", "If something is mounted inside it, unmount that and run this command again. Otherwise keep the installed release."},
+			update.ReasonProcessesNotVisible:     {begin + "This command could not prove that every program of this cell has ended.", "Stop the cell, then run this command again from a login where systemctl --user show --property=Version works. If it says the same, disable the automatic start of the cell, restart the machine, and run this command again before you start the cell."},
+			update.ReasonBusy:                    {begin + "Another command or the service host is using this cell.", stop},
+			update.ReasonStopped:                 {begin + "The command was stopped before an update began.", "Run this command again."},
+			update.ReasonNothingPending:          {"No update is pending.", "To start one, run witself local update apply with --set and the absolute path of the component set of this program's release."},
+			update.ReasonNothingToDiscard:        {"No update waits to be discarded.", "Run witself local update apply without --set: it continues an update that is still open, or says that none is pending."},
+			update.ReasonOperationMismatch:       {"This command discarded nothing. The pending update has another ID than the one given with --operation.", "Run witself local update apply without --set: it continues the pending update, or prints the line that discards it."},
+			update.ReasonUpdateCommitted:         {firstTarget + " is already the selected release, so this update cannot be discarded any more.", "Run witself local update apply without --set to finish the update."},
+			update.ReasonDevelopmentBuild:        {"This program is a development build. Only a released witself starts, continues or discards an update. This command changed nothing.", "Run the same command with a released program."},
+		},
+		update.ResultNotUpdated: {
+			update.ReasonStepFailed: {"The update to " + target + " could not be completed and was taken back. " + back, start},
+			update.ReasonStopped:    {"The command was stopped, and the update to " + target + " was taken back. " + back, start},
+			update.ReasonDiscarded:  {"The interrupted update was discarded. " + back, start},
+		},
+		update.ResultNotUpdatedNotReady: {
+			update.ReasonStepFailed: {"The update to " + target + " could not be completed. " + open, finish},
+			update.ReasonStopped:    {"The command was stopped, and the update to " + target + " was given up. " + open, finish},
+			update.ReasonDiscarded:  {"The interrupted update was discarded. " + open, finish},
+		},
+		update.ResultHeld: {
+			update.ReasonActivationPending: {"The update to " + target + " stopped between its last two steps, and the cell stays closed. " + firstInstalled + " and its own database are still the selected ones." + keep, "To give the update up and keep " + installed + ", run this line with the path of this installation: witself local update discard --root=ABSOLUTE_PATH --operation=" + got.Operation + " --confirm=" + localUpdateDiscardConfirmation},
+		},
+		update.ResultUpdated: {"": {firstTarget + " is installed. The cell is stopped.", start}},
+		update.ResultUpdatedNotReady: {
+			update.ReasonSettlementUnfinished: {firstTarget + " is the selected release, with its new database. The last steps of the update are not finished." + keep, finish},
+			update.ReasonDataHeld:             {firstTarget + " and its new database are the selected ones, but this command could not finish the update." + keep, again},
+		},
+		update.ResultUnfinished: {
+			update.ReasonBusy:               {"Another command or the service host is using this cell." + unknown, stop},
+			update.ReasonLockLost:           {"This command can no longer prove that it alone works on this installation." + unknown, once},
+			update.ReasonRecordsNotReadable: {"This program cannot read a record of this installation." + unknown, reader},
+			update.ReasonProcessAlive:       {"A program of this cell could not be proved to have ended." + unknown, once},
+			update.ReasonStateUnclear:       {"The records of this installation do not fit together, or this command could not read all of them." + unknown, once},
+		},
+	}[got.Token][got.Reason]
+	return row[0], row[1]
 }

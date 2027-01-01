@@ -59,20 +59,20 @@ type SettlementObservation struct {
 // ResultToken is the public final outcome, without an exit code or advice.
 type ResultToken string
 
-// These tokens are the complete outcome vocabulary.
+// These tokens are the complete outcome vocabulary and the words on the
+// command's printed line.
 const (
 	ResultUpdated            ResultToken = "updated"
-	ResultUpdatedNotReady    ResultToken = "updated, not ready"
-	ResultNotUpdated         ResultToken = "not updated"
-	ResultNotUpdatedNotReady ResultToken = "not updated, not ready"
+	ResultUpdatedNotReady    ResultToken = "updated_not_ready"
+	ResultNotUpdated         ResultToken = "not_updated"
+	ResultNotUpdatedNotReady ResultToken = "not_updated_not_ready"
 	ResultHeld               ResultToken = "held"
 	ResultRefused            ResultToken = "refused"
 	ResultUnfinished         ResultToken = "unfinished"
 )
 
-// ResultReason is a word from the closed result table. ADMITUPDATE2 adds the
-// remaining admission words. Order 35b adds the rest of the table, sentences
-// and advice.
+// ResultReason is a word from the closed result table, the second word on the
+// command's printed line. ResultReasonFits is that table.
 type ResultReason string
 
 // These are the result reasons used by local source admission.
@@ -103,6 +103,53 @@ const (
 
 // ReasonStepFailed says that a step of an open update failed in a good hold.
 const ReasonStepFailed ResultReason = "step_failed"
+
+// These are the remaining reasons: the other answers to a continuation or a
+// discard, and the ends of an opened update.
+const (
+	ReasonNothingPending       ResultReason = "nothing_pending"
+	ReasonNothingToDiscard     ResultReason = "nothing_to_discard"
+	ReasonOperationMismatch    ResultReason = "operation_mismatch"
+	ReasonUpdateCommitted      ResultReason = "update_committed"
+	ReasonDiscarded            ResultReason = "discarded"
+	ReasonActivationPending    ResultReason = "activation_pending"
+	ReasonSettlementUnfinished ResultReason = "settlement_unfinished"
+	ReasonDataHeld             ResultReason = "data_held"
+	ReasonProcessAlive         ResultReason = "process_alive"
+)
+
+// ResultReasonFits reports whether the closed table has this reason for this
+// outcome. Only ResultUpdated stands without a reason.
+func ResultReasonFits(token ResultToken, reason ResultReason) bool {
+	switch token {
+	case ResultRefused:
+		switch reason {
+		case ReasonAlreadyInstalled, ReasonTargetNotNewer, ReasonNothingPending, ReasonNothingToDiscard,
+			ReasonOperationMismatch, ReasonUpdateCommitted, ReasonReleasePairNotSupported,
+			ReasonDevelopmentBuild, ReasonSetNotAccepted, ReasonCellNeverStarted, ReasonCellDiffers,
+			ReasonHistoryMissing, ReasonNamesNotOurs, ReasonLeftoverUnexplained, ReasonNotEnoughSpace,
+			ReasonFileSystemNotSupported, ReasonProcessesNotVisible, ReasonBusy, ReasonStopped:
+			return true
+		}
+	case ResultNotUpdated, ResultNotUpdatedNotReady:
+		switch reason {
+		case ReasonStepFailed, ReasonStopped, ReasonDiscarded:
+			return true
+		}
+	case ResultHeld:
+		return reason == ReasonActivationPending
+	case ResultUpdated:
+		return reason == ""
+	case ResultUpdatedNotReady:
+		return reason == ReasonSettlementUnfinished || reason == ReasonDataHeld
+	case ResultUnfinished:
+		switch reason {
+		case ReasonBusy, ReasonLockLost, ReasonRecordsNotReadable, ReasonProcessAlive, ReasonStateUnclear:
+			return true
+		}
+	}
+	return false
+}
 
 // Refusal carries the closed answer and its private cause. Object, when set,
 // is a name relative to the installation.

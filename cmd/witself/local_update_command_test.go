@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/witwave-ai/witself/internal/localcell/install"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/version"
 )
@@ -267,6 +269,446 @@ func localUpdateTestRequest(t *testing.T, got, want localUpdateRequest) {
 	}
 }
 
+// localUpdateTestPending is the open update. It is never the ID that is typed.
+const localUpdateTestPending = "update_ponmlkjihgfedcba"
+
+// localUpdateTestMessages are the whole messages for a value of
+// localUpdateTestValue, one for each pair of the closed table.
+var localUpdateTestMessages = []struct{ outcome, reason, message string }{
+	{"refused", "already_installed", "No update was started. The installed release and its data are as before. v0.0.348 is already installed. Renew this program with witself update, then run witself local update apply with the component set of its new release."},
+	{"refused", "target_not_newer", "No update was started. The installed release and its data are as before. The component set is not newer than the newest one that this installation has ever accepted, and that one can be newer than the installed release. Renew this program with witself update, then run witself local update apply with the component set of its new release."},
+	{"refused", "release_pair_not_supported", "No update was started. The installed release and its data are as before. This program cannot update v0.0.347 to v0.0.348. A release whose update was discarded once cannot be installed by a second update either. Renew this program with witself update, then run witself local update apply with the component set of its new release."},
+	{"refused", "set_not_accepted", "No update was started. The installed release and its data are as before. The component set given with --set is incomplete, damaged, or not the set of this program's release for this system. Get the component set of this program's release again, then run this command again."},
+	{"refused", "cell_never_started", "No update was started. The installed release and its data are as before. No finished start is recorded for this cell, so there is no database to carry over. No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start. Stop it when it is ready, then run this command again."},
+	{"refused", "cell_differs", "No update was started. The installed release and its data are as before. The cell is not in a state from which an update can begin. Run witself local repair with the same --root. If it finds no fault, start the cell once, stop it, and run this command again."},
+	{"refused", "history_missing", "No update was started. The installed release and its data are as before. The records of earlier updates in journal/ are missing or do not belong to the installed release, and no command of this release restores them. Keep the installation's folder as it is, and do not delete journal/."},
+	{"refused", "names_not_ours", "No update was started. The installed release and its data are as before. The name witself-service-host or the record service/binding.json is not this installation's own. Run witself local repair with the same --root; it checks both."},
+	{"refused", "leftover_unexplained", "No update was started. The installed release and its data are as before. journal/updates/x.json in the installation's folder belongs to no update that this command knows, and it was not deleted. Move only this one out of the installation's folder, then run this command again."},
+	{"refused", "not_enough_space", "No update was started. The installed release and its data are as before. There is too little room in this installation for a copy of the database and the new release. Free some space on its file system, then run this command again."},
+	{"refused", "file_system_not_supported", "No update was started. The installed release and its data are as before. An installation can be updated only on one ext4 file system with nothing else mounted inside its folder. If something is mounted inside it, unmount that and run this command again. Otherwise keep the installed release."},
+	{"refused", "processes_not_visible", "No update was started. The installed release and its data are as before. This command could not prove that every program of this cell has ended. Stop the cell, then run this command again from a login where systemctl --user show --property=Version works. If it says the same, disable the automatic start of the cell, restart the machine, and run this command again before you start the cell."},
+	{"refused", "busy", "No update was started. The installed release and its data are as before. Another command or the service host is using this cell. If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. Then run this command again."},
+	{"refused", "stopped", "No update was started. The installed release and its data are as before. The command was stopped before an update began. Run this command again."},
+	{"refused", "nothing_pending", "No update is pending. To start one, run witself local update apply with --set and the absolute path of the component set of this program's release."},
+	{"refused", "nothing_to_discard", "No update waits to be discarded. Run witself local update apply without --set: it continues an update that is still open, or says that none is pending."},
+	{"refused", "operation_mismatch", "This command discarded nothing. The pending update has another ID than the one given with --operation. Run witself local update apply without --set: it continues the pending update, or prints the line that discards it."},
+	{"refused", "update_committed", "v0.0.348 is already the selected release, so this update cannot be discarded any more. Run witself local update apply without --set to finish the update."},
+	{"refused", "development_build", "This program is a development build. Only a released witself starts, continues or discards an update. This command changed nothing. Run the same command with a released program."},
+	{"not_updated", "step_failed", "The update to v0.0.348 could not be completed and was taken back. v0.0.347 is still installed, with its own database. The cell is stopped. No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."},
+	{"not_updated", "stopped", "The command was stopped, and the update to v0.0.348 was taken back. v0.0.347 is still installed, with its own database. The cell is stopped. No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."},
+	{"not_updated", "discarded", "The interrupted update was discarded. v0.0.347 is still installed, with its own database. The cell is stopped. No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."},
+	{"not_updated_not_ready", "step_failed", "The update to v0.0.348 could not be completed. v0.0.347 is still the selected release, with its own database. Taking the update back is not finished. The data is kept inside the installation's folder; do not delete journal/. Run witself local update apply without --set to finish this before you start the cell."},
+	{"not_updated_not_ready", "stopped", "The command was stopped, and the update to v0.0.348 was given up. v0.0.347 is still the selected release, with its own database. Taking the update back is not finished. The data is kept inside the installation's folder; do not delete journal/. Run witself local update apply without --set to finish this before you start the cell."},
+	{"not_updated_not_ready", "discarded", "The interrupted update was discarded. v0.0.347 is still the selected release, with its own database. Taking the update back is not finished. The data is kept inside the installation's folder; do not delete journal/. Run witself local update apply without --set to finish this before you start the cell."},
+	{"held", "activation_pending", "The update to v0.0.348 stopped between its last two steps, and the cell stays closed. v0.0.347 and its own database are still the selected ones. The data is kept inside the installation's folder; do not delete journal/. To give the update up and keep v0.0.347, run this line with the path of this installation: witself local update discard --root=ABSOLUTE_PATH --operation=update_ponmlkjihgfedcba --confirm=discard-pending-update"},
+	{"updated", "", "v0.0.348 is installed. The cell is stopped. No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."},
+	{"updated_not_ready", "settlement_unfinished", "v0.0.348 is the selected release, with its new database. The last steps of the update are not finished. The data is kept inside the installation's folder; do not delete journal/. Run witself local update apply without --set to finish this before you start the cell."},
+	{"updated_not_ready", "data_held", "v0.0.348 and its new database are the selected ones, but this command could not finish the update. The data is kept inside the installation's folder; do not delete journal/. Run witself local update apply without --set once more. If it says the same, keep the installation's folder as it is."},
+	{"unfinished", "busy", "Another command or the service host is using this cell. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. Then run this command again."},
+	{"unfinished", "lock_lost", "This command can no longer prove that it alone works on this installation. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. Run witself local update apply without --set once more. If it says the same, run witself local status."},
+	{"unfinished", "records_not_readable", "This program cannot read a record of this installation. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. Run witself local update apply without --set with the witself program of v0.0.348."},
+	{"unfinished", "process_alive", "A program of this cell could not be proved to have ended. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. Run witself local update apply without --set once more. If it says the same, run witself local status."},
+	{"unfinished", "state_unclear", "The records of this installation do not fit together, or this command could not read all of them. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. Run witself local update apply without --set once more. If it says the same, run witself local status."},
+}
+
+// localUpdateTestValue has every text member set and the registration read.
+func localUpdateTestValue(outcome, reason string) install.UpdateResult {
+	return install.UpdateResult{
+		Token: update.ResultToken(outcome), Reason: update.ResultReason(reason),
+		InstallationID: liID, Operation: localUpdateTestPending,
+		Installed: "v0.0.347", Target: "v0.0.348", Object: "journal/updates/x.json",
+		Registration: install.RepairUnregistered, DesiredState: "running",
+	}
+}
+
+// localUpdateTestForm is one accepted form of the command and its request.
+type localUpdateTestForm struct {
+	args []string
+	want localUpdateRequest
+}
+
+type localUpdateTestForms struct {
+	parent                     string
+	start, continuing, discard localUpdateTestForm
+}
+
+func localUpdateTestSetup(t *testing.T) localUpdateTestForms {
+	t.Helper()
+	localUpdateTestBuild(t, "0.0.348")
+	parent, root := lcaRoot(t)
+	dir := filepath.Join(parent, "component set")
+	rootArg := "--root=" + root
+	return localUpdateTestForms{
+		parent: parent,
+		start: localUpdateTestForm{[]string{"apply", rootArg, "--set=" + dir},
+			localUpdateRequest{operation: "apply", intent: "start", root: root, setDir: dir, releaseTag: "v0.0.348"}},
+		continuing: localUpdateTestForm{[]string{"apply", rootArg},
+			localUpdateRequest{operation: "apply", intent: "continue", root: root, releaseTag: "v0.0.348"}},
+		discard: localUpdateTestForm{[]string{"discard", rootArg, "--operation=" + localUpdateTestID, "--confirm=discard-pending-update"},
+			localUpdateRequest{operation: "discard", root: root, operationID: localUpdateTestID, confirm: "discard-pending-update", releaseTag: "v0.0.348"}},
+	}
+}
+
+// localUpdateTestPrinted runs the command with an update that gives value. It
+// checks what holds for every accepted run and returns the one line without its
+// line feed, the exit code and the number of updates.
+func localUpdateTestPrinted(t *testing.T, form localUpdateTestForm, value install.UpdateResult) (line string, code, calls int) {
+	t.Helper()
+	stdout, stderr, code := capturePlanCLI(t, func() int {
+		return localUpdateCommand(form.args, localUpdateAnswer(func(got localUpdateRequest) install.UpdateResult {
+			calls++
+			localUpdateTestRequest(t, got, form.want)
+			return value
+		}, os.Stdout), os.Stderr)
+	})
+	if stderr != "" {
+		t.Error("an accepted command wrote to stderr")
+	}
+	line, rest, ended := strings.Cut(stdout, "\n")
+	if !ended || rest != "" {
+		t.Error("the answer is not one line with one line feed")
+	}
+	// A Windows path has its backslashes doubled on the line.
+	text := strings.ReplaceAll(line, `\\`, `\`)
+	for _, typed := range []string{form.want.root, filepath.Join(filepath.Dir(form.want.root), "component set"), localUpdateTestID} {
+		if strings.Contains(text, typed) {
+			t.Error("the answer repeats a typed value")
+		}
+	}
+	return line, code, calls
+}
+
+func localUpdateTestLine(t *testing.T, form localUpdateTestForm, value install.UpdateResult, wantLine string, wantCode int) string {
+	t.Helper()
+	line, code, calls := localUpdateTestPrinted(t, form, value)
+	if calls != 1 {
+		t.Errorf("update ran %d times, want once", calls)
+	}
+	if line != wantLine {
+		t.Errorf("line = %s\nwant   %s", line, wantLine)
+	}
+	if code != wantCode {
+		t.Errorf("exit = %d, want %d", code, wantCode)
+	}
+	return line
+}
+
+// localUpdateTestJSON writes the expected line for a value with both IDs.
+func localUpdateTestJSON(operation, outcome, reason, message string) string {
+	if reason != "" {
+		reason = `"reason":"` + reason + `",`
+	}
+	return `{"operation":"` + operation + `","outcome":"` + outcome + `",` + reason + `"installation_id":"` + liID +
+		`","update_operation":"update_ponmlkjihgfedcba","message":"` + message + `"}`
+}
+
+// The product of the 34 pairs, both verbs and both values of Success: 136 cases,
+// and exactly the two in succeeds exit 0.
+func TestLocalUpdateAnswerPairs(t *testing.T) {
+	forms := localUpdateTestSetup(t)
+	before := lcaTree(t, forms.parent)
+	table := map[string]string{
+		"refused": "already_installed target_not_newer nothing_pending nothing_to_discard operation_mismatch update_committed " +
+			"release_pair_not_supported development_build set_not_accepted cell_never_started cell_differs history_missing " +
+			"names_not_ours leftover_unexplained not_enough_space file_system_not_supported processes_not_visible busy stopped",
+		"not_updated":           "step_failed stopped discarded",
+		"not_updated_not_ready": "step_failed stopped discarded",
+		"held":                  "activation_pending",
+		"updated_not_ready":     "settlement_unfinished data_held",
+		"unfinished":            "busy lock_lost records_not_readable process_alive state_unclear",
+	}
+	want := map[[2]string]bool{{"updated", ""}: true}
+	for outcome, reasons := range table {
+		for _, reason := range strings.Fields(reasons) {
+			want[[2]string{outcome, reason}] = true
+		}
+	}
+	succeeds := map[string]bool{
+		"updated//apply/true":                true,
+		"not_updated/discarded/discard/true": true,
+	}
+	seen := map[[2]string]bool{}
+	for _, row := range localUpdateTestMessages {
+		seen[[2]string{row.outcome, row.reason}] = true
+		t.Run(row.outcome+"_"+row.reason, func(t *testing.T) {
+			for _, form := range []localUpdateTestForm{forms.start, forms.discard} {
+				for _, success := range []bool{true, false} {
+					name := form.want.operation + "/" + strconv.FormatBool(success)
+					wantCode := 1
+					if succeeds[row.outcome+"/"+row.reason+"/"+name] {
+						wantCode = 0
+					}
+					t.Run(name, func(t *testing.T) {
+						value := localUpdateTestValue(row.outcome, row.reason)
+						value.Success = success
+						line := localUpdateTestLine(t, form, value, localUpdateTestJSON("update_"+form.want.operation, row.outcome, row.reason, row.message), wantCode)
+						localUpdateTestMembers(t, line)
+					})
+				}
+			}
+		})
+	}
+	if !maps.Equal(seen, want) || len(localUpdateTestMessages) != 34 || len(succeeds) != 2 {
+		t.Errorf("%d rows for %d pairs, want one for each of the 34 of the closed table", len(localUpdateTestMessages), len(seen))
+	}
+	if !maps.Equal(before, lcaTree(t, forms.parent)) {
+		t.Error("the answer changed the cell tree")
+	}
+}
+
+// localUpdateTestMembers checks the form of a line whose value had every member.
+func localUpdateTestMembers(t *testing.T, line string) {
+	t.Helper()
+	var got struct {
+		Operation       *string `json:"operation"`
+		Outcome         *string `json:"outcome"`
+		Reason          *string `json:"reason"`
+		InstallationID  *string `json:"installation_id"`
+		UpdateOperation *string `json:"update_operation"`
+		Message         *string `json:"message"`
+	}
+	decoder := json.NewDecoder(strings.NewReader(line))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&got); err != nil {
+		t.Fatalf("the line does not have the closed form: %v", err)
+	}
+	if got.Operation == nil || got.Outcome == nil || got.InstallationID == nil || got.UpdateOperation == nil || got.Message == nil {
+		t.Fatal("the line lacks a member")
+	}
+	if (got.Reason == nil) != (*got.Outcome == "updated") {
+		t.Error("only updated stands without a reason")
+	}
+}
+
+func TestLocalUpdateAnswerParts(t *testing.T) {
+	forms := localUpdateTestSetup(t)
+	const (
+		unit     = "witself-cell-" + liID + ".service"
+		unknown  = "It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. "
+		busy     = "Another command or the service host is using this cell. " + unknown
+		ctrlC    = "If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. "
+		begin    = "No update was started. The installed release and its data are as before. "
+		nameless = begin + "A name in journal/updates belongs to no update that this command knows, and it was not deleted. Keep the installation's folder as it is, and do not delete journal/."
+		held     = "v0.0.348 and its new database are the selected ones, but this command could not finish the update. The data is kept inside the installation's folder; do not delete journal/. "
+		noUnit   = "No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."
+	)
+	registration := func(state install.RepairRegistration, desired string) func(*install.UpdateResult) {
+		return func(r *install.UpdateResult) {
+			r.Registration, r.DesiredState = state, desired
+			if state == install.RepairRegistered {
+				r.Unit = unit
+			}
+		}
+	}
+	untagged := func(r *install.UpdateResult) { r.Installed, r.Target = "", "" }
+	object := func(name string) func(*install.UpdateResult) {
+		return func(r *install.UpdateResult) { r.Object = name }
+	}
+	long := strings.Repeat("a", 200)
+	for _, tc := range []struct {
+		name, outcome, reason string
+		change                func(*install.UpdateResult)
+		message               string
+	}{
+		{"start_recorded_running", "updated", "", registration(install.RepairRegistered, "running"),
+			"v0.0.348 is installed. The cell is stopped. If the recorded unit is enabled, the cell starts at the next login. To start it now, run witself local register."},
+		{"start_recorded_stopped", "updated", "", registration(install.RepairRegistered, "stopped"),
+			"v0.0.348 is installed. The cell is stopped. The cell stays stopped: at the next login an enabled unit starts only the service host. To start the cell now, run witself local register."},
+		{"start_no_unit", "updated", "", registration(install.RepairUnregistered, "running"),
+			"v0.0.348 is installed. The cell is stopped. " + noUnit},
+		{"start_unreadable", "updated", "", registration(install.RepairRegistrationUnreadable, ""),
+			"v0.0.348 is installed. The cell is stopped. The registration record cannot be read, so no command is named here for starting the cell."},
+		{"start_unread", "updated", "", registration("", ""),
+			"v0.0.348 is installed. The cell is stopped. Start it with witself local start, or with witself local register if a unit is registered."},
+		{"stop_recorded", "unfinished", "busy", registration(install.RepairRegistered, "running"),
+			busy + ctrlC + "Only if the recorded unit runs this installation's host instead, run systemctl --user stop " + unit + ". This command did not ask the service manager, so check the unit first. Then run this command again."},
+		{"stop_no_unit", "unfinished", "busy", registration(install.RepairUnregistered, "running"),
+			busy + ctrlC + "Then run this command again."},
+		{"stop_unreadable", "unfinished", "busy", registration(install.RepairRegistrationUnreadable, ""),
+			busy + "The registration record cannot be read, so no unit is named here. " + ctrlC + "Then run this command again."},
+		{"stop_unread", "unfinished", "busy", registration("", ""),
+			busy + "Stop it or wait until it has ended, then run this command again."},
+		{"untagged_updated", "updated", "", untagged,
+			"The new release is installed. The cell is stopped. " + noUnit},
+		{"untagged_not_updated_not_ready", "not_updated_not_ready", "step_failed", untagged,
+			"The update to the new release could not be completed. The earlier release is still the selected release, with its own database. Taking the update back is not finished. The data is kept inside the installation's folder; do not delete journal/. Run witself local update apply without --set to finish this before you start the cell."},
+		{"untagged_held", "held", "activation_pending", untagged,
+			"The update to the new release stopped between its last two steps, and the cell stays closed. The earlier release and its own database are still the selected ones. The data is kept inside the installation's folder; do not delete journal/. To give the update up and keep the earlier release, run this line with the path of this installation: witself local update discard --root=ABSOLUTE_PATH --operation=update_ponmlkjihgfedcba --confirm=discard-pending-update"},
+		{"untagged_already_installed", "refused", "already_installed", untagged,
+			begin + "This release is already installed. Renew this program with witself update, then run witself local update apply with the component set of its new release."},
+		{"untagged_records", "unfinished", "records_not_readable", untagged,
+			"This program cannot read a record of this installation. " + unknown + "Renew this program with witself update, then run witself local update apply without --set."},
+		{"tagged_records", "unfinished", "records_not_readable", nil,
+			"This program cannot read a record of this installation. " + unknown + "Run witself local update apply without --set with the witself program of v0.0.348."},
+		{"data_held_again", "updated_not_ready", "data_held", nil,
+			held + "Run witself local update apply without --set once more. If it says the same, keep the installation's folder as it is."},
+		{"data_held_no_space", "updated_not_ready", "data_held", func(r *install.UpdateResult) { r.NoSpace = true },
+			held + "Free some space on its file system, then run witself local update apply without --set."},
+		{"object", "refused", "leftover_unexplained", object("journal/updates/x.json"),
+			begin + "journal/updates/x.json in the installation's folder belongs to no update that this command knows, and it was not deleted. Move only this one out of the installation's folder, then run this command again."},
+		{"object_200_bytes", "refused", "leftover_unexplained", object(long),
+			begin + long + " in the installation's folder belongs to no update that this command knows, and it was not deleted. Move only this one out of the installation's folder, then run this command again."},
+		{"object_201_bytes", "refused", "leftover_unexplained", object(long + "a"), nameless},
+		{"object_unread", "refused", "leftover_unexplained", object(""), nameless},
+		{"object_line_feed", "refused", "leftover_unexplained", object("journal/updates/x\n.json"), nameless},
+		{"object_blank", "refused", "leftover_unexplained", object("journal/updates/x .json"), nameless},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := localUpdateTestValue(tc.outcome, tc.reason)
+			if tc.change != nil {
+				tc.change(&value)
+			}
+			code := 1
+			if value.Success = tc.outcome == "updated"; value.Success {
+				code = 0
+			}
+			localUpdateTestLine(t, forms.continuing, value, localUpdateTestJSON("update_apply", tc.outcome, tc.reason, tc.message), code)
+		})
+	}
+}
+
+func TestLocalUpdateAnswerAdditions(t *testing.T) {
+	forms := localUpdateTestSetup(t)
+	const (
+		noUnit = "No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."
+		unused = "The component set given with --set was not used, because the update to v0.0.348 was already open. When that one is finished, run this command again for the set. "
+	)
+	for _, tc := range []struct {
+		name, outcome, reason      string
+		stopped, setUnused, tagged bool
+		message                    string
+		code                       int
+	}{
+		{"stopped_updated", "updated", "", true, false, true,
+			"v0.0.348 is installed. The cell is stopped. The command was stopped while it worked. " + noUnit, 0},
+		{"stopped_by_reason", "not_updated", "stopped", true, false, true,
+			"The command was stopped, and the update to v0.0.348 was taken back. v0.0.347 is still installed, with its own database. The cell is stopped. " + noUnit, 1},
+		{"set_unused_updated", "updated", "", false, true, true,
+			"v0.0.348 is installed. The cell is stopped. " + unused + noUnit, 0},
+		{"set_unused_not_updated", "not_updated", "step_failed", false, true, true,
+			"The update to v0.0.348 could not be completed and was taken back. v0.0.347 is still installed, with its own database. The cell is stopped. " + unused + noUnit, 1},
+		{"set_unused_untagged", "updated", "", false, true, false,
+			"The new release is installed. The cell is stopped. The component set given with --set was not used, because the update to the new release was already open. When that one is finished, run this command again for the set. " + noUnit, 0},
+		{"both_held", "held", "activation_pending", true, true, true,
+			"The update to v0.0.348 stopped between its last two steps, and the cell stays closed. v0.0.347 and its own database are still the selected ones. The data is kept inside the installation's folder; do not delete journal/. The command was stopped while it worked. " + unused + "To give the update up and keep v0.0.347, run this line with the path of this installation: witself local update discard --root=ABSOLUTE_PATH --operation=update_ponmlkjihgfedcba --confirm=discard-pending-update", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := localUpdateTestValue(tc.outcome, tc.reason)
+			value.Success = tc.code == 0
+			value.Stopped, value.SetUnused = tc.stopped, tc.setUnused
+			if !tc.tagged {
+				value.Target = ""
+			}
+			localUpdateTestLine(t, forms.start, value, localUpdateTestJSON("update_apply", tc.outcome, tc.reason, tc.message), tc.code)
+		})
+	}
+}
+
+// An answer that the table does not have, and a hold without the ID that its
+// line needs, are closed before they are printed.
+func TestLocalUpdateAnswerCloses(t *testing.T) {
+	forms := localUpdateTestSetup(t)
+	const message = "The records of this installation do not fit together, or this command could not read all of them. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. Run witself local update apply without --set once more. If it says the same, run witself local status."
+	const bare = `{"operation":"update_apply","outcome":"unfinished","reason":"state_unclear","message":"` + message + `"}`
+	full := localUpdateTestJSON("update_apply", "unfinished", "state_unclear", message)
+	withoutID := localUpdateTestValue("held", "activation_pending")
+	withoutID.Operation = ""
+	for _, tc := range []struct {
+		name  string
+		value install.UpdateResult
+		want  string
+	}{
+		{"updated_stopped", localUpdateTestValue("updated", "stopped"), full},
+		{"held_lock_lost", localUpdateTestValue("held", "lock_lost"), full},
+		{"refused_without_reason", localUpdateTestValue("refused", ""), full},
+		{"foreign_words", localUpdateTestValue("private detail", "private detail"), full},
+		{"zero", install.UpdateResult{}, bare},
+		{"held_without_id", withoutID, strings.Replace(full, `"update_operation":"update_ponmlkjihgfedcba",`, "", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name != "zero" {
+				tc.value.Success = true
+			}
+			localUpdateTestLine(t, forms.continuing, tc.value, tc.want, 1)
+		})
+	}
+}
+
+// A person copies the end of the message and puts in the path.
+func TestLocalUpdateAnswerDiscardLine(t *testing.T) {
+	forms := localUpdateTestSetup(t)
+	line, _, _ := localUpdateTestPrinted(t, forms.continuing, localUpdateTestValue("held", "activation_pending"))
+	var got struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(line), &got); err != nil {
+		t.Fatal(err)
+	}
+	words := strings.Fields(got.Message[strings.LastIndex(got.Message, ":")+1:])
+	verb := slices.Index(words, "discard")
+	if verb < 0 {
+		t.Fatal("the printed line has no discard")
+	}
+	args := words[verb:]
+	for i := range args {
+		args[i] = strings.Replace(args[i], "ABSOLUTE_PATH", forms.discard.want.root, 1)
+	}
+	request, err := localUpdateParse(args)
+	if err != nil {
+		t.Fatal("the printed discard line is not accepted")
+	}
+	if request.root != forms.discard.want.root {
+		t.Fatal("the printed discard line lost the root")
+	}
+	observed := update.DiscardOperation{ID: localUpdateTestPending, Generation: 2}
+	if _, reason := update.ConsentToDiscard(request.operationID, request.confirm, observed); reason != update.DiscardConsentGranted {
+		t.Fatal("the printed discard line was refused at consent")
+	}
+}
+
+func TestLocalUpdateAnswerDevelopmentBuild(t *testing.T) {
+	forms := localUpdateTestSetup(t)
+	for _, tc := range []struct {
+		name string
+		form localUpdateTestForm
+		// The success of the verb, which a development build must not reach.
+		value install.UpdateResult
+	}{
+		{"start", forms.start, localUpdateTestValue("updated", "")},
+		{"continue", forms.continuing, localUpdateTestValue("updated", "")},
+		{"discard", forms.discard, localUpdateTestValue("not_updated", "discarded")},
+	} {
+		tc.value.Success = true
+		t.Run(tc.name+"_development", func(t *testing.T) {
+			localUpdateTestBuild(t, "dev")
+			form := tc.form
+			form.want.releaseTag = ""
+			line, code, calls := localUpdateTestPrinted(t, form, tc.value)
+			want := `{"operation":"update_` + form.want.operation + `","outcome":"refused","reason":"development_build","message":"This program is a development build. Only a released witself starts, continues or discards an update. This command changed nothing. Run the same command with a released program."}`
+			if line != want || code != 1 || calls != 0 {
+				t.Errorf("a development build gave exit %d after %d updates: %s", code, calls, line)
+			}
+		})
+		t.Run(tc.name+"_release", func(t *testing.T) {
+			if _, code, calls := localUpdateTestPrinted(t, tc.form, tc.value); code != 0 || calls != 1 {
+				t.Errorf("a release gave exit %d after %d updates, want 0 after one", code, calls)
+			}
+		})
+	}
+}
+
+func TestLocalUpdateAnswerUnwritten(t *testing.T) {
+	forms := localUpdateTestSetup(t)
+	value := localUpdateTestValue("updated", "")
+	value.Success = true
+	stdout, stderr, code := capturePlanCLI(t, func() int {
+		return localUpdateCommand(forms.continuing.args, localUpdateAnswer(func(localUpdateRequest) install.UpdateResult { return value }, liFull{}), os.Stderr)
+	})
+	if code != 1 || stdout != "" || stderr != "" {
+		t.Fatalf("an answer that could not be written gave exit %d, want 1 and no other output", code)
+	}
+}
+
 func TestLocalUpdateDispatcherRemainsUnknown(t *testing.T) {
 	parent, root := lcaRoot(t)
 	dir := filepath.Join(parent, "component set")
@@ -333,7 +775,11 @@ func TestLocalUpdateHasNoReferencesOutsideItsFiles(t *testing.T) {
 		}
 	})
 	t.Run("imports", func(t *testing.T) {
-		allowed := []string{"errors", "flag", "io", "path/filepath", "slices"}
+		allowed := []string{
+			"encoding/json", "errors", "flag", "io", "path/filepath", "slices", "strings",
+			"github.com/witwave-ai/witself/internal/localcell/install",
+			"github.com/witwave-ai/witself/internal/localcell/update",
+		}
 		for _, imp := range product.Imports {
 			path, err := strconv.Unquote(imp.Path.Value)
 			if err != nil || !slices.Contains(allowed, path) {
