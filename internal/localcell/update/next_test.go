@@ -120,12 +120,9 @@ func nextAdmissionCuts() []nextCut {
 	rows = appendNextCuts(rows, open, NextRecordAbort, "09/partial", "09a")
 	open.Candidate = NextWhole
 	rows = appendNextCuts(rows, open, NextRecordAbort,
-		"10", "11", "12", "12a", "12b", "12c", "13", "14", "15", "16", "17", "18")
-	introduction := open
-	introduction.Claims = NextUnsynced
-	rows = appendNextCuts(rows, introduction, NextSyncClaims, "17a", "18a")
+		"10", "11", "12", "12a", "12b", "12c", "13", "14", "15", "16", "17", "17a", "18", "18a")
 
-	open.Selection, open.Claims = NextStaged, NextPending
+	open.Selection = NextStaged
 	rows = appendNextCuts(rows, open, NextRecordAbort, "19", "19a")
 	open.Events = 11
 	rows = append(rows, nextCut{"20", open, NextRecordAbort})
@@ -152,7 +149,7 @@ func nextOldInput() NextFacts {
 		Programs: NextNever, Candidate: NextNoCandidate, SQL: NextAbsent,
 		Settings: NextPending, Ticket: NextAbsent, Layout: NextSourceLayout,
 		LayoutDurable: NextExact, Manifest: NextOriginal, Reference: NextOriginal,
-		ReferenceDurable: NextExact, Disposal: NextNoDisposal, Claims: NextExact,
+		ReferenceDurable: NextExact, Disposal: NextNoDisposal,
 		Entry: NextOriginal, Binding: NextOriginal, Asker: NextCommand,
 	}
 }
@@ -261,7 +258,7 @@ func nextForwardTerminalCuts(facts NextFacts) []nextCut {
 func nextAbortCuts() []nextCut {
 	facts := nextOldInput()
 	facts.Selection, facts.Events, facts.Abort = NextDiscarded, 17, NextExact
-	facts.Programs, facts.Candidate, facts.Claims = NextRestricted, NextDirty, NextPending
+	facts.Programs, facts.Candidate = NextRestricted, NextDirty
 	facts.Reserve = NextExact
 	rows := appendNextCuts(nil, facts, NextEndRestricted, "39", "39a", "39b")
 	facts.Programs = NextPrivatePG
@@ -283,8 +280,7 @@ func nextAbortCuts() []nextCut {
 	facts.Disposal = NextDisposalRemainder
 	rows = append(rows, nextCut{"40c", facts, NextSettleRemainder})
 	facts.Disposal = NextDisposalComplete
-	rows = appendNextCuts(rows, facts, NextSettleClaims, "41", "41a")
-	facts.Claims = NextExact
+	rows = append(rows, nextCut{"40c/disposed", facts, NextDisposeReserve})
 	facts.Entry, facts.Binding = NextResult, NextResult
 	return append(rows, nextAbortTerminalCuts(facts)...)
 }
@@ -509,10 +505,6 @@ func nextEffect(t *testing.T, facts NextFacts, step NextStep) NextFacts {
 		facts.Disposal = NextDisposalDurable
 	case NextCompleteDisposal, NextSettleRemainder:
 		facts.Disposal = NextDisposalComplete
-	case NextSyncClaims:
-		facts.Claims = NextPending
-	case NextSettleClaims:
-		facts.Claims = NextExact
 	case NextWriteEntry:
 		facts.Entry = nextSelectedVersion(facts.Selection)
 	case NextWriteBinding:
@@ -552,36 +544,52 @@ func TestNextUpdateWalk(t *testing.T) {
 				if endStep != row.step {
 					t.Fatalf("walk ended at %v, want %v", endStep, row.step)
 				}
+				if row.step == NextDone && row.facts.Operation == NextClosedAbort {
+					assertNextClosedAbort(t, row.facts, path, end, endStep)
+				}
 				return
 			}
-			if endStep != NextDone {
-				t.Fatalf("walk ended at %v with %+v", endStep, end)
-			}
-			wantClose := NextClosedAbort
 			if row.facts.Selection == NextCommit {
-				wantClose = NextClosedForward
-			}
-			if end.Selection != row.facts.Selection || end.Operation != wantClose || end.Fence != NextFenceAbsent {
-				t.Fatalf("walk changed direction or failed to close: %+v", end)
-			}
-			if wantClose == NextClosedAbort {
-				for _, facts := range append(path, end) {
-					if facts.Layout != NextSourceLayout || facts.Manifest != NextOriginal || facts.Reference != NextOriginal {
-						t.Fatalf("abort changed source data: %+v", facts)
-					}
+				if endStep != NextDone || end.Selection != NextCommit || end.Operation != NextClosedForward || end.Fence != NextFenceAbsent {
+					t.Fatalf("forward walk failed to close at %v with %+v", endStep, end)
 				}
+			} else {
+				assertNextClosedAbort(t, row.facts, path, end, endStep)
 			}
-			for _, before := range path {
-				step, _ := NextUpdateStep(before)
-				after := nextEffect(t, before, step)
-				for _, cut := range nextInterruptions(before, after, step) {
-					_, restarted, restartStep := nextWalk(t, cut)
-					if restarted != end || restartStep != NextDone {
-						t.Fatalf("second cut at %v with %+v ended at %v with %+v, want %+v", step, cut, restartStep, restarted, end)
-					}
-				}
-			}
+			assertNextWalkRestarts(t, path, end)
 		})
+	}
+}
+
+func assertNextClosedAbort(t *testing.T, input NextFacts, path []NextFacts, end NextFacts, endStep NextStep) {
+	t.Helper()
+	if endStep != NextDone || end.Selection != input.Selection || end.Operation != NextClosedAbort || end.Fence != NextFenceAbsent {
+		t.Fatalf("abort walk changed direction or failed to close at %v with %+v", endStep, end)
+	}
+	for _, state := range append(path, end) {
+		if state.Layout != NextSourceLayout || state.Manifest != NextOriginal || state.Reference != NextOriginal {
+			t.Fatalf("abort changed source data: %+v", state)
+		}
+	}
+}
+
+func assertNextWalkRestarts(t *testing.T, path []NextFacts, end NextFacts) {
+	t.Helper()
+	for _, before := range path {
+		step, _ := NextUpdateStep(before)
+		after := nextEffect(t, before, step)
+		for _, cut := range nextInterruptions(before, after, step) {
+			restartPath, restarted, restartStep := nextWalk(t, cut)
+			if restarted != end || restartStep != NextDone {
+				t.Fatalf("second cut at %v with %+v ended at %v with %+v, want %+v", step, cut, restartStep, restarted, end)
+			}
+			if end.Operation == NextClosedAbort {
+				assertNextClosedAbort(t, cut, restartPath, restarted, restartStep)
+				if end.Asker != NextCommand {
+					assertNextCarrierNames(t, cut, restartPath, restarted)
+				}
+			}
+		}
 	}
 }
 
@@ -624,14 +632,30 @@ func TestNextUpdateStartingCarriers(t *testing.T) {
 			t.Run(row.id+"/"+string(asker), func(t *testing.T) {
 				facts := row.facts
 				facts.Asker = asker
-				path, end, _ := nextWalk(t, facts)
-				for _, state := range append(path, end) {
-					step, _ := NextUpdateStep(state)
-					if step == NextWriteEntry || step == NextWriteBinding || state.Entry != facts.Entry || state.Binding != facts.Binding {
-						t.Fatalf("starting carrier could change a projection at %v with %+v", step, state)
+				path, end, endStep := nextWalk(t, facts)
+				assertNextCarrierNames(t, facts, path, end)
+				switch row.step {
+				case NextHold, NextUnfinished, NextNotOurs:
+					if endStep != row.step {
+						t.Fatalf("starting carrier ended at %v, want %v", endStep, row.step)
 					}
+					return
+				}
+				if facts.Selection != NextCommit && (facts.Operation == NextOpen || facts.Operation == NextClosedAbort) {
+					assertNextClosedAbort(t, facts, path, end, endStep)
+					assertNextWalkRestarts(t, path, end)
 				}
 			})
+		}
+	}
+}
+
+func assertNextCarrierNames(t *testing.T, input NextFacts, path []NextFacts, end NextFacts) {
+	t.Helper()
+	for _, state := range append(path, end) {
+		step, _ := NextUpdateStep(state)
+		if step == NextWriteEntry || step == NextWriteBinding || state.Entry != input.Entry || state.Binding != input.Binding {
+			t.Fatalf("starting carrier could change a projection at %v with %+v", step, state)
 		}
 	}
 }
@@ -778,9 +802,6 @@ func TestNextUpdateDataConflicts(t *testing.T) {
 		{"abort with successor reference", abort, func(f *NextFacts) {
 			f.Reference = NextResult
 		}, nextReference},
-		{"abort with foreign staging claims", abort, func(f *NextFacts) {
-			f.Claims = NextOther
-		}, nextClaims},
 		{"never launched after restricted execution", abort, func(f *NextFacts) {
 			f.Selection, f.Events, f.Programs = NextStaged, 13, NextNever
 		}, nextPrograms},

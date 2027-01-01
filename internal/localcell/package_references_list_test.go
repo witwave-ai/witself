@@ -148,7 +148,7 @@ newUpdateStore (updateStore).checkUpdateStore (updateStore).checkReadUpdateStore
 (updateStore).updateStageClaimPath (updateStore).readUpdateStageTickets (updateStore).ensureUpdateStageDir readUpdateStageNames (updateStore).readUpdateStageTemporary
 (updateStore).readUpdateStageMembers updateStageObligations
 (updateStore).updateStageWriteView (updateStore).removeUpdateStageRecord (updateStore).consumeUpdateStageClaim (updateStore).advanceUpdateStageRecords
-(updateStore).settleUpdateStageOpener (updateStore).settleUpdateStageTicket (updateStore).consumeUpdateStageClaimOnAbort
+(updateStore).settleUpdateStageOpener (updateStore).settleUpdateStageTicket
 (updateInstallationHold).RevalidateInstallation
 (*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).settleUpdateLog (*Cell).closeUpdateLog (*Cell).changeUpdateLog
 (*Cell).settleUpdateJournalClosure
@@ -840,11 +840,10 @@ update_capacity.go
 	openUpdateCapacityEntry golang.org/x/sys/unix.Openat2 os.NewFile
 	walkUpdateCapacityTree openUpdateCapacityEntry x2
 update_claim.go
-	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath slices strings
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath slices strings
 	(updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).ensureUpdateStoreRecord x2 (updateStore).removeUpdateStageRecord x4 (updateStore).settleUpdateStoreRecord x2 (updateStore).updateStageClaimPath golang.org/x/sys/unix.Renameat2
 	(updateStore).advanceUpdateStageTicket (updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).settleUpdateStageTicket syncDirectory
 	(updateStore).consumeUpdateStageClaim (updateStore).checkUpdateStore x2 (updateStore).removeUpdateStageRecord (updateStore).updateStageClaimPath (updateStore).updateStageWriteView syncDirectory x2
-	(updateStore).consumeUpdateStageClaimOnAbort (updateStore).checkUpdateStore (updateStore).readUpdateStageClaims (updateStore).removeUpdateStageRecord (updateStore).settleUpdateStageOpener (updateStore).updateStageClaimPath syncDirectory
 	(updateStore).ensureUpdateStageDir (updateStore).checkUpdateStore x2 os.Mkdir privateDir x2 syncDirectory
 	(updateStore).readUpdateStageClaims (updateStore).checkReadUpdateStore x2 (updateStore).readUpdateStageMembers readUpdateStageNames
 	(updateStore).readUpdateStageMembers (updateStore).readUpdateStageTemporary (updateStore).readUpdateStageTickets (updateStore).updateStageClaimPath privateDir readUpdateProgressRecord readUpdateStageNames updateStageObligations

@@ -8,9 +8,10 @@ import (
 	"compress/gzip"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
-	"maps"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -56,7 +58,7 @@ func factsTree(t *testing.T) (string, *localcell.Cell) {
 	return root, cell
 }
 
-func factsHost(t *testing.T, root string, cell *localcell.Cell, work func(trust.UpdateObservation)) {
+func factsHost(t *testing.T, root string, cell *localcell.Cell, work func(trust.UpdateObservation, func(trust.UpdatePublicationRecord) trust.UpdatePublicationEvidence)) {
 	t.Helper()
 	places := trust.InstallationFenceLocations(root)
 	place := places[len(places)-1]
@@ -67,8 +69,8 @@ func factsHost(t *testing.T, root string, cell *localcell.Cell, work func(trust.
 	requireFacts(t, err)
 	defer func() { requireFacts(t, pair.Close()) }()
 	requireFacts(t, trust.WithUpdateHost(t.Context(), host, pair, root, factsID,
-		func(observation trust.UpdateObservation, _ func(trust.HandoffJournal) error, _ func(trust.UpdatePublicationRecord) trust.UpdatePublicationEvidence) error {
-			work(observation)
+		func(observation trust.UpdateObservation, _ func(trust.HandoffJournal) error, settle func(trust.UpdatePublicationRecord) trust.UpdatePublicationEvidence) error {
+			work(observation, settle)
 			return nil
 		}))
 }
@@ -80,7 +82,7 @@ func factsSelector() update.NextFacts {
 		Admission: update.NextExact, Reserve: update.NextAbsent, Abort: update.NextAbsent,
 		TerminalAbort: update.NextAbsent, TerminalForward: update.NextAbsent,
 		Layout: update.NextSourceLayout, LayoutDurable: update.NextExact, Manifest: update.NextOriginal,
-		Reference: update.NextOriginal, ReferenceDurable: update.NextExact, Claims: update.NextExact,
+		Reference: update.NextOriginal, ReferenceDurable: update.NextExact,
 		Programs: update.NextDeparted, Candidate: update.NextNoCandidate, Disposal: update.NextNoDisposal,
 		Entry: update.NextOriginal, Binding: update.NextOriginal, Asker: update.NextCommand,
 	}
@@ -139,7 +141,7 @@ func TestSelectionFactsFromSettledHandoff(t *testing.T) {
 			root, cell := factsTree(t)
 			plan, evidence := factsHandoff(t, row.meaning, row.prestaged, root)
 			evidence.Count = row.count
-			factsHost(t, root, cell, func(observation trust.UpdateObservation) {
+			factsHost(t, root, cell, func(observation trust.UpdateObservation, _ func(trust.UpdatePublicationRecord) trust.UpdatePublicationEvidence) {
 				settlement := observation.SettleHandoff()
 				requireFacts(t, settlement.FirstError)
 				got, reason := Selection(plan, observation, evidence, settlement)
@@ -162,7 +164,7 @@ func TestSelectionFactsFromSettledHandoff(t *testing.T) {
 func TestSelectionFactsRequireSettlement(t *testing.T) {
 	root, cell := factsTree(t)
 	plan, evidence := factsHandoff(t, update.HandoffOld, false, root)
-	factsHost(t, root, cell, func(observation trust.UpdateObservation) {
+	factsHost(t, root, cell, func(observation trust.UpdateObservation, _ func(trust.UpdatePublicationRecord) trust.UpdatePublicationEvidence) {
 		settlement := observation.SettleHandoff()
 		requireFacts(t, settlement.FirstError)
 		for _, row := range []struct {
@@ -191,132 +193,7 @@ func TestSelectionFactsRequireSettlement(t *testing.T) {
 	})
 }
 
-func factsClaim(location update.StageLocation, operation, digit string) update.StageClaim {
-	return update.StageClaim{Installation: factsID, Operation: operation, Maintenance: 2,
-		Generation: "stable-2-" + strings.Repeat(digit, 16), Document: strings.Repeat(digit, 64), Location: location}
-}
-
-type claimFactRow struct {
-	name                                          string
-	ownBuilder, olderBuilder, introduced, foreign bool
-	builderSync, originalSync, otherParentSync    bool
-	want                                          update.NextProof
-	step                                          update.NextStep
-}
-
-func TestClaimsFactsFromStagingTree(t *testing.T) {
-	for _, row := range []claimFactRow{
-		{name: "11/no claims", want: update.NextExact, step: update.NextPublishAbortTerminal},
-		{name: "13/recognized residue", want: update.NextExact, step: update.NextPublishAbortTerminal},
-		{name: "14/synced retained builder", ownBuilder: true, builderSync: true, want: update.NextExact, step: update.NextPublishAbortTerminal},
-		{name: "17a/visible builder unsynced", ownBuilder: true, want: update.NextUnsynced, step: update.NextSyncClaims},
-		{name: "18a/absent introduced unsynced", introduced: true, want: update.NextUnsynced, step: update.NextSyncClaims},
-		{name: "18a/original parent only", introduced: true, originalSync: true, want: update.NextUnsynced, step: update.NextSyncClaims},
-		{name: "18a/other parent only", introduced: true, otherParentSync: true, want: update.NextUnsynced, step: update.NextSyncClaims},
-		{name: "41/consumable own", introduced: true, originalSync: true, otherParentSync: true, want: update.NextPending, step: update.NextSettleClaims},
-		{name: "41a/older object retained", olderBuilder: true, want: update.NextExact, step: update.NextPublishAbortTerminal},
-		{name: "41a/older object and consumable own", olderBuilder: true, introduced: true, originalSync: true, otherParentSync: true, want: update.NextPending, step: update.NextSettleClaims},
-		{name: "17a/unsynced wins over pending", ownBuilder: true, introduced: true, originalSync: true, otherParentSync: true, want: update.NextUnsynced, step: update.NextSyncClaims},
-		{name: "49/unexplained object", foreign: true, ownBuilder: true, introduced: true, originalSync: true, otherParentSync: true, want: update.NextOther, step: update.NextHold},
-	} {
-		t.Run(row.name, func(t *testing.T) {
-			root, cell := factsTree(t)
-			stageFacts(t, row, root, cell, func(members map[string]update.StageMember, observations map[string]update.StageObservation) {
-				got := Claims(factsOperation, members, observations)
-				if got != row.want {
-					t.Fatalf("claims = %d, want %d", got, row.want)
-				}
-				facts := factsSelector()
-				facts.Claims, facts.Abort, facts.Disposal = got, update.NextExact, update.NextDisposalComplete
-				if step, reason := update.NextUpdateStep(facts); step != row.step {
-					t.Fatalf("selector step = %d (%q), want %d", step, reason, row.step)
-				}
-			})
-		})
-	}
-}
-
-func stageFacts(t *testing.T, row claimFactRow, root string, cell *localcell.Cell, work func(map[string]update.StageMember, map[string]update.StageObservation)) {
-	t.Helper()
-	marker, err := trust.HoldInstallation(t.Context(), root)
-	requireFacts(t, err)
-	t.Cleanup(func() { requireFacts(t, marker.Close()) })
-	pair, err := cell.HoldUpdate(t.Context())
-	requireFacts(t, err)
-	t.Cleanup(func() { requireFacts(t, pair.Close()) })
-	members := map[string]update.StageMember{}
-	operations := []string{factsOperation, factsOlder}
-	builder := factsClaim(update.StageBuilder, factsOperation, "2")
-	older := factsClaim(update.StageBuilder, factsOlder, "3")
-	introduced := factsClaim(update.StageIntroduced, factsOperation, "4")
-	for _, pick := range []struct {
-		claim             update.StageClaim
-		present, selected bool
-	}{
-		{builder, true, row.ownBuilder}, {older, true, row.olderBuilder}, {introduced, false, row.introduced},
-	} {
-		if !pick.selected {
-			continue
-		}
-		members[pick.claim.Object()] = update.StageMember{Claims: []update.StageClaim{pick.claim}}
-		if pick.present {
-			requireFacts(t, os.MkdirAll(filepath.Join(root, "journal", "updates", pick.claim.Operation, "build", pick.claim.Generation), 0o700))
-		}
-	}
-	if row.foreign {
-		requireFacts(t, os.WriteFile(filepath.Join(root, "payload", "unowned"), []byte("foreign"), 0o600))
-	}
-	if strings.Contains(row.name, "recognized residue") {
-		requireFacts(t, os.WriteFile(filepath.Join(root, "payload", ".handoff-tmp-12"), []byte("pending"), 0o600))
-	}
-	builderParent := filepath.Join(root, "journal", "updates", factsOperation, "build")
-	requireFacts(t, os.MkdirAll(builderParent, 0o700))
-	requireFacts(t, trust.WithUpdateSession(t.Context(), marker, pair, factsID, func(session trust.UpdateSession, _ trust.TrustState) error {
-		before, err := session.ObserveStages(operations, members)
-		if err != nil {
-			return err
-		}
-		// Supply the two real syncs independently from the inspection of names.
-		for _, parent := range []struct {
-			path string
-			sync bool
-		}{
-			{builderParent, row.builderSync || row.otherParentSync},
-			{filepath.Join(root, "payload"), row.builderSync || row.originalSync},
-		} {
-			if parent.sync {
-				dir, err := os.Open(parent.path)
-				requireFacts(t, err)
-				syncErr := dir.Sync()
-				requireFacts(t, dir.Close())
-				requireFacts(t, syncErr)
-			}
-		}
-		observations, err := session.ObserveStages(operations, members)
-		if err != nil {
-			return err
-		}
-		if !maps.Equal(before, observations) {
-			t.Fatal("staging observation changed between the two reads")
-		}
-		for _, proof := range []struct {
-			claim            update.StageClaim
-			original, second bool
-		}{
-			{builder, row.builderSync, row.builderSync}, {introduced, row.originalSync, row.otherParentSync},
-		} {
-			name := proof.claim.Object()
-			if observed, ok := observations[name]; ok {
-				observed.OriginalSynced, observed.TicketSynced = proof.original, proof.second
-				observations[name] = observed
-			}
-		}
-		work(members, observations)
-		return nil
-	}))
-}
-
-func stageFactsGeneration(t *testing.T, root string) trust.Generation {
+func stageFactsGeneration(t *testing.T, root string) (trust.Generation, trust.HandoffRecord) {
 	t.Helper()
 	fixtures := filepath.Join("..", "..", "trust", "testdata")
 	read := func(kind, name string) []byte {
@@ -372,7 +249,9 @@ func stageFactsGeneration(t *testing.T, root string) trust.Generation {
 	requireFacts(t, err)
 	generation, err := trust.StageGeneration(t.Context(), v, state, set, components, archives, root)
 	requireFacts(t, err)
-	// Model the cut after introduction and before staging the journal row.
+	journal, err := trust.InspectHandoff(t.Context(), root)
+	requireFacts(t, err)
+	// The caller places the generation in staging or keeps its published row.
 	requireFacts(t, os.WriteFile(journalPath, before, 0o600))
 	t.Cleanup(func() {
 		_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
@@ -382,96 +261,551 @@ func stageFactsGeneration(t *testing.T, root string) trust.Generation {
 			return nil
 		})
 	})
-	return generation
+	return generation, journal.Generations[generation.Name]
 }
 
-func TestClaimsFactsPreserveOlderTicketCuts(t *testing.T) {
+func factsCommand(t *testing.T, root string, cell *localcell.Cell, work func(trust.UpdateSession)) {
+	t.Helper()
+	marker, err := trust.HoldInstallation(t.Context(), root)
+	requireFacts(t, err)
+	defer func() { requireFacts(t, marker.Close()) }()
+	pair, err := cell.HoldUpdate(t.Context())
+	requireFacts(t, err)
+	defer func() { requireFacts(t, pair.Close()) }()
+	requireFacts(t, trust.WithUpdateSession(t.Context(), marker, pair, factsID, func(session trust.UpdateSession, _ trust.TrustState) error {
+		work(session)
+		return nil
+	}))
+}
+
+func factsStageClaim(operation string, location update.StageLocation, g trust.Generation) update.StageClaim {
+	return update.StageClaim{Installation: factsID, Operation: operation, Maintenance: 2,
+		Generation: g.Name, Document: g.ManifestDigest, Location: location}
+}
+
+func factsDiskWrite(t *testing.T, root, name string, raw []byte) {
+	t.Helper()
+	path := filepath.Join(root, name)
+	requireFacts(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	requireFacts(t, os.WriteFile(path, raw, 0o600))
+}
+
+func factsDiskJSON(t *testing.T, root, name string, record any) {
+	t.Helper()
+	raw, err := json.Marshal(record)
+	requireFacts(t, err)
+	factsDiskWrite(t, root, name, raw)
+}
+
+func factsClaimName(c update.StageClaim) string {
+	name := "builder.json"
+	if c.Location == update.StageIntroduced {
+		name = "introduced.json"
+	}
+	return filepath.Join("journal", "updates", c.Operation, "claims", name)
+}
+
+func factsPlace(c update.StageClaim) string {
+	if c.Location == update.StageBuilder {
+		return filepath.Join("journal", "updates", c.Operation, "build", c.Generation)
+	}
+	return filepath.Join("payload", c.Generation)
+}
+
+func factsCopyTree(t *testing.T, source, destination string, mode os.FileMode) {
+	t.Helper()
+	requireFacts(t, filepath.WalkDir(source, func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(source, name)
+		if err != nil {
+			return err
+		}
+		to := filepath.Join(destination, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return os.MkdirAll(to, 0o700)
+		}
+		body, err := os.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(to, body, info.Mode().Perm())
+	}))
+	requireFacts(t, os.Chmod(destination, mode))
+}
+
+func factsRemoveTree(t *testing.T, path string) {
+	t.Helper()
+	requireFacts(t, filepath.WalkDir(path, func(name string, entry fs.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			return os.Chmod(name, 0o700)
+		}
+		return err
+	}))
+	requireFacts(t, os.RemoveAll(path))
+}
+
+type stageDiskForm struct {
+	name     string
+	location update.StageLocation
+	kind     update.StageObject
+	mode     os.FileMode
+}
+
+func factsBuildStageForm(t *testing.T, root string, g trust.Generation, operation string, row stageDiskForm) {
+	t.Helper()
+	claim := factsStageClaim(operation, row.location, g)
+	factsDiskJSON(t, root, factsClaimName(claim), claim)
+	place := filepath.Join(root, factsPlace(claim))
+	final := filepath.Join(root, "payload", g.Name)
+	switch {
+	case row.kind == update.StageWhole && row.location == update.StageBuilder:
+		factsCopyTree(t, final, place, row.mode)
+	case row.kind == update.StageWhole:
+		requireFacts(t, os.Chmod(place, row.mode))
+	case row.kind == update.StagePartial:
+		factsDiskWrite(t, root, filepath.Join(factsPlace(claim), "app", "bin", "part"), []byte("partial bytes"))
+		requireFacts(t, os.Chmod(place, row.mode))
+	case row.mode != 0:
+		requireFacts(t, os.MkdirAll(place, row.mode))
+	}
+	if row.location != update.StageIntroduced || row.kind != update.StageWhole {
+		factsRemoveTree(t, final)
+	}
+}
+
+func TestAbortLeavesStagingTree(t *testing.T) {
+	rows := []stageDiskForm{
+		{"absent_builder", update.StageBuilder, update.StageAbsent, 0},
+		{"empty_builder", update.StageBuilder, update.StageAbsent, 0o700},
+		{"partial_builder_0700", update.StageBuilder, update.StagePartial, 0o700},
+		{"partial_builder_0500", update.StageBuilder, update.StagePartial, 0o500},
+		{"whole_builder_0700", update.StageBuilder, update.StageWhole, 0o700},
+		{"whole_builder_0500", update.StageBuilder, update.StageWhole, 0o500},
+		{"empty_introduced_claim", update.StageIntroduced, update.StageAbsent, 0},
+		{"whole_introduction_0700", update.StageIntroduced, update.StageWhole, 0o700},
+		{"whole_introduction_0500", update.StageIntroduced, update.StageWhole, 0o500},
+	}
+	for _, owner := range []struct{ name, operation string }{{"own", factsOperation}, {"older", factsOlder}} {
+		for _, row := range rows {
+			t.Run(owner.name+"/"+row.name, func(t *testing.T) {
+				root, cell := factsTree(t)
+				g, _ := stageFactsGeneration(t, root)
+				factsBuildStageForm(t, root, g, owner.operation, row)
+				plan, evidence := factsHandoff(t, update.HandoffOld, false, root)
+				testAbortCarriers(t, root, cell, plan, evidence)
+				if row.location == update.StageIntroduced {
+					t.Run("with_builder_claim", func(t *testing.T) {
+						builder := factsStageClaim(factsOperation, update.StageBuilder, g)
+						path := factsClaimName(builder)
+						factsDiskJSON(t, root, path, builder)
+						if row.kind == update.StageAbsent {
+							requireFacts(t, os.MkdirAll(filepath.Join(root, factsPlace(builder)), 0o700))
+						}
+						testAbortCarriers(t, root, cell, plan, evidence)
+						requireFacts(t, os.Remove(filepath.Join(root, path)))
+					})
+				}
+				if owner.operation == factsOlder {
+					t.Run("beside_own_claim", func(t *testing.T) {
+						own := factsStageClaim(factsOperation, update.StageIntroduced, trust.Generation{
+							Name: bridgeTarget, ManifestDigest: strings.Repeat("3", 64),
+						})
+						factsDiskJSON(t, root, factsClaimName(own), own)
+						testAbortCarriers(t, root, cell, plan, evidence)
+					})
+				}
+			})
+		}
+	}
+	t.Run("no_claim", func(t *testing.T) {
+		root, cell := factsTree(t)
+		plan, evidence := factsHandoff(t, update.HandoffOld, false, root)
+		testAbortCarriers(t, root, cell, plan, evidence)
+	})
+	t.Run("kept_by_row", func(t *testing.T) {
+		root, cell := factsTree(t)
+		g, row := stageFactsGeneration(t, root)
+		if row.State != "staged" {
+			t.Fatal("fixture did not publish the kept row")
+		}
+		claim := factsStageClaim(factsOlder, update.StageIntroduced, g)
+		factsDiskJSON(t, root, factsClaimName(claim), claim)
+		plan, evidence := factsHandoff(t, update.HandoffOld, false, root)
+		plan.Old.Generations[g.Name] = row
+		evidence.Trust.Installed[g.ManifestDigest] = g.Trust.Installed[g.ManifestDigest]
+		factsDiskJSON(t, root, "trust/trust-state.json", evidence.Trust)
+		image, err := trust.HandoffCanonical(plan.Old)
+		requireFacts(t, err)
+		factsDiskWrite(t, root, "payload/handoff.json", []byte(image))
+		testAbortCarriers(t, root, cell, plan, evidence)
+	})
+}
+
+func TestAbortLeavesStagingTemporariesAndForeignNames(t *testing.T) {
 	for _, row := range []struct {
-		name string
-		form update.StageForm
+		name, file, content string
 	}{
-		{"12/ticket before its move", update.StageWT},
-		{"12/ticket after its move", update.StageWX},
-		{"12a/ticket absence visible", update.StageWA},
-		{"12b/ticket absence durable", update.StageWS},
-		{"12c/claims already consumed", update.StageWC},
-		{"12e/rowless whole generation", update.StageWR},
+		{"empty_claim", "journal/updates/" + factsOperation + "/claims/.pending-7", ""},
+		{"half_written_claim", "journal/updates/" + factsOperation + "/claims/.pending-7", `{"Installation":"` + factsID + `","Operation":"` + factsOperation + `","`},
+		{"empty_ticket", "journal/updates/tickets/.pending-7", ""},
+		{"half_written_ticket", "journal/updates/tickets/.pending-7", `{"Claims":[{"Installation":"` + factsID + `","`},
+		{"pending_handoff", "payload/.handoff.json.pending", "unfinished"},
+		{"legacy_handoff", "payload/.handoff-tmp-7", "unfinished"},
+		{"pending_trust", "trust/.trust-state.json.pending", "unfinished"},
+		{"legacy_trust", "trust/.trust-state-7", "unfinished"},
+		{"foreign_payload_file", "payload/unowned", "foreign"},
+		{"incomplete_introduced", "payload/" + bridgeTarget + "/app/bin/part", "partial"},
+		{"foreign_beside_consumable_claim", "payload/unowned", ""},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			root, cell := factsTree(t)
-			generation := stageFactsGeneration(t, root)
-			claim := update.StageClaim{Installation: factsID, Operation: factsOlder, Maintenance: 2,
-				Generation: generation.Name, Document: generation.ManifestDigest, Location: update.StageIntroduced}
-			object := claim.Object()
-			members := map[string]update.StageMember{object: {Claims: []update.StageClaim{claim}}}
-			operations := []string{factsOperation, factsOlder}
-			marker, err := trust.HoldInstallation(t.Context(), root)
-			requireFacts(t, err)
-			defer func() { requireFacts(t, marker.Close()) }()
-			pair, err := cell.HoldUpdate(t.Context())
-			requireFacts(t, err)
-			defer func() { requireFacts(t, pair.Close()) }()
-			requireFacts(t, trust.WithUpdateSession(t.Context(), marker, pair, factsID, func(session trust.UpdateSession, _ trust.TrustState) error {
-				observations, err := session.ObserveStages(operations, members)
-				if err != nil {
-					return err
-				}
-				if row.form != update.StageWR {
-					ticket := &update.StageTicket{Claims: []update.StageClaim{claim}, ID: "update_cccccccccccccccc",
-						Operation: factsOperation, Digest: observations[object].Digest}
-					member := update.StageMember{Ticket: ticket, TicketDurable: true, Claims: ticket.Claims}
-					slot := filepath.Join(root, "journal", "updates", ticket.SweepPlace())
-					payload := filepath.Join(root, "payload")
-					requireFacts(t, os.MkdirAll(filepath.Dir(slot), 0o700))
-					if row.form != update.StageWT {
-						source := filepath.Join(payload, object)
-						requireFacts(t, os.Chmod(source, 0o700))
-						requireFacts(t, os.Rename(source, slot))
-					}
-					if row.form == update.StageWA || row.form == update.StageWS || row.form == update.StageWC {
-						requireFacts(t, filepath.WalkDir(slot, func(path string, entry os.DirEntry, err error) error {
-							if err == nil && entry.IsDir() {
-								return os.Chmod(path, 0o700)
-							}
-							return err
-						}))
-						requireFacts(t, os.RemoveAll(slot))
-					}
-					synced := row.form == update.StageWS || row.form == update.StageWC
-					if synced {
-						for _, path := range []string{payload, filepath.Dir(slot)} {
-							dir, err := os.Open(path)
-							requireFacts(t, err)
-							syncErr := dir.Sync()
-							requireFacts(t, dir.Close())
-							requireFacts(t, syncErr)
-						}
-					}
-					if row.form == update.StageWC {
-						member.Claims, member.Consumed, member.Absent = nil, true, true
-					}
-					members[object] = member
-					observations, err = session.ObserveStages(operations, members)
-					if err != nil {
-						return err
-					}
-					obs := observations[object]
-					obs.OriginalSynced, obs.TicketSynced = synced, synced
-					observations[object] = obs
-				}
-				if form, step := update.ClassifyStageClaim(members[object], observations[object], true); form != row.form || step != update.StageKeep {
-					t.Fatalf("older fixture gave form %d and step %d, want %d and keep", form, step, row.form)
-				}
-				if got := Claims(factsOperation, members, observations); got != update.NextExact {
-					t.Fatalf("older claim blocked abort: %d", got)
-				}
-				facts := factsSelector()
-				facts.Claims, facts.Abort, facts.Disposal = Claims(factsOperation, members, observations), update.NextExact, update.NextDisposalComplete
-				if step, reason := update.NextUpdateStep(facts); step != update.NextPublishAbortTerminal {
-					t.Fatalf("preserved older claim led to %d (%q)", step, reason)
-				}
-				return nil
-			}))
+			plan, evidence := factsHandoff(t, update.HandoffOld, false, root)
+			if row.name == "foreign_beside_consumable_claim" {
+				requireFacts(t, os.Symlink("absent-unowned-target", filepath.Join(root, row.file)))
+				claim := factsStageClaim(factsOperation, update.StageIntroduced, trust.Generation{
+					Name: bridgeTarget, ManifestDigest: strings.Repeat("3", 64),
+				})
+				factsDiskJSON(t, root, factsClaimName(claim), claim)
+			} else {
+				factsDiskWrite(t, root, row.file, []byte(row.content))
+			}
+			if row.name == "incomplete_introduced" {
+				claim := factsStageClaim(factsOperation, update.StageIntroduced, trust.Generation{
+					Name: bridgeTarget, ManifestDigest: strings.Repeat("3", 64),
+				})
+				factsDiskJSON(t, root, factsClaimName(claim), claim)
+			}
+			testAbortCarriers(t, root, cell, plan, evidence)
 		})
+	}
+}
+
+func TestAbortLeavesStagingTicketRecoveryCuts(t *testing.T) {
+	for cut, name := range []string{
+		"claim_published",              // 12e, rowless whole generation
+		"ticket_published",             // 12, ticket before its move
+		"whole_object_in_ticket_place", // 12, ticket after its move
+		"object_partially_deleted",
+		"object_absent_before_parent_sync", // 12a
+		"object_parents_synced",            // 12b
+		"absence_mark_published",
+		"claim_unlinked_before_parent_sync",
+		"claim_parent_synced",
+		"consumed_mark_published", // 12c
+		"ticket_renamed_before_parent_sync",
+		"absence_mark_unlinked_before_parent_sync",
+		"consumed_mark_unlinked_before_parent_sync",
+		"ticket_unlinked_before_parent_sync",
+	} {
+		t.Run(name, func(t *testing.T) {
+			root, cell := factsTree(t)
+			g, _ := stageFactsGeneration(t, root)
+			plan, evidence := factsHandoff(t, update.HandoffOld, false, root)
+			factsTicketCut(t, root, cell, g, cut)
+			testAbortCarriers(t, root, cell, plan, evidence)
+		})
+	}
+}
+
+func factsTicketCut(t *testing.T, root string, cell *localcell.Cell, g trust.Generation, cut int) {
+	t.Helper()
+	claim := factsStageClaim(factsOlder, update.StageIntroduced, g)
+	claimFile := factsClaimName(claim)
+	factsDiskJSON(t, root, claimFile, claim)
+	if cut == 0 {
+		return
+	}
+	ticket := update.StageTicket{Claims: []update.StageClaim{claim}, ID: "update_cccccccccccccccc", Operation: factsOperation}
+	factsCommand(t, root, cell, func(s trust.UpdateSession) {
+		members := map[string]update.StageMember{claim.Object(): {Claims: []update.StageClaim{claim}}}
+		all, err := s.ObserveStages([]string{factsOlder}, members)
+		requireFacts(t, err)
+		ticket.Digest = all[claim.Object()].Digest
+	})
+	if !ticket.Valid() {
+		t.Fatal("fixture did not measure a ticketable tree")
+	}
+	mark := func(kind string) string {
+		return filepath.Join("journal", "updates", "tickets", kind+"-"+ticket.ID+".json")
+	}
+	slot := filepath.Join(root, "journal", "updates", ticket.SweepPlace())
+	effects := []func(){
+		func() { factsDiskJSON(t, root, mark("ticket"), ticket) },
+		func() {
+			requireFacts(t, os.MkdirAll(filepath.Dir(slot), 0o700))
+			final := filepath.Join(root, factsPlace(claim))
+			requireFacts(t, os.Chmod(final, 0o700))
+			requireFacts(t, os.Rename(final, slot))
+		},
+		func() { requireFacts(t, os.Remove(filepath.Join(slot, "generation.json"))) },
+		func() { factsRemoveTree(t, slot) },
+		func() {
+			factsSyncParent(t, filepath.Join(root, "payload"))
+			factsSyncParent(t, filepath.Dir(slot))
+		},
+		func() { factsDiskJSON(t, root, mark("absent"), ticket) },
+		func() { requireFacts(t, os.Remove(filepath.Join(root, claimFile))) },
+		func() { factsSyncParent(t, filepath.Join(root, filepath.Dir(claimFile))) },
+		func() { factsDiskJSON(t, root, mark("consumed"), ticket) },
+		func() {
+			requireFacts(t, os.Rename(filepath.Join(root, mark("ticket")), filepath.Join(root, mark("retiring"))))
+		},
+		func() { requireFacts(t, os.Remove(filepath.Join(root, mark("absent")))) },
+		func() { requireFacts(t, os.Remove(filepath.Join(root, mark("consumed")))) },
+		func() { requireFacts(t, os.Remove(filepath.Join(root, mark("retiring")))) },
+	}
+	for _, effect := range effects[:cut] {
+		effect()
+	}
+}
+
+func factsSyncParent(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Open(path)
+	requireFacts(t, err)
+	requireFacts(t, f.Sync())
+	requireFacts(t, f.Close())
+}
+
+// The carrier supplies real held handoff evidence. The test applies the
+// non-staging transitions while there is no joined executor.
+func testAbortCarriers(t *testing.T, root string, cell *localcell.Cell, plan HandoffPlan, evidence HandoffEvidence) {
+	t.Helper()
+	for _, carrier := range []struct {
+		name string
+		kind update.NextAsker
+	}{{"command", update.NextCommand}, {"starting_host", update.NextHost}} {
+		for _, initial := range []struct {
+			name string
+			pass update.NextProof
+		}{{"eligible_open", update.NextAbsent}, {"abort_recorded", update.NextExact}} {
+			t.Run(carrier.name+"/"+initial.name, func(t *testing.T) {
+				before := factsStageSnapshot(t, root)
+				fd, watched := factsStageWatch(t, root, before)
+				check := func(observation trust.UpdateObservation, settlement trust.UpdateHandoffSettlement) {
+					t.Helper()
+					requireFacts(t, settlement.FirstError)
+					facts := factsSelector()
+					var why Reason
+					facts.Selection, why = Selection(plan, observation, evidence, settlement)
+					if facts.Selection != update.NextUntouched || why != "" {
+						t.Fatalf("abort selection = %q (%q), want untouched", facts.Selection, why)
+					}
+					facts.Asker, facts.Abort, facts.Reserve = carrier.kind, initial.pass, update.NextExact
+					for _, names := range [][2]update.NextVersion{
+						{update.NextOriginal, update.NextOriginal},
+						{update.NextResult, update.NextOriginal},
+						{update.NextOriginal, update.NextResult},
+					} {
+						facts.Entry, facts.Binding = names[0], names[1]
+						factsWalkAbort(t, facts)
+					}
+				}
+				if carrier.kind == update.NextCommand {
+					factsCommand(t, root, cell, func(s trust.UpdateSession) {
+						observation, err := s.Observe()
+						requireFacts(t, err)
+						check(observation, s.SettleHandoff(observation))
+					})
+				} else {
+					factsHost(t, root, cell, func(observation trust.UpdateObservation, settle func(trust.UpdatePublicationRecord) trust.UpdatePublicationEvidence) {
+						proof := settle(trust.UpdatePublicationTrustState)
+						requireFacts(t, proof.FirstError)
+						if !proof.Stages.FileSynced || !proof.Stages.ParentSynced {
+							t.Fatal("starting host failed to settle its observed trust record")
+						}
+						check(observation, observation.SettleHandoff())
+					})
+				}
+				factsNoStagingAccess(t, fd, watched)
+				factsEqualStageSnapshot(t, before, factsStageSnapshot(t, root))
+			})
+		}
+	}
+}
+
+func factsWalkAbort(t *testing.T, facts update.NextFacts) {
+	t.Helper()
+	entry, binding := facts.Entry, facts.Binding
+	type effect struct {
+		step  update.NextStep
+		apply func()
+	}
+	var steps []effect
+	if facts.Abort == update.NextAbsent {
+		steps = append(steps, effect{update.NextRecordAbort, func() { facts.Abort = update.NextExact }})
+	}
+	steps = append(steps,
+		effect{update.NextPublishDisposal, func() { facts.Disposal = update.NextDisposalTicket }},
+		effect{update.NextSyncDisposal, func() { facts.Disposal = update.NextDisposalDurable }},
+		effect{update.NextCompleteDisposal, func() { facts.Disposal = update.NextDisposalRemainder }},
+		effect{update.NextSettleRemainder, func() { facts.Disposal = update.NextDisposalComplete }},
+	)
+	if facts.Asker == update.NextCommand && entry == update.NextResult {
+		entry = update.NextOriginal
+		steps = append(steps, effect{update.NextWriteEntry, func() { facts.Entry = update.NextOriginal }})
+	}
+	if facts.Asker == update.NextCommand && binding == update.NextResult {
+		binding = update.NextOriginal
+		steps = append(steps, effect{update.NextWriteBinding, func() { facts.Binding = update.NextOriginal }})
+	}
+	steps = append(steps,
+		effect{update.NextDisposeReserve, func() { facts.Reserve = update.NextAbsent }},
+		effect{update.NextPublishAbortTerminal, func() { facts.TerminalAbort = update.NextExact }},
+		effect{update.NextRemoveFence, func() { facts.Fence = update.NextUnlinkUnsynced }},
+		effect{update.NextSyncFenceRemoval, func() { facts.Fence = update.NextUnlinked }},
+		effect{update.NextCloseOperation, func() { facts.Operation, facts.Fence = update.NextClosedAbort, update.NextFenceAbsent }},
+	)
+	for _, step := range steps {
+		if got, why := update.NextUpdateStep(facts); got != step.step {
+			t.Fatalf("abort carrier selected %v (%q), want %v", got, why, step.step)
+		}
+		step.apply()
+	}
+	if got, why := update.NextUpdateStep(facts); got != update.NextDone {
+		t.Fatalf("closed abort returned %v (%q)", got, why)
+	}
+	if facts.Operation != update.NextClosedAbort || facts.Fence != update.NextFenceAbsent ||
+		facts.Selection != update.NextUntouched || facts.Layout != update.NextSourceLayout ||
+		facts.Manifest != update.NextOriginal || facts.Reference != update.NextOriginal ||
+		facts.Entry != entry || facts.Binding != binding {
+		t.Fatal("abort did not close with its original installation and expected projections")
+	}
+}
+
+type factsStageFile struct {
+	info fs.FileInfo
+	body string
+}
+
+func factsStageSnapshot(t *testing.T, root string) map[string]factsStageFile {
+	t.Helper()
+	out := map[string]factsStageFile{}
+	for _, folder := range []string{"payload", "trust", "journal/updates"} {
+		requireFacts(t, filepath.WalkDir(filepath.Join(root, folder), func(name string, entry fs.DirEntry, err error) error {
+			if name == filepath.Join(root, folder) && os.IsNotExist(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			relative, err := filepath.Rel(root, name)
+			if err != nil {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			var body string
+			switch {
+			case info.Mode().IsRegular():
+				raw, readErr := os.ReadFile(name)
+				body, err = string(raw), readErr
+			case info.Mode()&os.ModeSymlink != 0:
+				body, err = os.Readlink(name)
+			}
+			out[relative] = factsStageFile{info, body}
+			return err
+		}))
+	}
+	return out
+}
+
+func factsEqualStageSnapshot(t *testing.T, before, after map[string]factsStageFile) {
+	t.Helper()
+	for name, prior := range before {
+		current, present := after[name]
+		if !present || current.body != prior.body || current.info.Mode() != prior.info.Mode() ||
+			!current.info.ModTime().Equal(prior.info.ModTime()) || !os.SameFile(prior.info, current.info) {
+			t.Fatalf("abort changed staging name %q", name)
+		}
+	}
+	for name := range after {
+		if _, present := before[name]; !present {
+			t.Fatalf("abort created staging name %q", name)
+		}
+	}
+}
+
+const factsStageRead = unix.IN_ACCESS | unix.IN_OPEN
+const factsStageWrite = unix.IN_ATTRIB | unix.IN_MODIFY | unix.IN_CLOSE_WRITE |
+	unix.IN_CREATE | unix.IN_DELETE | unix.IN_DELETE_SELF | unix.IN_MOVE | unix.IN_MOVE_SELF
+
+// Observe directory enumeration and per-name opens separately from writes.
+// Directory opens needed to reach the two primary records are allowed.
+func factsStageWatch(t *testing.T, root string, tree map[string]factsStageFile) (int, map[int]string) {
+	t.Helper()
+	fd, err := unix.InotifyInit1(unix.IN_CLOEXEC | unix.IN_NONBLOCK)
+	requireFacts(t, err)
+	t.Cleanup(func() { requireFacts(t, unix.Close(fd)) })
+	watched := map[int]string{}
+	for name, file := range tree {
+		if file.info.IsDir() {
+			wd, err := unix.InotifyAddWatch(fd, filepath.Join(root, name), factsStageRead|factsStageWrite)
+			requireFacts(t, err)
+			watched[wd] = name
+		}
+	}
+	return fd, watched
+}
+
+func factsNoStagingAccess(t *testing.T, fd int, watched map[int]string) {
+	t.Helper()
+	var buffer [4096]byte
+	type accessCount struct{ reads, writes int }
+	counts := map[string]accessCount{}
+	for {
+		n, err := unix.Read(fd, buffer[:])
+		if err == unix.EAGAIN {
+			break
+		}
+		requireFacts(t, err)
+		for pos := 0; pos < n; {
+			header := buffer[pos : pos+unix.SizeofInotifyEvent]
+			wd := int(int32(binary.NativeEndian.Uint32(header[:4])))
+			mask := binary.NativeEndian.Uint32(header[4:8])
+			size := int(binary.NativeEndian.Uint32(header[12:16]))
+			pos += unix.SizeofInotifyEvent
+			name := strings.TrimRight(string(buffer[pos:pos+size]), "\x00")
+			pos += size
+			if mask&unix.IN_Q_OVERFLOW != 0 {
+				t.Fatal("staging access watch queue overflowed")
+			}
+			path := filepath.Join(watched[wd], name)
+			hits := counts[path]
+			writes := mask & factsStageWrite
+			if factsAllowedRead(path, mask) {
+				writes &^= unix.IN_CLOSE_WRITE
+			} else if mask&factsStageRead != 0 {
+				hits.reads++
+			}
+			if writes != 0 {
+				hits.writes++
+			}
+			counts[path] = hits
+		}
+	}
+	for path, hits := range counts {
+		if hits != (accessCount{}) {
+			t.Errorf("staging access for %q during abort: reads %d, writes %d", path, hits.reads, hits.writes)
+		}
+	}
+}
+
+func factsAllowedRead(path string, mask uint32) bool {
+	switch path {
+	case "payload", "trust":
+		return mask&unix.IN_ACCESS == 0
+	case "payload/handoff.json", "payload/.handoff.lock", "trust/trust-state.json", "trust/.trust-state.lock":
+		return true
+	default:
+		return false
 	}
 }

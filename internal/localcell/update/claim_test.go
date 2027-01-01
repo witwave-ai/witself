@@ -30,6 +30,15 @@ func assertStageDecision(t *testing.T, member StageMember, observation StageObse
 	}
 }
 
+func assertStageDecisions(t *testing.T, member StageMember, observation StageObservation, want stageDecision) {
+	t.Helper()
+	assertStageDecision(t, member, observation, false, want)
+	if want.step != StageRefuse {
+		want.step = StageKeep
+	}
+	assertStageDecision(t, member, observation, true, want)
+}
+
 func TestStageClaimObservationMatrix(t *testing.T) {
 	builder := stageClaimFixture(StageBuilder)
 	introduced := stageClaimFixture(StageIntroduced)
@@ -99,11 +108,7 @@ func TestStageClaimObservationMatrix(t *testing.T) {
 										want = pair[1]
 									}
 								}
-								assertStageDecision(t, row.member, obs, false, want)
-								if want.step != StageRefuse {
-									want.step = StageKeep
-								}
-								assertStageDecision(t, row.member, obs, true, want)
+								assertStageDecisions(t, row.member, obs, want)
 							})
 						}
 					})
@@ -132,7 +137,7 @@ func TestStageClaimObservationMatrix(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			observation := StageObservation{Kind: row.kind, TicketKind: StageAbsent, Object: row.claim.Object(),
 				Digest: ticket.Digest, OriginalSynced: row.originalSynced, TicketSynced: row.ticketSynced}
-			assertStageDecision(t, StageMember{Claims: []StageClaim{row.claim}}, observation, false, row.want)
+			assertStageDecisions(t, StageMember{Claims: []StageClaim{row.claim}}, observation, row.want)
 		})
 	}
 }
@@ -291,7 +296,7 @@ func TestStageUnsealedIntroductionCustody(t *testing.T) {
 func TestStageClaimAbortDisposition(t *testing.T) {
 	claim := stageClaimFixture(StageIntroduced)
 	seen := StageObservation{Kind: StageAbsent, TicketKind: StageAbsent, Object: claim.Object(),
-		OriginalSynced: true, TicketSynced: true, Actor: claim.Operation}
+		OriginalSynced: true, TicketSynced: true}
 	member := StageMember{Claims: []StageClaim{claim}}
 	keep := stageDecision{StageOutside, StageKeep}
 	refuse := stageDecision{StageUnexplained, StageRefuse}
@@ -300,9 +305,7 @@ func TestStageClaimAbortDisposition(t *testing.T) {
 		change func(*StageObservation)
 		want   stageDecision
 	}{
-		{"own_empty", func(*StageObservation) {}, stageDecision{StageOutside, StageConsume}},
-		{"other_operation", func(o *StageObservation) { o.Actor = "other-operation" }, keep},
-		{"missing_actor", func(o *StageObservation) { o.Actor = "" }, keep},
+		{"own_empty", func(*StageObservation) {}, keep},
 		{"original_unsynced", func(o *StageObservation) { o.OriginalSynced = false }, keep},
 		{"ticket_unsynced", func(o *StageObservation) { o.TicketSynced = false }, keep},
 		{"unknown_original", func(o *StageObservation) { o.Kind = StageUnknown }, refuse},
@@ -352,7 +355,10 @@ func TestStagePayloadTemporary(t *testing.T) {
 		{"ticketed", StageMember{Temporary: true, Ticket: stageTicketFixture(claim)}, StageWhole, false, refuse},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			assertStageDecision(t, row.member, StageObservation{Kind: row.kind, OriginalSynced: row.synced, PayloadTemporary: true}, false, row.want)
+			assertStageDecisions(t, row.member, StageObservation{Kind: row.kind, OriginalSynced: row.synced, PayloadTemporary: true}, row.want)
 		})
 	}
+	t.Run("private_temporary", func(t *testing.T) {
+		assertStageDecisions(t, temporary, StageObservation{Kind: StageWhole}, stageDecision{StageWP, StageSweep})
+	})
 }

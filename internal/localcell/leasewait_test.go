@@ -223,7 +223,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).readUpdateEvidenceScope", "(*Cell).readUpdateIdleEvidence",
 	"(updateStore).writeUpdateStageClaim", "(updateStore).writeUpdateStageTicket", "(updateStore).advanceUpdateStageTicket",
 	"(updateStore).updateStageWriteView", "(updateStore).removeUpdateStageRecord", "(updateStore).consumeUpdateStageClaim", "(updateStore).advanceUpdateStageRecords",
-	"(updateStore).settleUpdateStageOpener", "(updateStore).settleUpdateStageTicket", "(updateStore).consumeUpdateStageClaimOnAbort",
+	"(updateStore).settleUpdateStageOpener", "(updateStore).settleUpdateStageTicket",
 	"(updateInstallationHold).RevalidateInstallation",
 	"(updateStore).readUpdateReference", "(updateStore).currentUpdateReference", "(updateStore).readUpdateReapInventory", "(updateStore).readUpdateReapFolder", "(updateStore).reapUpdatePreparations", "(updateStore).removeUpdateReapMember", "(updateStore).removeUpdateCounterPending", "(updateStore).syncUpdateReapDirectory", "readUpdateHistoryNames",
 	"(updateStore).withUpdateOperation", "(updateStore).withUpdateReserve", "(updateStore).useUpdateReserve", "(updateStore).createUpdateReserve", "(updateStore).readUpdateReserve", "(updateStore).shrinkUpdateReserve", "(updateStore).releaseUpdateReserve", "(updateStore).disposeUpdateReserve",
@@ -504,8 +504,6 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_cold_linux.go:(updateColdSource).observeUpdateCold":              "observeUpdateColdWithPrior",
 	"update_cold_linux.go:(updateColdSource).observeUpdateColdWithPrior":     "checkUpdateColdHolds observeUpdateColdData updateColdFenceMatches",
 	"update_cold_linux.go:(updateColdSource).observeUpdateDisposalSource":    "observeUpdateColdWithPrior",
-
-	"update_claim.go:(updateStore).consumeUpdateStageClaimOnAbort": "checkUpdateStore readUpdateStageClaims removeUpdateStageRecord settleUpdateStageOpener",
 
 	"update_port_linux.go:(*Cell).WithCommandUpdate":               "checkCommandScope checkCommandScope newUpdateStore",
 	"update_port_linux.go:(*updateCommandScope).checkCommandScope": "checkUpdateStore",

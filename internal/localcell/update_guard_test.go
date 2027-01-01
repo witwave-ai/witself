@@ -6,8 +6,13 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
+	"io"
 	"maps"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -901,7 +906,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_attempt", `var result = update.ValidAttemptIdentifier`, "", true},
 		{"shipped_update_pid", `var result = update.ValidProcessNumber`, "", true},
 		{"shipped_stage_claim_classifier", `var result = update.ClassifyStageClaim`, "", true},
-		{"shipped_stage_claim_abort", `var result = updateStore.consumeUpdateStageClaimOnAbort`, `func (s updateStore) consumeUpdateStageClaimOnAbort() {}`, true},
+		{"shipped_stage_claim_consumer", `var result = updateStore.consumeUpdateStageClaim`, `func (s updateStore) consumeUpdateStageClaim() {}`, true},
 		{"shipped_stage_ticket_settlement", `var result = updateStore.settleUpdateStageTicket`, `func (s updateStore) settleUpdateStageTicket() {}`, true},
 		{"shipped_update_history_listing", `var result = readUpdateHistoryNames`, `func readUpdateHistoryNames() {}`, true},
 		{"shipped_stage_ticket_place", `var result = update.StageTicket.SweepPlace`, "", true},
@@ -917,7 +922,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_next_update_step", `import candidate "` + updateNextImport + `"; var result = candidate.NextUpdateStep`, "", true},
 		{"shipped_handoff_selection_fact", `import facts "` + updateFactImport + `"; var result = facts.Selection`, "", true},
 		{"shipped_fact_through_selector", `import facts "` + updateFactImport + `"; var result = facts.Selection().Reason`, "", true},
-		{"shipped_stage_claims_fact", `import . "` + updateFactImport + `"; var result = Claims`, "", true},
+		{"shipped_dot_import_selection", `import . "` + updateFactImport + `"; var result = Selection`, "", true},
 		{"shipped_name_facts", `func shipped(session any) { _ = session.ObserveNames }`, "", true},
 		{"shipped_handoff_settlement", `func shipped(session any) { _ = session.SettleHandoff }`, "", true},
 		{"shipped_settled_handoff", `func shipped(observation any) { _ = observation.SettledHandoff }`, "", true},
@@ -1368,7 +1373,7 @@ var updateProgressWriteEffects = []string{
 	"removeUpdateCounterPending", "syncUpdateReapDirectory",
 	"spendUpdateGeneration",
 	"writeUpdateStageClaim", "writeUpdateStageTicket", "advanceUpdateStageTicket", "consumeUpdateStageClaim", "ensureUpdateStageDir", "removeUpdateStageRecord", "advanceUpdateStageRecords",
-	"consumeUpdateStageClaimOnAbort", "settleUpdateStageTicket", "settleUpdateStageOpener",
+	"settleUpdateStageTicket", "settleUpdateStageOpener",
 	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "syncUpdateStoreDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
 	"updateTxnEvaluate", "updateTxnSelect", "updateTxnSelectObserved",
 }
@@ -1430,6 +1435,256 @@ func updateProgressObservationReferences(t *testing.T, sources map[string]string
 	walk(root)
 	sort.Strings(effects)
 	return references, effects
+}
+
+var updateAbortStagingEntries = []string{
+	"ClassifyStageClaim", "StageAbsence",
+	"readUpdateStageClaims", "readUpdateStageNames", "readUpdateStageMembers", "readUpdateStageTemporary", "readUpdateStageTickets",
+	"updateStageClaimPath", "updateStageObligations", "updateStageWriteView",
+	"ensureUpdateStageDir", "writeUpdateStageClaim", "settleUpdateStageOpener", "writeUpdateStageTicket", "settleUpdateStageTicket",
+	"removeUpdateStageRecord", "consumeUpdateStageClaim", "advanceUpdateStageTicket", "advanceUpdateStageRecords",
+	"ObserveStages", "observeStages", "stageCensus", "stageFolderNames", "openStageName", "openStageParent", "stageNames",
+	"inspectStage", "openStageSite", "stageTree", "observeStageObject", "stageMetadata", "checkStageInventory",
+	"Sweep", "sweepStage", "sweepUpdateStage", "StageUpdate", "stageUpdate", "GenerationCapacity", "generationCapacity",
+	"ReadMembers", "WriteClaim", "StageRecord", "advanceStageTrust", "buildUpdateStage", "introduceUpdateStage",
+	"stageEffect", "stageSync", "syncStageAbsence", "openStageIssuer", "moveStage", "deleteStage", "removeStageNode",
+	"AcquireExisting", "AcquireFirstUse", "acquireSessionFences", "acquireSessionFencesWith", "withUpdatePublication",
+}
+
+func updateAbortPackageSources(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("cannot inventory abort source package %s: %v", dir, err)
+	}
+	sources := map[string]string{}
+	for _, entry := range entries {
+		name := filepath.Join(dir, entry.Name())
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatalf("cannot read abort source %s: %v", name, err)
+		}
+		sources[filepath.ToSlash(name)] = strings.ReplaceAll(string(data), "\r\n", "\n")
+	}
+	return sources
+}
+
+// Resolve methods and aliases in the Linux sources that implement staging.
+// This avoids following unrelated methods with common names such as Lock.
+func updateAbortTypedSources(t *testing.T, dir string) ([]*ast.File, *types.Info) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-json=ImportPath,Dir,GoFiles,ImportMap", dir)
+	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
+	cmd.Stderr = io.Discard
+	world := referencesWorld{}
+	world.admit(cmd.Output())
+	if world.failed {
+		t.Fatalf("cannot list sources for abort package %s", dir)
+	}
+	listed := world.listed[world.self]
+	fset := token.NewFileSet()
+	var files []*ast.File
+	for _, name := range listed.GoFiles {
+		file, err := parser.ParseFile(fset, filepath.Join(listed.Dir, name), nil, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatalf("cannot parse abort package %s: %v", dir, err)
+		}
+		files = append(files, file)
+	}
+	info := &types.Info{Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}}
+	config := types.Config{Importer: world.importer(listed.ImportMap, listed.Dir), Sizes: types.SizesFor("gc", "amd64")}
+	if _, err := config.Check(world.self, fset, files, info); err != nil {
+		t.Fatalf("cannot resolve abort package %s: %v", dir, err)
+	}
+	return files, info
+}
+
+type updateAbortSourceIndex struct {
+	bodies map[types.Object]ast.Node
+	roots  map[string][]types.Object
+	uses   map[*ast.Ident]types.Object
+}
+
+func indexUpdateAbortSources(files []*ast.File, info *types.Info) updateAbortSourceIndex {
+	index := updateAbortSourceIndex{map[types.Object]ast.Node{}, map[string][]types.Object{}, info.Uses}
+	for _, file := range files {
+		for _, declaration := range file.Decls {
+			switch declaration := declaration.(type) {
+			case *ast.FuncDecl:
+				if declaration.Body != nil {
+					object := info.Defs[declaration.Name]
+					name := object.Name()
+					index.roots[name] = append(index.roots[name], object)
+					index.bodies[object] = declaration.Body
+				}
+			case *ast.GenDecl:
+				for _, spec := range declaration.Specs {
+					if value, ok := spec.(*ast.ValueSpec); ok && len(value.Values) != 0 {
+						for _, name := range value.Names {
+							index.bodies[info.Defs[name]] = value
+						}
+					}
+				}
+			}
+		}
+	}
+	return index
+}
+
+func (index updateAbortSourceIndex) reachable(root string, forbidden []string) (map[string]bool, []string) {
+	references := map[string]bool{}
+	effects := map[string]bool{}
+	visited := map[types.Object]bool{}
+	var walk func(types.Object)
+	walk = func(object types.Object) {
+		if fn, ok := object.(*types.Func); ok {
+			object = fn.Origin()
+		}
+		if object == nil || visited[object] {
+			return
+		}
+		visited[object] = true
+		name := object.Name()
+		references[name] = true
+		if slices.Contains(forbidden, name) {
+			effects[name] = true
+			return
+		}
+		if body := index.bodies[object]; body != nil {
+			ast.Inspect(body, func(node ast.Node) bool {
+				switch node := node.(type) {
+				case *ast.Ident:
+					walk(index.uses[node])
+				case *ast.BasicLit:
+					if node.Kind == token.STRING {
+						text, err := strconv.Unquote(node.Value)
+						// The host uses this descriptor to locate its existing
+						// lifetime lock. Acquiring a lock is checked separately.
+						if name == "InstallationFenceLocations" && text == ".handoff.lock" {
+							return true
+						}
+						if literal := strconv.Quote(text); err == nil && slices.Contains(forbidden, literal) {
+							effects[literal] = true
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	for _, object := range index.roots[root] {
+		walk(object)
+	}
+	return references, slices.Sorted(maps.Keys(effects))
+}
+
+func TestUpdateAbortStagingReachability(t *testing.T) {
+	// A raw staging path in the store gives a generic I/O helper staging
+	// authority, even when the helper only syncs. The trust side can use
+	// payload and trust paths for its scoped handoff and trust records.
+	hostForbidden := append(slices.Clone(updateAbortStagingEntries), `"claims"`, `"tickets"`, `"build"`, `"sweep"`, `".handoff.lock"`)
+	storeForbidden := append(slices.Clone(hostForbidden), `"payload"`, `"trust"`)
+	for _, group := range []struct {
+		name, dir string
+		forbidden []string
+		roots     [][]string
+	}{
+		{"decision", "./update", storeForbidden, [][]string{{"nextAbort", "NextRecordAbort", "NextSettleRemainder"}, {"nextSettlement", "nextAbort", "NextDisposeReserve"}}},
+		{"store", ".", storeForbidden, [][]string{
+			{"recordUpdateAbort", "writeUpdateDisposalRecord", "saveUpdatePrivateRecord"},
+			{"readUpdateDisposal", "syncDisposalRecord", "readUpdateDisposalRecords"},
+			{"publishUpdateDisposal", "writeUpdateDisposalRecord", "walkUpdateDisposal"},
+			{"settleUpdateDisposal", "syncDisposalRecord", "disposalEffect"},
+			{"advanceUpdateTerminal", "writeUpdateStoreRecord", "closeUpdateLog", "syncUpdateJournalDirectory"},
+		}},
+		{"host", "./trust", hostForbidden, [][]string{{"WithUpdateHost", "withUpdateHost", "readUpdateTrust", "settleObservedUpdateRecord", "readUpdateNames"}}},
+	} {
+		t.Run(group.name, func(t *testing.T) {
+			index := indexUpdateAbortSources(updateAbortTypedSources(t, group.dir))
+			for _, row := range group.roots {
+				root, required := row[0], row[1:]
+				t.Run(root, func(t *testing.T) {
+					references, effects := index.reachable(root, group.forbidden)
+					if len(effects) != 0 {
+						t.Fatalf("%s reaches staging entries %v", root, effects)
+					}
+					for _, name := range required {
+						if !references[name] {
+							t.Fatalf("%s lost its allowed reference to %s", root, name)
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func updateRemovedStagingReferences(t *testing.T, sources map[string]string) []string {
+	t.Helper()
+	var violations []string
+	for name, source := range sources {
+		file, err := admissionReadOnlyParse(name, source)
+		if err != nil {
+			t.Fatalf("cannot parse staging declaration source %s: %v", name, err)
+		}
+		ast.Inspect(file, func(node ast.Node) bool {
+			id, ok := node.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			switch id.Name {
+			case "consumeUpdateStageClaimOnAbort", "NextSyncClaims", "NextSettleClaims", "NextUnsynced", "nextClaims":
+			case "Claims":
+				if name != "update/next.go" && name != "update/bridge/bridge.go" {
+					return true
+				}
+			case "Actor":
+				if name != "update/claim.go" && name != "update_claim.go" {
+					return true
+				}
+			default:
+				return true
+			}
+			violations = append(violations, name+": restored staging name "+id.Name)
+			return true
+		})
+	}
+	sort.Strings(violations)
+	return violations
+}
+
+func TestUpdateAbortStagingDeclarationsStayRemoved(t *testing.T) {
+	sources := updateAbortPackageSources(t, ".")
+	for _, dir := range []string{"update", "update/bridge", "trust"} {
+		maps.Copy(sources, updateAbortPackageSources(t, dir))
+	}
+	if violations := updateRemovedStagingReferences(t, sources); len(violations) != 0 {
+		t.Fatalf("removed abort staging declarations or references: %v", violations)
+	}
+
+	for _, row := range []struct{ file, name, source string }{
+		{"update/next.go", "Claims", "package update\ntype NextFacts struct { Claims int }\n"},
+		{"update/next.go", "NextSyncClaims", "package update\nconst NextSyncClaims = 1\n"},
+		{"update/next.go", "NextSettleClaims", "package update\nconst NextSettleClaims = 1\n"},
+		{"update/next.go", "NextUnsynced", "package update\nconst NextUnsynced = 1\n"},
+		{"update/next.go", "nextClaims", "package update\nconst nextClaims = 1\n"},
+		{"update/bridge/bridge.go", "Claims", "package bridge\nfunc Claims() int { return 0 }\n"},
+		{"update/claim.go", "Actor", "package update\ntype StageObservation struct { Actor string }\n"},
+		{"update_claim.go", "consumeUpdateStageClaimOnAbort", "package localcell\ntype updateStore struct{}\nfunc (updateStore) consumeUpdateStageClaimOnAbort() {}\n"},
+	} {
+		t.Run(row.file+"/"+row.name, func(t *testing.T) {
+			input := map[string]string{row.file: row.source}
+			want := []string{row.file + ": restored staging name " + row.name}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateRemovedStagingReferences(t, referencesEnding(input, ending)); !slices.Equal(got, want) {
+					t.Fatalf("restored declaration with %q: got %v, want %v", ending, got, want)
+				}
+			}
+		})
+	}
 }
 
 func TestUpdateObservationReachability(t *testing.T) {

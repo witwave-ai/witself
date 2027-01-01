@@ -556,7 +556,7 @@ func updateBridgeFactReferences(file *ast.File) map[*ast.Ident]bool {
 	if len(qualifiers) == 0 {
 		return nil
 	}
-	isFact := func(name string) bool { return name == "Selection" || name == "Claims" || name == "RefusedSettlement" }
+	isFact := func(name string) bool { return name == "Selection" || name == "RefusedSettlement" }
 	refs := map[*ast.Ident]bool{}
 	var visit func(ast.Node) bool
 	visit = func(node ast.Node) bool {
@@ -1110,14 +1110,12 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != privateWriterUnix || owner != "unixPrivateRecordOps" && owner != "(*unixPrivateRecordOps).removeOwned")
 					default:
 						factReader := path == bridgeFacts && owner == "Selection" && slices.Contains([]string{"NextSelection", "NextOtherSelection", "NextUntouched", "NextPrestaged", "NextStaged", "NextIntent", "NextCommit", "NextDiscarded"}, id.Name) ||
-							path == bridge && owner == "Claims" && slices.Contains([]string{"NextProof", "NextOther", "NextUnsynced", "NextPending", "NextExact"}, id.Name) ||
 							id.Name == "NextVersion" && (path == session && owner == "UpdateSession" || path == host && owner == "withUpdateHost" ||
 								path == reader && owner == "UpdateObservation" || path == namesReader && slices.Contains([]string{"(UpdateObservation).ObserveNames", "(*updateSession).observeNames", "readUpdateNames"}, owner)) ||
 							path == namesReader && owner == "updateNameVersion" && slices.Contains([]string{"NextVersion", "NextOriginal", "NextResult", "NextMissingVersion", "NextNotApplicable", "NextOtherVersion"}, id.Name)
-						claimReader := path == bridge && owner == "Claims" && slices.Contains([]string{"PayloadTemporary", "OriginalSynced", "TicketSynced"}, id.Name)
 						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) &&
 							!updateNextMarkReference(path, owner, id.Name) ||
-							updateSweepProductionReference(path, owner, id.Name) && !claimReader || updateInputProductionReference(path, owner, id.Name)
+							updateSweepProductionReference(path, owner, id.Name) || updateInputProductionReference(path, owner, id.Name)
 					}
 					if referenced {
 						t.Errorf("%s: production reference to %s in %s", fset.PositionFor(id.Pos(), false), id.Name, owner)

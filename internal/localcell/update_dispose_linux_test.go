@@ -100,7 +100,7 @@ func (f disposalFixture) runToTerminal(t *testing.T, remainder bool) {
 				Selection: update.NextUntouched, Events: 1, TerminalAbort: update.NextAbsent, TerminalForward: update.NextAbsent,
 				Programs: update.NextDeparted, Candidate: update.NextNoCandidate, Layout: update.NextSourceLayout,
 				Manifest: update.NextOriginal, Reference: update.NextOriginal, ReferenceDurable: update.NextExact,
-				Claims: update.NextExact, Entry: update.NextOriginal, Binding: update.NextNotApplicable, Asker: update.NextCommand,
+				Entry: update.NextOriginal, Binding: update.NextNotApplicable, Asker: update.NextCommand,
 			}
 			facts.Abort, facts.Disposal = d.readUpdateDisposal()
 			if _, err := os.Lstat(f.copyDir); err == nil {

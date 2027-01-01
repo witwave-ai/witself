@@ -9,7 +9,6 @@ const (
 	NextExact
 	NextPending
 	NextOther
-	NextUnsynced
 )
 
 type (
@@ -113,7 +112,6 @@ type NextFacts struct {
 	Manifest, Reference                      NextVersion
 	ReferenceDurable                         NextProof
 	Disposal                                 NextDisposal
-	Claims                                   NextProof
 	Entry, Binding                           NextVersion
 	Asker                                    NextAsker
 }
@@ -154,8 +152,6 @@ const (
 	NextSyncDisposal
 	NextCompleteDisposal
 	NextSettleRemainder
-	NextSyncClaims
-	NextSettleClaims
 	NextWriteEntry
 	NextWriteBinding
 	NextPublishAbortTerminal
@@ -189,7 +185,6 @@ const (
 	nextManifest  NextReason = "manifest versions"
 	nextReference NextReason = "retained reference"
 	nextDisposal  NextReason = "candidate disposal"
-	nextClaims    NextReason = "staging claims"
 	nextEntry     NextReason = "service entry"
 	nextBinding   NextReason = "service binding"
 	nextAsker     NextReason = "recovery carrier"
@@ -319,9 +314,6 @@ func (f NextFacts) nextAbort(count int) (NextStep, NextReason) {
 		nextRule{f.Layout == "" || f.Manifest == "" || f.Reference == "" || f.ReferenceDurable == 0, NextUnfinished, nextLayout}, // 39, 49a
 		nextRule{f.Layout != NextSourceLayout || f.Manifest != NextOriginal && f.Manifest != NextEqual, NextHold, nextLayout},
 		nextRule{f.Reference != NextOriginal || f.ReferenceDurable != NextExact, NextHold, nextReference},
-		nextRule{f.Claims == NextUnsynced, NextSyncClaims, nextClaims}, // 17a, 18a
-		nextRule{f.Claims == 0, NextUnfinished, nextClaims},
-		nextRule{f.Claims != NextExact && f.Claims != NextPending, NextHold, nextClaims},
 		nextRule{f.Abort == NextAbsent, NextRecordAbort, nextAbort},                                     // 07–25a, 39, 49b
 		nextRule{f.Programs == "" || f.Programs == NextDepartureUnproved, NextUnfinished, nextPrograms}, // 39a–39b, 49e
 		nextRule{f.Programs == NextRestricted, NextEndRestricted, nextPrograms},
@@ -336,7 +328,6 @@ func (f NextFacts) nextAbort(count int) (NextStep, NextReason) {
 		nextRule{f.Disposal == NextDisposalDurable, NextCompleteDisposal, nextDisposal},
 		nextRule{f.Disposal == NextDisposalRemainder, NextSettleRemainder, nextDisposal},
 		nextRule{f.Disposal != NextDisposalComplete, NextHold, nextDisposal},
-		nextRule{f.Claims == NextPending, NextSettleClaims, nextClaims}, // 41–41a
 	)
 }
 

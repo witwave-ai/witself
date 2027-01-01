@@ -321,7 +321,7 @@ func updateNamesForwardFacts() update.NextFacts {
 		Candidate: update.NextNoCandidate, SQL: update.NextExact, Settings: update.NextExact, Ticket: update.NextExact,
 		Layout: update.NextSecondMove, LayoutDurable: update.NextExact, Manifest: update.NextResult,
 		Reference: update.NextResult, ReferenceDurable: update.NextExact, Disposal: update.NextNoDisposal,
-		Claims: update.NextExact, Asker: update.NextCommand,
+		Asker: update.NextCommand,
 	}
 }
 

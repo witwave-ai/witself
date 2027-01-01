@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
 )
@@ -255,12 +254,12 @@ func (s updateStore) settleUpdateStageOpener(ctx context.Context, operation stri
 }
 
 func (s updateStore) writeUpdateStageTicket(ctx context.Context, t update.StageTicket, o update.StageObservation, abort bool) (err error) {
-	if !t.Valid() || t.Operation != s.operation || t.Claims[0].Installation != s.scope.InstallationID || o.Digest != t.Digest {
+	if abort || !t.Valid() || t.Operation != s.operation || t.Claims[0].Installation != s.scope.InstallationID || o.Digest != t.Digest {
 		return errUpdateStageClaim
 	}
 	members, ok := s.updateStageWriteView(ctx)
 	m := members[t.Claims[0].Object()]
-	_, step := update.ClassifyStageClaim(m, o, abort)
+	_, step := update.ClassifyStageClaim(m, o, false)
 	if !ok || step != update.StageIssue || !slices.Equal(m.Claims, t.Claims) {
 		return errUpdateStageClaim
 	}
@@ -322,9 +321,9 @@ func (s updateStore) updateStageWriteView(ctx context.Context) (map[string]updat
 	return members, err == nil
 }
 
-func (s updateStore) removeUpdateStageRecord(ctx context.Context, path string, raw []byte, publication *lockfile.Guard) bool {
+func (s updateStore) removeUpdateStageRecord(ctx context.Context, path string, raw []byte) bool {
 	check := func() bool {
-		return s.checkUpdateStore(ctx) && (publication == nil || publication.Revalidate(ctx) == nil)
+		return s.checkUpdateStore(ctx)
 	}
 	got, err := readUpdateStoreBytes(ctx, path)
 	if !errors.Is(err, os.ErrNotExist) && (err != nil || raw == nil || !bytes.Equal(got, raw) ||
@@ -335,10 +334,13 @@ func (s updateStore) removeUpdateStageRecord(ctx context.Context, path string, r
 }
 
 func (s updateStore) consumeUpdateStageClaim(ctx context.Context, c update.StageClaim, o update.StageObservation, abort bool) (err error) {
+	if abort {
+		return errUpdateStageClaim
+	}
 	members, ok := s.updateStageWriteView(ctx)
 	m := members[c.Object()]
-	_, step := update.ClassifyStageClaim(m, o, abort)
-	if abort || !ok || !c.Valid() || c.Installation != s.scope.InstallationID || m.Ticket != nil {
+	_, step := update.ClassifyStageClaim(m, o, false)
+	if !ok || !c.Valid() || c.Installation != s.scope.InstallationID || m.Ticket != nil {
 		return errUpdateStageClaim
 	}
 	path := s.updateStageClaimPath(c)
@@ -360,48 +362,7 @@ func (s updateStore) consumeUpdateStageClaim(ctx context.Context, c update.Stage
 	}
 	defer func() { s.hold.failUpdatePublication(err) }()
 	raw, _ := json.Marshal(c)
-	if !s.removeUpdateStageRecord(ctx, path, raw, nil) {
-		return errUpdateStageClaim
-	}
-	return nil
-}
-
-// consumeUpdateStageClaimOnAbort takes the publication lock after finding the claim.
-func (s updateStore) consumeUpdateStageClaimOnAbort(ctx context.Context, c update.StageClaim, observe func() (update.StageObservation, error)) (err error) {
-	if s.cold == nil || observe == nil || !c.Valid() || c.Installation != s.scope.InstallationID || c.Location != update.StageIntroduced {
-		return errUpdateStageClaim
-	}
-	members, err := s.readUpdateStageClaims(ctx)
-	m := members[c.Object()]
-	if err != nil || m.Invalid || m.Ticket != nil || len(m.Claims) != 0 && !slices.Equal(m.Claims, []update.StageClaim{c}) ||
-		!s.settleUpdateStageOpener(ctx, c.Operation) {
-		return errUpdateStageClaim
-	}
-	payload := s.cell.path("payload")
-	publication, err := lockfile.AcquireExisting(ctx, payload, ".handoff.lock")
-	if err != nil {
-		return errUpdateStageClaim
-	}
-	defer func() { _ = publication.Close() }()
-	target := filepath.Join(payload, c.Generation)
-	if _, err := os.Lstat(target); !errors.Is(err, os.ErrNotExist) || !s.checkUpdateStore(ctx) ||
-		publication.Revalidate(ctx) != nil || syncUpdateJournalDirectory(payload) != nil {
-		return errUpdateStageClaim
-	}
-	o, err := observe()
-	_, absence := os.Lstat(target)
-	o.Actor = c.Operation
-	_, step := update.ClassifyStageClaim(m, o, true)
-	if err != nil || !errors.Is(absence, os.ErrNotExist) ||
-		step != update.StageConsume && (len(m.Claims) != 0 || !o.StageAbsence(c.Object(), "") || o.Needed || o.Retained) {
-		return errUpdateStageClaim
-	}
-	defer func() { s.hold.failUpdatePublication(err) }()
-	var raw []byte
-	if len(m.Claims) != 0 {
-		raw, _ = json.Marshal(c)
-	}
-	if !s.removeUpdateStageRecord(ctx, s.updateStageClaimPath(c), raw, publication) {
+	if !s.removeUpdateStageRecord(ctx, path, raw) {
 		return errUpdateStageClaim
 	}
 	return nil
@@ -416,7 +377,7 @@ func (s updateStore) advanceUpdateStageTicket(ctx context.Context, id string, o 
 		return errUpdateStageClaim
 	}
 	if m.Ticket != nil {
-		_, step := update.ClassifyStageClaim(m, o, abort)
+		_, step := update.ClassifyStageClaim(m, o, false)
 		if step != update.StageConsume && step != update.StageRetire {
 			return errUpdateStageClaim
 		}
@@ -443,7 +404,7 @@ func (s updateStore) advanceUpdateStageRecords(ctx context.Context, m update.Sta
 		}
 		for _, claim := range t.Claims {
 			data, _ := json.Marshal(claim)
-			if !s.removeUpdateStageRecord(ctx, s.updateStageClaimPath(claim), data, nil) {
+			if !s.removeUpdateStageRecord(ctx, s.updateStageClaimPath(claim), data) {
 				return errUpdateStageClaim
 			}
 		}
@@ -454,8 +415,8 @@ func (s updateStore) advanceUpdateStageRecords(ctx context.Context, m update.Sta
 		unix.Renameat2(unix.AT_FDCWD, ticket, unix.AT_FDCWD, retiring, unix.RENAME_NOREPLACE) != nil) {
 		return errUpdateStageClaim
 	}
-	if s.settleUpdateStoreRecord(ctx, retiring, raw) != nil || !s.removeUpdateStageRecord(ctx, absent, raw, nil) ||
-		!s.removeUpdateStageRecord(ctx, consumed, raw, nil) || !s.removeUpdateStageRecord(ctx, retiring, raw, nil) {
+	if s.settleUpdateStoreRecord(ctx, retiring, raw) != nil || !s.removeUpdateStageRecord(ctx, absent, raw) ||
+		!s.removeUpdateStageRecord(ctx, consumed, raw) || !s.removeUpdateStageRecord(ctx, retiring, raw) {
 		return errUpdateStageClaim
 	}
 	return nil

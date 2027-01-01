@@ -1,6 +1,7 @@
 package trust
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -451,5 +452,472 @@ func TestUpdateStageReusesOrdinaryStagingWithoutEffects(t *testing.T) {
 	requireInstallationPublishFixture(t, err)
 	if !os.SameFile(identity, after) || !reflect.DeepEqual(journal, reopened) || len(f.records) != 0 {
 		t.Fatal("ordinary staging changed its handoff journal or custody")
+	}
+}
+
+type stageFollowupFixture struct {
+	*stageCutFixture
+	want      map[string][]update.StageStep
+	temporary []string
+}
+
+func (f stageFollowupFixture) claim(t *testing.T, operation string, g Generation, location update.StageLocation) update.StageClaim {
+	t.Helper()
+	c := update.StageClaim{Installation: f.marker.ID(), Operation: operation, Maintenance: 2,
+		Generation: g.Name, Document: g.ManifestDigest, Location: location}
+	if !c.Valid() {
+		t.Fatal("invalid prior claim fixture")
+	}
+	requireInstallationPublishFixture(t, os.MkdirAll(filepath.Join(f.input.root, "journal", "updates", operation), 0700))
+	f.records[c.Object()] = update.StageMember{Claims: []update.StageClaim{c}}
+	return c
+}
+
+func (f stageFollowupFixture) object(t *testing.T, key string) string {
+	t.Helper()
+	dir, leaf, ok := stageObjectName(key)
+	if !ok {
+		t.Fatal("invalid prior object fixture")
+	}
+	return filepath.Join(f.input.root, dir, leaf)
+}
+
+func (f stageFollowupFixture) tree(t *testing.T, key string, mode os.FileMode, whole bool) {
+	t.Helper()
+	dst := f.object(t, key)
+	requireInstallationPublishFixture(t, os.MkdirAll(filepath.Dir(dst), 0700))
+	if whole {
+		input := payloadNext(t, payloadInput(t), f.next.Sequence)
+		g, err := StageGeneration(t.Context(), input.v, input.state, input.set, input.components, input.archives, input.root)
+		requireInstallationPublishFixture(t, err)
+		if g.Name != f.next.Name {
+			t.Fatal("detached tree is for a different target")
+		}
+		src := filepath.Join(input.root, "payload", g.Name)
+		requireInstallationPublishFixture(t, os.Chmod(src, 0700))
+		requireInstallationPublishFixture(t, os.Rename(src, dst))
+	} else {
+		requireInstallationPublishFixture(t, os.Mkdir(dst, 0700))
+		requireInstallationPublishFixture(t, os.Mkdir(filepath.Join(dst, "app"), 0700))
+	}
+	requireInstallationPublishFixture(t, os.Chmod(dst, mode))
+}
+
+func (f stageFollowupFixture) wantClaimSweep(c update.StageClaim, present bool) {
+	steps := []update.StageStep{update.StageConsume}
+	if present {
+		steps = []update.StageStep{update.StageIssue, update.StageSettle, update.StageConsume, update.StageSettle, update.StageRetire}
+	}
+	f.want[c.Object()] = steps
+}
+
+func (f stageFollowupFixture) otherTarget(t *testing.T) {
+	t.Helper()
+	f.input = payloadNext(t, f.input, 3)
+	f.request.Set, f.request.Components = f.input.set, f.input.components
+	f.setDir = writeUpdateInput(t, f.input)
+	next, err := checkStage(f.input.v, f.input.state, f.input.set, f.input.components, f.input.root)
+	if err != nil {
+		t.Fatalf("other target fixture check failed: %s", reasonOf(err))
+	}
+	f.next = next
+}
+
+func (f stageFollowupFixture) stage(t *testing.T, other bool) {
+	t.Helper()
+	f.resetHolds(t)
+	if other {
+		f.otherTarget(t)
+	}
+	f.request.Operation, f.request.Maintenance = sweepIssuer, 3
+	journal := filepath.Join(f.input.root, "payload", "handoff.json")
+	oldJournal, err := os.Stat(journal)
+	requireInstallationPublishFixture(t, err)
+	journalBytes, err := os.ReadFile(journal)
+	requireInstallationPublishFixture(t, err)
+	kept, err := loadHandoff(f.input.root)
+	requireInstallationPublishFixture(t, err)
+	stillKept := make(map[string]os.FileInfo)
+	for name := range kept.Generations {
+		info, err := os.Lstat(filepath.Join(f.input.root, "payload", name))
+		requireInstallationPublishFixture(t, err)
+		stillKept[name] = info
+	}
+	read := f.request.ReadMembers
+	reads := 0
+	f.request.ReadMembers = func() (map[string]update.StageMember, error) {
+		reads++
+		return read()
+	}
+	got := make(map[string][]update.StageStep)
+	record := f.request.StageRecord
+	f.request.StageRecord = func(key string, member update.StageMember, observation update.StageObservation, step update.StageStep) (update.StageMember, error) {
+		got[key] = append(got[key], step)
+		if step == update.StageConsume || step == update.StageRetire {
+			var ticketID string
+			if member.Ticket != nil {
+				ticketID = member.Ticket.ID
+			}
+			if !observation.StageAbsence(key, ticketID) {
+				t.Fatal("sweep record callback lacks both parent receipts")
+			}
+			if sweepExists(t, f.object(t, key)) {
+				t.Fatal("sweep consumed a claim before removing its object")
+			}
+			if member.Ticket != nil && sweepExists(t, filepath.Join(f.input.root, "journal", "updates", member.Ticket.SweepPlace())) {
+				t.Fatal("sweep advanced a ticket with its object still in the slot")
+			}
+		}
+		return record(key, member, observation, step)
+	}
+	var made []update.StageClaim
+	write := f.request.WriteClaim
+	f.request.WriteClaim = func(c update.StageClaim) error {
+		if !reflect.DeepEqual(got, f.want) {
+			t.Fatalf("new claim preceded exact old sweep callbacks: got %v, want %v", got, f.want)
+		}
+		for key := range f.want {
+			if member := f.records[key]; member.Ticket != nil || len(member.Claims) != 0 && member.Claims[0].Operation != sweepIssuer {
+				t.Fatal("new claim preceded retirement of an older record")
+			}
+		}
+		for _, name := range f.temporary {
+			if sweepExists(t, f.object(t, name)) {
+				t.Fatal("new claim preceded deletion of a handoff temporary")
+			}
+		}
+		made = append(made, c)
+		return write(c)
+	}
+	if err := f.run(t, f.pair, nil); err != nil {
+		t.Fatalf("later staging failed with %s after %d reads and %d claims", reasonOf(err), reads, len(made))
+	}
+	if reads == 0 || len(made) != 2 || made[0].Location != update.StageBuilder || made[1].Location != update.StageIntroduced ||
+		made[0].Operation != sweepIssuer || made[1].Operation != sweepIssuer || made[0].Generation != f.next.Name || made[1].Generation != f.next.Name {
+		t.Fatal("later staging did not make the next pair of claims")
+	}
+	staged, err := LoadGeneration(f.input.root, f.next.Name)
+	requireInstallationPublishFixture(t, err)
+	requireInstallationPublishFixture(t, RecheckGeneration(f.input.root, staged))
+	after, err := os.Stat(journal)
+	requireInstallationPublishFixture(t, err)
+	nextJournal, err := os.ReadFile(journal)
+	requireInstallationPublishFixture(t, err)
+	if !os.SameFile(oldJournal, after) || !bytes.Equal(journalBytes, nextJournal) {
+		t.Fatal("staging with leftovers changed the handoff journal")
+	}
+	for name, before := range stillKept {
+		after, err := os.Lstat(filepath.Join(f.input.root, "payload", name))
+		requireInstallationPublishFixture(t, err)
+		if !os.SameFile(before, after) || before.Mode() != after.Mode() || !before.ModTime().Equal(after.ModTime()) {
+			t.Fatal("the sweep changed a tree kept by a row")
+		}
+		g, err := LoadGeneration(f.input.root, name)
+		requireInstallationPublishFixture(t, err)
+		requireInstallationPublishFixture(t, RecheckGeneration(f.input.root, g))
+	}
+}
+
+func testStageFollowup(t *testing.T, seed func(*testing.T, *stageFollowupFixture)) {
+	t.Helper()
+	for _, target := range []string{"same_target", "other_target"} {
+		t.Run(target, func(t *testing.T) {
+			f := stageFollowupFixture{stageCutFixture: newStageCutFixture(t), want: make(map[string][]update.StageStep)}
+			seed(t, &f)
+			f.stage(t, target == "other_target")
+		})
+	}
+}
+
+func TestUpdateStageSweepsAfterAbort(t *testing.T) {
+	t.Run("no_claim", func(t *testing.T) {
+		testStageFollowup(t, func(*testing.T, *stageFollowupFixture) {})
+	})
+	t.Run("kept_by_row", func(t *testing.T) {
+		testStageFollowup(t, func(t *testing.T, f *stageFollowupFixture) {
+			journal, err := loadHandoff(f.input.root)
+			requireInstallationPublishFixture(t, err)
+			for name := range journal.Generations {
+				g, err := LoadGeneration(f.input.root, name)
+				requireInstallationPublishFixture(t, err)
+				f.claim(t, sweepOrigin, g, update.StageIntroduced)
+			}
+		})
+	})
+	for _, row := range []struct {
+		name         string
+		location     update.StageLocation
+		mode         os.FileMode
+		whole, empty bool
+	}{
+		{"empty_builder", update.StageBuilder, 0, false, false},
+		{"empty_builder_directory", update.StageBuilder, 0700, false, true},
+		{"partial_builder_0700", update.StageBuilder, 0700, false, false},
+		{"partial_builder_0500", update.StageBuilder, 0500, false, false},
+		{"whole_builder_0700", update.StageBuilder, 0700, true, false},
+		{"whole_builder_0500", update.StageBuilder, 0500, true, false},
+		{"empty_introduced_claim", update.StageIntroduced, 0, false, false},
+		{"whole_introduction_0700", update.StageIntroduced, 0700, true, false},
+		{"whole_introduction_0500", update.StageIntroduced, 0500, true, false},
+	} {
+		for _, prior := range []struct {
+			name, operation string
+			withOwn         bool
+		}{
+			{"own", sweepOrigin, false},
+			{"older", sweepID, false},
+			{"older_beside_own_claim", sweepID, true},
+		} {
+			t.Run(row.name+"/"+prior.name, func(t *testing.T) {
+				testStageFollowup(t, func(t *testing.T, f *stageFollowupFixture) {
+					c := f.claim(t, prior.operation, f.next, row.location)
+					switch {
+					case row.empty:
+						requireInstallationPublishFixture(t, os.MkdirAll(f.object(t, c.Object()), row.mode))
+					case row.mode != 0:
+						f.tree(t, c.Object(), row.mode, row.whole)
+					}
+					f.wantClaimSweep(c, row.mode != 0)
+					if prior.withOwn {
+						g := f.next
+						if row.location == update.StageIntroduced {
+							// The two introduced claims need distinct final names.
+							input := payloadNext(t, payloadInput(t), 3)
+							var err error
+							g, err = checkStage(input.v, input.state, input.set, input.components, input.root)
+							requireInstallationPublishFixture(t, err)
+						}
+						own := f.claim(t, sweepOrigin, g, update.StageIntroduced)
+						f.wantClaimSweep(own, false)
+					}
+				})
+			})
+			if row.location == update.StageIntroduced && !prior.withOwn {
+				t.Run(row.name+"/"+prior.name+"/with_builder_claim", func(t *testing.T) {
+					testStageFollowup(t, func(t *testing.T, f *stageFollowupFixture) {
+						c := f.claim(t, prior.operation, f.next, row.location)
+						if row.mode != 0 {
+							f.tree(t, c.Object(), row.mode, row.whole)
+						}
+						f.wantClaimSweep(c, row.mode != 0)
+						f.wantClaimSweep(f.claim(t, prior.operation, f.next, update.StageBuilder), false)
+					})
+				})
+			}
+		}
+	}
+	for _, name := range []string{".handoff.json.pending", ".handoff-tmp-7"} {
+		t.Run(name, func(t *testing.T) {
+			testStageFollowup(t, func(t *testing.T, f *stageFollowupFixture) {
+				// This file is reclaimed by the actual sweep, independently of the claim callbacks.
+				requireInstallationPublishFixture(t, os.WriteFile(f.object(t, name), []byte("partial publication"), 0600))
+				f.temporary = append(f.temporary, name)
+			})
+		})
+	}
+}
+
+func TestUpdateStageSweepsTicketCutsAfterAbort(t *testing.T) {
+	for cut, name := range []string{
+		"claim_published",
+		"ticket_published",
+		"whole_object_at_ticket",
+		"object_partially_deleted",
+		"object_absent_before_parent_sync",
+		"object_parents_synced",
+		"absence_mark_published",
+		"claim_unlinked_before_parent_sync",
+		"claim_parent_synced",
+		"consumed_mark_published",
+		"ticket_renamed_before_parent_sync",
+		"absence_mark_unlinked_before_parent_sync",
+		"consumed_mark_unlinked_before_parent_sync",
+		"ticket_unlinked_before_parent_sync",
+	} {
+		t.Run(name, func(t *testing.T) {
+			testStageFollowup(t, func(t *testing.T, f *stageFollowupFixture) {
+				// These callbacks represent the record names that survived the cut.
+				// The tree, ticket slot and directory syncs belong to the actual sweep.
+				c := f.claim(t, sweepOrigin, f.next, update.StageIntroduced)
+				if cut == 13 {
+					delete(f.records, c.Object())
+					return
+				}
+				ticket := update.StageTicket{ID: sweepID, Operation: sweepID, Digest: update.Digest([]byte("already absent")), Claims: []update.StageClaim{c}}
+				issuer := filepath.Join(f.input.root, "journal", "updates", ticket.Operation)
+				requireInstallationPublishFixture(t, os.MkdirAll(issuer, 0700))
+				if cut <= 3 {
+					f.tree(t, c.Object(), 0700, true)
+					requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, f.pair, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+						seen, err := s.ObserveStages(nil, f.records)
+						if err != nil {
+							return err
+						}
+						if seen[c.Object()].Kind != update.StageUnsealed {
+							t.Fatal("prior introduction failed the pre-move census")
+						}
+						ticket.Digest = seen[c.Object()].Digest
+						return nil
+					}))
+				}
+				if cut == 0 {
+					f.wantClaimSweep(c, true)
+					return
+				}
+				if cut == 2 || cut == 3 {
+					slot := filepath.Join(f.input.root, "journal", "updates", ticket.SweepPlace())
+					requireInstallationPublishFixture(t, os.MkdirAll(filepath.Dir(slot), 0700))
+					requireInstallationPublishFixture(t, os.Rename(f.object(t, c.Object()), slot))
+					if cut == 3 {
+						requireInstallationPublishFixture(t, os.Remove(filepath.Join(slot, "generation.json")))
+					}
+				}
+				if cut == 5 {
+					slotParent := filepath.Join(issuer, "sweep")
+					requireInstallationPublishFixture(t, os.Mkdir(slotParent, 0700))
+					for _, name := range []string{filepath.Dir(f.object(t, c.Object())), slotParent} {
+						parent, err := os.Open(name)
+						requireInstallationPublishFixture(t, err)
+						requireInstallationPublishFixture(t, parent.Sync())
+						requireInstallationPublishFixture(t, parent.Close())
+					}
+				}
+				member := update.StageMember{Ticket: &ticket, Absent: cut >= 6 && cut <= 10, Consumed: cut >= 9 && cut <= 11, Retiring: cut >= 10}
+				if cut <= 6 {
+					member.Claims = ticket.Claims
+				}
+				f.records[c.Object()] = member
+				f.want[c.Object()] = []update.StageStep{update.StageSettle, update.StageConsume, update.StageSettle, update.StageRetire}
+				if cut >= 9 {
+					f.want[c.Object()] = []update.StageStep{update.StageSettle, update.StageRetire}
+				}
+			})
+		})
+	}
+}
+
+type stageRefusalFile struct {
+	info os.FileInfo
+	body string
+}
+
+func stageRefusalSnapshot(t *testing.T, root string) map[string]stageRefusalFile {
+	t.Helper()
+	files := make(map[string]stageRefusalFile)
+	for _, dir := range []string{"payload", "trust", "journal/updates"} {
+		err := filepath.WalkDir(filepath.Join(root, dir), func(name string, entry os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			var body string
+			switch {
+			case info.Mode().IsRegular():
+				raw, err := os.ReadFile(name)
+				if err != nil {
+					return err
+				}
+				body = string(raw)
+			case info.Mode()&os.ModeSymlink != 0:
+				body, err = os.Readlink(name)
+				if err != nil {
+					return err
+				}
+			}
+			files[name] = stageRefusalFile{info, body}
+			return nil
+		})
+		requireInstallationPublishFixture(t, err)
+	}
+	return files
+}
+
+func TestUpdateStageCensusRefusesLeftoversBeforeFirstEffect(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		seed func(*testing.T, stageFollowupFixture) string
+	}{
+		{"foreign_file", func(t *testing.T, f stageFollowupFixture) string {
+			name := "zz-foreign"
+			requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(f.input.root, "payload", name), []byte("foreign"), 0600))
+			return name
+		}},
+		{"foreign_link_beside_consumable_claim", func(t *testing.T, f stageFollowupFixture) string {
+			name := "zz-foreign-link"
+			f.claim(t, sweepOrigin, f.next, update.StageIntroduced)
+			requireInstallationPublishFixture(t, os.Symlink("handoff.json", filepath.Join(f.input.root, "payload", name)))
+			return name
+		}},
+		{"incomplete_final_generation", func(t *testing.T, f stageFollowupFixture) string {
+			c := f.claim(t, sweepOrigin, f.next, update.StageIntroduced)
+			f.tree(t, c.Object(), 0700, false)
+			return c.Object()
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, target := range []string{"same_target", "other_target"} {
+				t.Run(target, func(t *testing.T) {
+					f := stageFollowupFixture{stageCutFixture: newStageCutFixture(t)}
+					const removable = ".handoff-tmp-7"
+					requireInstallationPublishFixture(t, os.WriteFile(f.object(t, removable), []byte("abandoned temporary"), 0600))
+					foreign := row.seed(t, f)
+					f.resetHolds(t)
+					if target == "other_target" {
+						f.otherTarget(t)
+					}
+					f.request.Operation, f.request.Maintenance = sweepIssuer, 3
+					requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, f.pair, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+						seen, err := s.ObserveStages(nil, f.records)
+						if err != nil {
+							return err
+						}
+						for _, check := range []struct {
+							key  string
+							want update.StageStep
+						}{{removable, update.StageDelete}, {foreign, update.StageRefuse}} {
+							observation, present := seen[check.key]
+							member := f.records[check.key]
+							member.Temporary = member.Temporary || observation.PayloadTemporary
+							if _, step := update.ClassifyStageClaim(member, observation, false); !present || step != check.want {
+								t.Fatalf("census at %q: present=%v got step %v, want %v", check.key, present, step, check.want)
+							}
+						}
+						return nil
+					}))
+					if removable >= foreign {
+						t.Fatal("the removable object must sort before the refusal")
+					}
+					before := stageRefusalSnapshot(t, f.input.root)
+					f.request.WriteClaim = func(update.StageClaim) error {
+						t.Fatal("a new claim preceded complete census refusal")
+						return ReasonStateInvalid
+					}
+					f.request.StageRecord = func(string, update.StageMember, update.StageObservation, update.StageStep) (update.StageMember, error) {
+						t.Fatal("a record write preceded complete census refusal")
+						return update.StageMember{}, ReasonStateInvalid
+					}
+					err := f.run(t, f.pair, func(string) error {
+						t.Fatal("a staging effect preceded complete census refusal")
+						return ReasonStateInvalid
+					})
+					if err != ReasonStateInvalid || f.stageErr != ReasonStateInvalid {
+						t.Fatalf("unexplained name returned %v after census", err)
+					}
+					after := stageRefusalSnapshot(t, f.input.root)
+					if len(after) != len(before) {
+						t.Fatal("census refusal changed staging names")
+					}
+					for name, old := range before {
+						got, ok := after[name]
+						if !ok || got.body != old.body || !os.SameFile(old.info, got.info) || old.info.Mode() != got.info.Mode() || !old.info.ModTime().Equal(got.info.ModTime()) {
+							t.Fatalf("census refusal changed staging entry %q", filepath.Base(name))
+						}
+					}
+				})
+			}
+		})
 	}
 }

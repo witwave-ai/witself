@@ -525,16 +525,3 @@ func TestBridgeHandoffStagedHistoryAndCopy(t *testing.T) {
 		t.Fatal("returned evidence shares input storage")
 	}
 }
-
-func TestClaimsCensusCoverage(t *testing.T) {
-	members := map[string]update.StageMember{"one": {}}
-	if got := Claims("update", members, nil); got != 0 {
-		t.Fatalf("unread census = %d, want unread", got)
-	}
-	if got := Claims("update", nil, map[string]update.StageObservation{}); got != update.NextExact {
-		t.Fatalf("empty census = %d, want exact", got)
-	}
-	if got := Claims("update", members, map[string]update.StageObservation{}); got != update.NextOther {
-		t.Fatalf("unread named member = %d, want other", got)
-	}
-}

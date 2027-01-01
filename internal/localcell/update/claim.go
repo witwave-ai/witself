@@ -101,7 +101,6 @@ const (
 type StageObservation struct {
 	Kind, TicketKind              StageObject
 	Object, StageTicketID, Digest string
-	Actor                         string // The operation whose abort is being settled.
 	OriginalSynced, TicketSynced  bool
 	Retained, Needed              bool
 	PayloadTemporary              bool // A recognized pending name in payload.
@@ -144,9 +143,7 @@ const (
 // ClassifyStageClaim only grants actions on a positively explained observation.
 func ClassifyStageClaim(m StageMember, o StageObservation, abort bool) (form StageForm, step StageStep) {
 	defer func() {
-		ownEmpty := step == StageConsume && m.Ticket == nil && len(m.Claims) == 1 &&
-			m.Claims[0].Location == StageIntroduced && m.Claims[0].Operation == o.Actor
-		if abort && step != StageRefuse && !ownEmpty {
+		if abort && step != StageRefuse {
 			step = StageKeep
 		}
 	}()
