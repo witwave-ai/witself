@@ -1420,6 +1420,7 @@ func (s *managedService) expectUnitRefusal(word string) {
 	defer cancel()
 	before, err := s.managerShow(ctx, "ExecMainStartTimestampMonotonic")
 	removeMust(t, err)
+	since := time.Now().Unix()
 	_, _ = s.managerCommand(ctx, "start", filepath.Base(s.unit))
 	serviceWait(ctx, t, "unit admission refusal", func() bool {
 		if unitPID(ctx, s.id) != unitFailed {
@@ -1428,7 +1429,7 @@ func (s *managedService) expectUnitRefusal(word string) {
 		current, err := s.managerShow(ctx, "ExecMainStartTimestampMonotonic")
 		return err == nil && !bytes.Equal(before, current)
 	})
-	exit, err := s.managerShow(ctx, "ExecMainCode,ExecMainStatus,InvocationID")
+	exit, err := s.managerShow(ctx, "ExecMainCode,ExecMainStatus,ExecMainPID")
 	removeMust(t, err)
 	lines := strings.Split(string(exit), "\n")
 	// ExecMainCode=1 is Linux CLD_EXITED. A signal can also have status 6.
@@ -1439,21 +1440,24 @@ func (s *managedService) expectUnitRefusal(word string) {
 	if err != nil || string(restarts) != "NRestarts=0\n" {
 		t.Fatal("systemd restarted the refused host")
 	}
-	invocation := ""
+	// The refused host ends at once. The journal can then miss the line's unit
+	// and invocation for good; the sender's process ID is always there.
+	pid := 0
 	for _, line := range lines {
-		if id, ok := strings.CutPrefix(line, "InvocationID="); ok {
-			invocation = id
+		if value, ok := strings.CutPrefix(line, "ExecMainPID="); ok {
+			pid, _ = strconv.Atoi(value)
 		}
 	}
-	if _, err := hex.DecodeString(invocation); err != nil || len(invocation) != 32 || strings.Trim(invocation, "0") == "" {
-		t.Fatal("systemd did not report the refused invocation ID")
+	if pid <= 1 {
+		t.Fatal("systemd did not report the refused host's process ID")
 	}
 	show := unitShow(ctx, s.id, "LoadState")
 	if show == nil {
 		t.Fatal("no manager tool")
 	}
-	serviceWait(ctx, t, "the host's admission refusal in this invocation's journal", func() bool {
-		log := exec.CommandContext(ctx, "journalctl", "--no-pager", "-o", "cat", "_SYSTEMD_INVOCATION_ID="+invocation)
+	serviceWait(ctx, t, "the host's admission refusal in this start's journal", func() bool {
+		log := exec.CommandContext(ctx, "journalctl", "--no-pager", "-o", "cat", "--since=@"+strconv.FormatInt(since, 10),
+			"_UID="+strconv.Itoa(os.Getuid()), "_PID="+strconv.Itoa(pid))
 		log.Env = show.Env
 		raw, err := log.Output()
 		return err == nil && slices.Contains(strings.Split(string(raw), "\n"), "witself-service-host: start refused: "+word)

@@ -53,7 +53,7 @@ if [ "$EXECUTE" != true ]; then
   printf '%s: PR #%s repository=%s expected-head=%s\n' "$RO_NAME" "$PR" "$REPO" "$EXPECT_HEAD"
   printf '%s\n' '1. Wait for mergeability to settle.' '2. Wait for every PR check to pass or skip.' \
     '3. Verify the PR head is the reviewed commit.' '4. Squash merge with the reviewed head fence and delete the branch.' \
-    '5. Read the squash merge commit.' '6. Wait for successful main CI on the merge commit or a descendant.'
+    '5. Read the squash merge commit.' '6. Wait for successful main CI on the merge commit, or above it where no run of its own is left to decide.'
   printf '%s: DRY-RUN (no action taken; add --execute)\n' "$RO_NAME"
   exit 0
 fi
@@ -161,24 +161,54 @@ for (( poll=0; poll <= MERGE_COMMIT_RECHECKS; poll++ )); do
   sleep "$MERGE_COMMIT_POLL_SECONDS" || ro_die 'merge commit wait failed'
 done
 
+# The merge commit's own run decides whenever there is one that was not cancelled: success
+# passes, failure refuses, and a run still going is waited for. Only without one is a later
+# commit's green run looked at, and it is not proof by itself: it may be a brochure, document
+# or app run, which is green without the product's own checks having run. It counts only where
+# scripts/nearest-application-run.sh finds those checks at the merge commit or above it.
 for (( poll=0; poll <= CI_TIMEOUT_MIN; poll++ )); do
   git -C "$ROOT" fetch -q origin main 2>/dev/null || ro_die 'cannot fetch post-merge main'
-  runs=$(gh run list --repo "$REPO" --workflow ci.yml --branch main --limit 15 --json databaseId,headSha,status,conclusion 2>/dev/null) \
+  runs=$(gh run list --repo "$REPO" --workflow ci.yml --branch main --event push --commit "$MERGE" --limit 20 --json databaseId,headSha,status,conclusion 2>/dev/null) \
     || ro_die 'cannot read post-merge CI runs'
-  printf '%s' "$runs" | jq -e 'type == "array" and all(.[]; type == "object" and (.headSha | type == "string") and (.status | type == "string"))' >/dev/null 2>&1 \
-    || ro_die 'cannot read post-merge CI runs'
-  printf '%s' "$runs" | jq -r '.[] | select(.status == "completed") | [.databaseId, .headSha, (.conclusion // "unknown")] | @tsv' > "$TMP/runs"
-  while IFS=$'\t' read -r run_id run_head conclusion; do
-    [[ "$run_id" =~ ^[0-9]+$ && "$run_head" =~ ^[0-9a-f]{40}$ ]] || ro_die 'invalid post-merge CI run'
-    if [ "$conclusion" = success ] && git -C "$ROOT" merge-base --is-ancestor "$MERGE" "$run_head" 2>/dev/null; then
-      SUCCESS_SUMMARY="#$PR merged as ${MERGE:0:8}; post-merge CI run $run_id success"
+  own=$(printf '%s' "$runs" | jq -r --arg merge "$MERGE" '
+    if type != "array" then "unreadable"
+    elif all(.[]; type == "object" and .headSha == $merge and (.status | type == "string")
+        and (.databaseId | type == "number" and . >= 1 and . == floor)) | not then "invalid"
+    else [.[] | select((.status == "completed" and .conclusion == "cancelled") | not)]
+      | if length == 0 then "none"
+        elif any(.[]; .status == "completed" and .conclusion != "success") then "failed"
+        elif any(.[]; .status != "completed") then "running"
+        else "success \(map(.databaseId) | max)" end
+    end' 2>/dev/null) || ro_die 'cannot read post-merge CI runs'
+  case "$own" in
+    failed) ro_die 'post-merge CI failed on the merge commit' ;;
+    invalid) ro_die 'invalid post-merge CI run' ;;
+    running) ;;
+    success\ *)
+      SUCCESS_SUMMARY="#$PR merged as ${MERGE:0:8}; post-merge CI run ${own#success } success"
       RO_SUCCESS=true
-      exit 0
-    fi
-    if [ "$run_head" = "$MERGE" ] && [ "$conclusion" != success ] && [ "$conclusion" != cancelled ]; then
-      ro_die 'post-merge CI failed on the merge commit'
-    fi
-  done < "$TMP/runs"
+      exit 0 ;;
+    none)
+      runs=$(gh run list --repo "$REPO" --workflow ci.yml --branch main --event push --limit 15 --json databaseId,headSha,status,conclusion 2>/dev/null) \
+        || ro_die 'cannot read post-merge CI runs'
+      printf '%s' "$runs" | jq -e 'type == "array" and all(.[]; type == "object" and (.headSha | type == "string") and (.status | type == "string"))' >/dev/null 2>&1 \
+        || ro_die 'cannot read post-merge CI runs'
+      printf '%s' "$runs" | jq -r --arg merge "$MERGE" '.[]
+        | select(.status == "completed" and .conclusion == "success" and .headSha != $merge) | [.databaseId, .headSha] | @tsv' > "$TMP/runs"
+      while IFS=$'\t' read -r run_id run_head; do
+        [[ "$run_id" =~ ^[0-9]+$ && "$run_head" =~ ^[0-9a-f]{40}$ ]] || ro_die 'invalid post-merge CI run'
+        git -C "$ROOT" merge-base --is-ancestor "$MERGE" "$run_head" 2>/dev/null || continue
+        proof=$("$BASH" "$ROOT/scripts/nearest-application-run.sh" "$run_head" --repo "$REPO" 2>/dev/null < /dev/null) || continue
+        [[ "$proof" =~ ^nearest-application-run:\ PASS\ commit=([0-9a-f]{40})\ run=([0-9]+)\ stepped_over=[0-9]+$ ]] || continue
+        proven=${BASH_REMATCH[1]} proven_run=${BASH_REMATCH[2]}
+        if [ "$proven" = "$MERGE" ] || git -C "$ROOT" merge-base --is-ancestor "$MERGE" "$proven" 2>/dev/null; then
+          SUCCESS_SUMMARY="#$PR merged as ${MERGE:0:8}; post-merge CI run $proven_run success on ${proven:0:8}, which contains it"
+          RO_SUCCESS=true
+          exit 0
+        fi
+      done < "$TMP/runs" ;;
+    *) ro_die 'cannot read post-merge CI runs' ;;
+  esac
   (( poll < CI_TIMEOUT_MIN )) || break
   sleep "$CHECK_POLL_SECONDS" || ro_die 'post-merge CI wait failed'
 done

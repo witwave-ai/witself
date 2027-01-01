@@ -65,7 +65,7 @@ highest_local_tag() {
 if [ "$EXECUTE" = false ]; then
   highest=$(highest_local_tag) || ro_die 'cannot read local tags'
   printf '%s: highest local valid tag: %s\n' "$RO_NAME" "${highest:+v}${highest:-none}"
-  printf '%s: plan: fetch main and tags; resolve v%s or %s; wait for exact-commit CI; create and push an annotated tag if absent; verify its push release and published assets in %s\n' \
+  printf '%s: plan: fetch main and tags; resolve v%s or %s; wait for exact-commit CI; require the nearest application CI run; create and push an annotated tag if absent; verify its push release and published assets in %s\n' \
     "$RO_NAME" "$VERSION" "${COMMIT:-origin/main}" "$REPO"
   printf '%s: DRY-RUN (no action taken; add --execute)\n' "$RO_NAME"
   exit 0
@@ -110,6 +110,26 @@ git -C "$ROOT" merge-base --is-ancestor "$SHA" origin/main 2>/dev/null || ro_die
 if [ "$EXISTING" = true ]; then
   printf '%s: tag v%s already at %s; not re-tagging\n' "$RO_NAME" "$VERSION" "${SHA:0:8}"
 else
+  # Left to itself GoReleaser takes its version from the tags on the commit it builds, and there
+  # a tag that is not a product tag can come before the new one: the WitSelf app's witself-ios-*
+  # tags do. The release would then stop in its own verification with this version already spent.
+  # A commit that holds scripts/goreleaser-product-tags.sh names the product's tags to GoReleaser
+  # in its own release.yml, so an app tag on it does no harm. An older commit is refused. A name
+  # that begins with v is refused on every commit: release-deploy-control-plane.sh takes each v*
+  # name on the release commit for a release tag and stops, after the release is published.
+  names_its_tags=false
+  if git -C "$ROOT" cat-file -e "$SHA:scripts/goreleaser-product-tags.sh" 2>/dev/null; then names_its_tags=true; fi
+  # for-each-ref, as highest_local_tag reads tags: `git tag` can print several names on one line (column.ui).
+  others=$(git -C "$ROOT" for-each-ref --points-at "$SHA" --format='%(refname:strip=2)' refs/tags 2>/dev/null) \
+    || ro_die 'cannot read the tags on the release commit'
+  while IFS= read -r other; do
+    case "$other" in
+      ''|v[0-9]*) continue ;;
+      v*) ;;
+      *) [ "$names_its_tags" = false ] || continue ;;
+    esac
+    ro_die "release commit ${SHA:0:8} carries a tag that is not a product tag; release a commit without one (git tag --points-at ${SHA:0:8})"
+  done <<< "$others"
   highest=$(highest_local_tag) || ro_die 'cannot read local tags'
   if [ -n "$highest" ] && ! ro_version_lower "$highest" "$VERSION"; then
     ro_die 'VERSION must be strictly greater than the highest valid tag'
@@ -135,6 +155,26 @@ else
     if (( attempt + 1 < CI_TIMEOUT )); then sleep 60 || ro_die 'CI sleep failed'; fi
   done
   [ "$ci_ready" = true ] || ro_die 'CI wait exceeded its bound'
+  # CI on the release commit can be green without having run the product's own checks: a commit
+  # that changes only the brochure, the audited research documents or the WitSelf app is checked
+  # in its own lane. The product's code in it was last proven by the nearest earlier commit whose
+  # run did run them. That run must be green as well, and every commit between must be one that
+  # changed no product file. A read that fails refuses the tag.
+  if ! proof=$("$BASH" "$ROOT/scripts/nearest-application-run.sh" "$SHA" --repo "$REPO" 2> "$TMP/nearest-error"); then
+    reason=''
+    if [ -f "$TMP/nearest-error" ]; then
+      while IFS= read -r line; do
+        case "$line" in 'nearest-application-run: FAIL '*) reason=${line#nearest-application-run: FAIL } ;; esac
+      done < "$TMP/nearest-error"
+    fi
+    plain="^[A-Za-z0-9 ,.()'_-]+\$"
+    [[ "$reason" =~ $plain ]] || reason='it could not be read'
+    ro_die "the product's own checks are not proven for ${SHA:0:8}: $reason"
+  fi
+  [[ "$proof" =~ ^nearest-application-run:\ PASS\ commit=([0-9a-f]{40})\ run=([0-9]+)\ stepped_over=([0-9]+)$ ]] \
+    || ro_die 'cannot read the nearest application run'
+  printf '%s: product checks proven at %s by CI run %s; %s commits above it change no product file\n' \
+    "$RO_NAME" "${BASH_REMATCH[1]:0:8}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
   git -C "$ROOT" tag -a "v$VERSION" -m "v$VERSION" "$SHA" 2>/dev/null || ro_die 'cannot create annotated release tag'
   git -C "$ROOT" push origin "refs/tags/v$VERSION" 2>/dev/null || ro_die 'cannot push release tag'
   printf '%s: TAGGED v%s at %s\n' "$RO_NAME" "$VERSION" "${SHA:0:8}"

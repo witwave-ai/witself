@@ -11,7 +11,8 @@ Installs the native Windows x64 Witself CLI from a checksummed release archive.
 
 .NOTES
 WS_INSTALL_LOCK_TIMEOUT_MS may bound how long concurrent installers wait for
-the per-install-directory transaction lock (default: 30000).
+the per-install-directory transaction lock (default: 30000). "witself update"
+sets WS_UPDATE to 1, which leaves out the user PATH and the first steps.
 #>
 [CmdletBinding()]
 param(
@@ -558,6 +559,36 @@ function Invoke-StagedFileMutation {
     }
 }
 
+function Remove-ReplacedFile {
+    param([string]$Path)
+    try {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+    } catch {
+        # Windows renames a program that is still running, but does not delete
+        # it. The new version is already in place, so this is not a failure.
+        $kept = Join-Path (Split-Path -Parent $Path) ('.witself.replaced.' + [Guid]::NewGuid().ToString('N'))
+        try {
+            [IO.File]::Move($Path, $kept)
+            Write-Host "The file of the previous version is still in use. The next install removes it: $kept"
+        } catch {
+            Write-Host "The file of the previous version is still in use. Delete it later: $Path"
+        }
+    }
+}
+
+function Remove-EarlierReplacedFile {
+    param([string]$Directory)
+    foreach ($file in @(Get-ChildItem -LiteralPath $Directory -Filter '.witself.replaced.*' -File -Force)) {
+        if ($file.Name -cnotmatch '^\.witself\.replaced\.[0-9a-f]{32}$') { continue }
+        try {
+            Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop
+        } catch {
+            # Still running; a later install removes it.
+            $null = $_
+        }
+    }
+}
+
 function Install-StagedFile {
     param(
         [string]$Stage,
@@ -905,6 +936,7 @@ try {
         $installLockPath = Join-Path $InstallDir '.witself-install.lock'
         $installLock = Open-InstallDirectoryLock $installLockPath
         try {
+        Remove-EarlierReplacedFile $InstallDir
         $destination = Join-Path $InstallDir 'witself.exe'
         $alias = Join-Path $InstallDir 'ws.exe'
         Assert-ReplaceableTarget $destination
@@ -1060,7 +1092,7 @@ try {
             if (-not $preserveBackups) {
                 foreach ($path in @($primaryBackup, $aliasBackup)) {
                     if (Test-Path -LiteralPath $path) {
-                        Remove-Item -LiteralPath $path -Force
+                        Remove-ReplacedFile $path
                     }
                 }
             }
@@ -1080,6 +1112,7 @@ try {
         }
     }
 
+    if ($env:WS_UPDATE -eq '1') { return }
     if (-not $NoPathUpdate) {
         Ensure-UserPath $InstallDir
     } else {

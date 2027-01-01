@@ -209,6 +209,7 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 		return
 	}
 	// A simple unit can report its start before the program refuses.
+	since := time.Now().Unix()
 	if _, err := managerStep(t.Context(), "start", label); errors.Is(err, context.DeadlineExceeded) {
 		t.Fatal("manager did not finish the start request")
 	}
@@ -231,15 +232,19 @@ func TestHostUnitOtherInstallation(t *testing.T) {
 	if !bytes.Contains([]byte(state), []byte("ExecMainStatus=6\n")) || !bytes.Contains([]byte(state), []byte("Result=exit-code\n")) {
 		t.Fatal("unit for another installation did not end with the start refusal")
 	}
-	out, err := managerStep(t.Context(), "show", label, "--property=InvocationID", "--value")
-	invocation := strings.TrimSpace(string(out))
-	if err != nil || len(invocation) != 32 || strings.Trim(invocation, "0") == "" {
+	// The journal reads a line's unit and invocation from its sender's control
+	// group. This program ends at once, so on a busy machine both can be missing
+	// for good. The sender's process ID comes from the socket and is always there.
+	out, err := managerStep(t.Context(), "show", label, "--property=ExecMainPID", "--value")
+	pid := strings.TrimSpace(string(out))
+	if number, parseErr := strconv.Atoi(pid); err != nil || parseErr != nil || number <= 1 {
 		t.Fatal("could not identify this start of the test unit")
 	}
 	logCtx, cancelLog := context.WithTimeout(t.Context(), hostHangLimit)
 	defer cancelLog()
 	for {
-		log, err := exec.CommandContext(logCtx, "journalctl", "--user-unit", label, "--no-pager", "-o", "cat", "_SYSTEMD_INVOCATION_ID="+invocation).Output()
+		log, err := exec.CommandContext(logCtx, "journalctl", "--no-pager", "-o", "cat", "--since=@"+strconv.FormatInt(since, 10),
+			"_UID="+d.UID, "_PID="+pid).Output()
 		if err == nil && strings.Contains("\n"+string(log), "\n"+identityDiffers) {
 			break
 		}

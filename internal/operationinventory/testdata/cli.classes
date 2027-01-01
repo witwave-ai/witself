@@ -349,6 +349,7 @@ self card
 token
 token create
 token revoke
+update
 version
 
 [owner-question U07]

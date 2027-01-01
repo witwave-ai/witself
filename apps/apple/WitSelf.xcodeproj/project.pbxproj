@@ -1,0 +1,361 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		6C07E1312F02DF5A001DB462 /* WitSelfApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C07E1302F02DF5A001DB462 /* WitSelfApp.swift */; };
+		6C07E1332F02DF5A001DB462 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C07E1322F02DF5A001DB462 /* ContentView.swift */; };
+		6C07E1352F02DF5A001DB462 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 6C07E1342F02DF5A001DB462 /* Assets.xcassets */; };
+		8D71A4012F02DF5A001DB462 /* WitSelfUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8D71A4022F02DF5A001DB462 /* WitSelfUITests.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		8D71A4032F02DF5A001DB462 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 6C07E1262F02DF5A001DB462 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 6C07E12C2F02DF5A001DB462;
+			remoteInfo = WitSelf;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		6C07E12D2F02DF5A001DB462 /* WitSelf.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = WitSelf.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		6C07E1302F02DF5A001DB462 /* WitSelfApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WitSelfApp.swift; sourceTree = "<group>"; };
+		6C07E1322F02DF5A001DB462 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		6C07E1342F02DF5A001DB462 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		6C07E1362F02DF5A001DB462 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		8D71A4022F02DF5A001DB462 /* WitSelfUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WitSelfUITests.swift; sourceTree = "<group>"; };
+		8D71A4042F02DF5A001DB462 /* WitSelfUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WitSelfUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		6C07E1402F02DF5A001DB462 /* Sources */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Sources;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		6C07E12A2F02DF5A001DB462 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		6C07E1252F02DF5A001DB462 = {
+			isa = PBXGroup;
+			children = (
+				6C07E12F2F02DF5A001DB462 /* WitSelf */,
+				8D71A4052F02DF5A001DB462 /* WitSelfUITests */,
+				6C07E12E2F02DF5A001DB462 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		6C07E12E2F02DF5A001DB462 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				6C07E12D2F02DF5A001DB462 /* WitSelf.app */,
+				8D71A4042F02DF5A001DB462 /* WitSelfUITests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		6C07E12F2F02DF5A001DB462 /* WitSelf */ = {
+			isa = PBXGroup;
+			children = (
+				6C07E1302F02DF5A001DB462 /* WitSelfApp.swift */,
+				6C07E1322F02DF5A001DB462 /* ContentView.swift */,
+				6C07E1402F02DF5A001DB462 /* Sources */,
+				6C07E1342F02DF5A001DB462 /* Assets.xcassets */,
+				6C07E1362F02DF5A001DB462 /* Info.plist */,
+			);
+			path = WitSelf;
+			sourceTree = "<group>";
+		};
+		8D71A4052F02DF5A001DB462 /* WitSelfUITests */ = {
+			isa = PBXGroup;
+			children = (
+				8D71A4022F02DF5A001DB462 /* WitSelfUITests.swift */,
+			);
+			path = WitSelfUITests;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		6C07E12C2F02DF5A001DB462 /* WitSelf */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6C07E13A2F02DF5A001DB462 /* Build configuration list for PBXNativeTarget "WitSelf" */;
+			buildPhases = (
+				6C07E1292F02DF5A001DB462 /* Sources */,
+				6C07E12A2F02DF5A001DB462 /* Frameworks */,
+				6C07E12B2F02DF5A001DB462 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				6C07E1402F02DF5A001DB462 /* Sources */,
+			);
+			name = WitSelf;
+			productName = WitSelf;
+			productReference = 6C07E12D2F02DF5A001DB462 /* WitSelf.app */;
+			productType = "com.apple.product-type.application";
+		};
+		8D71A4062F02DF5A001DB462 /* WitSelfUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 8D71A4072F02DF5A001DB462 /* Build configuration list for PBXNativeTarget "WitSelfUITests" */;
+			buildPhases = (
+				8D71A4082F02DF5A001DB462 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				8D71A4092F02DF5A001DB462 /* PBXTargetDependency */,
+			);
+			name = WitSelfUITests;
+			productName = WitSelfUITests;
+			productReference = 8D71A4042F02DF5A001DB462 /* WitSelfUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		6C07E1262F02DF5A001DB462 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 2730;
+				LastUpgradeCheck = 2730;
+				TargetAttributes = {
+					6C07E12C2F02DF5A001DB462 = {
+						CreatedOnToolsVersion = 27.3;
+					};
+					8D71A4062F02DF5A001DB462 = {
+						CreatedOnToolsVersion = 27.3;
+						TestTargetID = 6C07E12C2F02DF5A001DB462;
+					};
+				};
+			};
+			buildConfigurationList = 6C07E1282F02DF5A001DB462 /* Build configuration list for PBXProject "WitSelf" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = 6C07E1252F02DF5A001DB462;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 6C07E12E2F02DF5A001DB462 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				6C07E12C2F02DF5A001DB462 /* WitSelf */,
+				8D71A4062F02DF5A001DB462 /* WitSelfUITests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		6C07E12B2F02DF5A001DB462 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6C07E1352F02DF5A001DB462 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		6C07E1292F02DF5A001DB462 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				6C07E1312F02DF5A001DB462 /* WitSelfApp.swift in Sources */,
+				6C07E1332F02DF5A001DB462 /* ContentView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		8D71A4082F02DF5A001DB462 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8D71A4012F02DF5A001DB462 /* WitSelfUITests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		8D71A4092F02DF5A001DB462 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 6C07E12C2F02DF5A001DB462 /* WitSelf */;
+			targetProxy = 8D71A4032F02DF5A001DB462 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		6C07E1382F02DF5A001DB462 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		6C07E1392F02DF5A001DB462 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 6.0;
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		6C07E13B2F02DF5A001DB462 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = WitSelf/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = WitSelf;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = NO;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.witwave.witself;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		6C07E13C2F02DF5A001DB462 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 2;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = WitSelf/Info.plist;
+				INFOPLIST_KEY_CFBundleDisplayName = WitSelf;
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = NO;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.witwave.witself;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		8D71A40A2F02DF5A001DB462 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.witwave.witself.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = iphonesimulator;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = WitSelf;
+			};
+			name = Debug;
+		};
+		8D71A40B2F02DF5A001DB462 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.witwave.witself.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = iphonesimulator;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = WitSelf;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		6C07E1282F02DF5A001DB462 /* Build configuration list for PBXProject "WitSelf" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				6C07E1382F02DF5A001DB462 /* Debug */,
+				6C07E1392F02DF5A001DB462 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		6C07E13A2F02DF5A001DB462 /* Build configuration list for PBXNativeTarget "WitSelf" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				6C07E13B2F02DF5A001DB462 /* Debug */,
+				6C07E13C2F02DF5A001DB462 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		8D71A4072F02DF5A001DB462 /* Build configuration list for PBXNativeTarget "WitSelfUITests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				8D71A40A2F02DF5A001DB462 /* Debug */,
+				8D71A40B2F02DF5A001DB462 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 6C07E1262F02DF5A001DB462 /* Project object */;
+}
