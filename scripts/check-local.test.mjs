@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync, rmSync, symlinkSync} from 'node:fs';
+import {chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
-import {runLocalChecks, selectLocalGate, main} from './check-local.mjs';
+import {captureLocalAppleState, runLocalChecks, selectLocalGate, main} from './check-local.mjs';
 import {RollIneligible} from './check-local-roll.mjs';
 
 function fixture(overrides = {}) {
@@ -61,6 +61,18 @@ test('the app gate overrides a caller that waived Xcode and leaves the caller en
   assert.equal(env.WITSELF_TEST_REQUIRE_XCODE, '0');
 });
 
+test('the app checks are never handed another release snapshot test', async () => {
+  const env = {MARKER: 'retained', WITSELF_APPLE_SNAPSHOT_TEST: 'test/other.test.mjs'};
+  const lane = fixture({env, productClassifier: () => ({apple: true, apple_only: true})});
+  assert.equal((await runLocalChecks(lane.options)).gate, 'apple');
+  assert.deepEqual(lane.calls[1].options.env, {MARKER: 'retained', WITSELF_TEST_REQUIRE_XCODE: '1'});
+  const mixed = fixture({env, productClassifier: () => ({apple: true})});
+  assert.equal((await runLocalChecks(mixed.options)).gate, 'application');
+  assert.deepEqual(mixed.calls.map(c => [c.file, ...c.args]), [['git', 'fetch', 'origin'], ['make', 'check'], ['make', 'check-apple']]);
+  assert.deepEqual(mixed.calls[2].options.env, {MARKER: 'retained'});
+  assert.equal(env.WITSELF_APPLE_SNAPSHOT_TEST, 'test/other.test.mjs');
+});
+
 test('a change that reaches the app without its lane runs the full gate and then the app checks', async () => {
   // Exactly false says the app is untouched. A missing, truthy or unknown value does not.
   for (const scope of [{apple: true}, {apple: true, apple_only: false}, {}, {apple: 'false'}, {apple: 0}, {apple: null},
@@ -106,6 +118,60 @@ test('app bytes that change while Xcode runs are not approved', async () => {
   await assert.rejects(runLocalChecks(f.options), /app validation state changed/);
   assert.equal(snapshots, 2);
   assert.equal(f.logs.some(l => l.includes('PASS')), false);
+});
+
+// The real capture, in a real repository: every change that could reach the build gives another
+// state, and the same checkout gives the same one.
+test('the app state follows the commit, the base, the index, tracked differences and untracked bytes', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'witself-check-local-state-'));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const git = (...args) => {
+    const result = spawnSync('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+      '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args], {cwd, encoding: 'utf8'});
+    assert.equal(result.status, 0, `git ${args[0]}: ${result.stderr}`);
+  };
+  const write = (path, content) => {
+    mkdirSync(dirname(join(cwd, path)), {recursive: true});
+    writeFileSync(join(cwd, path), content);
+  };
+  git('init', '--quiet', '--initial-branch=main');
+  write('.gitignore', 'build/\n');
+  write('app/App.swift', '// one\n');
+  git('add', '--all');
+  git('commit', '--quiet', '-m', 'fixture');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  const seen = [];
+  const next = step => {
+    const state = captureLocalAppleState(cwd);
+    assert.match(state, /^[0-9a-f]{64}$/, step);
+    assert.equal(captureLocalAppleState(cwd), state, `${step}: the same checkout gives the same state`);
+    assert.equal(seen.includes(state), false, `${step}: the state did not change`);
+    seen.push(state);
+  };
+  next('a clean checkout');
+  write('app/New.swift', '// two\n');
+  next('an untracked file');
+  write('app/New.swift', '// six\n');
+  next('other bytes of the same length in an untracked file');
+  chmodSync(join(cwd, 'app/New.swift'), 0o755);
+  next('another mode of an untracked file');
+  git('add', 'app/New.swift');
+  next('a staged file');
+  write('app/App.swift', '// ten\n');
+  next('a tracked file edited and not staged');
+  git('commit', '--quiet', '--all', '-m', 'second');
+  next('another commit');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  next('another base');
+  // Build products are ignored files: they change while Xcode runs and are not part of the state.
+  const before = captureLocalAppleState(cwd);
+  write('build/product.o', 'object\n');
+  assert.equal(captureLocalAppleState(cwd), before, 'an ignored file is not part of the state');
+  symlinkSync('App.swift', join(cwd, 'app/Link.swift'));
+  assert.throws(() => captureLocalAppleState(cwd), /unsupported untracked file/);
+  rmSync(join(cwd, 'app/Link.swift'));
+  git('update-ref', '-d', 'refs/remotes/origin/main');
+  assert.throws(() => captureLocalAppleState(cwd), /checkout state unavailable/);
 });
 
 test('a checkout that leaves the app lane during its checks is not approved', async () => {

@@ -73,13 +73,22 @@ It runs on a Mac with Xcode and on a machine without:
    refused, take the secret out of the commit; never choose the bypass. A
    real secret that has left this machine is replaced, not only removed. A
    made-up value in a test fixture is rewritten so that it does not look
-   like a real key.
+   like a real key. No file's copy in the repository holds CR LF line
+   endings either: where an attribute asks for LF, as it does for every
+   `*.sh`, a fresh checkout of such a file reads as changed, and the
+   product's checks that need a clean checkout then fail. Store the file
+   with LF.
 2. No tracked file holds a conflict marker.
 3. Every tracked file is one a product release can take. A release packs the
    whole repository and refuses a name with a space or any other character
    outside letters, digits and `_@+.-`, a path deeper than 16 folders or
    longer than 512 bytes, and a file over 16 MiB. Xcode makes such names
-   easily ("Preview Content", "Icon (1).png"): rename the file.
+   easily ("Preview Content", "Icon (1).png"): rename the file. Windows and
+   macOS must also be able to check every file out, because the product is
+   built and tested there and those jobs do not run for a change of the app
+   alone: no name that Windows reserves for a device (`Aux.swift`, a folder
+   named `Con`), none that ends in a period, no path over 200 bytes, and no
+   two names that differ only in the case of their letters.
 4. The release hooks are executable and parse, and the tests of the release
    script pass.
 5. With Xcode, the app is built and its UI tests run in the iPhone 17 and the

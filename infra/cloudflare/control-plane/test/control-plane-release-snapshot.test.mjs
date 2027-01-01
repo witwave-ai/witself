@@ -161,6 +161,86 @@ test("tracked repository satisfies the tagged snapshot inventory rules", async (
   assert.fail("the tracked repository as a whole is outside the release snapshot's limits");
 });
 
+// Windows reserves these names for devices, whatever follows the first period: aux.md is one of
+// them, and so is a folder named Con. It cannot store a name that ends in a period or a space
+// either, and its classic limit for a whole path is 260 characters with the checkout folder in
+// front. To Windows and to macOS two names that differ only in the case of their letters are one
+// file, a folder and a file included. The inventory rules above already refuse every other
+// character Windows cannot store. Returns one sentence per refusal.
+const WINDOWS_DEVICE_NAME = /^(con|prn|aux|nul|com[0-9]|lpt[0-9]) *([.:]|$)/i;
+const MAX_CHECKOUT_PATH_BYTES = 200;
+function checkoutRefusals(paths) {
+  const refusals = [];
+  const spellings = new Map();
+  for (const path of paths) {
+    const parts = path.split("/");
+    if (parts.some((part) => WINDOWS_DEVICE_NAME.test(part))) {
+      refusals.push(`${JSON.stringify(path)} has a name Windows reserves for a device`);
+    }
+    if (parts.some((part) => /[. ]$/.test(part))) {
+      refusals.push(`${JSON.stringify(path)} has a name that ends in a period or a space`);
+    }
+    if (Buffer.byteLength(path) > MAX_CHECKOUT_PATH_BYTES) {
+      refusals.push(`${JSON.stringify(path)} is longer than ${MAX_CHECKOUT_PATH_BYTES} bytes`);
+    }
+    parts.forEach((_, index) => {
+      const name = parts.slice(0, index + 1).join("/");
+      const known = spellings.get(name.toLowerCase());
+      if (known === undefined) {
+        spellings.set(name.toLowerCase(), name);
+      } else if (known !== name) {
+        const refusal = `${JSON.stringify(known)} and ${JSON.stringify(name)} differ only in the case of their letters`;
+        if (!refusals.includes(refusal)) refusals.push(refusal);
+      }
+    });
+  }
+  return refusals;
+}
+
+test("checkout rules accept ordinary names and refuse what Windows or macOS cannot hold", () => {
+  assert.deepEqual(checkoutRefusals([
+    ".gitignore", "README.md", "docs/auxiliary.md", "docs/console.md", "docs/com.md", "docs/com10.md",
+    "docs/lpt.md", "docs/nulls.md", "docs/a.aux", "docs/aux1.md", "docs/con-fig.md", "docs/a..b",
+    "docs/.nul", "src/Shell/App.swift", "src/Shell/AppTab.swift",
+    `${"d".repeat(96)}/${"f".repeat(103)}`,
+  ]), []);
+  const device = (path) => [`${JSON.stringify(path)} has a name Windows reserves for a device`];
+  for (const path of ["aux", "docs/aux.md", "docs/AUX.md", "docs/Aux.tar.gz", "Con/x.md", "docs/prn", "docs/NUL.txt",
+    "docs/com1.md", "docs/COM9", "docs/com0.md", "docs/lpt1.md", "docs/LPT9.md", "docs/lpt0", "a/b/nul/c.md",
+    "docs/aux:stream"]) {
+    assert.deepEqual(checkoutRefusals([path]), device(path), path);
+  }
+  assert.deepEqual(checkoutRefusals(["docs/aux .md"]), device("docs/aux .md"));
+  for (const path of ["docs/Now./Screen.swift", "docs/file.", "docs/file ", "trailing./x"]) {
+    assert.deepEqual(checkoutRefusals([path]), [`${JSON.stringify(path)} has a name that ends in a period or a space`], path);
+  }
+  const long = `${"d".repeat(96)}/${"f".repeat(104)}`;
+  assert.deepEqual(checkoutRefusals([long]), [`${JSON.stringify(long)} is longer than 200 bytes`]);
+  // Files, a file and a folder, and two folders: each pair once, however many files lie below.
+  assert.deepEqual(checkoutRefusals(["docs/Readme.md", "docs/README.md"]),
+    ['"docs/Readme.md" and "docs/README.md" differ only in the case of their letters']);
+  assert.deepEqual(checkoutRefusals(["src/Now", "src/now/Screen.swift"]),
+    ['"src/Now" and "src/now" differ only in the case of their letters']);
+  assert.deepEqual(checkoutRefusals(["Apps/a.md", "Apps/b.md", "apps/c.md", "apps/d.md"]),
+    ['"Apps" and "apps" differ only in the case of their letters']);
+  assert.deepEqual(checkoutRefusals(["docs/a.md", "docs/a.md"]), []);
+  assert.deepEqual(checkoutRefusals(["docs/aux.md", "docs/AUX.md"]), [
+    ...device("docs/aux.md"), ...device("docs/AUX.md"),
+    '"docs/aux.md" and "docs/AUX.md" differ only in the case of their letters',
+  ]);
+});
+
+// The product's Windows and macOS jobs do not run for a change of research documents or of the
+// iPhone and iPad app alone. Without this row a name those machines cannot check out passes such
+// a change and then stops the checkout of every later one.
+test("tracked repository can be checked out on Windows and macOS", async (t) => {
+  const tracked = await trackedInventory(t);
+  if (!tracked) return;
+  const refusals = checkoutRefusals(tracked.map((entry) => entry.path));
+  assert.equal(refusals.length, 0,
+    `${refusals.length} tracked names cannot be checked out on Windows or macOS: ${refusals.slice(0, 10).join("; ")}`);
+});
+
 function git(repositoryRoot, args, environment = {}) {
   const result = spawnSync("git", args, {
     cwd: repositoryRoot,

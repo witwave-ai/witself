@@ -4039,6 +4039,26 @@ test('the nearest application run is told from a lane run by a job only the appl
   }
 });
 
+// The app check runs three rows of the release snapshot test by their names, and refuses when one
+// did not run. That test belongs to the product, and a product change does not run the app check:
+// without this row a renamed row would pass there and stop the app lane at its next use.
+test('the app check asks the release snapshot test for rows it has under exactly those names', () => {
+  const script = readFileSync(join(root, 'scripts/check-apple.sh'), 'utf8').replace(/\r\n/g, '\n');
+  const path = 'infra/cloudflare/control-plane/test/control-plane-release-snapshot.test.mjs';
+  assert.equal(script.split(`\nsnapshot_test=\${WITSELF_APPLE_SNAPSHOT_TEST:-${path}}\n`).length, 2, 'the test the app check reads');
+  const rows = [...script.matchAll(/^([a-z]+)_row='([^']+)'$/gm)].map(match => [match[1], match[2]]);
+  assert.deepEqual(rows.map(([name]) => name), ['headroom', 'inventory', 'checkout'], 'the rows the app check asks for');
+  assert.equal(script.split('--test-name-pattern "^(${headroom_row}|${inventory_row}|${checkout_row})\\$" "$snapshot_test"').length, 2,
+    'the app check runs exactly those rows');
+  assert.equal(script.split('\nfor snapshot_row in "$headroom_row" "$inventory_row" "$checkout_row"; do\n').length, 2,
+    'the app check requires each of those rows to have run');
+  const snapshot = readFileSync(join(root, path), 'utf8').replace(/\r\n/g, '\n');
+  for (const [, row] of rows) {
+    assert.equal(snapshot.split(`\ntest(${JSON.stringify(row)}, async (t) => {\n  const tracked = await trackedInventory(t);\n`).length, 2,
+      `the release snapshot test has one row named: ${row}`);
+  }
+});
+
 test('the app check and the nearest application run test keep their place in the gates', () => {
   const makefile = readFileSync(join(root, 'Makefile'), 'utf8').replace(/\r\n/g, '\n');
   // The whole recipe: the hermetic self-test first, then the check itself.

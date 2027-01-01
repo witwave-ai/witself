@@ -18,6 +18,8 @@ export const testCoupledDocs = Object.freeze([
 export function validPath(path) {
   return typeof path === 'string' && path.length > 0 && !path.startsWith('/') &&
     !path.split('/').some(part => part === '..' || part === '.' || !part) &&
+    // A name Windows reserves for a device (aux.md) or cannot store: only the full lane may add one.
+    !path.split('/').some(part => /^(con|prn|aux|nul|com[0-9]|lpt[0-9]) *([.:]|$)/i.test(part) || /[. ]$/.test(part)) &&
     !/[\0\ufffd\\]/u.test(path);
 }
 

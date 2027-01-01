@@ -2,11 +2,14 @@
 # The WitSelf iPhone and iPad app's own checks (apps/apple): `make check-apple`, which is the app
 # lane of `make check-local` and of CI.
 #
-#   1. every tracked path below apps/apple is a regular file: no link, no submodule; and none is
-#      signing material by its name (the repository is public)
+#   1. every tracked path below apps/apple is a regular file: no link, no submodule; none is
+#      signing material by its name (the repository is public); and none holds CR LF line endings
+#      in the repository
 #   2. no conflict marker in a tracked file
 #   3. every tracked file is one a product release can take: inside the release snapshot's rules
-#      for a name, a kind and a size, and inside its file and byte headroom
+#      for a name, a kind and a size, and inside its file and byte headroom; and one Windows and
+#      macOS can check out: no name Windows reserves or cannot store, and no two names that
+#      differ only in the case of their letters
 #   4. the release hooks are executable and parse, and the release script tests pass
 #   5. with Xcode, on a Mac: the app builds and its UI tests pass on an iPhone and an iPad simulator
 #
@@ -21,6 +24,8 @@
 #   DEVELOPER_DIR                the Xcode to use (default /Applications/Xcode.app/Contents/Developer)
 #   WITSELF_APPLE_DESTINATIONS   simulator destinations, one per line, at least two
 #   WITSELF_APPLE_DERIVED_DATA   Xcode's build folder for this check
+#   WITSELF_APPLE_SNAPSHOT_TEST  for this script's own tests only: another file to take row 3's
+#                                rows from. The local gate does not hand it on.
 set -euo pipefail
 export LC_ALL=C
 
@@ -30,6 +35,7 @@ app=apps/apple
 snapshot_test=${WITSELF_APPLE_SNAPSHOT_TEST:-infra/cloudflare/control-plane/test/control-plane-release-snapshot.test.mjs}
 headroom_row='tracked repository stays within 75 percent of the snapshot caps'
 inventory_row='tracked repository satisfies the tagged snapshot inventory rules'
+checkout_row='tracked repository can be checked out on Windows and macOS'
 
 fail() {
   printf 'check-apple: FAIL %s\n' "$1" >&2
@@ -73,30 +79,42 @@ while IFS= read -r -d '' entry; do
   esac
 done < "$work/tracked"
 [ "$files" -gt 0 ] || fail "no tracked file below $app"
-say "$files tracked files below $app, all regular, none signing material by name"
+#    A file whose copy in the repository holds CR LF line endings: where an attribute asks for
+#    LF, as .gitattributes does for every *.sh, a fresh checkout of it reads as changed, and the
+#    product's checks that need a clean checkout then fail for every later change. No file of the
+#    app needs CR LF, so none may hold it. Git names the line endings of each file in its index;
+#    a list that does not name every file is refused.
+git ls-files --eol -- "$app" > "$work/eol" || fail "cannot read the line endings of the tracked files below $app"
+[ "$(grep -c -E '^i/(lf|crlf|mixed|-text|none)[[:space:]]' "$work/eol")" = "$files" ] ||
+  fail "cannot read the line endings of the tracked files below $app"
+crlf=$(awk '$1 == "i/crlf" || $1 == "i/mixed" { sub(/^[^\t]*\t/, ""); print; exit }' "$work/eol")
+[ -z "$crlf" ] || fail "a tracked file below $app holds CR LF line endings in the repository; store it with LF: $crlf"
+say "$files tracked files below $app, all regular, none signing material by name, none with CR LF line endings"
 
 # 2. The full gate's own first row; it reads every tracked file.
 bash scripts/check-conflict-markers.sh || fail 'a tracked file holds a conflict marker'
 
 # 3. A product release packs every tracked file into the control plane's snapshot, which has rules
 #    for a name (no space, for one), a kind and a size, and a file and a byte cap. Its own test
-#    holds them; this runs those two rows and refuses a row that did not run.
+#    holds them, and beside them the names Windows and macOS cannot check out: the product's jobs
+#    on those machines do not run for a change of the app alone. This runs those three rows and
+#    refuses a row that did not run.
 command -v node > /dev/null 2>&1 || fail 'node is missing; the release snapshot rows need it'
 [ -f "$snapshot_test" ] || fail "the release snapshot test is missing: $snapshot_test"
-if ! node --test --test-reporter=tap --test-name-pattern "^(${headroom_row}|${inventory_row})\$" "$snapshot_test" > "$work/snapshot.tap" 2>&1; then
+if ! node --test --test-reporter=tap --test-name-pattern "^(${headroom_row}|${inventory_row}|${checkout_row})\$" "$snapshot_test" > "$work/snapshot.tap" 2>&1; then
   sed -n '1,80p' "$work/snapshot.tap" >&2
-  fail 'a tracked file is outside what a product release can take'
+  fail 'a tracked file is outside what a product release or a checkout on Windows or macOS can take'
 fi
 # Each row's own line, with nothing after its name: a skipped row ends in "# SKIP". Older Node
 # versions report the rows the pattern left out as skipped, so the totals are not compared.
-for snapshot_row in "$headroom_row" "$inventory_row"; do
+for snapshot_row in "$headroom_row" "$inventory_row" "$checkout_row"; do
   if ! grep -q -E -x "ok [0-9]+ - ${snapshot_row}" "$work/snapshot.tap" || grep -q -E '^not ok ' "$work/snapshot.tap" ||
     ! grep -q -x '# fail 0' "$work/snapshot.tap"; then
     sed -n '1,80p' "$work/snapshot.tap" >&2
     fail "a release snapshot row did not run: $snapshot_row"
   fi
 done
-say "every tracked file fits a product release$(sed -n 's/^# tracked snapshot inventory:\(.*\)$/:\1/p' "$work/snapshot.tap" | head -n 1)"
+say "every tracked file fits a product release and a checkout on Windows and macOS$(sed -n 's/^# tracked snapshot inventory:\(.*\)$/:\1/p' "$work/snapshot.tap" | head -n 1)"
 
 # 4. Xcode Cloud runs the hooks itself, so they must be executable; the tests hold the release rules.
 hooks=0

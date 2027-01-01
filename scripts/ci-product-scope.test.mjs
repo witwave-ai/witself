@@ -6,7 +6,7 @@ import {dirname, join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {REASONS, appleKinds, appleNamedOutside, applePrefix, brochureFiles, classifyCommit, classifyEvent, classifyLocal, classifyPaths, classifyChanges, isAppleFastLanePath, parseChanges, parsePaths} from './ci-product-scope.mjs';
-import {captureDocsSnapshot, collectDocsInputs, docsIndex as docsIndexPath, isDocsPath, testCoupledDocs} from './docs-scope.mjs';
+import {captureDocsSnapshot, collectDocsInputs, docsIndex as docsIndexPath, isDocsPath, testCoupledDocs, validPath} from './docs-scope.mjs';
 import {cleanupGitFixture, configureFixtureGit, fixtureGitArgs} from './test-support/git-fixture.mjs';
 import {findGoDocReferences} from './test-support/go-doc-references.mjs';
 
@@ -882,6 +882,38 @@ test('docs collector rejects symlink parents, symlink sources, executable and mi
 const appRecord = (path, status = 'M', oldMode = '100644', newMode = '100644') => ({
   path, status, oldMode, newMode,
   oldOID: status === 'A' ? '0'.repeat(40) : 'a'.repeat(40), newOID: status === 'D' ? '0'.repeat(40) : 'b'.repeat(40),
+});
+
+// The product's Windows and macOS jobs do not run in the documents lane or the app lane, so a
+// name that Windows cannot check out must not earn either: it takes the full lane, whose release
+// snapshot test refuses it for every tracked path.
+test('a name Windows reserves for a device or cannot store takes the full lane', () => {
+  for (const path of ['docs/research/local-cell/aux.md', 'docs/research/local-cell/AUX.md', 'docs/research/local-cell/nul.notes.md',
+    'docs/research/local-cell/com1.md', 'docs/research/local-cell/COM0.md', 'docs/research/local-cell/lpt9.md',
+    'docs/research/local-cell/prn.md', 'docs/research/local-cell/Con.md', 'docs/research/local-cell/con .md',
+    'docs/research/local-cell/notes.md ', 'docs/research/local-cell/notes.md.', 'apps/apple/WitSelf/Aux.swift',
+    'apps/apple/WitSelf/Con/Screen.swift', 'apps/apple/Now./Screen.swift', 'apps/apple/Now /Screen.swift',
+    'apps/apple/WitSelf/prn.png', 'apps/apple/nul/App.swift', 'apps/apple/WitSelf/aux:stream.swift', 'internal/aux/aux.go', 'aux']) {
+    assert.equal(validPath(path), false, path);
+    assert.equal(isDocsPath(path), false, path);
+    assert.equal(isAppleFastLanePath(path), false, path);
+    for (const paths of [[path], [docsPath, path], [applePath, path]]) {
+      assert.deepEqual(classifyPaths(paths), {...full, reason: 'invalid-path'}, path);
+    }
+    for (const changes of [[appRecord(path)], [appRecord(applePath), appRecord(path)]]) scope(classifyChanges(changes), full);
+  }
+  // A name that only begins like one, or that has one as a later part, is an ordinary name.
+  for (const path of ['docs/research/local-cell/auxiliary.md', 'docs/research/local-cell/console.md', 'docs/research/local-cell/com10.md',
+    'docs/research/local-cell/nulls.md', 'docs/research/local-cell/lpt.md', 'docs/research/local-cell/a.aux.md']) {
+    assert.equal(validPath(path), true, path);
+    assert.equal(isDocsPath(path), true, path);
+  }
+  for (const path of ['apps/apple/WitSelf/Console.swift', 'apps/apple/WitSelf/Auxiliary.swift', 'apps/apple/WitSelf/a.aux.swift',
+    'apps/apple/WitSelf/com10.png', 'apps/apple/.gitignore']) {
+    assert.equal(validPath(path), true, path);
+    assert.equal(isAppleFastLanePath(path), true, path);
+    scope(classifyChanges([appRecord(path)]), apple);
+  }
 });
 
 test('app lane takes regular files of named kinds below apps/apple and nothing else', () => {

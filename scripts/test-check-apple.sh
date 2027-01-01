@@ -49,18 +49,33 @@ FAKE_XCODE
 chmod 755 "$fake_xcode/usr/bin/xcodebuild"
 
 # A stand-in Node, for the cases in which the test report says one thing and the exit status
-# another: it reports both release snapshot rows as passed and ends well.
+# another: it reports the three release snapshot rows as passed and ends well.
 fake_node=$work_dir/fake-node
 mkdir "$fake_node"
 cat > "$fake_node/node" << 'FAKE_NODE'
 #!/bin/sh
 printf '%s\n' 'TAP version 13' \
   'ok 1 - tracked repository stays within 75 percent of the snapshot caps' \
-  'ok 2 - tracked repository satisfies the tagged snapshot inventory rules'
+  'ok 2 - tracked repository satisfies the tagged snapshot inventory rules' \
+  'ok 3 - tracked repository can be checked out on Windows and macOS'
 if [ -n "${FAKE_NODE_ROW:-}" ]; then printf '%s\n' "$FAKE_NODE_ROW"; fi
-printf '%s\n' '1..2' "# fail ${FAKE_NODE_FAILED:-0}"
+printf '%s\n' '1..3' "# fail ${FAKE_NODE_FAILED:-0}"
 FAKE_NODE
 chmod 755 "$fake_node/node"
+
+# A stand-in Git, for the cases in which Git's list of line endings is not what it should be:
+# it answers that one question as it is told to and hands everything else to the real Git.
+real_git=$(command -v git)
+fake_git=$work_dir/fake-git
+mkdir "$fake_git"
+cat > "$fake_git/git" << 'FAKE_GIT'
+#!/bin/sh
+case " $* " in
+  *' --eol '*) printf '%s' "${FAKE_GIT_EOL:-}"; exit 0 ;;
+esac
+exec "$REAL_GIT" "$@"
+FAKE_GIT
+chmod 755 "$fake_git/git"
 
 repo_git() {
   git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false \
@@ -106,6 +121,9 @@ row('tracked repository stays within 75 percent of the snapshot caps', 'FIXTURE_
 if (process.env.FIXTURE_INVENTORY !== 'absent') {
   row('tracked repository satisfies the tagged snapshot inventory rules', 'FIXTURE_INVENTORY');
 }
+if (process.env.FIXTURE_CHECKOUT !== 'absent') {
+  row('tracked repository can be checked out on Windows and macOS', 'FIXTURE_CHECKOUT');
+}
 test('a row the check does not ask for', () => { throw new Error('must not run'); });
 FIXTURE_SNAPSHOT
   printf "import test from 'node:test';\n\ntest('another row', () => {});\n" > "$repo/test/renamed.test.mjs"
@@ -149,8 +167,8 @@ xcode_calls() { [ "$(wc -l < "$calls" | tr -d ' ')" = "$1" ] || { cat "$calls" >
 # Without Xcode: every other row runs, and one loud line says what did not.
 new_repo plain
 run_case 'no Xcode' 0
-said 'check-apple: 3 tracked files below apps/apple, all regular, none signing material by name'
-said 'check-apple: every tracked file fits a product release: 6 files, 600 bytes'
+said 'check-apple: 3 tracked files below apps/apple, all regular, none signing material by name, none with CR LF line endings'
+said 'check-apple: every tracked file fits a product release and a checkout on Windows and macOS: 6 files, 600 bytes'
 said 'check-apple: release script tests passed: 2 of 2, 1 hooks executable'
 said 'check-apple: PASS without Xcode: see the NOT RUN line'
 grep -q -F -x 'NOT RUN check-apple-xcode: no Xcode on this machine; the app was not built, its UI tests did not run and 0 release script tests were skipped' "$err" ||
@@ -234,10 +252,10 @@ run_case 'release script tests that all skip' 1 FIXTURE_UNITTEST=skip-all
 refused 'the release script tests did not run'
 not_passed
 
-# Both release snapshot rows must run and pass; a skipped, missing or failed row is refused.
-for variable in FIXTURE_HEADROOM FIXTURE_INVENTORY; do
+# The three release snapshot rows must run and pass; a skipped, missing or failed row is refused.
+for variable in FIXTURE_HEADROOM FIXTURE_INVENTORY FIXTURE_CHECKOUT; do
   run_case "a failed snapshot row ($variable)" 1 "$variable=fail"
-  refused 'a tracked file is outside what a product release can take'
+  refused 'a tracked file is outside what a product release or a checkout on Windows or macOS can take'
   not_passed
 done
 run_case 'a skipped headroom row' 1 FIXTURE_HEADROOM=skip
@@ -247,12 +265,15 @@ for state in skip absent; do
   run_case "an inventory row that is $state" 1 "FIXTURE_INVENTORY=$state"
   refused 'a release snapshot row did not run: tracked repository satisfies the tagged snapshot inventory rules'
   not_passed
+  run_case "a checkout row that is $state" 1 "FIXTURE_CHECKOUT=$state"
+  refused 'a release snapshot row did not run: tracked repository can be checked out on Windows and macOS'
+  not_passed
 done
-# The report is what counts, not only how Node ended: a failed row beside the two, and a count
+# The report is what counts, not only how Node ended: a failed row beside the three, and a count
 # of failures that is not zero, are refused although Node ended well.
-run_case 'a report of the two rows and nothing else' 0 PATH="$fake_node:$PATH"
+run_case 'a report of the three rows and nothing else' 0 PATH="$fake_node:$PATH"
 said 'check-apple: PASS without Xcode: see the NOT RUN line'
-run_case 'a failed row beside the two' 1 PATH="$fake_node:$PATH" FAKE_NODE_ROW='not ok 3 - another row'
+run_case 'a failed row beside the three' 1 PATH="$fake_node:$PATH" FAKE_NODE_ROW='not ok 4 - another row'
 refused 'a release snapshot row did not run: tracked repository stays within 75 percent of the snapshot caps'
 not_passed
 run_case 'a count of failures that is not zero' 1 PATH="$fake_node:$PATH" FAKE_NODE_FAILED=1
@@ -271,6 +292,61 @@ ln -s App.swift "$repo/apps/apple/WitSelf/Link.swift"
 repo_git add --all
 run_case 'a tracked link below the app' 1
 refused 'a tracked path below apps/apple is not a merged regular file: apps/apple/WitSelf/Link.swift'
+not_passed
+
+# A path that a merge left unresolved, and a submodule: neither is a merged regular file.
+new_repo unmerged
+blob=$(repo_git rev-parse HEAD:apps/apple/WitSelf/App.swift)
+printf '100644 %s 1\tapps/apple/WitSelf/Both.swift\n100644 %s 2\tapps/apple/WitSelf/Both.swift\n' "$blob" "$blob" |
+  repo_git update-index --index-info
+run_case 'an unmerged path below the app' 1
+refused 'a tracked path below apps/apple is not a merged regular file: apps/apple/WitSelf/Both.swift'
+not_passed
+new_repo submodule
+repo_git update-index --add --cacheinfo "160000,$(repo_git rev-parse HEAD),apps/apple/Vendor"
+run_case 'a submodule below the app' 1
+refused 'a tracked path below apps/apple is not a merged regular file: apps/apple/Vendor'
+not_passed
+
+# CR LF line endings in the repository's copy of an app file are refused, whatever the file is
+# and whether every line or only one ends so. The copy is written to the index as it is: on a
+# machine that converts line endings, `git add` would store LF.
+# index_blob MODE PATH: stdin becomes the repository's copy of PATH.
+index_blob() {
+  repo_git update-index --add --cacheinfo "$1,$(repo_git hash-object -w --stdin),$2"
+}
+for crlf in 'ci_scripts/ci_pre_xcodebuild.sh' 'WitSelf/Crlf.swift'; do
+  new_repo "crlf-$cases"
+  printf '#!/bin/sh\r\nexit 0\r\n' | index_blob 100755 "apps/apple/$crlf"
+  run_case "CR LF line endings ($crlf)" 1
+  refused "a tracked file below apps/apple holds CR LF line endings in the repository; store it with LF: apps/apple/$crlf"
+  not_passed
+done
+new_repo crlf-mixed
+printf '// one\n// two\r\n// three\n' | index_blob 100644 apps/apple/WitSelf/Mixed.swift
+run_case 'CR LF at the end of one line only' 1
+refused 'a tracked file below apps/apple holds CR LF line endings in the repository; store it with LF: apps/apple/WitSelf/Mixed.swift'
+not_passed
+# A file that is not text, and a file outside the app, are not refused.
+new_repo crlf-elsewhere
+printf 'PNG\0\r\n\0' | index_blob 100644 apps/apple/WitSelf/icon.png
+printf 'one\r\ntwo\r\n' | index_blob 100644 docs/windows.txt
+run_case 'CR LF in a file that is not text, and outside the app' 0
+said 'check-apple: 4 tracked files below apps/apple, all regular, none signing material by name, none with CR LF line endings'
+# Git's list must name every file of the app with a line ending this script knows.
+new_repo eol-list
+run_case 'a list of line endings that is empty' 1 PATH="$fake_git:$PATH" REAL_GIT="$real_git"
+refused 'cannot read the line endings of the tracked files below apps/apple'
+not_passed
+run_case 'a list of line endings that names one file of three' 1 PATH="$fake_git:$PATH" REAL_GIT="$real_git" \
+  FAKE_GIT_EOL="$(printf 'i/lf    w/lf    attr/\tapps/apple/WitSelf/App.swift')
+"
+refused 'cannot read the line endings of the tracked files below apps/apple'
+not_passed
+run_case 'a list of line endings with one this script does not know' 1 PATH="$fake_git:$PATH" REAL_GIT="$real_git" \
+  FAKE_GIT_EOL="$(printf 'i/lf    w/lf    attr/\tapps/apple/WitSelf/App.swift\ni/      w/lf    attr/\tapps/apple/ci_scripts/ci_post_clone.sh\ni/lf    w/lf    attr/\tapps/apple/ci_scripts/test_release.py')
+"
+refused 'cannot read the line endings of the tracked files below apps/apple'
 not_passed
 
 # Signing material is refused by its name, in any letter case, wherever it lies below the app.
@@ -293,7 +369,7 @@ printf 'placeholder\n' > "$repo/apps/apple/WitSelf/keynote.pem.md"
 printf 'placeholder\n' > "$repo/apps/apple/WitSelf/MyAuthKey_notes.md"
 repo_git add --all
 run_case 'the same names outside the app, and names that only contain an ending' 0
-said 'check-apple: 5 tracked files below apps/apple, all regular, none signing material by name'
+said 'check-apple: 5 tracked files below apps/apple, all regular, none signing material by name, none with CR LF line endings'
 
 new_repo marker
 printf '<<<<<<< ours\n// one\n=======\n// two\n>>>>>>> theirs\n' > "$repo/apps/apple/WitSelf/App.swift"

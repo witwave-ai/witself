@@ -63,6 +63,13 @@ export function captureLocalAppleState(cwd) {
   return hash.digest('hex');
 }
 
+// The app's checks take their release snapshot rows from the product's own test. The variable
+// that names another file is for the tests of scripts/check-apple.sh, so a caller's environment
+// does not reach the checks with it.
+function appleEnvironment(env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => name !== 'WITSELF_APPLE_SNAPSHOT_TEST'));
+}
+
 function execute(file, args, options) {
   const result = spawnSync(file, args, {...options, stdio: 'inherit'});
   if (result.error || result.signal || result.status !== 0) {
@@ -98,7 +105,7 @@ export async function runLocalChecks({
   } else if (gate === 'apple') {
     // This lane's approval is the build and the UI tests. A machine without
     // Xcode cannot give it, so there the gate fails instead of passing unrun.
-    run('make', ['check-apple'], {cwd, env: {...env, WITSELF_TEST_REQUIRE_XCODE: '1'}});
+    run('make', ['check-apple'], {cwd, env: {...appleEnvironment(env), WITSELF_TEST_REQUIRE_XCODE: '1'}});
   } else if (gate === 'release-roll') {
     // Bad or unavailable release evidence is a refusal. Passing application
     // tests cannot make an incorrect released artifact safe to deploy.
@@ -118,7 +125,7 @@ export async function runLocalChecks({
     }});
     // A change that reaches the app without earning its lane also gets the app's
     // own checks. Without Xcode they say NOT RUN for the build and the UI tests.
-    if (selected.apple) run('make', ['check-apple'], {cwd, env});
+    if (selected.apple) run('make', ['check-apple'], {cwd, env: appleEnvironment(env)});
   } else if (selectLocalGate(cwd, productClassifier, rollClassifier, integrityChecker) !== gate) {
     throw new Error('local check: checkout changed during focused checks');
   }
