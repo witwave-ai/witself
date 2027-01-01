@@ -327,6 +327,17 @@ printf '// one\n// two\r\n// three\n' | index_blob 100644 apps/apple/WitSelf/Mix
 run_case 'CR LF at the end of one line only' 1
 refused 'a tracked file below apps/apple holds CR LF line endings in the repository; store it with LF: apps/apple/WitSelf/Mixed.swift'
 not_passed
+# Git takes a file with a lone CR or a NUL byte for binary and names no line endings for it, but a
+# file that .gitattributes calls text is converted all the same, so it is refused.
+for hidden in '#!/bin/sh\r\n# notes\r\r\nexit 0\r\n' '#!/bin/sh\r\n# no\0tes\r\nexit 0\r\n'; do
+  new_repo "crlf-hidden-$cases"
+  printf '*.sh text eol=lf\n' > "$repo/.gitattributes"
+  # shellcheck disable=SC2059 # the bytes are written as escapes
+  printf "$hidden" | index_blob 100755 apps/apple/ci_scripts/hidden.sh
+  run_case 'CR LF line endings in a script Git takes for binary' 1
+  refused 'a tracked file below apps/apple is text by its attributes and holds a lone CR or a NUL byte; its line endings cannot be read: apps/apple/ci_scripts/hidden.sh'
+  not_passed
+done
 # A file that is not text, and a file outside the app, are not refused.
 new_repo crlf-elsewhere
 printf 'PNG\0\r\n\0' | index_blob 100644 apps/apple/WitSelf/icon.png

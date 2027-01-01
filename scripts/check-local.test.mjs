@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
@@ -153,6 +153,9 @@ test('the app state follows the commit, the base, the index, tracked differences
   next('an untracked file');
   write('app/New.swift', '// six\n');
   next('other bytes of the same length in an untracked file');
+  renameSync(join(cwd, 'app/New.swift'), join(cwd, 'app/Now.swift'));
+  next('another name of an untracked file');
+  renameSync(join(cwd, 'app/Now.swift'), join(cwd, 'app/New.swift'));
   chmodSync(join(cwd, 'app/New.swift'), 0o755);
   next('another mode of an untracked file');
   git('add', 'app/New.swift');
@@ -161,8 +164,15 @@ test('the app state follows the commit, the base, the index, tracked differences
   next('a tracked file edited and not staged');
   git('commit', '--quiet', '--all', '-m', 'second');
   next('another commit');
+  // Each of the next three changes one thing only: the commit, the base, the index.
+  git('commit', '--quiet', '--allow-empty', '-m', 'third');
+  next('another commit of the same files');
   git('update-ref', 'refs/remotes/origin/main', 'HEAD');
   next('another base');
+  write('app/App.swift', '// idx\n');
+  git('add', 'app/App.swift');
+  write('app/App.swift', '// ten\n');
+  next('a staged change that the working tree no longer shows');
   // Build products are ignored files: they change while Xcode runs and are not part of the state.
   const before = captureLocalAppleState(cwd);
   write('build/product.o', 'object\n');

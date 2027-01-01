@@ -23,9 +23,18 @@ export function validPath(path) {
     !/[\0\ufffd\\]/u.test(path);
 }
 
+// A research document's name holds only the characters a product release accepts, in a path of at
+// most 200 bytes. The rows of the release snapshot test that refuse other names, and the Windows
+// and macOS jobs, do not run in this lane, so a document with another name takes the full lane.
 export function isDocsPath(path) {
   if (!validPath(path)) return false;
-  return path === docsIndex || /^docs\/research\/local-cell\/[^./][^/]*\.md$/u.test(path);
+  return path === docsIndex || (path.length <= 200 && /^docs\/research\/local-cell\/[A-Za-z0-9_@+-][A-Za-z0-9_@+.-]*\.md$/.test(path));
+}
+
+// Two names that differ only in the case of their letters are one file on a Windows or macOS
+// checkout. The documents job in CI runs on Linux, where the folder can hold both.
+export function assertDistinctNames(names) {
+  if (new Set(names.map(name => name.toLowerCase())).size !== names.length) throw new Error('docs-names-differ-only-in-case');
 }
 
 export function isDocsFastLanePath(path) {
@@ -56,8 +65,9 @@ export function collectDocsInputs(cwd = process.cwd()) {
     const info = lstatSync(join(cwd, ...parts.slice(0, i)));
     if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('nonregular-docs-directory');
   }
-  const paths = readdirSync(join(cwd, docsDirectory)).map(name => `${docsDirectory}/${name}`)
-    .filter(isDocsPath).sort();
+  const names = readdirSync(join(cwd, docsDirectory));
+  assertDistinctNames(names);
+  const paths = names.map(name => `${docsDirectory}/${name}`).filter(isDocsPath).sort();
   return [index, ...paths.map(path => regularFile(cwd, path))];
 }
 

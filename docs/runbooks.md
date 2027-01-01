@@ -1516,7 +1516,8 @@ scripts/roll-train.sh "$VERSION" \
 ```
 
 The host needs Bash, Git, authenticated `gh`, `jq`, Mike Farah's `yq`,
-`kubectl`, and `curl`, plus a configured Git author for signed-off commits.
+`kubectl`, `curl`, and Node (`node`), plus a configured Git author for
+signed-off commits.
 The backup-evidence route also requires the verifier and age bound described
 above and accepts only a reviewed cell pair in `BACKUP,SERVING` order, either
 the default sandbox pair shown in the examples or
@@ -1573,17 +1574,21 @@ train, and a cancelled one makes it wait for a newer run. A green one counts
 only where `scripts/nearest-application-run.sh` finds the product's own checks
 at the merge commit or at a commit that contains it: the run of a brochure,
 document or app change is green without them, and the train then waits for a
-newer run. `scripts/release-merge-pr.sh` reads a later commit's run by the same
-rule, and only when no run of the merge commit itself is left to decide. If the
-merge commit's own run fails, the train prints `ACTION REQUIRED` with the run id
-and waits, until the post-merge CI deadline, for a successful attempt of the
-same run. It never re-runs jobs itself and never accepts a failed run. Re-run a
-failure that the change did not cause with `gh run rerun RUN_ID --failed`; after
-a failed provider integration job, re-run the whole run with
-`gh run rerun RUN_ID`, because provider evidence is collected per attempt. All
-`main` runs share one `ci.yml` concurrency group that cancels runs in progress,
-so a re-run may cancel a newer `main` run that is still running: check
-`gh run list --workflow ci.yml --branch main` and let such a run finish first.
+newer run. `scripts/release-merge-pr.sh` holds a later commit's green run to
+the same proof, and only when no run of the merge commit itself is left to
+decide: its own run was cancelled, or it has none. The two differ in which
+later run they ask. The train lets the newest run whose head contains the merge
+commit decide, and waits when that one proves nothing; the merge step tries
+every green run among the newest 15 and passes on the first that proves the
+merge. If the merge commit's own run fails, the train prints `ACTION REQUIRED`
+with the run id and waits, until the post-merge CI deadline, for a successful
+attempt of the same run. It never re-runs jobs itself and never accepts a failed
+run. Re-run a failure that the change did not cause with
+`gh run rerun RUN_ID --failed`; after a failed provider integration job, re-run
+the whole run with `gh run rerun RUN_ID`, because provider evidence is collected
+per attempt. Each push run on `main` has its own `ci.yml` concurrency group, so
+a re-run does not cancel another `main` run; only a pull request's newer run
+replaces its older one.
 Argo Application `witself-server` in namespace `argocd` must
 report `Synced`, `Healthy`, and sync revision `VERSION`; the selected
 server/worker pod list must be nonempty, with Running, Ready, nonterminating
@@ -1604,8 +1609,8 @@ a GitHub 5xx, prints a `read failed` line and is tried again after one poll
 interval: at most five failed reads in a row, and never past the wait's
 deadline. The `git fetch` of the post-merge wait does the same, and so do the
 train's one-shot network reads, each within eight poll intervals of its own
-(two minutes at the default): the release, release run and `argocd` reads of
-the preconditions, every other `git fetch`, the cleanup's `git ls-remote`,
+(two minutes at the default): the repository name, release, release run and
+`argocd` reads of the preconditions, every other `git fetch`, the cleanup's `git ls-remote`,
 both pull request reads around the merge, both serving `/v1/version` reads
 and the live version guard's Argo application, pod and deployment reads.
 After the merge, a pull request that GitHub still shows as open is read again
@@ -1711,7 +1716,7 @@ bash scripts/test-roll-train.sh
 
 It substitutes `git`, `gh`, `kubectl`, `curl` and `roll-cell.sh` with fixtures
 and then runs the six `scripts/test-roll-train-*.sh` suites. It needs `git`,
-`jq`, Mike Farah's `yq`, `go` and `shasum` on `PATH`. Both `make check-infra`
+`jq`, Mike Farah's `yq`, `go`, `node` and `shasum` on `PATH`. Both `make check-infra`
 and the CI `helm` job run it.
 
 ## Ship a fix and close signups without an AI agent

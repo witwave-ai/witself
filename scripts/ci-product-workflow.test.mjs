@@ -4057,6 +4057,9 @@ test('the app check asks the release snapshot test for rows it has under exactly
     assert.equal(snapshot.split(`\ntest(${JSON.stringify(row)}, async (t) => {\n  const tracked = await trackedInventory(t);\n`).length, 2,
       `the release snapshot test has one row named: ${row}`);
   }
+  // The checkout row's rule has its own tests; this holds the row to asking it about every tracked path.
+  assert.equal(snapshot.split('\n  const refusals = checkoutRefusals(tracked.map((entry) => entry.path));\n  assert.equal(refusals.length, 0,\n').length, 2,
+    'the checkout row reads every tracked path');
 });
 
 test('the app check and the nearest application run test keep their place in the gates', () => {

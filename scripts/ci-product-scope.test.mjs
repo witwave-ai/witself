@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import {execFileSync, spawnSync} from 'node:child_process';
-import {chmodSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
+import {chmodSync, existsSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {REASONS, appleKinds, appleNamedOutside, applePrefix, brochureFiles, classifyCommit, classifyEvent, classifyLocal, classifyPaths, classifyChanges, isAppleFastLanePath, parseChanges, parsePaths} from './ci-product-scope.mjs';
-import {captureDocsSnapshot, collectDocsInputs, docsIndex as docsIndexPath, isDocsPath, testCoupledDocs, validPath} from './docs-scope.mjs';
+import {assertDistinctNames, captureDocsSnapshot, collectDocsInputs, docsIndex as docsIndexPath, isDocsPath, testCoupledDocs, validPath} from './docs-scope.mjs';
 import {cleanupGitFixture, configureFixtureGit, fixtureGitArgs} from './test-support/git-fixture.mjs';
 import {findGoDocReferences} from './test-support/go-doc-references.mjs';
 
@@ -471,7 +471,7 @@ test('go_sources_helper', async t => {
     ['internal/example/helper.go', docsPath],
     ['internal/syncharness/helper_test.go', docsPath],
     ['cmd/review/check.go', 'docs/research/local-cell/unlisted.md'],
-    ['internal/example/check.go', 'docs/research/local-cell/café.md'],
+    ['internal/example/check.go', 'docs/research/local-cell/A_b+c@2.md'],
     ['review.go', 'docs/research/local-cell/unlisted.md'],
     ['internal/testdata/check.go', 'docs/research/local-cell/unlisted.md'],
   ]) {
@@ -902,6 +902,18 @@ test('a name Windows reserves for a device or cannot store takes the full lane',
     }
     for (const changes of [[appRecord(path)], [appRecord(applePath), appRecord(path)]]) scope(classifyChanges(changes), full);
   }
+  // A research document with a name that a release refuses, or that Windows cannot store, is no
+  // document of the lane: it is a product change, and the release snapshot rows of its checks refuse it.
+  const long = `docs/research/local-cell/${'n'.repeat(200 - 'docs/research/local-cell/.md'.length)}.md`;
+  for (const name of ['why?.md', 'plan: now.md', 'a*b.md', 'a<b.md', 'a>b.md', 'a|b.md', 'a"b.md', 'my note.md', 'tab\t.md',
+    'line\n.md', 'bell\u0007.md', 'caf\u00e9.md', 'cafe\u0301.md', 'com\u00b9.md', 'conin$.md', '.hidden.md', 'x/y.md']
+    .map(name => `docs/research/local-cell/${name}`).concat(long.replace('.md', 'n.md'))) {
+    assert.equal(isDocsPath(name), false, name);
+    scope(classifyChanges([appRecord(name)]), application);
+    scope(classifyChanges([appRecord(docsPath), appRecord(name)]), mixedDocs);
+  }
+  assert.equal(Buffer.byteLength(long), 200);
+  for (const path of [long, 'docs/research/local-cell/A_b-c.d+e@2.md']) assert.equal(isDocsPath(path), true, path);
   // A name that only begins like one, or that has one as a later part, is an ordinary name.
   for (const path of ['docs/research/local-cell/auxiliary.md', 'docs/research/local-cell/console.md', 'docs/research/local-cell/com10.md',
     'docs/research/local-cell/nulls.md', 'docs/research/local-cell/lpt.md', 'docs/research/local-cell/a.aux.md']) {
@@ -913,6 +925,29 @@ test('a name Windows reserves for a device or cannot store takes the full lane',
     assert.equal(validPath(path), true, path);
     assert.equal(isAppleFastLanePath(path), true, path);
     scope(classifyChanges([appRecord(path)]), apple);
+  }
+});
+
+test('two research documents whose names differ only in case are refused', t => {
+  assert.doesNotThrow(() => assertDistinctNames([]));
+  assert.doesNotThrow(() => assertDistinctNames(['README.md', 'plan.md', 'plan-2.md']));
+  for (const names of [['plan.md', 'Plan.md'], ['README.md', 'a.md', 'readme.md'], ['a.md', 'b.MD', 'b.md']]) {
+    assert.throws(() => assertDistinctNames(names), /docs-names-differ-only-in-case/, names.join());
+  }
+  // The collector asks it about the folder. Only a file system that keeps both names can show that
+  // whole; every one shows that the collector reads the folder once, for both uses.
+  const source = readFileSync(new URL('./docs-scope.mjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.equal(source.split('\n  const names = readdirSync(join(cwd, docsDirectory));\n  assertDistinctNames(names);\n  const paths = names.map(').length, 2);
+  const cwd = mkdtempSync(join(tmpdir(), 'witself-docs-case-'));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  mkdirSync(join(cwd, 'docs/research/local-cell'), {recursive: true});
+  for (const path of ['docs/README.md', 'docs/research/local-cell/plan.md']) writeFileSync(join(cwd, path), '# One\n');
+  assert.deepEqual(collectDocsInputs(cwd).map(input => input.path), ['docs/README.md', 'docs/research/local-cell/plan.md']);
+  writeFileSync(join(cwd, 'docs/research/local-cell/Plan.md'), '# Two\n');
+  if (readdirSync(join(cwd, 'docs/research/local-cell')).length === 2) {
+    assert.throws(() => collectDocsInputs(cwd), /docs-names-differ-only-in-case/);
+  } else {
+    t.diagnostic('this file system keeps one of two names that differ only in case; the whole-folder row ran nowhere here');
   }
 });
 

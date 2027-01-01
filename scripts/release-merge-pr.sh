@@ -53,7 +53,7 @@ if [ "$EXECUTE" != true ]; then
   printf '%s: PR #%s repository=%s expected-head=%s\n' "$RO_NAME" "$PR" "$REPO" "$EXPECT_HEAD"
   printf '%s\n' '1. Wait for mergeability to settle.' '2. Wait for every PR check to pass or skip.' \
     '3. Verify the PR head is the reviewed commit.' '4. Squash merge with the reviewed head fence and delete the branch.' \
-    '5. Read the squash merge commit.' '6. Wait for successful main CI on the merge commit, or above it where its own run was cancelled.'
+    '5. Read the squash merge commit.' '6. Wait for successful main CI on the merge commit, or above it where no run of its own is left to decide.'
   printf '%s: DRY-RUN (no action taken; add --execute)\n' "$RO_NAME"
   exit 0
 fi

@@ -89,6 +89,10 @@ git ls-files --eol -- "$app" > "$work/eol" || fail "cannot read the line endings
   fail "cannot read the line endings of the tracked files below $app"
 crlf=$(awk '$1 == "i/crlf" || $1 == "i/mixed" { sub(/^[^\t]*\t/, ""); print; exit }' "$work/eol")
 [ -z "$crlf" ] || fail "a tracked file below $app holds CR LF line endings in the repository; store it with LF: $crlf"
+#    Git names no line endings for a file it takes for binary (a lone CR or a NUL byte is enough),
+#    but an attribute that calls the file text converts it all the same. So that one is refused too.
+forced=$(awk '$1 == "i/-text" && $3 == "attr/text" { sub(/^[^\t]*\t/, ""); print; exit }' "$work/eol")
+[ -z "$forced" ] || fail "a tracked file below $app is text by its attributes and holds a lone CR or a NUL byte; its line endings cannot be read: $forced"
 say "$files tracked files below $app, all regular, none signing material by name, none with CR LF line endings"
 
 # 2. The full gate's own first row; it reads every tracked file.

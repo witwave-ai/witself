@@ -1118,16 +1118,15 @@ later_runs_not_read() {
 later_runs_read_at_every_poll() {
   [ "$(cat "$OUT/ci_lists")" = 4 ] || fail "$CASE did not read the later runs at every poll of the wait"
 }
-# Its own run is still going: it is waited for, whether the later commit's green run took a lane
-# or ran the product's checks.
-for scenario in post-running-lane post-running-full; do
-  merge_case "$scenario"
-  refused_after_the_wait
-  later_runs_not_read
-done
-# Its own run failed: refused at once, whatever came later. One failed run of the merge commit
-# is not outvoted by another that is still going.
-for scenario in post-failed-lane post-failed-full post-own-rerun; do
+# Its own run is still going: it is waited for, although the later commit's green run ran the
+# product's checks and would prove the merge if it were asked. (A later run that took a lane
+# proves nothing either way, so it makes no second row: later runs are not read here at all.)
+merge_case post-running-full
+refused_after_the_wait
+later_runs_not_read
+# Its own run failed: refused at once, although the later commit's green run ran the product's
+# checks. One failed run of the merge commit is not outvoted by another that is still going.
+for scenario in post-failed-full post-own-rerun; do
   merge_case "$scenario"
   expect_rc 1
   last_line 'release-merge-pr: FAIL post-merge CI failed on the merge commit'
@@ -1192,6 +1191,9 @@ nearest_stand_in "nearest-application-run: PASS commit=$RO_TEST_PARENT run=59 st
 contains "$OUT/calls" "<merge-base> <--is-ancestor> <$RO_TEST_MERGE> <$RO_TEST_PARENT>"
 # A whole answer from a run of the script that then failed is no answer.
 nearest_stand_in "nearest-application-run: PASS commit=$RO_TEST_HEAD run=64 stepped_over=0" 1
+# The answer is the script's whole output: a line before it makes it another answer.
+nearest_stand_in "a note
+nearest-application-run: PASS commit=$RO_TEST_HEAD run=64 stepped_over=0"
 # An answer that names the merge commit itself is proof too, and the verdict names the commit and
 # the run of that answer, not the later run that was asked about.
 mv "$REPO/scripts/nearest-application-run.sh" "$TEST_ROOT/nearest-application-run.sh.away"
