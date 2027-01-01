@@ -1,140 +1,89 @@
 package main
 
 import (
-	"encoding/json"
+	"errors"
+	"flag"
 	"io"
 	"path/filepath"
 	"slices"
-	"strings"
 )
 
-const localUpdateUsage = "usage: witself local update apply --root=ABSOLUTE_PATH [--set-dir=DIRECTORY] [--json]\n" +
-	"       witself local update discard --root=ABSOLUTE_PATH --confirm=discard-update [--json]\n"
+const localUpdateDiscardConfirmation = "discard-pending-update"
 
-const (
-	localUpdateInvalid      = "local_update_arguments_invalid"
-	localUpdateNeedsConfirm = "local_update_confirmation_required"
-	localUpdateHelp         = "help"
-)
+const localUpdateUsage = "usage: witself local update apply --root=PATH --set=DIR\n" +
+	"       witself local update apply --root=PATH\n" +
+	"       witself local update discard --root=PATH --operation=ID --confirm=" + localUpdateDiscardConfirmation + "\n" +
+	"Updates the installation at PATH, not this program. PATH and DIR are absolute.\n" +
+	"apply with --set starts an update to this program's own release, from the component set in DIR.\n" +
+	"apply without --set continues the update that is pending. While one is pending, --set starts no other.\n" +
+	"discard gives up the held update ID. The installed release stays.\n"
 
-// The intent describes the invocation. Only the adapter can observe a pending
-// update and decide whether an invocation with a set directory must be refused.
+// The intent describes the invocation. While an update is pending, apply with
+// a set directory finishes or aborts only that update.
 type localUpdateRequest struct {
-	operation, root, setDir, confirm, releaseTag, intent string
+	operation, root, setDir, operationID, confirm, releaseTag, intent string
 }
 
-type localUpdateReceipt struct {
-	Operation string `json:"operation"`
-	Outcome   string `json:"outcome"`
-	Reason    string `json:"reason,omitempty"`
-	Usage     string `json:"usage"`
-}
-
-func localUpdateParse(args []string) (localUpdateRequest, bool, string) {
+func localUpdateParse(args []string) (localUpdateRequest, error) {
 	var r localUpdateRequest
-	jsonOutput := len(args) != 0 && args[0] == "--json"
-	if jsonOutput {
-		args = args[1:]
+	errInvalidArguments := errors.New("invalid local update arguments")
+	if len(args) == 1 && slices.Contains([]string{"--help", "-h"}, args[0]) {
+		return r, flag.ErrHelp
 	}
-	if len(args) != 0 && slices.Contains([]string{"apply", "discard"}, args[0]) {
-		r.operation, args = args[0], args[1:]
+	if len(args) == 0 || !slices.Contains([]string{"apply", "discard"}, args[0]) {
+		return r, errInvalidArguments
 	}
-
-	// Continue past invalid words so a later --json still selects the error
-	// format. Flag-like values require the unambiguous --flag=value spelling.
+	r.operation = args[0]
+	f := flag.NewFlagSet("local update", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
 	seen := make(map[*string]bool)
-	var invalid, help bool
-flags:
-	for len(args) != 0 {
-		arg := args[0]
-		args = args[1:]
-		switch arg {
-		case "--":
-			invalid = invalid || len(args) != 0
-			break flags
-		case "--json":
-			jsonOutput = true
-			continue
-		case "--help", "-h":
-			help = true
-			continue
-		}
-		name, value, hasValue := strings.Cut(arg, "=")
-		var target *string
-		switch name {
-		case "--root", "-root":
-			target = &r.root
-		case "--set-dir", "-set-dir":
-			if r.operation == "apply" {
-				target = &r.setDir
+	register := func(target *string, name string) {
+		f.Func(name, "", func(value string) error {
+			if seen[target] {
+				return errors.New("repeated flag")
 			}
-		case "--confirm", "-confirm":
-			if r.operation == "discard" {
-				target = &r.confirm
-			}
-		}
-		if target == nil || seen[target] {
-			invalid = true
-			continue
-		}
-		if !hasValue {
-			if len(args) == 0 || (strings.HasPrefix(args[0], "-") && args[0] != "-") {
-				invalid = true
-				continue
-			}
-			value, args = args[0], args[1:]
-		}
-		seen[target], *target = true, value
+			seen[target], *target = true, value
+			return nil
+		})
 	}
-	if invalid {
-		return r, jsonOutput, localUpdateInvalid
+	register(&r.root, "root")
+	if r.operation == "discard" {
+		register(&r.operationID, "operation")
+		register(&r.confirm, "confirm")
+	} else {
+		register(&r.setDir, "set")
 	}
-	if help {
-		return r, jsonOutput, localUpdateHelp
+	if err := f.Parse(args[1:]); err != nil {
+		return r, err
 	}
-	if r.operation == "" || !filepath.IsAbs(r.root) {
-		return r, jsonOutput, localUpdateInvalid
+	if f.NArg() != 0 || !filepath.IsAbs(r.root) {
+		return r, errInvalidArguments
 	}
 	if r.operation == "discard" {
-		switch r.confirm {
-		case "":
-			return r, jsonOutput, localUpdateNeedsConfirm
-		case "discard-update":
-		default:
-			return r, jsonOutput, localUpdateInvalid
+		if r.operationID == "" || r.confirm != localUpdateDiscardConfirmation {
+			return r, errInvalidArguments
 		}
 	} else {
 		r.intent = "continue"
 		if seen[&r.setDir] {
-			if r.setDir == "" {
-				return r, jsonOutput, localUpdateInvalid
+			if !filepath.IsAbs(r.setDir) {
+				return r, errInvalidArguments
 			}
 			r.intent = "start"
 		}
 	}
 	r.releaseTag = localReleaseTag()
-	return r, jsonOutput, ""
+	return r, nil
 }
 
-func localUpdateCommand(args []string, adapter func(localUpdateRequest, bool) int, stdout, stderr io.Writer) int {
-	r, jsonOutput, reason := localUpdateParse(args)
-	if reason == "" {
-		return adapter(r, jsonOutput)
+func localUpdateCommand(args []string, adapter func(localUpdateRequest) int, stderr io.Writer) int {
+	r, err := localUpdateParse(args)
+	if err == nil {
+		return adapter(r)
 	}
-
-	code := 2
-	receipt := localUpdateReceipt{Operation: r.operation, Outcome: "refused", Reason: reason, Usage: localUpdateUsage}
-	if receipt.Operation == "" {
-		receipt.Operation = "unknown"
+	_, _ = io.WriteString(stderr, localUpdateUsage)
+	if errors.Is(err, flag.ErrHelp) {
+		return 0
 	}
-	if reason == localUpdateHelp {
-		receipt.Outcome, receipt.Reason, code = "help", "", 0
-	}
-	if !jsonOutput {
-		_, _ = io.WriteString(stderr, receipt.Usage)
-	} else if json.NewEncoder(stdout).Encode(receipt) != nil {
-		_, _ = io.WriteString(stderr, "local_update_output_failed\n")
-		return 1
-	}
-	return code
+	return 2
 }
