@@ -216,8 +216,10 @@ func plantHealthLease(t *testing.T, c *Cell, holder *writerLease, final bool) he
 			w.Header().Set("X-Witself-Process-ID", strconv.FormatInt(pid, 10))
 		}
 	}
+	_, password, err := c.healthPrincipal(t.Context(), m)
+	requireServiceLease(t, err == nil, "cannot read the health fixture's password")
 	f.wire.mu.Lock()
-	f.wire.healthAccount = m.AccountID
+	f.wire.healthAccount, f.wire.healthPassword = m.AccountID, password
 	f.wire.mu.Unlock()
 	address, err := net.ResolveTCPAddr("tcp", f.wire.endpoint)
 	requireServiceLease(t, err == nil, "cannot locate the health fixture store")
