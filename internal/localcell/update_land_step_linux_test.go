@@ -4,6 +4,7 @@ package localcell
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,11 +21,25 @@ type updateLandingStepFixture struct {
 	read               func() (updateTxnSelection, error)
 	original, manifest []byte
 	prior, reference   []byte
-	journal            []byte
+	journal, head16    []byte
 	oldDB, newDB       os.FileInfo
 }
 
-func newUpdateLandingStepFixture(t *testing.T, prior bool) *updateLandingStepFixture {
+type updateLandingStepOptions struct {
+	prior, saveHead16 bool
+	editManifest      func(*Manifest)
+	issueTicket       func(*testing.T, *updateTicketFixture)
+	selection         update.HandoffMeaning
+}
+
+var updateLandingStepTarget = update.ManifestTuple{
+	PostgreSQLVersion: updateTicketVersions[0], ServerVersion: updateTicketVersions[1], WorkerVersion: updateTicketVersions[2],
+	LastVerifiedSchemaVersion: 71,
+}
+
+var updateLandingStepEffects = slices.Concat(updateLandEffectOrder, updateManifestPublishEffects, updateManifestPublishEffects)
+
+func newUpdateLandingStepFixture(t *testing.T, options updateLandingStepOptions) *updateLandingStepFixture {
 	t.Helper()
 	if os.Geteuid() == 0 {
 		t.Skip("a private update store requires a nonroot owner")
@@ -33,7 +48,7 @@ func newUpdateLandingStepFixture(t *testing.T, prior bool) *updateLandingStepFix
 	f := &updateLandingStepFixture{}
 	var cell *Cell
 	var earlier updateStore
-	if prior {
+	if options.prior {
 		cell, _ = unitCell(t)
 		writeUpdateBarrierPG(t, cell)
 		writeUpdateStoreFixtureOwner(t, cell, installation)
@@ -48,7 +63,7 @@ func newUpdateLandingStepFixture(t *testing.T, prior bool) *updateLandingStepFix
 	copyFixture := newUpdateCopyTestFixture(t, cell, updateCopyTestWorking, func(prep *updatePreparationInput) {
 		prep.plan.SchemaTo.Core++
 		prep.plan.Migration = updatePlanMigration{Digest: strings.Repeat("c", 64)}
-		if !prior {
+		if !options.prior {
 			prep.Initial.Lineage, prep.Initial.Data = update.FirstReference(installation, prep.plan.SourceGeneration, prep.plan.SourceReceipt)
 			return
 		}
@@ -66,6 +81,9 @@ func newUpdateLandingStepFixture(t *testing.T, prior bool) *updateLandingStepFix
 		prep.journal = makeUpdatePlanJournal(&prep.plan, prep.updatePreparation, 0)
 	})
 	original := updateManifestTestOriginal(installation)
+	if options.editManifest != nil {
+		options.editManifest(&original)
+	}
 	f.original = updateManifestTestWriterBytes(t, original)
 	updateHoldCheck(t, os.WriteFile(copyFixture.store.cell.path("manifest.json"), f.original, 0o600))
 	var err error
@@ -84,8 +102,12 @@ func newUpdateLandingStepFixture(t *testing.T, prior bool) *updateLandingStepFix
 		Attempt: "attempt_aaaaaaaaaaaaaaaa", Birth: updateExitOldBoot + ":12", PID: 51, Started: 1700000001000000,
 	}, 52, 160010)
 	f.depart(t)
+	if options.saveHead16 {
+		f.progress(t, 16)
+		f.head16, err = os.ReadFile(f.store.cell.path(repairLog))
+		updateHoldCheck(t, err)
+	}
 	f.progress(t, 17)
-	f.ready(t)
 
 	p := f.progressFixture(t)
 	seen, _, err := p.cell.settleUpdateProgress(t.Context(), p.hold, updateLogObserve(t, p.cell), p.events[0].subject, &p.updateStore)
@@ -95,17 +117,17 @@ func newUpdateLandingStepFixture(t *testing.T, prior bool) *updateLandingStepFix
 	}
 	evidence := updateEvidenceFixture{updateProgressFixture: *p, plan: plan}
 	intent := plan.updatePlanIntent(prep)
-	selection, ok := updateTxnAdmitSelection(intent.handoff, evidence.selection(update.HandoffCommitted, false, seen))
+	meaning := options.selection
+	if meaning == 0 {
+		meaning = update.HandoffCommitted
+	}
+	selection, ok := updateTxnAdmitSelection(intent.handoff, evidence.selection(meaning, false, seen))
 	if !ok {
-		t.Fatal("fixture's committed selection did not admit")
+		t.Fatalf("fixture's selection %d did not admit", meaning)
 	}
 	f.read = func() (updateTxnSelection, error) { return selection, nil }
 
-	target := update.ManifestTuple{
-		PostgreSQLVersion: updateTicketVersions[0], ServerVersion: updateTicketVersions[1], WorkerVersion: updateTicketVersions[2],
-		LastVerifiedSchemaVersion: 71,
-	}
-	f.manifest = updateManifestTestWriterBytes(t, updateManifestTestReplace(original, target))
+	f.manifest = updateManifestTestWriterBytes(t, updateManifestTestReplace(original, updateLandingStepTarget))
 	f.reference = updateManifestTestJSON(t, updateReferenceRecord{
 		Scope: prep.Initial.Scope, Operation: prep.OperationID, Generation: prep.Initial.Counter,
 		Lineage: prep.Initial.Lineage, Data: prep.Data, Binding: evidence.referenceBinding(seen.progress.entries[15]),
@@ -114,6 +136,11 @@ func newUpdateLandingStepFixture(t *testing.T, prior bool) *updateLandingStepFix
 	updateHoldCheck(t, err)
 	f.oldDB = updateLandingStepStat(t, f.source())
 	f.newDB = updateLandingStepStat(t, f.candidate())
+	if options.issueTicket == nil {
+		f.ready(t)
+	} else {
+		options.issueTicket(t, f.updateTicketFixture)
+	}
 	return f
 }
 
@@ -156,13 +183,18 @@ func updateLandingStepBytes(t *testing.T, path string, want []byte) {
 
 func (f *updateLandingStepFixture) assertArrangement(t *testing.T, arrangement int) {
 	t.Helper()
-	paths := [3]string{f.source(), f.retained(), f.candidate()}
 	places := [3][3]os.FileInfo{
 		{f.oldDB, nil, f.newDB},
 		{nil, f.oldDB, f.newDB},
 		{f.newDB, f.oldDB, nil},
 	}
-	for index, want := range places[arrangement] {
+	f.assertTrees(t, places[arrangement])
+}
+
+func (f *updateLandingStepFixture) assertTrees(t *testing.T, trees [3]os.FileInfo) {
+	t.Helper()
+	paths := [3]string{f.source(), f.retained(), f.candidate()}
+	for index, want := range trees {
 		if want == nil {
 			updateReapAbsent(t, paths[index])
 		} else {
@@ -190,15 +222,25 @@ func (f *updateLandingStepFixture) assertReceipt(t *testing.T, receipt *updateLa
 func (f *updateLandingStepFixture) finish(t *testing.T, want []string) *updateLandingPublicationReceipt {
 	t.Helper()
 	var trace []string
-	receipt, err := f.store.landUpdateOperation(t.Context(), f.key, f.read, updateManifestTrace(&trace))
+	return f.finishWithTrace(t, &trace, want)
+}
+
+func (f *updateLandingStepFixture) finishWithTrace(t *testing.T, trace *[]string, want []string) *updateLandingPublicationReceipt {
+	t.Helper()
+	receipt, err := f.store.landUpdateOperation(t.Context(), f.key, f.read, updateManifestTrace(trace))
 	updateHoldCheck(t, err)
-	updateLandAssertTrace(t, trace, want)
+	updateLandAssertTrace(t, *trace, want)
 	f.assertReceipt(t, receipt)
+	f.assertPublished(t)
+	return receipt
+}
+
+func (f *updateLandingStepFixture) assertPublished(t *testing.T) {
+	t.Helper()
 	f.assertArrangement(t, 2)
 	updateLandingStepBytes(t, f.store.cell.path("manifest.json"), f.manifest)
 	updateLandingStepBytes(t, f.referencePath(), f.reference)
 	updateLandingStepBytes(t, f.store.cell.path(repairLog), f.journal)
-	return receipt
 }
 
 func (f *updateLandingStepFixture) cut(t *testing.T, after int) (trace []string) {
@@ -226,8 +268,8 @@ func (f *updateLandingStepFixture) cut(t *testing.T, after int) (trace []string)
 }
 
 func TestUpdateLandingStepUncut(t *testing.T) {
-	f := newUpdateLandingStepFixture(t, false)
-	first := f.finish(t, slices.Concat(updateLandEffectOrder, updateManifestPublishEffects, updateManifestPublishEffects))
+	f := newUpdateLandingStepFixture(t, updateLandingStepOptions{})
+	first := f.finish(t, updateLandingStepEffects)
 	manifest := updateLandingStepStat(t, f.store.cell.path("manifest.json"))
 	reference := updateLandingStepStat(t, f.referencePath())
 	f.nextHold(t)
@@ -265,9 +307,8 @@ func (f *updateLandingStepFixture) recoverCut(t *testing.T, after int, twice boo
 	if f.prior != nil {
 		priorReference = updateLandingStepStat(t, referencePath)
 	}
-	whole := slices.Concat(updateLandEffectOrder, updateManifestPublishEffects, updateManifestPublishEffects)
 	trace := f.cut(t, after)
-	updateLandAssertTrace(t, trace, whole[:after])
+	updateLandAssertTrace(t, trace, updateLandingStepEffects[:after])
 	f.assertArrangement(t, updateLandArrangementAfter(trace))
 	updateLandingStepBytes(t, f.store.cell.path(repairLog), f.journal)
 	rest := updateLandingStepRest(after)
@@ -342,18 +383,345 @@ func (f *updateLandingStepFixture) recoverCut(t *testing.T, after int, twice boo
 func TestUpdateLandingStepCuts(t *testing.T) {
 	for after := 1; after <= 18; after++ {
 		t.Run(fmt.Sprintf("after_%02d", after), func(t *testing.T) {
-			newUpdateLandingStepFixture(t, false).recoverCut(t, after, false)
+			newUpdateLandingStepFixture(t, updateLandingStepOptions{}).recoverCut(t, after, false)
 		})
 	}
 	for _, after := range []int{4, 16} {
 		t.Run(fmt.Sprintf("double_after_%02d", after), func(t *testing.T) {
-			newUpdateLandingStepFixture(t, false).recoverCut(t, after, true)
+			newUpdateLandingStepFixture(t, updateLandingStepOptions{}).recoverCut(t, after, true)
 		})
 	}
 	for _, after := range []int{16, 17} {
 		t.Run(fmt.Sprintf("prior_reference_after_%02d", after), func(t *testing.T) {
-			f := newUpdateLandingStepFixture(t, true)
+			f := newUpdateLandingStepFixture(t, updateLandingStepOptions{prior: true})
 			f.recoverCut(t, after, false)
+		})
+	}
+}
+
+func TestUpdateLandingStepEqualImage(t *testing.T) {
+	f := newUpdateLandingStepFixture(t, updateLandingStepOptions{editManifest: func(m *Manifest) {
+		*m = updateManifestTestReplace(*m, updateLandingStepTarget)
+	}})
+	path := f.store.cell.path("manifest.json")
+	updateLandingStepBytes(t, path, f.manifest)
+	manifest := updateLandingStepStat(t, path)
+	f.finish(t, slices.Concat(updateLandEffectOrder, updateManifestSettleEffects, updateManifestPublishEffects))
+	updateLandingStepSameFile(t, path, manifest)
+}
+
+func TestUpdateLandingStepUnacknowledged(t *testing.T) {
+	f := newUpdateLandingStepFixture(t, updateLandingStepOptions{})
+	want := updateLandingStepEffects
+	var trace []string
+	hooks := updateLandHooks{apply: func(site string, run func() error) error {
+		trace = append(trace, site)
+		if err := run(); err != nil {
+			return err
+		}
+		if len(trace) == len(want) && site == "directory-sync" {
+			return errors.New("final reference sync was unacknowledged")
+		}
+		return nil
+	}}
+	receipt, err := f.store.landUpdateOperation(t.Context(), f.key, f.read, hooks)
+	updateLandAssertTrace(t, trace, want)
+	f.assertPublished(t)
+	if receipt != nil {
+		t.Fatal("unacknowledged publication returned a receipt")
+	}
+	if !errors.Is(err, errUpdateStoreRecord) {
+		t.Fatalf("unacknowledged publication returned %v", err)
+	}
+	receipt, err = f.store.landUpdateOperation(t.Context(), f.key, f.read, updateManifestRejectEffects(t))
+	if receipt != nil || err == nil {
+		t.Fatal("same holder could continue after the unacknowledged publication")
+	}
+}
+
+func TestUpdateLandingStepSettlesTicketBeforeMove(t *testing.T) {
+	f := newUpdateLandingStepFixture(t, updateLandingStepOptions{issueTicket: func(t *testing.T, f *updateTicketFixture) {
+		var trace []string
+		restore := afterUpdateTicketTestEffect(t, func(site string) error {
+			trace = append(trace, site)
+			if site == "record-rename" {
+				return errors.New("cut after ticket rename")
+			}
+			return nil
+		})
+		defer restore()
+		if ticket, err := f.prepare(t); err != errUpdateTicketUnreadable || ticket != (update.MoveTicket{}) {
+			t.Fatalf("ticket publication did not report the interrupted rename: %v", err)
+		}
+		start := slices.Index(trace, "record-create")
+		if start < 0 {
+			t.Fatal("ticket publication never began")
+		}
+		updateLandAssertTrace(t, trace[start:], updateManifestPublishEffects[:4])
+	}})
+	f.assertArrangement(t, 0)
+	ticket := updateLandingStepStat(t, f.ticketPath())
+	f.nextHold(t)
+	var trace []string
+	restore := afterUpdateTicketTestEffect(t, func(site string) error {
+		trace = append(trace, site)
+		return nil
+	})
+	defer restore()
+	f.finishWithTrace(t, &trace, slices.Concat(updateManifestSettleEffects, updateLandingStepEffects))
+	updateLandingStepSameFile(t, f.ticketPath(), ticket)
+}
+
+func TestUpdateLandingStepAfterTicket(t *testing.T) {
+	t.Run("evidence_removed", func(t *testing.T) {
+		f := newUpdateLandingStepFixture(t, updateLandingStepOptions{})
+		for _, path := range []string{
+			filepath.Join(f.copyDir, checkpointInventoryName), filepath.Join(f.copyDir, checkpointWitnessName),
+			f.targetPath(), f.finalPath(),
+		} {
+			updateHoldCheck(t, os.Remove(path))
+		}
+		f.nextHold(t)
+		f.finish(t, updateLandingStepEffects)
+	})
+	t.Run("old_relation_changed", func(t *testing.T) {
+		f := newUpdateLandingStepFixture(t, updateLandingStepOptions{})
+		checkRelation := (updateLandingDamage{member: "base/100"}).apply(t, f.source())
+		f.nextHold(t)
+		receipt := f.finish(t, updateLandingStepEffects)
+		if !receipt.proof.oldDiffers {
+			t.Fatal("receipt lost the old database difference")
+		}
+		checkRelation(f.retained())
+	})
+}
+
+func assertUpdateLandingStepRefused(t *testing.T, receipt *updateLandingPublicationReceipt, err, want error, trace []string) {
+	t.Helper()
+	if receipt != nil || err == nil || want != nil && !errors.Is(err, want) {
+		t.Fatalf("landing refusal: receipt present = %t, error = %v, expected refusal cause = %v", receipt != nil, err, want)
+	}
+	updateLandAssertTrace(t, trace, nil)
+}
+
+func TestUpdateLandingStepHead(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		head16 bool
+	}{
+		{name: "before_commit", head16: true},
+		{name: "after_landing"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateLandingStepFixture(t, updateLandingStepOptions{saveHead16: row.head16})
+			arrangement := 0
+			journal := f.head16
+			if row.head16 {
+				p := f.progressFixture(t)
+				repairSeed(t, p.cell, string(journal))
+				updateHoldCheck(t, os.Remove(p.path("event", 17)))
+				updateHoldCheck(t, os.Remove(p.path("proof", 17)))
+			} else {
+				f.finish(t, updateLandingStepEffects)
+				f.progress(t, 18)
+				var err error
+				journal, err = os.ReadFile(f.store.cell.path(repairLog))
+				updateHoldCheck(t, err)
+				arrangement = 2
+			}
+			f.nextHold(t)
+			var calls int
+			var trace []string
+			read := func() (updateTxnSelection, error) {
+				calls++
+				return f.read()
+			}
+			receipt, err := f.store.landUpdateOperation(t.Context(), f.key, read, updateManifestTrace(&trace))
+			if calls != 0 {
+				t.Fatalf("selection read %d times at the wrong complete head", calls)
+			}
+			assertUpdateLandingStepRefused(t, receipt, err, errUpdateProgress, trace)
+			f.assertArrangement(t, arrangement)
+			updateLandingStepBytes(t, f.store.cell.path(repairLog), journal)
+		})
+	}
+}
+
+func TestUpdateLandingStepEvent18Begun(t *testing.T) {
+	for _, row := range []struct {
+		name         string
+		eventVisible bool
+	}{
+		{name: "proof_only"},
+		{name: "proof_and_proposal", eventVisible: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateLandingStepFixture(t, updateLandingStepOptions{})
+			f.finish(t, updateLandingStepEffects)
+			p := f.progressFixture(t)
+			event := p.events[17]
+			ticket, err := os.ReadFile(f.ticketPath())
+			updateHoldCheck(t, err)
+			proof := progressTestProof(event)
+			_, proof.Body = updateTicketProgressBody(18, update.Digest(ticket))
+			p.seedProof(t, event, progressTestLine(event), row.eventVisible, proof)
+			seen, err := p.observe(t)
+			updateHoldCheck(t, err)
+			if seen.progress.head.revision != 17 ||
+				(row.eventVisible && seen.proposed.link != event.link) || (!row.eventVisible && seen.replay.number != 18) {
+				t.Fatal("fixture did not leave a valid event-18 suffix at complete head 17")
+			}
+			proofPath, eventPath := p.path("proof", 18), p.path("event", 18)
+			proofBytes, err := os.ReadFile(proofPath)
+			updateHoldCheck(t, err)
+			var eventBytes []byte
+			if row.eventVisible {
+				eventBytes, err = os.ReadFile(eventPath)
+				updateHoldCheck(t, err)
+			}
+			f.nextHold(t)
+			f.finish(t, slices.Concat(updateLandEffectOrder[6:], updateManifestSettleEffects, updateManifestSettleEffects))
+			updateLandingStepBytes(t, proofPath, proofBytes)
+			if row.eventVisible {
+				updateLandingStepBytes(t, eventPath, eventBytes)
+			} else {
+				updateReapAbsent(t, eventPath)
+			}
+		})
+	}
+}
+
+func TestUpdateLandingStepSelection(t *testing.T) {
+	readError := errors.New("selection read failed")
+	for _, row := range []struct {
+		name    string
+		meaning update.HandoffMeaning
+		err     error
+	}{
+		{name: "nil_reader", err: errUpdateStoreRecord},
+		{name: "committed_with_error", meaning: update.HandoffCommitted, err: readError},
+		{name: "intent", meaning: update.HandoffActivating, err: errUpdateProgress},
+		{name: "faulted", meaning: update.HandoffFaulted, err: errUpdateProgress},
+		{name: "committed", meaning: update.HandoffCommitted},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateLandingStepFixture(t, updateLandingStepOptions{selection: row.meaning})
+			var trace []string
+			var calls, wantCalls int
+			var read func() (updateTxnSelection, error)
+			if row.meaning != 0 {
+				wantCalls = 1
+				read = func() (updateTxnSelection, error) {
+					if len(trace) != 0 {
+						t.Fatal("selection read followed a landing effect")
+					}
+					calls++
+					selection, err := f.read()
+					updateHoldCheck(t, err)
+					if row.err == readError {
+						return selection, readError
+					}
+					return selection, nil
+				}
+			}
+			receipt, err := f.store.landUpdateOperation(t.Context(), f.key, read, updateManifestTrace(&trace))
+			if calls != wantCalls {
+				t.Fatalf("selection read %d times, want %d", calls, wantCalls)
+			}
+			if row.err == nil {
+				updateHoldCheck(t, err)
+				updateLandAssertTrace(t, trace, updateLandingStepEffects)
+				f.assertReceipt(t, receipt)
+				f.assertPublished(t)
+				return
+			}
+			assertUpdateLandingStepRefused(t, receipt, err, row.err, trace)
+			f.assertArrangement(t, 0)
+		})
+	}
+}
+
+func TestUpdateLandingStepRemovalMark(t *testing.T) {
+	f := newUpdateLandingStepFixture(t, updateLandingStepOptions{})
+	markPath := filepath.Join(f.source(), "PG_VERSION")
+	updateHoldCheck(t, os.Remove(markPath))
+	mark, err := f.store.cell.readUpdateMark(t.Context())
+	updateHoldCheck(t, err)
+	if mark != update.NextOther {
+		t.Fatalf("fixture removal mark = %v, want NextOther", mark)
+	}
+	var trace []string
+	receipt, err := f.store.landUpdateOperation(t.Context(), f.key, f.read, updateManifestTrace(&trace))
+	assertUpdateLandingStepRefused(t, receipt, err, errUpdateLandScope, trace)
+	f.assertArrangement(t, 0)
+	updateReapAbsent(t, markPath)
+}
+
+func TestUpdateLandingStepImages(t *testing.T) {
+	for _, row := range []struct {
+		name      string
+		copied    func(*Manifest)
+		installed func(*testing.T, *updateLandingStepFixture)
+		err       error
+	}{
+		{name: "installed_manifest_differs", err: errUpdateStoreRecord, installed: func(t *testing.T, f *updateLandingStepFixture) {
+			m := updateManifestTestOriginal(f.store.scope.InstallationID)
+			m.LastOperation = "different operation"
+			updateHoldCheck(t, os.WriteFile(f.store.cell.path("manifest.json"), updateManifestTestWriterBytes(t, m), 0o600))
+		}},
+		{name: "copied_schema_ahead", err: fixedCause("update_manifest_last_verified_schema_version"), copied: func(m *Manifest) {
+			m.LastVerifiedSchemaVersion = 72
+		}},
+		{name: "foreign_reference_binding", err: errUpdateReferenceImage, installed: func(t *testing.T, f *updateLandingStepFixture) {
+			var record updateReferenceRecord
+			updateHoldCheck(t, json.Unmarshal(f.reference, &record))
+			record.Binding.HealthLink = "foreign-health"
+			updateReferenceTestWrite(t, f.store, updateReferenceName, record)
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateLandingStepFixture(t, updateLandingStepOptions{editManifest: row.copied})
+			if row.installed != nil {
+				row.installed(t, f)
+			}
+			var trace []string
+			receipt, err := f.store.landUpdateOperation(t.Context(), f.key, f.read, updateManifestTrace(&trace))
+			if len(trace) != 0 {
+				t.Errorf("image preflight reached filesystem effects %v", trace)
+			}
+			f.assertArrangement(t, 0)
+			assertUpdateLandingStepRefused(t, receipt, err, row.err, trace)
+		})
+	}
+}
+
+func TestUpdateLandingStepSelectedDataLost(t *testing.T) {
+	for _, row := range []string{"changed_selected_relation", "selected_tree_missing", "three_trees"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateLandingStepFixture(t, updateLandingStepOptions{})
+			f.finish(t, updateLandingStepEffects)
+			f.nextHold(t)
+			trees := [3]os.FileInfo{f.newDB, f.oldDB, nil}
+			var want error
+			var checkRelation func(string)
+			switch row {
+			case "changed_selected_relation":
+				checkRelation = (updateLandingDamage{member: "base/100"}).apply(t, f.source())
+			case "selected_tree_missing":
+				updateHoldCheck(t, os.RemoveAll(f.source()))
+				trees[0] = nil
+				want = errUpdateLandScope
+			case "three_trees":
+				updateHoldCheck(t, os.Mkdir(f.candidate(), 0o700))
+				trees[2] = updateLandingStepStat(t, f.candidate())
+			}
+			var trace []string
+			receipt, err := f.store.landUpdateOperation(t.Context(), f.key, f.read, updateManifestTrace(&trace))
+			assertUpdateLandingStepRefused(t, receipt, err, want, trace)
+			f.assertTrees(t, trees)
+			if checkRelation != nil {
+				checkRelation(f.source())
+			}
 		})
 	}
 }
