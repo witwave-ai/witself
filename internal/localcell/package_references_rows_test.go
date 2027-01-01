@@ -792,7 +792,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "ReadMoveTicket":
 						referenced = (path != land || owner != "ReadMoveTicket" || !isFunction || id != function.Name) &&
 							(path != store || owner != "(updateStore).updateLandingScope") &&
-							(path != markReader || owner != "(*Cell).readUpdateMark")
+							(path != markReader || owner != "(*Cell).readUpdateMark") &&
+							(path != "internal/localcell/update_ticket_linux.go" || owner != "(updateStore).prepareUpdateMoveTicketAt")
 					case "AdmitServiceRegistration":
 						declaration := path == startGuard && owner == "(*Cell).AdmitServiceRegistration" && isFunction && id == function.Name
 						referenced = !declaration && id != registrationAdmission

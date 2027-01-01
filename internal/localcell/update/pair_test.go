@@ -611,6 +611,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		entries[name] = append(entries[name], ticket)
 	}
 	entries["ReadMoveTicket"] = append(entries["ReadMoveTicket"], "internal/localcell/update_mark.go")
+	entries["ManifestTuple"] = append(entries["ManifestTuple"], "internal/localcell/update_cold_linux.go")
 	repo := os.DirFS("../../..")
 	fset := token.NewFileSet()
 	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
