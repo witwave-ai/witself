@@ -18,7 +18,7 @@ type admissionRequest struct {
 	clock            trust.Clock
 	readRegistration func(context.Context) (string, string, error)
 	admitPair        func(update.Observed) (update.Pair, update.Schemas, update.Reason)
-	room             func(context.Context, admissionAnswer) (uint64, uint64, uint64, error)
+	room             func(context.Context, admissionAnswer) (port.Room, error)
 }
 
 type admissionKind uint8
@@ -30,17 +30,15 @@ const (
 )
 
 type admissionAnswer struct {
-	kind            admissionKind
-	observation     trust.UpdateObservation
-	opening         port.Opening
-	selection       trust.UpdateSelectionInput
-	set             trust.SetBundle
-	target          trust.Generation
-	pair            update.Pair
-	sourceSchemas   update.Schemas
-	workingBytes    uint64
-	blockSize       uint64
-	settlementBytes uint64
+	kind          admissionKind
+	observation   trust.UpdateObservation
+	opening       port.Opening
+	selection     trust.UpdateSelectionInput
+	set           trust.SetBundle
+	target        trust.Generation
+	pair          update.Pair
+	sourceSchemas update.Schemas
+	room          port.Room
 }
 
 func admitUpdate(ctx context.Context, local port.Local, session trust.UpdateSession, req admissionRequest) (admissionAnswer, error) {
@@ -146,7 +144,7 @@ func admitUpdate(ctx context.Context, local port.Local, session trust.UpdateSess
 	if req.room == nil {
 		return admissionAnswer{}, &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonStateUnclear}
 	}
-	answer.workingBytes, answer.blockSize, answer.settlementBytes, err = req.room(ctx, answer)
+	answer.room, err = req.room(ctx, answer)
 	if err != nil {
 		return admissionAnswer{}, judge(update.ResultRefused, update.ReasonCellDiffers, err)
 	}

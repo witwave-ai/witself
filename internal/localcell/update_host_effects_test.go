@@ -60,6 +60,7 @@ var hostEffectRefusals = []hostEffectCheck{
 	{hostEffectName{"update_log.go", "openUpdateLog"}, "s.heldByStartingHost()", "updateLog{}, errUpdateStartingHost"},
 	{hostEffectName{"update_migrate_linux.go", "runUpdateMigration"}, "s.heldByStartingHost()", "updateMigrationProofLogin{}, errUpdateStartingHost"},
 	{hostEffectName{"update_migrate_linux.go", "runUpdateMigrationAttempt"}, "s.heldByStartingHost()", "updateMigrationAttempt{}, errUpdateStartingHost"},
+	{hostEffectName{updatePreparationSourceFile, "readCommandRoom"}, "s.store.heldByStartingHost()", "port.Room{}, &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonLockLost, Cause: errUpdateStartingHost}"},
 	{hostEffectName{updatePreparationSourceFile, "prepareCommandUpdate"}, "s.store.heldByStartingHost()", "port.Prepared{}, &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonLockLost, Cause: errUpdateStartingHost}"},
 	{hostEffectName{updatePreparationSourceFile, "openCommandUpdate"}, "s.store.heldByStartingHost()", "&update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonLockLost, Cause: errUpdateStartingHost}"},
 	{hostEffectName{updateQuiesceSourceFile, "beginCommandUpdate"}, "s.store.heldByStartingHost()", "&update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonLockLost, Cause: errUpdateStartingHost}"},
@@ -101,7 +102,7 @@ var hostEffectInnerByFile = map[string]string{
 	"update_migrate_linux.go":  "proveUpdateMigrationDeparture appendHeldUpdateEvent",
 	"update_permit.go":         "reapUpdatePermit writeUpdatePermit",
 	"update_postgres_linux.go": "prepareUpdatePGProfile checkUpdatePGCopy waitUpdatePG",
-	"update_prepare_linux.go":  "buildUpdatePreparation withCommandEffect answerCommandEffect",
+	"update_prepare_linux.go":  "buildUpdatePreparation estimateCommandPreparation withCommandEffect answerCommandEffect",
 	"update_process_linux.go":  "launchUpdateProcess",
 	"update_prole_linux.go":    "waitUpdateMigrationSessions",
 	"update_quiesce_linux.go":  "keptCommandPreparation appendCommandEvent",
@@ -388,7 +389,7 @@ var hostEffectProofCallers = map[hostEffectName]string{
 var hostEffectCommandAssembly = hostEffectName{"update_port_linux.go", "WithCommandUpdate"}
 
 var hostEffectCommandMembers = map[string]bool{
-	"readUpdateSource": true, "admitUpdateCold": true, "reapCommandPreparations": true, "readCommandSwitch": true,
+	"readUpdateSource": true, "admitUpdateCold": true, "reapCommandPreparations": true, "readCommandRoom": true, "readCommandSwitch": true,
 	"decideCommandAbort": true, "backOutCommandAbort": true, "releaseCommandAbort": true,
 	"prepareCommandUpdate": true, "openCommandUpdate": true, "beginCommandUpdate": true, "quiesceCommandUpdate": true,
 	"startCommandCopy": true, "copyCommandCold": true, "finishCommandCopy": true,

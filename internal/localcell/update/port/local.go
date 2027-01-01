@@ -99,6 +99,24 @@ type Preparation struct {
 	WorkingBytes, SettlementBytes, BlockSize     uint64
 }
 
+// StageRoom holds what the trust side measured for staging one target. Object
+// names an entry that stands in the way, relative to the installation.
+type StageRoom struct {
+	Revision, Rows, TrustBytes        uint64
+	Folders, FolderBytes, TargetBytes uint64
+	BindingBasis, BindingMovements    uint64
+	Images                            [4]uint64
+	TreeBlocks, TreeNames             uint64
+	Staged, Fits                      bool
+	Object                            string
+}
+
+// Room holds the approved amounts and what the copy and staging still need.
+type Room struct {
+	WorkingBytes, SettlementBytes, BlockSize uint64
+	DueBlocks, DueNames, CopyNames           uint64
+}
+
 // Prepared identifies the newly published preparation.
 type Prepared struct {
 	UpdateID   string
@@ -127,9 +145,12 @@ type Local struct {
 	// AdmitCold checks the stopped source after the caller has admitted its pair.
 	// The registration reader reports two empty paths for proved absence.
 	AdmitCold func(context.Context, func(context.Context) (string, string, error)) error
-	Reap      func(context.Context) error
-	Prepare   func(context.Context, Preparation) (Prepared, error)
-	Open      func(context.Context) error
+	// Room asks for a preparation without its three amounts and writes nothing.
+	// The callback gets WORK, the block size and the standing claims.
+	Room    func(context.Context, Preparation, func(context.Context, uint64, map[string]update.StageMember) (StageRoom, error)) (Room, error)
+	Reap    func(context.Context) error
+	Prepare func(context.Context, Preparation) (Prepared, error)
+	Open    func(context.Context) error
 	// Begin writes event 1 and the fence, Quiesce the events 2 to 8. Behind Open
 	// every error asks the caller to read the facts again and abort.
 	Begin     func(context.Context) error

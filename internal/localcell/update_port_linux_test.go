@@ -5,12 +5,15 @@ package localcell
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -320,6 +323,21 @@ func TestCommandUpdatePreparationMembers(t *testing.T) {
 				}
 				updateHoldUnchanged(t, c, before)
 			})
+			t.Run("Room", func(t *testing.T) {
+				if local.Room == nil {
+					t.Fatal("command port omitted Room")
+				}
+				before := updateHoldTree(t, c)
+				room, err := local.Room(ctx, emptyUpdatePreparation(), func(context.Context, uint64, map[string]update.StageMember) (port.StageRoom, error) {
+					t.Error("Room measured the staging without an admission")
+					return port.StageRoom{}, nil
+				})
+				checkRefusal(t, err, want)
+				if room != (port.Room{}) {
+					t.Fatal("refused Room returned amounts")
+				}
+				updateHoldUnchanged(t, c, before)
+			})
 			for _, member := range []struct {
 				name, method string
 				call         func(context.Context) error
@@ -353,6 +371,207 @@ func TestCommandUpdatePreparationMembers(t *testing.T) {
 		t.Run("after_callback", func(t *testing.T) { check(t, saved, update.ReasonLockLost) })
 		return nil
 	}))
+}
+
+// signedUpdateReleases signs count releases in order with one fresh authority.
+func signedUpdateReleases(t *testing.T, count int) (signedUpdateSwitchFixture, []trust.VerifiedSet) {
+	t.Helper()
+	input := newSignedUpdateSwitchFixture(t)
+	authority, err := rsa.GenerateKey(rand.Reader, 3072)
+	updateHoldCheck(t, err)
+	public, err := trust.PublicKeyFromRSA(&authority.PublicKey)
+	updateHoldCheck(t, err)
+	sign := func(value any, kind string) trust.VerifiedSet {
+		data, err := json.Marshal(value)
+		updateHoldCheck(t, err)
+		envelope, err := trust.SignDocument(data, kind, authority)
+		updateHoldCheck(t, err)
+		return trust.VerifiedSet{Document: data, Envelope: envelope}
+	}
+	release, err := rsa.GenerateKey(rand.Reader, 3072)
+	updateHoldCheck(t, err)
+	delegated, err := trust.PublicKeyFromRSA(&release.PublicKey)
+	updateHoldCheck(t, err)
+	input.roots = []trust.PublicKey{public}
+	input.delegation = sign(trust.Delegation{
+		FormatVersion: 1, Kind: "delegation", Critical: []string{}, RootSequence: 1, DelegationSequence: 1,
+		IssuedAt: "2026-01-01T00:00:00Z", ExpiresAt: "2030-01-01T00:00:00Z",
+		Keys: []trust.PublicKey{delegated}, RevokedKeyIDs: []string{},
+	}, "delegation")
+	authority = release
+	set, err := trust.ParseComponentSet(input.source.Document)
+	updateHoldCheck(t, err)
+	var sets []trust.VerifiedSet
+	for i := range count {
+		set.ReleaseSequence, set.ReleaseTag = uint64(i+1), "v1.2."+strconv.Itoa(3+i)
+		sets = append(sets, sign(set, "component_set"))
+	}
+	input.source, input.target = sets[0], sets[count-1]
+	return input, sets
+}
+
+// stageUpdateReleases stages the sets as sealed trees and activates the first.
+func stageUpdateReleases(t *testing.T, root string, clock trust.Clock, input signedUpdateSwitchFixture, sets []trust.VerifiedSet) []trust.Generation {
+	t.Helper()
+	state := trust.NewMemoryState()
+	verifier := trust.NewVerifier(trust.Options{Roots: input.roots, State: state, Clock: clock, OS: "linux", Arch: "amd64"})
+	if out := verifier.VerifyDelegation(input.delegation.Document, input.delegation.Envelope); !out.Accepted {
+		t.Fatalf("fixture delegation refused: %s", out.Reason)
+	}
+	t.Cleanup(func() {
+		updateHoldCheck(t, filepath.WalkDir(filepath.Join(root, "payload"), func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && entry.IsDir() {
+				return os.Chmod(path, 0o700)
+			}
+			return err
+		}))
+	})
+	var staged []trust.Generation
+	for i, set := range sets {
+		parsed, err := trust.ParseComponentSet(set.Document)
+		updateHoldCheck(t, err)
+		components := parsed.Platforms[0].Components
+		if out := verifier.AcceptSet(set.Document, set.Envelope, components); !out.Accepted {
+			t.Fatalf("fixture set refused: %s", out.Reason)
+		}
+		g, err := trust.StageGeneration(t.Context(), verifier, state, set, components, input.archives, root)
+		updateHoldCheck(t, err)
+		staged = append(staged, g)
+		if i == 0 {
+			_, _, err := trust.Activate(t.Context(), root, g.Name, clock)
+			updateHoldCheck(t, err)
+		}
+	}
+	return staged
+}
+
+// TestCommandUpdateRoomWithLeftovers joins the real session, port and stage
+// measurement. An aborted update left a whole tree without a row.
+func TestCommandUpdateRoomWithLeftovers(t *testing.T) {
+	const leftoverOperation = "update_cccccccccccccccc"
+	clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
+	for _, row := range []struct {
+		name, foreign string
+	}{
+		{name: "claimed_leftover"},
+		{name: "foreign_name", foreign: "payload/foreign-entry"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, name := range []string{"WITSELF_HOME", "DSH_HOME", "HOME", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"} {
+				t.Setenv(name, t.TempDir())
+			}
+			c := newCommandUpdateTestCell(t, commandAuthorityFirst)
+			prepareCopyStageColdSource(t, c)
+			input, sets := signedUpdateReleases(t, 5)
+			rows := stageUpdateReleases(t, c.cfg.Root, clock, input, sets[:3])
+			elsewhere := newCommandUpdateTestCell(t, commandAuthoritySecond)
+			leftover := stageUpdateReleases(t, elsewhere.cfg.Root, clock, input, sets[3:4])[0]
+
+			// Only a writable tree can change its parent.
+			from, to := elsewhere.path("payload", leftover.Name), c.path("payload", leftover.Name)
+			info, err := os.Stat(from)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, os.Chmod(from, 0o700))
+			updateHoldCheck(t, os.Rename(from, to))
+			updateHoldCheck(t, os.Chmod(to, info.Mode().Perm()))
+			claim := update.StageClaim{Installation: commandAuthorityFirst, Operation: leftoverOperation, Maintenance: 2,
+				Generation: leftover.Name, Document: leftover.ManifestDigest, Location: update.StageIntroduced}
+			claimed := c.path("journal", "updates", leftoverOperation, "claims", "introduced.json")
+			updateHoldCheck(t, os.MkdirAll(filepath.Dir(claimed), 0o700))
+			stageClaimTestWriteJSON(t, claimed, claim)
+			seedUpdateStoreCounter(t, updateStore{cell: c}, updateCounter{updateStoreScope{commandAuthorityFirst, c.cfg.Root, strconv.Itoa(os.Geteuid())}, 2})
+			repairSeed(t, c, journalUpdateTestOpen(leftoverOperation)+journalUpdateTestStep("operation", "done"))
+			if row.foreign != "" {
+				updateHoldCheck(t, os.WriteFile(c.path(row.foreign), nil, 0o600))
+			}
+			directory := writeSignedUpdateTarget(t, input)
+
+			marker, pair := commandUpdateTestHolds(t, c)
+			ctx := t.Context()
+			updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				return c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+					observed, err := session.Observe()
+					updateHoldCheck(t, err)
+					parsed, err := trust.ParseComponentSet(input.target.Document)
+					updateHoldCheck(t, err)
+					accepted, err := session.ReadUpdateInput(directory, input.roots, clock, parsed.ReleaseTag, "linux", "amd64")
+					updateHoldCheck(t, err)
+					target, err := accepted.GenerationMetadata()
+					updateHoldCheck(t, err)
+					selection, err := session.ReadUpdateSelection(observed)
+					updateHoldCheck(t, err)
+					host, err := trust.HandoffSignedHost(target)
+					updateHoldCheck(t, err)
+					others, err := trust.HandoffRemaining(selection.Canonical, rows[0].Name, target.Name)
+					updateHoldCheck(t, err)
+					source := selection.Rows[rows[0].Name]
+
+					_, err = local.ReadSource(ctx, port.Source{
+						Generation: source.Generation, Receipt: source.Receipt, Commitment: source.Binding, PostgreSQL: "16.7", Core: 100,
+					})
+					updateHoldCheck(t, err)
+					updateHoldCheck(t, local.AdmitCold(ctx, absentUpdateColdRegistration))
+					identity := func(g trust.Generation) update.Set {
+						return update.Set{ManifestDigest: g.ManifestDigest, Channel: g.Channel, Sequence: g.Sequence, Tag: g.Tag}
+					}
+					values := port.Preparation{
+						Journal: selection.Canonical, Source: identity(rows[0]), Target: identity(target),
+						SchemaFrom: update.Schemas{Core: 100, Sync: 31}, SchemaTo: update.Schemas{Core: 101, Sync: 32},
+						Migration: update.Digest([]byte("migration")), PostgreSQL: "16.10", Channel: "shell", ChannelAction: "none",
+						SourceGeneration: source.Generation, SourceEntry: source.Entry, SourceReceipt: source.Receipt,
+						TargetGeneration: target.Name, TargetDocument: selection.TargetAnchor.Document, TargetInstalled: selection.TargetAnchor.Installed,
+						Host:      update.HostMember{Path: host.Path, Role: host.Role, Size: host.Size, Digest: host.Digest},
+						OtherRows: update.Digest([]byte(others)),
+					}
+
+					calls := 0
+					unchanged := commandRoomUntouched(t, c)
+					got, err := local.Room(ctx, values, func(work context.Context, unit uint64, claims map[string]update.StageMember) (port.StageRoom, error) {
+						calls++
+						if len(claims) != 1 || len(claims[leftover.Name].Claims) != 1 {
+							t.Error("the reading did not hand over exactly the claim of the leftover")
+						}
+						m, err := session.MeasureUpdateStage(work, observed, trust.UpdateStageMeasurementRequest{
+							Unit: unit, Set: accepted.Set, Components: accepted.Platform.Components, Verifier: accepted.Verifier,
+							Host: host, Anchor: *selection.TargetAnchor, Budget: trust.DefaultPayloadBudget, Members: claims, Binding: update.Digest(nil),
+						})
+						if err != nil {
+							_, name, _ := strings.Cut(err.Error(), ": ")
+							object, bad := strconv.Unquote(name)
+							if bad != nil {
+								return port.StageRoom{}, err
+							}
+							return port.StageRoom{Object: object}, nil
+						}
+						if m.Generations != 3 || m.Staged {
+							t.Errorf("the measurement counts %d generations, staged %t, want the 3 with a row", m.Generations, m.Staged)
+						}
+						return port.StageRoom{
+							Revision: m.Handoff.Revision, Rows: m.Handoff.Rows, TrustBytes: m.TrustBytes,
+							Folders: uint64(m.Generations), FolderBytes: m.InventoryBytes, TargetBytes: m.NewInventoryBytes,
+							BindingBasis: m.BindingBasis, BindingMovements: m.BindingMovements, Images: m.Handoff.Images,
+							TreeBlocks: m.TreeBlocks, TreeNames: m.TreeInodes, Staged: m.Staged, Fits: m.Fits,
+						}, nil
+					})
+					unchanged()
+					if calls != 1 {
+						t.Errorf("the trust side was measured %d times, want once", calls)
+					}
+					if row.foreign != "" {
+						assertCommandRoomRefusal(t, got, err, update.ResultRefused, update.ReasonLeftoverUnexplained, row.foreign)
+						return nil
+					}
+					if err != nil {
+						t.Fatalf("three generations and an explained leftover were refused: %v", err)
+					}
+					if got.WorkingBytes == 0 || got.SettlementBytes == 0 || got.BlockSize == 0 || got.DueBlocks == 0 || got.DueNames == 0 || got.CopyNames == 0 {
+						t.Fatalf("an approved room is not complete: %+v", got)
+					}
+					return nil
+				})
+			}))
+		})
+	}
 }
 
 func TestCommandUpdateReadTargetVersions(t *testing.T) {

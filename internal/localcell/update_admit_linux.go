@@ -213,6 +213,7 @@ const (
 	updateAdmissionNames
 	updateAdmissionVolume
 	updateAdmissionCold
+	updateAdmissionRoom
 	updateAdmissionReap
 )
 
@@ -255,6 +256,11 @@ func updateAdmissionRefusal(ctx context.Context, err error, stage updateAdmissio
 			refusal.Reason = update.ReasonStateUnclear
 		default:
 			refusal.Token, refusal.Reason = update.ResultRefused, update.ReasonCellDiffers
+		}
+	case updateAdmissionRoom:
+		refusal.Reason = update.ReasonStateUnclear
+		if errors.Is(err, errUpdateReserveUnsupported) {
+			refusal.Token, refusal.Reason = update.ResultRefused, update.ReasonFileSystemNotSupported
 		}
 	case updateAdmissionCold:
 		switch {

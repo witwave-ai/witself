@@ -2397,7 +2397,7 @@ func TestUpdateCommandColdAdmissionFoundationGuard(t *testing.T) {
 }
 
 func TestUpdateCommandPreparationFoundationGuard(t *testing.T) {
-	for _, helper := range []string{"prepareCommandUpdate", "openCommandUpdate", "withCommandEffect", "answerCommandEffect"} {
+	for _, helper := range []string{"readCommandRoom", "estimateCommandPreparation", "prepareCommandUpdate", "openCommandUpdate", "withCommandEffect", "answerCommandEffect"} {
 		t.Run(helper, func(t *testing.T) {
 			checkUpdateAdmissionFoundationReference(t, updatePreparationSourceFile, "_ = scope."+helper, helper)
 		})
@@ -2576,7 +2576,7 @@ func updateProgressObservationReferences(t *testing.T, sources map[string]string
 	bodies := map[string][]ast.Node{}
 	// readUpdateFinalSQL admits no new record. Leave its file out of this
 	// bare-name walk, which would otherwise follow the writing branch of useUpdateSQL.
-	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go", updateDiscardFile, "update_ticket_linux.go", "update_pgstop_linux.go", "update_recovery_source_linux.go", "update_custody_linux.go", "update_land_linux.go", "update_target_linux.go", "update_witness_linux.go", "update_postgres_linux.go", "update_cold_linux.go", "update_process_linux.go", "update_reserve_linux.go"} {
+	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePreparationSourceFile, "update_budget_linux.go", updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go", updateDiscardFile, "update_ticket_linux.go", "update_pgstop_linux.go", "update_recovery_source_linux.go", "update_custody_linux.go", "update_land_linux.go", "update_target_linux.go", "update_witness_linux.go", "update_postgres_linux.go", "update_cold_linux.go", "update_process_linux.go", "update_reserve_linux.go"} {
 		if _, ok := sources[name]; !ok {
 			continue
 		}
@@ -3272,6 +3272,8 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateCommandScope", "finishCommandCopy"},
 		{portFile, "readCommandVolume", "observeUpdateCapacityVolume", "*updateStore", "spendUpdateGeneration"},
 		{updateAdmissionSourceFile, "readUpdateSource", "currentUpdateReference", "updateStore", "reapUpdatePreparations"},
+		{updatePreparationSourceFile, "readCommandRoom", "readUpdateStageClaims", "updateStore", "sweepUpdateStageTemporary"},
+		{updatePreparationSourceFile, "readCommandRoom", "approveUpdateBudget", "*updateStore", "spendUpdateGeneration"},
 		{updatePrefixFile, "readUpdateOpening", "observeUpdateProgressPrefix", "*Cell", "settleUpdateProgress"},
 		{updateDiscardFile, "readCommandSwitch", "observeUpdateProgressPrefix", "*Cell", "settleUpdateProgress"},
 	} {

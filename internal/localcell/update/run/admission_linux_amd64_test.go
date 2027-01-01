@@ -45,6 +45,8 @@ type admissionFixture struct {
 	seenRoom    admissionAnswer
 }
 
+var admissionRoomAmounts = port.Room{WorkingBytes: 96, SettlementBytes: 160, BlockSize: 32, DueBlocks: 211, DueNames: 223, CopyNames: 227}
+
 func newAdmissionFixture(t *testing.T) *admissionFixture {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -161,10 +163,10 @@ func (f *admissionFixture) installFakes(t *testing.T) {
 		_ = f.record("Pair")
 		return f.pair, f.schemas, f.pairReason
 	}
-	f.request.room = func(ctx context.Context, answer admissionAnswer) (uint64, uint64, uint64, error) {
+	f.request.room = func(ctx context.Context, answer admissionAnswer) (port.Room, error) {
 		admissionEqual(t, "room context", ctx, f.ctx)
 		f.seenRoom = answer
-		return 96, 32, 160, f.record("Room")
+		return admissionRoomAmounts, f.record("Room")
 	}
 }
 
@@ -237,7 +239,7 @@ func TestAdmitUpdateGood(t *testing.T) {
 				target: target, pair: f.pair, sourceSchemas: f.schemas,
 			}
 			admissionEqual(t, "room input", f.seenRoom, want)
-			want.kind, want.workingBytes, want.blockSize, want.settlementBytes = admissionMayStart, 96, 32, 160
+			want.kind, want.room = admissionMayStart, admissionRoomAmounts
 			admissionEqual(t, "answer", got, want)
 		})
 	}

@@ -6,16 +6,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -718,4 +724,354 @@ func TestCommandPreparationLastCheck(t *testing.T) {
 		}
 		updateHoldUnchanged(t, c, before)
 	})
+}
+
+// withCommandRoom gives a preparation without its amounts and a measurement in
+// which everything is plentiful.
+func withCommandRoom(t *testing.T, staged bool, use func(*Cell, *updateCommandScope, port.Preparation, port.StageRoom)) {
+	t.Helper()
+	withCommandPreparation(t, false, func(c *Cell, scope *updateCommandScope, values port.Preparation) {
+		values.TargetStaged = staged
+		values.WorkingBytes, values.SettlementBytes, values.BlockSize = 0, 0, 0
+		use(c, scope, values, port.StageRoom{
+			Revision: commandPreparationRevision, Rows: 2, TrustBytes: 5000, Folders: 1, FolderBytes: 300, TargetBytes: 700,
+			BindingBasis: 4, BindingMovements: 3, Images: [4]uint64{101, 102, 103, 104}, TreeBlocks: 10, TreeNames: 9,
+			Staged: staged, Fits: true,
+		})
+	})
+}
+
+func commandRoomReading(stage port.StageRoom, calls *int) func(context.Context, uint64, map[string]update.StageMember) (port.StageRoom, error) {
+	return func(context.Context, uint64, map[string]update.StageMember) (port.StageRoom, error) {
+		*calls++
+		return stage, nil
+	}
+}
+
+// commandRoomUntouched also compares the inodes and times of the files, which
+// updateHoldTree leaves out.
+func commandRoomUntouched(t *testing.T, c *Cell) func() {
+	t.Helper()
+	identities := func() map[string]syscall.Stat_t {
+		seen := make(map[string]syscall.Stat_t)
+		updateHoldCheck(t, filepath.WalkDir(filepath.Dir(c.cfg.Root), func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			stat := *info.Sys().(*syscall.Stat_t)
+			stat.Atim = syscall.Timespec{}
+			seen[path] = stat
+			return nil
+		}))
+		return seen
+	}
+	tree, before := updateHoldTree(t, c), identities()
+	return func() {
+		t.Helper()
+		updateHoldUnchanged(t, c, tree)
+		if !maps.Equal(before, identities()) {
+			t.Error("the reading changed an inode or a time in the installation")
+		}
+	}
+}
+
+func assertCommandRoomRefusal(t *testing.T, got port.Room, err error, token update.ResultToken, reason update.ResultReason, object string) {
+	t.Helper()
+	assertCommandPreparationRefusal(t, err, token, reason)
+	if refusal := err.(*update.Refusal); refusal.Object != object {
+		t.Fatalf("the refusal names %q, want %q", refusal.Object, object)
+	}
+	if got != (port.Room{}) {
+		t.Fatal("a refusal carried amounts")
+	}
+}
+
+func TestCommandRoomAccepted(t *testing.T) {
+	withCommandRoom(t, false, func(c *Cell, scope *updateCommandScope, values port.Preparation, stage port.StageRoom) {
+		ctx := t.Context()
+		volume := requireUpdateBudgetTestVolume(t, scope)
+		untouched := commandRoomUntouched(t, c)
+		kept, before := scope.sourceAdmission, *scope.sourceAdmission
+		calls := 0
+		got, err := scope.readCommandRoom(ctx, values, func(work context.Context, unit uint64, claims map[string]update.StageMember) (port.StageRoom, error) {
+			calls++
+			if work != ctx || unit != volume.blockSize || claims == nil || len(claims) != 0 {
+				t.Fatal("the trust side did not get WORK, the block size and the complete claims")
+			}
+			return stage, nil
+		})
+		untouched()
+		updateHoldCheck(t, err)
+		if calls != 1 || scope.sourceAdmission != kept || !reflect.DeepEqual(*kept, before) || scope.preparation != nil || scope.prepareAttempted {
+			t.Fatal("the reading measured more than once or kept something in the scope")
+		}
+
+		input, err := scope.estimateCommandPreparation(ctx, values)
+		updateHoldCheck(t, err)
+		untouched()
+		pair := update.Pair{
+			Source: values.Source, Target: values.Target, Platform: update.Platform{OS: "linux", Arch: "amd64"},
+			TargetSchemas: values.SchemaTo, MigrationDigest: values.Migration,
+			LayoutVersion: input.Owner.LayoutVersion, PrincipalLayoutVersion: input.Owner.PrincipalLayoutVersion,
+		}
+		approved, reason, err := scope.approveUpdateBudget(ctx, coldAdmissionInstallation, pair, input, func(context.Context, uint64) (updateStageBudget, error) {
+			return updateStageBudget{revision: 17, rows: 2, trust: 5000, folders: 1, inventory: 300, target: 700,
+				binding: 4, movements: 3, images: [4]uint64{101, 102, 103, 104}, tree: updateRecordBudgetUse{10, 9}}, nil
+		})
+		updateHoldCheck(t, err)
+		if reason != update.BudgetFits || got.WorkingBytes != approved.plan.ReservedBytes ||
+			got.SettlementBytes != approved.plan.SettlementBytes || got.BlockSize != volume.blockSize {
+			t.Fatal("the three amounts are not those of the reading")
+		}
+		if want := 2*approved.copy.copyBytes + update.CheckpointReserve; got.WorkingBytes != want {
+			t.Fatalf("working bytes = %d, want %d for twice the copy and the checkpoint reserve", got.WorkingBytes, want)
+		}
+		// 57 records, 64 launches of four names, three protected images and the nine names of the tree.
+		if volume.blockSize == 4096 && (got.DueBlocks != 13093 || got.DueNames != 325 || got.CopyNames != 24) {
+			t.Errorf("due blocks, due names, copy names = %d, %d, %d, want 13093, 325, 24", got.DueBlocks, got.DueNames, got.CopyNames)
+		}
+
+		estimated, sizes, err := scope.store.estimateUpdatePreparationRecordBytes(input, volume.blockSize)
+		updateHoldCheck(t, err)
+		values.WorkingBytes, values.SettlementBytes, values.BlockSize = got.WorkingBytes, got.SettlementBytes, got.BlockSize
+		prepared, err := scope.prepareCommandUpdate(ctx, values)
+		updateHoldCheck(t, err)
+		dir := c.path("journal", "updates", prepared.UpdateID)
+		for i, name := range updatePreparationNames {
+			if raw := updateEventTestRead(t, filepath.Join(dir, name)); uint64(len(raw)) > *sizes[i] {
+				t.Errorf("%s has %d bytes, more than its estimate of %d", name, len(raw), *sizes[i])
+			}
+		}
+		written, plan, err := scope.store.readUpdatePreparationSet(ctx, dir)
+		updateHoldCheck(t, err)
+		for _, row := range []struct{ name, estimate, written string }{
+			{"operation", estimated.OperationID, written.OperationID},
+			{"fence operation", estimated.Fence.OperationID, written.Fence.OperationID},
+			{"intent", estimated.plan.IntentID, plan.IntentID},
+			{"space reservation", estimated.plan.SpaceReservation, plan.SpaceReservation},
+			{"data", estimated.Data, written.Data},
+		} {
+			if len(row.estimate) != len(row.written) || row.name != "fence operation" && row.estimate == row.written {
+				t.Errorf("the %s identifier of %d bytes was estimated with %d, or the estimate was used", row.name, len(row.written), len(row.estimate))
+			}
+		}
+	})
+}
+
+func TestCommandRoomClaims(t *testing.T) {
+	for _, row := range []struct {
+		name     string
+		standing int
+		staged   bool
+		fits     bool
+	}{
+		{"new_target_254", 254, false, true},
+		{"new_target_255", 255, false, false},
+		{"staged_target_256", 256, true, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withCommandRoom(t, row.staged, func(c *Cell, scope *updateCommandScope, values port.Preparation, stage port.StageRoom) {
+				requireUpdateBudgetTestVolume(t, scope)
+				for i := range row.standing {
+					document := update.Digest(fmt.Append(nil, max(i, 1))) // The first two claim one generation.
+					claim := update.StageClaim{
+						Installation: coldAdmissionInstallation, Operation: fmt.Sprintf("update_aaaaaaaaaaaaaa%c%c", 'a'+i/26, 'a'+i%26),
+						Maintenance: 2, Generation: "stable-9-" + document[:16], Document: document, Location: update.StageIntroduced,
+					}
+					file := stageClaimTestFile(*scope.store, claim)
+					updateHoldCheck(t, os.MkdirAll(filepath.Dir(file), 0o700))
+					stageClaimTestWriteJSON(t, file, claim)
+				}
+				untouched := commandRoomUntouched(t, c)
+				seen := 0
+				got, err := scope.readCommandRoom(t.Context(), values, func(_ context.Context, _ uint64, claims map[string]update.StageMember) (port.StageRoom, error) {
+					seen = len(claims)
+					return stage, nil
+				})
+				untouched()
+				if seen != row.standing-1 {
+					t.Fatalf("the trust side got %d objects, want %d", seen, row.standing-1)
+				}
+				if row.fits {
+					updateHoldCheck(t, err)
+					return
+				}
+				assertCommandRoomRefusal(t, got, err, update.ResultRefused, update.ReasonNotEnoughSpace, "")
+			})
+		})
+	}
+}
+
+func TestCommandRoomWords(t *testing.T) {
+	for _, row := range []struct {
+		reason update.BudgetReason
+		room   bool
+	}{
+		{update.BudgetUnknown, false}, {update.BudgetCounter, false}, {update.BudgetJournalRevisions, false}, {update.BudgetJournalRows, false},
+		{update.BudgetStageImage, false}, {update.BudgetIntentImage, false}, {update.BudgetCommitImage, false}, {update.BudgetFaultImage, false},
+		{update.BudgetTrust, false}, {update.BudgetGenerationFolders, true}, {update.BudgetGenerationBytes, true}, {update.BudgetRecords, false},
+		{update.BudgetBinding, false}, {update.BudgetBlocks, true}, {update.BudgetInodes, true}, {update.BudgetPrivateCopy, true},
+		{update.BudgetSettlement, true}, {"a later reason", false},
+	} {
+		t.Run(string(row.reason), func(t *testing.T) {
+			token, reason := update.ResultUnfinished, update.ReasonStateUnclear
+			if row.room {
+				token, reason = update.ResultRefused, update.ReasonNotEnoughSpace
+			}
+			got := updateBudgetRefusal(row.reason)
+			assertCommandPreparationRefusal(t, got, token, reason)
+			if got.Cause == nil || !strings.HasSuffix(got.Cause.Error(), string(row.reason)) {
+				t.Error("the refusal lost the reason of the budget")
+			}
+		})
+	}
+	for _, row := range []struct {
+		name   string
+		cause  error
+		token  update.ResultToken
+		reason update.ResultReason
+	}{
+		{"unknown_cause", errors.New("unknown"), update.ResultUnfinished, update.ReasonStateUnclear},
+		{"unknown_capacity", errUpdateCapacityUnknown, update.ResultUnfinished, update.ReasonStateUnclear},
+		{"unsupported_volume", errUpdateReserveUnsupported, update.ResultRefused, update.ReasonFileSystemNotSupported},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			got := updateAdmissionRefusal(t.Context(), row.cause, updateAdmissionRoom)
+			assertCommandPreparationRefusal(t, got, row.token, row.reason)
+			if !errors.Is(got, row.cause) {
+				t.Error("the refusal lost its cause")
+			}
+		})
+	}
+}
+
+func TestCommandRoomRefusals(t *testing.T) {
+	failed := errors.New("the trust side failed")
+	for _, row := range []struct {
+		name   string
+		change func(*port.StageRoom) error
+		token  update.ResultToken
+		reason update.ResultReason
+		object string
+	}{
+		{"blocks", func(s *port.StageRoom) error { s.TreeBlocks = 1 << 50; return nil }, update.ResultRefused, update.ReasonNotEnoughSpace, ""},
+		{"names", func(s *port.StageRoom) error { s.TreeNames = 1 << 50; return nil }, update.ResultRefused, update.ReasonNotEnoughSpace, ""},
+		{"does_not_fit", func(s *port.StageRoom) error { s.Fits = false; return nil }, update.ResultRefused, update.ReasonNotEnoughSpace, ""},
+		{"object", func(s *port.StageRoom) error { s.Object = "payload/foreign"; return nil }, update.ResultRefused, update.ReasonLeftoverUnexplained, "payload/foreign"},
+		{"record_limit", func(s *port.StageRoom) error { s.TrustBytes = 1 << 30; return nil }, update.ResultUnfinished, update.ReasonStateUnclear, ""},
+		{"other_revision", func(s *port.StageRoom) error { s.Revision++; return nil }, update.ResultUnfinished, update.ReasonStateUnclear, ""},
+		{"error", func(*port.StageRoom) error { return failed }, update.ResultUnfinished, update.ReasonStateUnclear, ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withCommandRoom(t, false, func(c *Cell, scope *updateCommandScope, values port.Preparation, stage port.StageRoom) {
+				requireUpdateBudgetTestVolume(t, scope)
+				measureErr := row.change(&stage)
+				untouched := commandRoomUntouched(t, c)
+				got, err := scope.readCommandRoom(t.Context(), values, func(context.Context, uint64, map[string]update.StageMember) (port.StageRoom, error) {
+					return stage, measureErr
+				})
+				untouched()
+				assertCommandRoomRefusal(t, got, err, row.token, row.reason, row.object)
+				if measureErr != nil && !errors.Is(err, measureErr) {
+					t.Fatal("the refusal lost the cause of the trust side")
+				}
+			})
+		})
+	}
+}
+
+// commandRoomOnTmpfs moves the following fixtures to a volume that no update supports.
+func commandRoomOnTmpfs(t *testing.T) {
+	t.Helper()
+	dir, err := os.MkdirTemp("/dev/shm", "witself-update-")
+	if err != nil {
+		t.Skip("no writable unsupported volume")
+	}
+	t.Cleanup(func() { updateHoldCheck(t, os.RemoveAll(dir)) })
+	var volume unix.Statfs_t
+	updateHoldCheck(t, unix.Statfs(dir, &volume))
+	if volume.Type != unix.TMPFS_MAGIC {
+		t.Skip("the shared memory folder is no tmpfs")
+	}
+	t.Setenv("TMPDIR", dir)
+}
+
+func TestCommandRoomUnsupportedVolume(t *testing.T) {
+	commandRoomOnTmpfs(t)
+	withCommandRoom(t, false, func(c *Cell, scope *updateCommandScope, values port.Preparation, stage port.StageRoom) {
+		untouched := commandRoomUntouched(t, c)
+		calls := 0
+		got, err := scope.readCommandRoom(t.Context(), values, commandRoomReading(stage, &calls))
+		untouched()
+		assertCommandRoomRefusal(t, got, err, update.ResultRefused, update.ReasonFileSystemNotSupported, "")
+		if calls != 0 {
+			t.Fatal("the trust side was asked on an unsupported volume")
+		}
+	})
+}
+
+func TestCommandRoomEndsInside(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		token  update.ResultToken
+		reason update.ResultReason
+	}{
+		{"work_ended", update.ResultRefused, update.ReasonStopped},
+		{"pair_closed", update.ResultUnfinished, update.ReasonLockLost},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withCommandRoom(t, false, func(c *Cell, scope *updateCommandScope, values port.Preparation, stage port.StageRoom) {
+				requireUpdateBudgetTestVolume(t, scope)
+				work, operation, _, endWork, _ := updateCancellationContexts(t)
+				scope.ctx = operation
+				untouched := commandRoomUntouched(t, c)
+				got, err := scope.readCommandRoom(work, values, func(context.Context, uint64, map[string]update.StageMember) (port.StageRoom, error) {
+					if row.name == "work_ended" {
+						endWork()
+					} else {
+						updateHoldCheck(t, scope.store.hold.Close())
+					}
+					return stage, nil
+				})
+				untouched()
+				assertCommandRoomRefusal(t, got, err, row.token, row.reason, "")
+			})
+		})
+	}
+}
+
+func TestCommandRoomRequiresKeptColdAdmission(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*updateCommandScope)
+	}{
+		{"no_source", func(s *updateCommandScope) { s.sourceAdmission = nil }},
+		{"no_cold", func(s *updateCommandScope) { s.sourceAdmission.cold = nil }},
+		{"copied_source", func(s *updateCommandScope) {
+			source := *s.sourceAdmission.cold.source
+			s.sourceAdmission.cold.source = &source
+		}},
+		{"missing_witness_plan", func(s *updateCommandScope) { s.sourceAdmission.cold.witness.plan = nil }},
+		{"admission_running", func(s *updateCommandScope) { s.coldAdmitting = true }},
+		{"already_prepared", func(s *updateCommandScope) { s.prepareAttempted = true }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withCommandRoom(t, false, func(c *Cell, scope *updateCommandScope, values port.Preparation, stage port.StageRoom) {
+				requireUpdateBudgetTestVolume(t, scope)
+				row.change(scope)
+				untouched := commandRoomUntouched(t, c)
+				calls := 0
+				got, err := scope.readCommandRoom(t.Context(), values, commandRoomReading(stage, &calls))
+				untouched()
+				assertCommandRoomRefusal(t, got, err, update.ResultUnfinished, update.ReasonStateUnclear, "")
+				if calls != 0 {
+					t.Fatal("the trust side was asked without a kept cold admission")
+				}
+			})
+		})
+	}
 }

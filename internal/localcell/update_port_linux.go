@@ -75,6 +75,7 @@ func (c *Cell) WithCommandUpdate(
 			FinishCopy:          scope.finishCommandCopy,
 			CheckMigrationRoom:  scope.checkCommandMigrationRoom,
 			CheckColdSource:     scope.recheckCommandSource,
+			Room:                scope.readCommandRoom,
 			Reap:                scope.reapCommandPreparations,
 			Prepare:             scope.prepareCommandUpdate,
 			Open:                scope.openCommandUpdate,

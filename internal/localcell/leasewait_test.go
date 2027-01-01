@@ -37,6 +37,8 @@ const leaseWaitUpdateAdmissionSource = updateAdmissionSourceFile + ":(*updateCom
 const leaseWaitUpdateAdmissionCold = updateAdmissionSourceFile + ":(*updateCommandScope).admitUpdateCold"
 const leaseWaitUpdateAdmissionReap = updateAdmissionSourceFile + ":(*updateCommandScope).reapCommandPreparations"
 const leaseWaitUpdateServiceArtifacts = updateAdmissionSourceFile + ":(*updateCommandScope).readUpdateServiceArtifacts"
+const leaseWaitUpdateRoom = updatePreparationSourceFile + ":(*updateCommandScope).readCommandRoom"
+const leaseWaitUpdateEstimate = updatePreparationSourceFile + ":(*updateCommandScope).estimateCommandPreparation"
 const leaseWaitUpdatePrepare = updatePreparationSourceFile + ":(*updateCommandScope).prepareCommandUpdate"
 const leaseWaitUpdateOpen = updatePreparationSourceFile + ":(*updateCommandScope).openCommandUpdate"
 const leaseWaitCommandEffect = updatePreparationSourceFile + ":(*updateCommandScope).withCommandEffect"
@@ -235,6 +237,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume", "(*updateCommandScope).readCommandTargetVersions", "(*updateCommandScope).useCommandTarget",
 	"(*updateCommandScope).readUpdateSource",
 	"(*updateCommandScope).reapCommandPreparations",
+	"(*updateCommandScope).readCommandRoom", "(*updateCommandScope).estimateCommandPreparation",
 	"(*updateCommandScope).prepareCommandUpdate", "(*updateCommandScope).openCommandUpdate", "(*updateCommandScope).withCommandEffect", "(*updateCommandScope).answerCommandEffect",
 	"(*updateCommandScope).appendCommandEvent", "(*updateCommandScope).beginCommandUpdate", "(*updateCommandScope).quiesceCommandUpdate",
 	"(*updateCommandScope).writeCommandStageClaim", "(*updateCommandScope).issueCommandStageTicket", "(*updateCommandScope).settleCommandStageTicket",
@@ -621,6 +624,8 @@ var leaseWaitServiceCalls = map[string]string{
 	leaseWaitUpdateAdmissionCold:                                           "admitCommandCold measureUpdateBudget readUpdateServiceArtifacts",
 	leaseWaitUpdateAdmissionReap:                                           "reapUpdatePreparations withCommandRead",
 	leaseWaitUpdateServiceArtifacts:                                        "ownedUnit readUpdateAdmissionDescriptor",
+	leaseWaitUpdateRoom:                                                    "approveUpdateBudget estimateCommandPreparation readUpdateStageClaims",
+	leaseWaitUpdateEstimate:                                                "readUpdateStableOwner withCommandRead",
 	leaseWaitUpdatePrepare:                                                 "currentUpdateReference publishUpdatePreparation readUpdateStableOwner spendUpdateGeneration withCommandEffect",
 	leaseWaitUpdateOpen:                                                    "openUpdateLog readUpdateLog withCommandEffect",
 	leaseWaitCommandEvent:                                                  "appendUpdateProgress",
@@ -1298,7 +1303,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 				SweepStageRecord: scope.sweepCommandStageRecord, ConsumeStageClaim: scope.consumeCommandStageClaim, AdvanceStageTicket: scope.advanceCommandStageTicket,
 				StartCopy: scope.startCommandCopy, CheckCopyRoom: scope.checkCommandCopyRoom, CopyCold: scope.copyCommandCold, CheckStageRoom: scope.checkCommandStageRoom,
 				CheckSweptRoom: scope.checkCommandSweptRoom, FinishCopy: scope.finishCommandCopy, CheckMigrationRoom: scope.checkCommandMigrationRoom, CheckColdSource: scope.recheckCommandSource,
-				Reap: scope.reapCommandPreparations, Prepare: scope.prepareCommandUpdate, Open: scope.openCommandUpdate, Begin: scope.beginCommandUpdate, Quiesce: scope.quiesceCommandUpdate,
+				Room: scope.readCommandRoom, Reap: scope.reapCommandPreparations, Prepare: scope.prepareCommandUpdate, Open: scope.openCommandUpdate, Begin: scope.beginCommandUpdate, Quiesce: scope.quiesceCommandUpdate,
 				AdmitCold: func(work context.Context, registration func(context.Context) (string, string, error)) error {
 					adapter, _ := NewServiceAdapter().(*systemdUserAdapter)
 					return scope.admitUpdateCold(work, adapter, registration)
@@ -1855,7 +1860,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
-	"update_port_linux.go:(*Cell).WithCommandUpdate":                 31,
+	"update_port_linux.go:(*Cell).WithCommandUpdate":                 32,
 	updateDiscardFile + ":(*updateCommandScope).decideCommandAbort":  1,
 	updateDiscardFile + ":(*updateCommandScope).backOutCommandAbort": 1,
 	updateDiscardFile + ":(*updateCommandScope).releaseCommandAbort": 1,
@@ -2255,6 +2260,8 @@ func leaseWaitTyped(index int, sources map[string]string, row *sourceParses) (ca
 						}
 					case leaseWaitUpdateAdmissionCold + "/readUpdateServiceArtifacts":
 						own = leaseWaitUpdateCallbackContext(info, self, holder, call, "admitCommandCold", 3)
+					case leaseWaitUpdateRoom + "/readUpdateStageClaims":
+						own = leaseWaitUpdateCallbackContext(info, self, holder, call, "approveUpdateBudget", 5)
 					case "update_store.go:(updateStore).checkReadUpdateStore/RevalidateInstallation",
 						"update_store.go:(updateStore).checkReadUpdateStore/newUpdateStore",
 						"update_store.go:(updateStore).checkReadUpdateStore/checkUpdateColdHolds",
@@ -2764,6 +2771,7 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		updateAdmissionSourceFile + ":readUpdateServiceArtifacts:manager":         "inspect: adapter.Inspect",
 		"update_copy_port_linux.go:checkCommandRoom:measure":                      "measure(ctx, plan.ReserveBlockSize, beforeAllocation)",
 		"update_copy_port_linux.go:checkCommandSweptRoom:measure":                 "measure(ctx, unit)",
+		updatePreparationSourceFile + ":readCommandRoom:measure":                  "measure(ctx, block, claims)",
 		"update_witness_linux.go:publishUpdateCopyWitness":                        "c.compareAdmittedCopyMembers(inv)",
 		"update_witness_linux.go:compareAdmittedCopyMembers":                      "c.compareCopyMember(root, e.Path, st, e)",
 		"update_witness_linux.go:withCopyMember":                                  "read(io.LimitReader(checkpointContextReader{c.ctx, f}, before.Size+1))",
@@ -3885,6 +3893,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"command_stage_advance_detached", "update_stage_port_linux.go", "advanceUpdateStageTicket(ctx,", "advanceUpdateStageTicket(context.Background(),", "lease_wait_live:update_stage_port_linux.go:(*updateCommandScope).advanceCommandStageTicket"},
 		{"command_copy_measure_detached", "update_copy_port_linux.go", "measure(ctx, plan.ReserveBlockSize, beforeAllocation)", "measure(context.Background(), plan.ReserveBlockSize, beforeAllocation)", "lease_wait_scope:update_copy_port_linux.go:checkCommandRoom:measure"},
 		{"command_swept_measure_detached", "update_copy_port_linux.go", "measure(ctx, unit)", "measure(context.Background(), unit)", "lease_wait_scope:update_copy_port_linux.go:checkCommandSweptRoom:measure"},
+		{"command_room_measure_detached", updatePreparationSourceFile, "measure(ctx, block, claims)", "measure(context.Background(), block, claims)", "lease_wait_scope:" + updatePreparationSourceFile + ":readCommandRoom:measure"},
 		{"command_finish_copy_detached", "update_copy_port_linux.go", "appendUpdateProgress(ctx, event, line, kind, body,", "appendUpdateProgress(context.Background(), event, line, kind, body,", "lease_wait_live:update_copy_port_linux.go:(*updateCommandScope).finishCommandCopy"},
 		{"command_cold_source_detached", "update_copy_port_linux.go", "checkUpdateColdBeforeActivation(ctx, prep.Fence)", "checkUpdateColdBeforeActivation(context.Background(), prep.Fence)", "lease_wait_live:update_copy_port_linux.go:(*updateCommandScope).recheckCommandSource"},
 		{"update_command_cold_budget_detached", updateAdmissionSourceFile, "measureUpdateBudget(ctx,", "measureUpdateBudget(context.Background(),", "lease_wait_live:" + leaseWaitUpdateAdmissionCold},

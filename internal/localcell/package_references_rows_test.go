@@ -2210,7 +2210,8 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 	case "UpdateStageMeasurementRequest", "UpdateStageMeasurement":
 		return (path != session || owner != "UpdateSession") &&
 			(path != updateStageFile || owner != name && owner != stageMeasurementOwner && owner != stageCensusMeasurementOwner) &&
-			(path != updateStageCandidateFile || owner != "StageCandidate" || name != "UpdateStageMeasurementRequest")
+			(path != updateStageCandidateFile || owner != "StageCandidate" || name != "UpdateStageMeasurementRequest") &&
+			(path != updateRunPrepareFile || owner != "admissionRoom")
 	case "UpdateStageRequest":
 		return (path != session || owner != "UpdateSession") && path != updateStageFile && !updateStageRunReference(path, owner, name)
 	case "stageUpdate":
@@ -2355,6 +2356,11 @@ func TestUpdateSweepProductionReferenceRows(t *testing.T) {
 		{updateStageFile, "(*updateSession).stageUpdate", "encodeStageMetadata"},
 		{updateStageFile, "(*updateSession).stageUpdate", "UpdateStageMeasurement"},
 		{updateStageFile, "(*updateSession).stageUpdate", "UpdateStageMeasurementRequest"},
+		{updateRunPrepareFile, "updatePreparation", "UpdateStageMeasurement"},
+		{updateRunPrepareFile, "updatePreparation", "UpdateStageMeasurementRequest"},
+		{updateRunAdmissionFile, "admissionRoom", "UpdateStageMeasurement"},
+		{updateRunAdmissionFile, "admissionRoom", "UpdateStageMeasurementRequest"},
+		{updateRunPrepareFile, "admissionRoom", "MeasureUpdateStage"},
 		{updateStageFile, "(*updateSession).publishStage", "CheckRoom"},
 		{updateStageCandidateFile, "finishStage", "CheckRoom"},
 		{updateStageCandidateFile, "finishStage", "MeasureUpdateStage"},

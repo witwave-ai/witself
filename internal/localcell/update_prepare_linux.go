@@ -82,6 +82,118 @@ func buildUpdatePreparation(store *updateStore, values port.Preparation, admissi
 	return updatePreparationInput{updatePreparation: preparation, plan: plan, journal: journal}, err
 }
 
+// readCommandRoom asks the budget for a prospective preparation. The scope
+// keeps nothing of it, and Prepare builds its own.
+func (s *updateCommandScope) readCommandRoom(ctx context.Context, values port.Preparation,
+	measure func(context.Context, uint64, map[string]update.StageMember) (port.StageRoom, error)) (port.Room, error) {
+	if s.store.heldByStartingHost() {
+		return port.Room{}, &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonLockLost, Cause: errUpdateStartingHost}
+	}
+	input, err := s.estimateCommandPreparation(ctx, values)
+	if err != nil {
+		return port.Room{}, updateAdmissionRefusal(ctx, err, updateAdmissionRoom)
+	}
+	pair := update.Pair{
+		Source: values.Source, Target: values.Target, Platform: input.plan.Platform,
+		TargetSchemas: values.SchemaTo, MigrationDigest: values.Migration,
+		LayoutVersion: input.Owner.LayoutVersion, PrincipalLayoutVersion: input.Owner.PrincipalLayoutVersion,
+	}
+	approved, reason, err := s.approveUpdateBudget(ctx, s.store.scope.InstallationID, pair, input, func(ctx context.Context, block uint64) (updateStageBudget, error) {
+		if measure == nil {
+			return updateStageBudget{}, errUpdateCapacityUnknown
+		}
+		claims, err := s.store.readUpdateStageClaims(ctx)
+		if err != nil {
+			return updateStageBudget{}, err
+		}
+		stage, err := measure(ctx, block, claims)
+		if err != nil {
+			return updateStageBudget{}, err
+		}
+		if stage.Object != "" {
+			return updateStageBudget{}, &update.Refusal{Token: update.ResultRefused, Reason: update.ReasonLeftoverUnexplained, Object: stage.Object}
+		}
+		// A new target takes one claim for its builder and one for the introduced tree.
+		if !stage.Fits || !stage.Staged && updateStageObligations(claims)+2 > updateStageLimit {
+			return updateStageBudget{}, &update.Refusal{Token: update.ResultRefused, Reason: update.ReasonNotEnoughSpace}
+		}
+		return updateStageBudget{
+			revision: stage.Revision, rows: stage.Rows, trust: stage.TrustBytes,
+			folders: stage.Folders, inventory: stage.FolderBytes, target: stage.TargetBytes,
+			binding: stage.BindingBasis, movements: stage.BindingMovements, images: stage.Images,
+			staged: stage.Staged, tree: updateRecordBudgetUse{stage.TreeBlocks, stage.TreeNames},
+		}, nil
+	})
+	if err != nil {
+		return port.Room{}, updateAdmissionRefusal(ctx, err, updateAdmissionRoom)
+	}
+	if reason != update.BudgetFits {
+		return port.Room{}, updateBudgetRefusal(reason)
+	}
+	return port.Room{
+		WorkingBytes: approved.plan.ReservedBytes, SettlementBytes: approved.plan.SettlementBytes, BlockSize: approved.plan.ReserveBlockSize,
+		DueBlocks: approved.use[0].blocks, DueNames: approved.use[0].names, CopyNames: approved.copy.inodes,
+	}, nil
+}
+
+// updateBudgetRefusal lists the reasons that more room can cure. Any other
+// reason is unclear, so a missing measurement never asks for a larger disk.
+func updateBudgetRefusal(reason update.BudgetReason) *update.Refusal {
+	refusal := &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonStateUnclear, Cause: errors.New("localcell: update budget: " + string(reason))}
+	switch reason {
+	case update.BudgetBlocks, update.BudgetInodes, update.BudgetPrivateCopy, update.BudgetSettlement,
+		update.BudgetGenerationFolders, update.BudgetGenerationBytes:
+		refusal.Token, refusal.Reason = update.ResultRefused, update.ReasonNotEnoughSpace
+	}
+	return refusal
+}
+
+// estimateCommandPreparation builds the prospective preparation. The budget
+// widens its number, operation, time and amounts to their full width.
+func (s *updateCommandScope) estimateCommandPreparation(ctx context.Context, values port.Preparation) (updatePreparationInput, error) {
+	var input updatePreparationInput
+	err := s.withCommandRead(ctx, func() error {
+		store := s.store
+		s.mu.Lock()
+		admission := s.sourceAdmission
+		kept := !s.prepareAttempted && !s.coldAdmitting && admission != nil && admission.cold != nil &&
+			admission.cold.source == store.cold && admission.cold.witness.plan != nil
+		s.mu.Unlock()
+		if !kept {
+			return errUpdateColdChanged
+		}
+		owner, reason := store.cell.readUpdateStableOwner(ctx, store.hold)
+		switch reason {
+		case updateTxnMissingExclusion:
+			return errUpdateStoreScope
+		case updateTxnStableMemberUnreadable:
+			return errUpdateOwnerUnreadable
+		}
+		evaluator, err := currentUpdateEvaluator()
+		if err != nil {
+			return err
+		}
+		reference := admission.reference
+		reference.Counter++
+		operation, err := id.New("update")
+		if err != nil {
+			return err
+		}
+		ids, err := newUpdatePreparationIDs()
+		if err != nil {
+			return err
+		}
+		// Any valid layout will do here: one-byte blocks in equal pieces.
+		values.WorkingBytes, values.SettlementBytes, values.BlockSize = 1, 1<<10, 1
+		input, err = buildUpdatePreparation(store, values, admission, owner, evaluator, reference, operation, updateBudgetFenceTime(), ids)
+		return err
+	})
+	if err != nil {
+		return updatePreparationInput{}, err
+	}
+	return input, nil
+}
+
 func (s *updateCommandScope) prepareCommandUpdate(ctx context.Context, values port.Preparation) (port.Prepared, error) {
 	if s.store.heldByStartingHost() {
 		return port.Prepared{}, &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonLockLost, Cause: errUpdateStartingHost}

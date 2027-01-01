@@ -721,7 +721,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"ClassifyStageClaim":    {claim, claimStore, sweep, stage},
 		"StageClaim":            {claim, claimStore, progress, sweep, stage, localPort, stagePort, stageRun},
 		"StageTicket":           {claim, claimStore, progress, sweep, stagePort},
-		"StageMember":           {claim, claimStore, sweep, session, stage, localPort, stagePort, stageRecords, stageRun, "internal/localcell/update_port_linux.go"},
+		"StageMember":           {claim, claimStore, sweep, session, stage, localPort, prepare, prepareRun, stagePort, stageRecords, stageRun, "internal/localcell/update_port_linux.go"},
 		"StageObservation":      {claim, claimStore, sweep, session, stage, localPort, stagePort, stageRecords, stageRun},
 		"StageUnsealed":         {claim, sweep},
 		"SweepPlace":            {claim, claimStore, sweep},

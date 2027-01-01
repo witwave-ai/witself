@@ -260,6 +260,11 @@ func TestStartingUpdateFirstEffectChecks(t *testing.T) {
 		{"reapCommandPreparations", func(t *testing.T) error {
 			return scope.reapCommandPreparations(t.Context())
 		}},
+		{"readCommandRoom", func(t *testing.T) error {
+			got, err := scope.readCommandRoom(t.Context(), emptyUpdatePreparation(), nil)
+			assertStartingUpdateZero(t, got)
+			return portCause(t, err)
+		}},
 		{"prepareCommandUpdate", func(t *testing.T) error {
 			got, err := scope.prepareCommandUpdate(t.Context(), emptyUpdatePreparation())
 			assertStartingUpdateZero(t, got)

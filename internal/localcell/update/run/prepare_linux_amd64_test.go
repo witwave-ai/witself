@@ -271,3 +271,168 @@ func TestPrepareUpdateEffects(t *testing.T) {
 		})
 	}
 }
+
+type roomWork struct{}
+
+type roomFixture struct {
+	*prepareFixture
+	work       context.Context
+	claims     map[string]update.StageMember
+	measured   trust.UpdateStageMeasurement
+	measureErr error
+	requests   []trust.UpdateStageMeasurementRequest
+	seenValues port.Preparation
+	stage      port.StageRoom
+	stageErr   error
+}
+
+// newRoomFixture puts the real room function into the request. Only the port
+// member and the measurement are fakes.
+func newRoomFixture(t *testing.T) *roomFixture {
+	t.Helper()
+	f := &roomFixture{
+		prepareFixture: newPrepareFixture(t),
+		claims:         map[string]update.StageMember{"fixture-claim": {Invalid: true}},
+		measured: trust.UpdateStageMeasurement{
+			PayloadCapacity: trust.PayloadCapacity{Generations: 3, InventoryBytes: 5, Fits: true},
+			Handoff:         trust.UpdateHandoffSizes{Revision: 7, Rows: 11, Images: [4]uint64{13, 17, 19, 23}},
+			TrustBytes:      29, BindingBasis: 31, BindingMovements: 37, NewInventoryBytes: 41, TreeBlocks: 43, TreeInodes: 47,
+		},
+	}
+	f.work = context.WithValue(f.ctx, roomWork{}, true)
+	f.set.Verifier = trust.NewVerifier(trust.Options{OS: "fixture"})
+	f.port.Room = func(ctx context.Context, values port.Preparation, measure func(context.Context, uint64, map[string]update.StageMember) (port.StageRoom, error)) (port.Room, error) {
+		admissionEqual(t, "room context", ctx, f.ctx)
+		f.seenValues = values
+		f.stage, f.stageErr = measure(f.work, 8192, f.claims)
+		return admissionRoomAmounts, f.record("Room")
+	}
+	f.request.room = admissionRoom(f.port, 104729, func(work context.Context, observed trust.UpdateObservation, r trust.UpdateStageMeasurementRequest) (trust.UpdateStageMeasurement, error) {
+		if work != f.work {
+			t.Error("the measurement did not get WORK from the call")
+		}
+		admissionEqual(t, "measured observation", observed, f.observation)
+		f.requests = append(f.requests, r)
+		return f.measured, f.measureErr
+	})
+	return f
+}
+
+func roomFields(t *testing.T, got, want any) {
+	t.Helper()
+	g, w := reflect.ValueOf(got), reflect.ValueOf(want)
+	for i := range g.NumField() {
+		admissionEqual(t, g.Type().Field(i).Name, g.Field(i).Interface(), w.Field(i).Interface())
+	}
+}
+
+func TestAdmissionRoomMeasurement(t *testing.T) {
+	f := newRoomFixture(t)
+	answer := f.admitted(t)
+	admissionEqual(t, "admission amounts", answer.room, admissionRoomAmounts)
+	admissionCheckCalls(t, f.admissionFixture, admissionCalls)
+	if len(f.requests) != 1 {
+		t.Fatalf("the admission measured %d times, want once", len(f.requests))
+	}
+	got := f.requests[0]
+	if !update.ValidDigest(got.Binding) {
+		t.Error("the binding commitment has not the full width of a digest")
+	}
+	got.Binding = ""
+	roomFields(t, got, trust.UpdateStageMeasurementRequest{
+		Unit: 8192, Set: trust.VerifiedSet{Document: []byte("accepted fixture document")},
+		Components: f.set.Platform.Components, Verifier: f.set.Verifier,
+		Host: trust.HandoffHostMember{
+			Generation: "stable-61-b77922604cb37d20", Document: update.Digest([]byte("accepted fixture document")),
+			Path: "bin/program", Role: "service_host", Size: 4, Digest: strings.Repeat("d", 64),
+		},
+		Anchor: trust.HandoffAnchor{Document: strings.Repeat("1", 64), Installed: strings.Repeat("2", 64)},
+		Budget: 104729, Members: f.claims,
+	})
+	// The amounts are not known yet. Every other value is the one of Prepare.
+	want, err := updatePreparation(answer)
+	if err != nil {
+		t.Fatalf("the admitted answer gave no preparation: %v", err)
+	}
+	want.WorkingBytes, want.SettlementBytes, want.BlockSize = 0, 0, 0
+	roomFields(t, f.seenValues, want)
+}
+
+func TestAdmissionRoomResult(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("staged_%t", staged), func(t *testing.T) {
+			f := newRoomFixture(t)
+			f.measured.Staged, f.measured.Fits = staged, !staged
+			f.admitted(t)
+			if f.stageErr != nil {
+				t.Fatalf("a good measurement failed: %v", f.stageErr)
+			}
+			roomFields(t, f.stage, port.StageRoom{
+				Folders: 3, FolderBytes: 5, Revision: 7, Rows: 11, Images: [4]uint64{13, 17, 19, 23},
+				TrustBytes: 29, BindingBasis: 31, BindingMovements: 37, TargetBytes: 41, TreeBlocks: 43, TreeNames: 47,
+				Staged: staged, Fits: !staged,
+			})
+		})
+	}
+}
+
+func TestAdmissionRoomMeasurementError(t *testing.T) {
+	for _, row := range []struct {
+		name, object string
+		err          error
+	}{
+		{"named_object", "payload/foreign \"name\"", fmt.Errorf("%w: %q", trust.ReasonStateInvalid, "payload/foreign \"name\"")},
+		{"no_object", "", errAdmissionRead},
+		{"reason_alone", "", trust.ReasonHandoffTransition},
+		{"name_outside_the_installation", "", fmt.Errorf("%w: %q", trust.ReasonStateInvalid, "/private/claim.json")},
+		{"unquoted_detail", "", fmt.Errorf("%w: payload", trust.ReasonStateInvalid)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newRoomFixture(t)
+			f.measureErr = row.err
+			f.admitted(t)
+			admissionEqual(t, "refused stage", f.stage, port.StageRoom{Object: row.object})
+			want := row.err
+			if row.object != "" {
+				want = nil
+			}
+			if f.stageErr != want {
+				t.Errorf("measurement error = %v, want %v", f.stageErr, want)
+			}
+		})
+	}
+}
+
+func TestAdmitUpdateRoomRefusal(t *testing.T) {
+	f := newRoomFixture(t)
+	want := &update.Refusal{Token: update.ResultRefused, Reason: update.ReasonLeftoverUnexplained, Object: "payload/foreign"}
+	f.fail["Room"] = want
+	if _, err := f.run(); err != want {
+		t.Errorf("the refusal of Room changed: %v", err)
+	}
+	admissionCheckCalls(t, f.admissionFixture, admissionCalls[:9])
+}
+
+func TestAdmitUpdateFaultedTargetBeforeRoom(t *testing.T) {
+	f := newRoomFixture(t)
+	f.selection.Rows[prepareTargetGeneration] = update.HandoffRow{Generation: prepareTargetGeneration, State: "faulted"}
+	f.selection.Journal.Generations[prepareTargetGeneration] = trust.HandoffRecord{
+		State: "faulted", StagingAnchor: *f.selection.TargetAnchor,
+		Predecessor: &trust.HandoffPredecessor{Generation: prepareSourceGeneration, Revision: 50},
+	}
+	f.encodeJournal(t)
+	_, err := f.run()
+	admissionCheckCalls(t, f.admissionFixture, admissionCalls[:8])
+	_ = admissionRefused(t, err, update.ResultRefused, update.ReasonReleasePairNotSupported)
+}
+
+func TestAdmittedRoomReachesPrepare(t *testing.T) {
+	f := newRoomFixture(t)
+	if _, err := prepareUpdate(f.ctx, f.port, f.admitted(t)); err != nil {
+		t.Fatalf("prepareUpdate failed: %v", err)
+	}
+	admissionEqual(t, "working bytes", f.input.WorkingBytes, uint64(96))
+	admissionEqual(t, "settlement bytes", f.input.SettlementBytes, uint64(160))
+	admissionEqual(t, "block size", f.input.BlockSize, uint64(32))
+	admissionCheckCalls(t, f.admissionFixture, append(slices.Clone(admissionCalls), "Prepare", "Open"))
+}

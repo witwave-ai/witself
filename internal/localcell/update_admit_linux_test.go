@@ -909,3 +909,27 @@ func TestAdmitUpdateColdVolumeBeforeSync(t *testing.T) {
 		checkAdmitUpdateColdRefusal(t, err, update.ResultRefused, "cell_differs", errUpdateCapacityUnknown)
 	})
 }
+
+func TestAdmitUpdateColdUnsupportedKindBeforeSync(t *testing.T) {
+	commandRoomOnTmpfs(t)
+	withColdAdmissionScope(t, seedUpdateColdAdmissionJournal(t), func(c *Cell, scope *updateCommandScope) {
+		ctx := t.Context()
+		_, err := observeUpdateAdmissionSource(ctx, t, c, scope, updateAdmissionTestSource())
+		updateHoldCheck(t, err)
+		adapter, _, _ := systemdFixture(t)
+		before := updateHoldTree(t, c)
+		syncs := 0
+		original := syncFile
+		t.Cleanup(func() { syncFile = original })
+		syncFile = func(f *os.File) error {
+			syncs++
+			return original(f)
+		}
+		err = scope.admitUpdateCold(ctx, adapter, absentUpdateColdRegistration)
+		updateHoldUnchanged(t, c, before)
+		if syncs != 0 {
+			t.Errorf("the source was synced %d times before the volume refusal", syncs)
+		}
+		checkAdmitUpdateColdRefusal(t, err, update.ResultRefused, "file_system_not_supported", errUpdateReserveUnsupported)
+	})
+}
