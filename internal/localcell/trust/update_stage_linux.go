@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -52,25 +53,36 @@ func (s *updateSession) checkStageInput(verifier *Verifier, set VerifiedSet, com
 	return checkStage(&s.input.checker, &MemoryState{state: s.input.state}, set, components, s.writer.root)
 }
 
-type updateStageMeasurementRequest struct {
+// UpdateStageMeasurementRequest supplies the accepted input and the complete
+// claims reading acquired before entering the session. A successful empty
+// reading is a non-nil empty map. Operation may be empty before the spend.
+type UpdateStageMeasurementRequest struct {
 	Operation  string
+	Unit       uint64 // bytes per allocation block
 	Set        VerifiedSet
 	Components []Component
 	Verifier   *Verifier
 	Host       HandoffHostMember
 	Anchor     HandoffAnchor
+	Binding    string // full-width commitment for the prospective handoff images
 	Budget     uint64
 	Members    map[string]update.StageMember
 	MembersErr error
 }
 
-type updateStageMeasurement struct {
+// UpdateStageMeasurement sizes the prospective records and new tree.
+// PayloadCapacity counts the retained inventory before adding a new target.
+// TreeBlocks uses the requested allocation unit, independently of inventory bytes.
+type UpdateStageMeasurement struct {
 	PayloadCapacity
+	Handoff                        UpdateHandoffSizes
+	TrustBytes                     uint64
 	BindingBasis, BindingMovements uint64
 	NewInventoryBytes              uint64
+	TreeBlocks, TreeInodes         uint64
 }
 
-func (s *updateSession) measureUpdateStage(work context.Context, expected UpdateObservation, r updateStageMeasurementRequest) (out updateStageMeasurement, err error) {
+func (s *updateSession) measureUpdateStage(work context.Context, expected UpdateObservation, r UpdateStageMeasurementRequest) (out UpdateStageMeasurement, err error) {
 	err = s.use(func() error {
 		compare := func() error {
 			actual, err := s.issueSwitchObservation()
@@ -89,7 +101,7 @@ func (s *updateSession) measureUpdateStage(work context.Context, expected Update
 		if err := compare(); err != nil {
 			return err
 		}
-		out, err = s.measureStageCensus(work, expected.Journal, r)
+		out, err = s.measureStageCensus(work, expected, r)
 		if endErr := compare(); endErr != nil {
 			return endErr
 		}
@@ -99,16 +111,16 @@ func (s *updateSession) measureUpdateStage(work context.Context, expected Update
 		return err
 	})
 	if err != nil {
-		return updateStageMeasurement{}, err
+		return UpdateStageMeasurement{}, err
 	}
 	return out, nil
 }
 
-func (s *updateSession) measureStageCensus(work context.Context, journal HandoffJournal, r updateStageMeasurementRequest) (out updateStageMeasurement, err error) {
+func (s *updateSession) measureStageCensus(work context.Context, before UpdateObservation, r UpdateStageMeasurementRequest) (out UpdateStageMeasurement, err error) {
 	if err := work.Err(); err != nil {
 		return out, err
 	}
-	if r.MembersErr != nil || r.Members == nil || r.Operation != "" && !stageOperation(r.Operation) {
+	if r.MembersErr != nil || r.Members == nil || r.Unit == 0 || r.Operation != "" && !stageOperation(r.Operation) {
 		return out, ReasonStateInvalid
 	}
 	g, err := s.checkStageInput(r.Verifier, r.Set, r.Components)
@@ -118,6 +130,7 @@ func (s *updateSession) measureStageCensus(work context.Context, journal Handoff
 	if host, err := HandoffSignedHost(g); err != nil || host != r.Host {
 		return out, ReasonPayloadIdentity
 	}
+	journal := before.Journal
 	names, err := s.readIdleNames(journal)
 	if err != nil {
 		return out, err
@@ -179,13 +192,94 @@ func (s *updateSession) measureStageCensus(work context.Context, journal Handoff
 	target := observed[g.Name]
 	occupied := target.Retained && target.Kind > update.StageAbsent
 	if !occupied {
+		needParent := true
+		if r.Operation != "" {
+			parent, exists, err := openStageParent(s.writer.dir, path.Join("journal/updates", r.Operation, "build"))
+			if err != nil {
+				return out, err
+			}
+			_ = parent.Close()
+			needParent = !exists
+		}
 		out.NewInventoryBytes = g.InventoryBytes
+		out.TreeBlocks, out.TreeInodes, err = measureUpdateStageTree(work, r.Unit, needParent, g)
+		if err != nil {
+			return out, err
+		}
 	}
 	if out.InventoryBytes <= r.Budget {
 		out.Fits = out.Staged && out.Generations <= MaxPayloadGenerations ||
 			!occupied && out.Generations < MaxPayloadGenerations && g.InventoryBytes <= r.Budget-out.InventoryBytes
 	}
+	out.Handoff, err = MeasureUpdateHandoff(before, r.Host, r.Anchor, r.Binding)
+	if err != nil {
+		return out, err
+	}
+	out.TrustBytes, err = MeasureUpdateTrust(before, g.Trust, g.Roots, r.Anchor)
+	if err != nil {
+		return out, err
+	}
 	return out, nil
+}
+
+func measureUpdateStageTree(work context.Context, unit uint64, builderParent bool, g Generation) (uint64, uint64, error) {
+	if unit == 0 {
+		return 0, 0, ReasonStateInvalid
+	}
+	if err := work.Err(); err != nil {
+		return 0, 0, err
+	}
+	raw, err := encodeStageMetadata(g)
+	if err != nil {
+		return 0, 0, err
+	}
+	blocks, nodes := uint64(1), uint64(1) // generation directory
+	add := func(size uint64) error {
+		if nodes == stageEntryLimit || size > math.MaxUint64-blocks {
+			return ReasonGenerationInvalid
+		}
+		blocks += size
+		nodes++
+		return nil
+	}
+	rounded := func(size uint64) uint64 {
+		return size/unit + min(1, size%unit)
+	}
+	if err := add(rounded(uint64(len(raw)))); err != nil {
+		return 0, 0, err
+	}
+	dirs := make(map[string]bool)
+	for _, c := range g.Components {
+		if dirs[c.Directory] {
+			return 0, 0, ReasonGenerationInvalid
+		}
+		for _, file := range c.Component.Inventory {
+			if err := work.Err(); err != nil {
+				return 0, 0, err
+			}
+			name := c.Directory + "/" + file.Path
+			if !ValidPath(name) || strings.Count(name, "/") >= stageDepthLimit {
+				return 0, 0, ReasonGenerationInvalid
+			}
+			for parent := path.Dir(name); parent != "." && !dirs[parent]; parent = path.Dir(parent) {
+				if err := add(1); err != nil {
+					return 0, 0, err
+				}
+				dirs[parent] = true
+			}
+			if err := add(rounded(file.Size)); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+	if builderParent {
+		if blocks == math.MaxUint64 {
+			return 0, 0, ReasonGenerationInvalid
+		}
+		blocks++
+		nodes++ // The tree walker starts below the builder parent.
+	}
+	return blocks, nodes, nil
 }
 
 func (s *updateSession) stageUpdate(r UpdateStageRequest) (Generation, error) {
@@ -650,10 +744,18 @@ func (s *updateSession) stageMutation(step string, effect func() error) error {
 	return nil
 }
 
-func (s *updateSession) writeStageMetadata(dir *os.File, g Generation) (result error) {
+func encodeStageMetadata(g Generation) ([]byte, error) {
 	raw, err := json.Marshal(g)
 	if err != nil || len(raw) > maxStateBytes {
-		return ReasonStateInvalid
+		return nil, ReasonStateInvalid
+	}
+	return raw, nil
+}
+
+func (s *updateSession) writeStageMetadata(dir *os.File, g Generation) (result error) {
+	raw, err := encodeStageMetadata(g)
+	if err != nil {
+		return err
 	}
 	if err := s.stageBefore("create metadata"); err != nil {
 		return err

@@ -1,9 +1,13 @@
 package trust
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
+	"io/fs"
 	"maps"
 	"math"
 	"os"
@@ -106,17 +110,17 @@ func stageBudgetLongInput(t *testing.T, input payloadFixtureInput, sequence uint
 	return input
 }
 
-func (f stageBudgetFixture) withMeasurement(t *testing.T, run func(UpdateSession, *updateSession, UpdateObservation, updateStageMeasurementRequest)) {
+func (f stageBudgetFixture) withMeasurement(t *testing.T, run func(UpdateSession, *updateSession, UpdateObservation, UpdateStageMeasurementRequest)) {
 	t.Helper()
 	managedTestOK(t, f.measurementSession(t, run))
 }
 
-func (f stageBudgetFixture) measurementSession(t *testing.T, run func(UpdateSession, *updateSession, UpdateObservation, updateStageMeasurementRequest)) error {
+func (f stageBudgetFixture) measurementSession(t *testing.T, run func(UpdateSession, *updateSession, UpdateObservation, UpdateStageMeasurementRequest)) error {
 	t.Helper()
 	return f.measurementSessionWithPair(t, f.pair, run)
 }
 
-func (f stageBudgetFixture) measurementSessionWithPair(t *testing.T, pair UpdateOperationPair, run func(UpdateSession, *updateSession, UpdateObservation, updateStageMeasurementRequest)) error {
+func (f stageBudgetFixture) measurementSessionWithPair(t *testing.T, pair UpdateOperationPair, run func(UpdateSession, *updateSession, UpdateObservation, UpdateStageMeasurementRequest)) error {
 	t.Helper()
 	return WithUpdateSession(t.Context(), f.marker, pair, f.marker.ID(), func(public UpdateSession, state TrustState) error {
 		bundle, err := public.ReadUpdateInput(f.setDir, updateInputRoots(t), f.input.clock, f.next.Tag, f.next.OS, f.next.Arch)
@@ -130,9 +134,10 @@ func (f stageBudgetFixture) measurementSessionWithPair(t *testing.T, pair Update
 		}
 		members, err := f.request.ReadMembers()
 		managedTestOK(t, err)
-		run(public, private, before, updateStageMeasurementRequest{
+		run(public, private, before, UpdateStageMeasurementRequest{
 			Set: bundle.Set, Components: f.request.Components, Verifier: bundle.Verifier,
 			Host: host, Anchor: anchor, Budget: f.request.Budget, Members: members,
+			Unit: 4096, Binding: bridgeTestDigest("1"),
 		})
 		return nil
 	})
@@ -160,9 +165,9 @@ func (f stageBudgetFixture) checkReadOnly(t *testing.T) func() {
 	}
 }
 
-func requireStageBudgetRefusal(t *testing.T, got updateStageMeasurement, err error, name string) {
+func requireStageBudgetRefusal(t *testing.T, got UpdateStageMeasurement, err error, name string) {
 	t.Helper()
-	if err == nil || !reflect.DeepEqual(got, updateStageMeasurement{}) {
+	if err == nil || !reflect.DeepEqual(got, UpdateStageMeasurement{}) {
 		t.Fatalf("measurement did not refuse %q with a zero result", name)
 	}
 	if name != "" {
@@ -257,9 +262,9 @@ func TestUpdateStageBudgetPredictsRealSweep(t *testing.T) {
 			if !row.staged {
 				f.request.Budget += f.next.InventoryBytes
 			}
-			f.withMeasurement(t, func(public UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+			f.withMeasurement(t, func(public UpdateSession, private *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 				unchanged := f.checkReadOnly(t)
-				prediction, err := private.measureUpdateStage(t.Context(), before, request)
+				prediction, err := public.MeasureUpdateStage(t.Context(), before, request)
 				managedTestOK(t, err)
 				want := PayloadCapacity{
 					Generations: row.generations, InventoryBytes: uint64(row.generations) * f.next.InventoryBytes,
@@ -276,7 +281,7 @@ func TestUpdateStageBudgetPredictsRealSweep(t *testing.T) {
 					t.Fatalf("new target needs %d inventory bytes, want %d", prediction.NewInventoryBytes, newBytes)
 				}
 				request.Budget--
-				smaller, err := private.measureUpdateStage(t.Context(), before, request)
+				smaller, err := public.MeasureUpdateStage(t.Context(), before, request)
 				managedTestOK(t, err)
 				if smaller.Fits || smaller.Staged != row.staged || smaller.Generations != row.generations || smaller.InventoryBytes != want.InventoryBytes {
 					t.Fatal("one byte less room changed the census or admitted an over-budget tree")
@@ -328,11 +333,11 @@ func TestUpdateStageBudgetCurrentReferences(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			f := newStageBudgetFixture(t, 2, row.name == "target_row", false)
 			name := row.edit(t, f)
-			f.withMeasurement(t, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+			f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 				unchanged := f.checkReadOnly(t)
 				census := false
 				work := stageBudgetWork{t.Context(), func() { census = census || stageStackContains("stageCensus") }}
-				got, err := private.measureUpdateStage(work, before, request)
+				got, err := public.MeasureUpdateStage(work, before, request)
 				requireStageBudgetRefusal(t, got, err, name)
 				if census != (row.name == "target_row") {
 					t.Fatal("current-reference refusal did not occur at its first deciding read")
@@ -354,9 +359,9 @@ func TestUpdateStageBudgetCurrentReferences(t *testing.T) {
 		f.journal.Generations[missing] = row
 		updateReadWriteState(t, f.input.root, trust)
 		updateProjectionPutJournal(t, f.input.root, f.journal)
-		f.withMeasurement(t, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+		f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 			unchanged := f.checkReadOnly(t)
-			got, err := private.measureUpdateStage(t.Context(), before, request)
+			got, err := public.MeasureUpdateStage(t.Context(), before, request)
 			managedTestOK(t, err)
 			if got.Generations != 1 || got.InventoryBytes != f.active.InventoryBytes || !got.Fits || got.Staged {
 				t.Fatal("a missing retired tree occupied retained capacity")
@@ -387,9 +392,9 @@ func TestUpdateStageBudgetProjectedReferences(t *testing.T) {
 					builder := f.claim(t, sweepOrigin, generation, update.StageBuilder)
 					f.tree(t, builder.Object(), 0700, false)
 				}
-				f.withMeasurement(t, func(public UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+				f.withMeasurement(t, func(public UpdateSession, private *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 					unchanged := f.checkReadOnly(t)
-					got, err := private.measureUpdateStage(t.Context(), before, request)
+					got, err := public.MeasureUpdateStage(t.Context(), before, request)
 					if source != "descriptor" && ask != "claimed" {
 						requireStageBudgetRefusal(t, got, err, generation.Name)
 						unchanged()
@@ -443,9 +448,9 @@ func TestUpdateStageBudgetBindingMovements(t *testing.T) {
 			if row.descriptor {
 				f.putDescriptor(t, f.marker.ID()+"-1")
 			}
-			f.withMeasurement(t, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+			f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 				unchanged := f.checkReadOnly(t)
-				got, err := private.measureUpdateStage(t.Context(), before, request)
+				got, err := public.MeasureUpdateStage(t.Context(), before, request)
 				managedTestOK(t, err)
 				if got.BindingBasis != row.basis || got.BindingMovements != row.movements {
 					t.Fatalf("binding basis/movements = %d/%d, want %d/%d", got.BindingBasis, got.BindingMovements, row.basis, row.movements)
@@ -458,11 +463,11 @@ func TestUpdateStageBudgetBindingMovements(t *testing.T) {
 
 func TestUpdateStageBudgetReadsTwiceBeforeStaging(t *testing.T) {
 	f := newStageBudgetFixture(t, 2, false, false)
-	f.withMeasurement(t, func(public UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+	f.withMeasurement(t, func(public UpdateSession, private *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 		unchanged := f.checkReadOnly(t)
-		first, err := private.measureUpdateStage(t.Context(), before, request)
+		first, err := public.MeasureUpdateStage(t.Context(), before, request)
 		managedTestOK(t, err)
-		second, err := private.measureUpdateStage(t.Context(), before, request)
+		second, err := public.MeasureUpdateStage(t.Context(), before, request)
 		managedTestOK(t, err)
 		if !reflect.DeepEqual(first, second) || !first.Fits || private.stageStarted || private.stagePublication != nil {
 			t.Fatal("read-only measurements consumed staging authority or returned different capacity")
@@ -476,46 +481,115 @@ func TestUpdateStageBudgetReadsTwiceBeforeStaging(t *testing.T) {
 		if target.Name != f.next.Name {
 			t.Fatal("staging after repeated measurements did not introduce the target")
 		}
+		record, err := os.ReadFile(filepath.Join(f.input.root, "trust", "trust-state.json"))
+		managedTestOK(t, err)
+		if first.TrustBytes != uint64(len(record)) {
+			t.Fatalf("trust budget = %d bytes, staged trust = %d bytes", first.TrustBytes, len(record))
+		}
 	})
+}
+
+func TestUpdateStageBudgetMeasuresAcceptedHandoffAndTrust(t *testing.T) {
+	for _, row := range []struct {
+		name      string
+		prestaged bool
+	}{
+		{"new", false},
+		{"prestaged", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newStageBudgetFixture(t, 2, row.prestaged, false)
+			f.withMeasurement(t, func(public UpdateSession, private *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
+				wantHandoff, err := MeasureUpdateHandoff(before, request.Host, request.Anchor, request.Binding)
+				managedTestOK(t, err)
+				trust, err := json.Marshal(private.input.state)
+				managedTestOK(t, err)
+				unchanged := f.checkReadOnly(t)
+				// The public verifier identifies the accepted set. The measuring
+				// session has its own checker and accepted roots.
+				request.Verifier.options.Roots = nil
+				got, err := public.MeasureUpdateStage(t.Context(), before, request)
+				managedTestOK(t, err)
+				if got.Handoff != wantHandoff || got.TrustBytes != uint64(len(trust)) {
+					t.Fatalf("budget = (%+v, %d), want (%+v, %d)", got.Handoff, got.TrustBytes, wantHandoff, len(trust))
+				}
+				unchanged()
+			})
+		})
+	}
+}
+
+func TestUpdateStageBudgetRefusesInvalidProspectiveImages(t *testing.T) {
+	for _, row := range []struct {
+		name      string
+		prestaged bool
+		change    func(*UpdateStageMeasurementRequest)
+	}{
+		{"binding_one_byte_short", false, func(r *UpdateStageMeasurementRequest) { r.Binding = r.Binding[1:] }},
+		{"binding_one_byte_long", false, func(r *UpdateStageMeasurementRequest) { r.Binding += "1" }},
+		{"unadmitted_anchor", false, func(r *UpdateStageMeasurementRequest) { r.Anchor.Installed = bridgeTestDigest("2") }},
+		{"zero_unit_prestaged", true, func(r *UpdateStageMeasurementRequest) { r.Unit = 0 }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newStageBudgetFixture(t, 2, row.prestaged, false)
+			f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
+				unchanged := f.checkReadOnly(t)
+				row.change(&request)
+				got, err := public.MeasureUpdateStage(t.Context(), before, request)
+				requireStageBudgetRefusal(t, got, err, "")
+				unchanged()
+			})
+		})
+	}
 }
 
 func TestUpdateStageBudgetAcceptedInputRefusals(t *testing.T) {
 	for _, row := range []struct {
 		name   string
-		change func(*UpdateObservation, *updateStageMeasurementRequest)
+		change func(*UpdateObservation, *UpdateStageMeasurementRequest)
 		reason Reason
 	}{
-		{"expected_observation", func(o *UpdateObservation, _ *updateStageMeasurementRequest) { o.Activated = "" }, ReasonStateInvalid},
-		{"verifier", func(_ *UpdateObservation, r *updateStageMeasurementRequest) {
+		{"expected_observation", func(o *UpdateObservation, _ *UpdateStageMeasurementRequest) { o.Activated = "" }, ReasonStateInvalid},
+		{"verifier", func(_ *UpdateObservation, r *UpdateStageMeasurementRequest) {
 			other := *r.Verifier
 			r.Verifier = &other
 		}, ReasonNotInstalled},
-		{"document", func(_ *UpdateObservation, r *updateStageMeasurementRequest) {
+		{"document", func(_ *UpdateObservation, r *UpdateStageMeasurementRequest) {
 			r.Set.Document = bytes.Clone(r.Set.Document)
 			r.Set.Document[0] ^= 1
 		}, ReasonNotInstalled},
-		{"envelope", func(_ *UpdateObservation, r *updateStageMeasurementRequest) {
+		{"envelope", func(_ *UpdateObservation, r *UpdateStageMeasurementRequest) {
 			r.Set.Envelope = bytes.Clone(r.Set.Envelope)
 			r.Set.Envelope[0] ^= 1
 		}, ReasonNotInstalled},
-		{"component", func(_ *UpdateObservation, r *updateStageMeasurementRequest) {
+		{"component", func(_ *UpdateObservation, r *UpdateStageMeasurementRequest) {
 			r.Components = append([]Component(nil), r.Components...)
 			r.Components[0].Version = "other"
 		}, ReasonMixedSet},
-		{"signed_host", func(_ *UpdateObservation, r *updateStageMeasurementRequest) { r.Host.Size++ }, ReasonPayloadIdentity},
-		{"claims_missing", func(_ *UpdateObservation, r *updateStageMeasurementRequest) { r.Members = nil }, ReasonStateInvalid},
-		{"claims_failed", func(_ *UpdateObservation, r *updateStageMeasurementRequest) {
+		{"signed_host", func(_ *UpdateObservation, r *UpdateStageMeasurementRequest) { r.Host.Size++ }, ReasonPayloadIdentity},
+		{"claims_missing", func(_ *UpdateObservation, r *UpdateStageMeasurementRequest) { r.Members = nil }, ReasonStateInvalid},
+		{"claims_failed", func(_ *UpdateObservation, r *UpdateStageMeasurementRequest) {
 			r.MembersErr = errors.New("pending claims read failed")
 		}, ReasonStateInvalid},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newStageBudgetFixture(t, 2, false, false)
-			f.withMeasurement(t, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
-				row.change(&before, &request)
+			f.withMeasurement(t, func(public UpdateSession, private *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 				unchanged := f.checkReadOnly(t)
+				if row.reason == ReasonNotInstalled {
+					// Calibrate a verifier-entry sentinel that refuses before
+					// inspecting the document or envelope.
+					private.input.checker.options.Roots = nil
+					got, err := public.MeasureUpdateStage(t.Context(), before, request)
+					requireStageBudgetRefusal(t, got, err, "")
+					if reasonOf(err) != ReasonNoTrustRoot {
+						t.Fatal("accepted-input fixture did not reach the verifier-entry sentinel")
+					}
+				}
+				row.change(&before, &request)
 				census := false
 				work := stageBudgetWork{t.Context(), func() { census = census || stageStackContains("stageCensus") }}
-				got, err := private.measureUpdateStage(work, before, request)
+				got, err := public.MeasureUpdateStage(work, before, request)
 				requireStageBudgetRefusal(t, got, err, "")
 				if census {
 					t.Fatal("census started after an accepted-input or observation mismatch")
@@ -534,12 +608,12 @@ func TestUpdateStageBudgetAcceptedInputRefusals(t *testing.T) {
 			foreign = stagePublishObservation(t, public)
 			return nil
 		}))
-		f.withMeasurement(t, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+		f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 			if !reflect.DeepEqual(foreign, before) || foreign.switchSeal.issuer == before.switchSeal.issuer {
 				t.Fatal("fixture does not have two identical observations from different issuers")
 			}
 			unchanged := f.checkReadOnly(t)
-			got, err := private.measureUpdateStage(t.Context(), foreign, request)
+			got, err := public.MeasureUpdateStage(t.Context(), foreign, request)
 			requireStageBudgetRefusal(t, got, err, "")
 			unchanged()
 		})
@@ -558,7 +632,7 @@ func (w stageBudgetWork) Err() error {
 
 func TestUpdateStageBudgetObservationChangedDuringRead(t *testing.T) {
 	f := newStageBudgetFixture(t, 2, false, false)
-	f.withMeasurement(t, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+	f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 		var unchanged func()
 		work := stageBudgetWork{t.Context(), func() {
 			if unchanged == nil && stageStackContains("stageCensus") {
@@ -567,7 +641,7 @@ func TestUpdateStageBudgetObservationChangedDuringRead(t *testing.T) {
 				unchanged = f.checkReadOnly(t)
 			}
 		}}
-		got, err := private.measureUpdateStage(work, before, request)
+		got, err := public.MeasureUpdateStage(work, before, request)
 		if unchanged == nil {
 			t.Fatal("measurement never reached the census in WORK")
 		}
@@ -593,7 +667,7 @@ func TestUpdateStageBudgetObservesHoldsAtBothEnds(t *testing.T) {
 					}
 					return f.pair.RevalidatePair(ctx, root)
 				}}
-				sessionErr := f.measurementSessionWithPair(t, pair, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+				sessionErr := f.measurementSessionWithPair(t, pair, func(public UpdateSession, private *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 					census := false
 					work := stageBudgetWork{t.Context(), func() {
 						census = census || stageStackContains("stageCensus")
@@ -626,7 +700,7 @@ func TestUpdateStageBudgetObservesHoldsAtBothEnds(t *testing.T) {
 						defer func() { guards[index] = original }()
 					}
 					unchanged := f.checkReadOnly(t)
-					got, err := private.measureUpdateStage(work, before, request)
+					got, err := public.MeasureUpdateStage(work, before, request)
 					requireStageBudgetRefusal(t, got, err, "")
 					if injected == 0 || census != (end == "final") {
 						t.Fatal("measurement did not refuse at the chosen hold boundary")
@@ -669,7 +743,7 @@ func TestUpdateStageBudgetCancelsInsideCensus(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newStageBudgetFixture(t, 2, true, true)
-			f.withMeasurement(t, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+			f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				checks, continued := 0, 0
@@ -684,7 +758,7 @@ func TestUpdateStageBudgetCancelsInsideCensus(t *testing.T) {
 					}
 				}}
 				unchanged := f.checkReadOnly(t)
-				got, err := private.measureUpdateStage(work, before, request)
+				got, err := public.MeasureUpdateStage(work, before, request)
 				requireStageBudgetRefusal(t, got, err, "")
 				if checks < row.limit || continued != 0 {
 					t.Fatalf("WORK cancellation used %d boundary checks and %d checks after cancellation", checks, continued)
@@ -762,9 +836,9 @@ func TestUpdateStageBudgetCensusRefusals(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			f := newStageBudgetFixture(t, 3, row.staged, false)
 			name := row.seed(t, f)
-			f.withMeasurement(t, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+			f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 				unchanged := f.checkReadOnly(t)
-				got, err := private.measureUpdateStage(t.Context(), before, request)
+				got, err := public.MeasureUpdateStage(t.Context(), before, request)
 				requireStageBudgetRefusal(t, got, err, name)
 				if strings.Contains(err.Error(), f.input.root) {
 					t.Fatal("census refusal exposed an absolute private key")
@@ -776,15 +850,15 @@ func TestUpdateStageBudgetCensusRefusals(t *testing.T) {
 	t.Run("own_claim_depends_on_known_operation", func(t *testing.T) {
 		f := newStageBudgetFixture(t, 2, false, false)
 		f.claim(t, sweepIssuer, f.next, update.StageIntroduced)
-		f.withMeasurement(t, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+		f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 			unchanged := f.checkReadOnly(t)
-			got, err := private.measureUpdateStage(t.Context(), before, request)
+			got, err := public.MeasureUpdateStage(t.Context(), before, request)
 			managedTestOK(t, err)
 			if !got.Fits || got.Staged {
 				t.Fatal("unknown operation did not allow an attributable absent target")
 			}
 			request.Operation = sweepIssuer
-			got, err = private.measureUpdateStage(t.Context(), before, request)
+			got, err = public.MeasureUpdateStage(t.Context(), before, request)
 			requireStageBudgetRefusal(t, got, err, f.next.Name)
 			unchanged()
 		})
@@ -835,7 +909,7 @@ func TestUpdateStageBudgetSharedExamination(t *testing.T) {
 
 func TestUpdateStageBudgetStagedTreeComparisons(t *testing.T) {
 	f := newStageBudgetFixture(t, 2, true, false)
-	f.withMeasurement(t, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+	f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 		unchanged := f.checkReadOnly(t)
 		loaded, err := LoadGeneration(f.input.root, f.next.Name)
 		managedTestOK(t, err)
@@ -875,7 +949,7 @@ func TestUpdateStageBudgetStagedTreeComparisons(t *testing.T) {
 		t.Run("row_anchor", func(t *testing.T) {
 			changed := request
 			changed.Anchor.Installed = digestBytes([]byte("wrong installed commitment"))
-			got, err := private.measureUpdateStage(t.Context(), before, changed)
+			got, err := public.MeasureUpdateStage(t.Context(), before, changed)
 			requireStageBudgetRefusal(t, got, err, f.next.Name)
 		})
 		t.Run("row_anchor_operand", func(t *testing.T) {
@@ -907,7 +981,7 @@ func TestUpdateStageBudgetWorkAtBothEnds(t *testing.T) {
 	for _, end := range []string{"entry", "return"} {
 		t.Run(end, func(t *testing.T) {
 			f := newStageBudgetFixture(t, 2, false, false)
-			f.withMeasurement(t, func(_ UpdateSession, private *updateSession, before UpdateObservation, request updateStageMeasurementRequest) {
+			f.withMeasurement(t, func(public UpdateSession, private *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				inCensus, entered, completed := false, false, false
@@ -917,6 +991,9 @@ func TestUpdateStageBudgetWorkAtBothEnds(t *testing.T) {
 				original := private.checkOuter
 				private.checkOuter = func(ctx context.Context) error {
 					if stageStackContains("issueSwitchObservation") {
+						if ctx != t.Context() {
+							t.Fatal("measurement checked the held observation outside OPERATION")
+						}
 						entered = true
 						if inCensus {
 							completed = true
@@ -930,7 +1007,7 @@ func TestUpdateStageBudgetWorkAtBothEnds(t *testing.T) {
 					cancel()
 				}
 				unchanged := f.checkReadOnly(t)
-				got, err := private.measureUpdateStage(work, before, request)
+				got, err := public.MeasureUpdateStage(work, before, request)
 				requireStageBudgetRefusal(t, got, err, "")
 				if !errors.Is(err, context.Canceled) || entered != (end == "return") || completed != entered {
 					t.Fatal("WORK did not stop the measurement at the requested boundary")
@@ -939,4 +1016,253 @@ func TestUpdateStageBudgetWorkAtBothEnds(t *testing.T) {
 			})
 		})
 	}
+}
+
+func stageBudgetTreeFixture(t *testing.T, unit uint64) stageBudgetFixture {
+	t.Helper()
+	f := newStageBudgetFixture(t, 1, true, false)
+	manifest, err := ParseComponentSet(f.input.set.Document)
+	managedTestOK(t, err)
+	manifest.ReleaseSequence = 2
+	for i := range manifest.Platforms[0].Components {
+		component := &manifest.Platforms[0].Components[i]
+		if component.Role != "app" {
+			continue
+		}
+		var packed bytes.Buffer
+		gz, err := gzip.NewWriterLevel(&packed, gzip.NoCompression)
+		managedTestOK(t, err)
+		tw := tar.NewWriter(gz)
+		component.Inventory = nil
+		component.Ownership.PackageOwnedPaths = []string{}
+		component.Ownership.PrivatePayloadPaths = nil
+		for _, file := range []struct {
+			name string
+			size uint64
+		}{
+			{"shared/bin/large", unit + 1},
+			{"shared/bin/small", 1},
+			{"shared/empty", 0},
+		} {
+			body := bytes.Repeat([]byte("x"), int(file.size))
+			managedTestOK(t, tw.WriteHeader(&tar.Header{
+				Name: file.name, Size: int64(file.size), Mode: 0644, Format: tar.FormatUSTAR,
+			}))
+			_, err := tw.Write(body)
+			managedTestOK(t, err)
+			component.Inventory = append(component.Inventory, InventoryEntry{
+				Path: file.name, Size: file.size, SHA256: digestBytes(body), Mode: "0644",
+			})
+			component.Ownership.PrivatePayloadPaths = append(component.Ownership.PrivatePayloadPaths, file.name)
+		}
+		managedTestOK(t, tw.Close())
+		managedTestOK(t, gz.Close())
+		component.Archive.Size, component.Archive.SHA256 = uint64(packed.Len()), digestBytes(packed.Bytes())
+		archive := filepath.Join(t.TempDir(), component.Archive.Name)
+		managedTestOK(t, os.WriteFile(archive, packed.Bytes(), 0600))
+		f.input.archives[component.Role] = archive
+		file, err := os.Open(archive)
+		managedTestOK(t, err)
+		t.Cleanup(func() { managedTestOK(t, file.Close()) })
+		f.request.Archives[component.Role] = file
+	}
+	key, _ := verifierFixtureKey(t, "release-1")
+	f.input.set.Document, f.input.set.Envelope = verifierSign(t, manifest, "component_set", key)
+	manifest, err = ParseComponentSet(f.input.set.Document)
+	managedTestOK(t, err)
+	f.input.components = manifest.Platforms[0].Components
+	verifierAssertReason(t, f.input.v.AcceptSet(f.input.set.Document, f.input.set.Envelope, f.input.components), ReasonAccepted)
+	f.next, err = checkStage(f.input.v, f.input.state, f.input.set, f.input.components, f.input.root)
+	managedTestOK(t, err)
+	f.setDir = writeUpdateInput(t, f.input)
+	f.request.Set, f.request.Components = f.input.set, f.input.components
+	return f
+}
+
+func TestUpdateStageBudgetTreeMatchesBuild(t *testing.T) {
+	const unit uint64 = 512
+	for _, row := range []struct {
+		name, operation string
+		parentExists    bool
+	}{
+		{"unknown_operation", "", false},
+		{"new_parent", sweepIssuer, false},
+		{"existing_parent", sweepIssuer, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := stageBudgetTreeFixture(t, unit)
+			parent := filepath.Join(f.input.root, "journal", "updates", f.request.Operation, "build")
+			if row.parentExists {
+				managedTestOK(t, os.Mkdir(parent, 0700))
+			}
+			f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
+				request.Unit, request.Operation = unit, row.operation
+				unchanged := f.checkReadOnly(t)
+				got, err := public.MeasureUpdateStage(t.Context(), before, request)
+				managedTestOK(t, err)
+				if !got.Fits || got.Staged || got.NewInventoryBytes != f.next.InventoryBytes {
+					t.Fatal("measurement did not retain the separate authenticated inventory amount")
+				}
+				unchanged()
+				stage := f.request
+				stage.Verifier = request.Verifier
+				stage.CheckRoom = t.Context().Err
+				g, err := public.StageUpdate(stage)
+				managedTestOK(t, err)
+				if g.Name != f.next.Name || !sweepExists(t, parent) {
+					t.Fatal("staging did not build and introduce the measured generation")
+				}
+				var blocks, inodes uint64
+				if !row.parentExists {
+					blocks, inodes = 1, 1
+				}
+				managedTestOK(t, filepath.WalkDir(f.object(t, g.Name), func(_ string, entry fs.DirEntry, err error) error {
+					if err != nil {
+						return err
+					}
+					inodes++
+					if entry.IsDir() {
+						blocks++
+						return nil
+					}
+					info, err := entry.Info()
+					if err == nil {
+						blocks += (uint64(info.Size()) + unit - 1) / unit
+					}
+					return err
+				}))
+				if got.TreeBlocks != blocks {
+					t.Fatalf("predicted %d blocks, built tree uses %d", got.TreeBlocks, blocks)
+				}
+				if got.TreeInodes != inodes {
+					t.Fatalf("predicted %d inodes, built tree uses %d", got.TreeInodes, inodes)
+				}
+			})
+		})
+	}
+	t.Run("prestaged", func(t *testing.T) {
+		f := newStageBudgetFixture(t, 2, true, false)
+		f.withMeasurement(t, func(public UpdateSession, _ *updateSession, before UpdateObservation, request UpdateStageMeasurementRequest) {
+			got, err := public.MeasureUpdateStage(t.Context(), before, request)
+			managedTestOK(t, err)
+			if !got.Staged || !got.Fits || got.NewInventoryBytes != 0 || got.TreeBlocks != 0 || got.TreeInodes != 0 {
+				t.Fatal("an exact staged target was charged a second tree")
+			}
+		})
+	})
+}
+
+func TestUpdateStageBudgetTreeWalkLimits(t *testing.T) {
+	makeGeneration := func(paths []string) Generation {
+		component := GenerationComponent{Directory: "app"}
+		for _, name := range paths {
+			if !ValidPath(name) {
+				t.Fatal("fixture path is invalid before adding the component prefix")
+			}
+			component.Component.Inventory = append(component.Component.Inventory, InventoryEntry{Path: name})
+		}
+		return Generation{Components: []GenerationComponent{component}}
+	}
+	// The generation root is a node even though it has no relative path.
+	// The component directory and metadata file take two more nodes.
+	nodePaths := make([]string, (stageEntryLimit-3+stageDepthLimit-2)/(stageDepthLimit-1))
+	remaining := stageEntryLimit - 3
+	for i := range nodePaths {
+		parts := min(remaining, stageDepthLimit-1)
+		nodePaths[i] = strconv.Itoa(i) + "/" + strings.Repeat("p/", parts-2) + "leaf"
+		remaining -= parts
+	}
+	longPrefix := strings.Repeat(strings.Repeat("p", 200)+"/", 5)
+	for _, row := range []struct {
+		name  string
+		paths []string
+	}{
+		{"prefixed_path", []string{longPrefix + strings.Repeat("f", 1024-len("app/")-len(longPrefix))}},
+		{"prefixed_depth", []string{strings.Repeat("p/", stageDepthLimit-2) + "file"}},
+		{"total_nodes", nodePaths},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			_, _, err := measureUpdateStageTree(t.Context(), 512, false, makeGeneration(row.paths))
+			managedTestOK(t, err)
+			oneTooMany := slices.Clone(row.paths)
+			last := len(oneTooMany) - 1
+			if row.name == "prefixed_path" {
+				oneTooMany[last] += "x"
+			} else {
+				oneTooMany[last] = "p/" + oneTooMany[last]
+			}
+			if _, _, err := measureUpdateStageTree(t.Context(), 512, false, makeGeneration(oneTooMany)); err == nil {
+				t.Fatal("measurement admitted one more than the tree walk allows")
+			}
+		})
+	}
+	t.Run("zero_allocation_unit", func(t *testing.T) {
+		if blocks, inodes, err := measureUpdateStageTree(t.Context(), 0, false, makeGeneration([]string{"file"})); err == nil || blocks != 0 || inodes != 0 {
+			t.Fatal("invalid allocation unit returned usable amounts")
+		}
+	})
+	t.Run("block_count_overflow", func(t *testing.T) {
+		g := makeGeneration([]string{"file"})
+		g.Components[0].Component.Inventory[0].Size = math.MaxUint64
+		if blocks, inodes, err := measureUpdateStageTree(t.Context(), 1, false, g); err == nil || blocks != 0 || inodes != 0 {
+			t.Fatal("overflowing tree allocation returned usable amounts")
+		}
+	})
+	t.Run("duplicate_component_directory", func(t *testing.T) {
+		first := GenerationComponent{Directory: "worker", Component: Component{Inventory: []InventoryEntry{{Path: "first"}}}}
+		second := GenerationComponent{Directory: "worker", Component: Component{Inventory: []InventoryEntry{{Path: "second"}}}}
+		g := Generation{Components: []GenerationComponent{first, second}}
+		if blocks, inodes, err := measureUpdateStageTree(t.Context(), 512, false, g); err == nil || blocks != 0 || inodes != 0 {
+			t.Fatal("measurement admitted a tree whose builder would create the same component directory twice")
+		}
+	})
+}
+
+func TestUpdateStageBudgetMetadataWriterLimit(t *testing.T) {
+	f := newStageBudgetFixture(t, 2, false, false)
+	f.withMeasurement(t, func(_ UpdateSession, private *updateSession, _ UpdateObservation, _ UpdateStageMeasurementRequest) {
+		trust, err := json.Marshal(f.next.Trust)
+		managedTestOK(t, err)
+		if len(trust) >= MaxComponentSetBytes {
+			t.Fatal("metadata limit fixture requires a small accepted trust state")
+		}
+		g := f.next
+		raw, err := json.Marshal(g)
+		managedTestOK(t, err)
+		// Pad only the Generation supplied to the encoder so the two rows differ
+		// by one byte and both carry unchanged accepted trust.
+		g.Host += strings.Repeat("x", maxStateBytes-len(raw))
+		for _, extra := range []string{"", "x"} {
+			name := "at_limit"
+			if extra != "" {
+				name = "one_byte_over"
+			}
+			t.Run(name, func(t *testing.T) {
+				candidate := g
+				candidate.Host += extra
+				raw, err := json.Marshal(candidate)
+				managedTestOK(t, err)
+				if len(raw) != maxStateBytes+len(extra) {
+					t.Fatal("fixture did not hit the exact generation metadata boundary")
+				}
+				dir, err := os.Open(t.TempDir())
+				managedTestOK(t, err)
+				t.Cleanup(func() { managedTestOK(t, dir.Close()) })
+				blocks, inodes, measureErr := measureUpdateStageTree(t.Context(), 512, false, candidate)
+				writeErr := private.writeStageMetadata(dir, candidate)
+				name := filepath.Join(dir.Name(), "generation.json")
+				if extra == "" {
+					managedTestOK(t, measureErr)
+					managedTestOK(t, writeErr)
+					info, err := os.Stat(name)
+					managedTestOK(t, err)
+					if info.Size() != maxStateBytes {
+						t.Fatal("writer did not encode the complete boundary metadata")
+					}
+				} else if measureErr != ReasonStateInvalid || writeErr != ReasonStateInvalid || blocks != 0 || inodes != 0 || sweepExists(t, name) {
+					t.Fatal("oversized generation metadata returned usable amounts or reached the writer")
+				}
+			})
+		}
+	})
 }

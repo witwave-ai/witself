@@ -54,6 +54,8 @@ type UpdateSession struct {
 	ReadUpdateInput func(directory string, roots []PublicKey, clock Clock, expectedTag, targetOS, arch string) (SetBundle, error)
 	// ReadUpdateSelection verifies the selected release against a session observation.
 	ReadUpdateSelection func(UpdateObservation) (UpdateSelectionInput, error)
+	// MeasureUpdateStage predicts the retained inventory and additional staging space.
+	MeasureUpdateStage func(work context.Context, expected UpdateObservation, r UpdateStageMeasurementRequest) (UpdateStageMeasurement, error)
 	// StageUpdate returns a verified sealed tree and remembers a newly introduced
 	// tree for PublishStage. An already-staged tree needs no publication.
 	StageUpdate func(UpdateStageRequest) (Generation, error)
@@ -117,7 +119,8 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 		PublishActivationIntent: s.publishActivationIntent, PublishActivationCommit: s.publishActivationCommit,
 		FaultBound:    s.faultBound,
 		ObserveStages: s.observeStages, Sweep: s.sweepStage, GenerationCapacity: s.generationCapacity,
-		ReadUpdateInput: s.readUpdateInput, ReadUpdateSelection: s.readUpdateSelection, StageUpdate: s.stageUpdate, PublishStage: s.publishStage,
+		ReadUpdateInput: s.readUpdateInput, ReadUpdateSelection: s.readUpdateSelection, MeasureUpdateStage: s.measureUpdateStage,
+		StageUpdate: s.stageUpdate, PublishStage: s.publishStage,
 	}, s)
 }
 

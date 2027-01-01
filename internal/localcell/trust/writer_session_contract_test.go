@@ -211,7 +211,9 @@ func updateObservationEffect(entry, name string) string {
 			return "publication holds"
 		}
 	case "MeasureUpdateHandoff", "MeasureUpdateTrust":
-		return "budget computation"
+		if entry != "measureUpdateStage" {
+			return "budget computation"
+		}
 	case "ProjectEntry", "projectEntry", "writeInstallationEntry":
 		return "entry projection"
 	case "ProjectBinding", "projectBinding", "publishServiceBinding":
@@ -337,7 +339,8 @@ func TestUpdateObservationReachability(t *testing.T) {
 				required = append(required, "use", "issueSwitchObservation", "sameUpdateSelectionObservation",
 					"readIdleNames", "stageCensus", "examineStageCensus", "checkStageInput", "checkStage",
 					"checkStageInventory", "LoadGeneration", "stageDescriptor", "stageRevisions",
-					"HandoffSignedHost", "stagedUpdateRow", "sameStagedUpdateGeneration", "checkOuter", "RevalidatePair")
+					"HandoffSignedHost", "stagedUpdateRow", "sameStagedUpdateGeneration", "checkOuter", "RevalidatePair",
+					"MeasureUpdateHandoff", "MeasureUpdateTrust", "measureUpdateStageTree", "encodeStageMetadata")
 			}
 			for _, name := range required {
 				if !references[name] {
@@ -386,6 +389,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"observe", "publication session", "update_read.go", trustRead, "_ = (*updateSession).withUpdatePublication\n\t" + trustRead, ""},
 		{"observe", "publication holds", "update_read.go", trustRead, "_ = (*updateSession).checkPublicationEffect\n\t" + trustRead, ""},
 		{"observe", "budget computation", "update_read.go", trustRead, "_ = MeasureUpdateHandoff\n\t" + trustRead, ""},
+		{"observe", "stage measurement", "update_read.go", trustRead, "_ = (UpdateSession{}).MeasureUpdateStage\n\t" + trustRead, ""},
 		{"observe", "entry projection", "update_read.go", trustRead, "_ = (*updateSession).projectEntry\n\t" + trustRead, ""},
 		{"observe", "binding projection", "update_read.go", trustRead, "_ = (*updateSession).projectBinding\n\t" + trustRead, ""},
 		{"observe", "idle names restoration", "update_read.go", trustRead, "_ = (*updateSession).restoreIdleNames\n\t" + trustRead, ""},
@@ -409,6 +413,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"WithUpdateHost", "selection read", "update_host_linux.go", "view, err := openInstallationView(", "hostSelectionReversal()\n\tview, err := openInstallationView(", "\nfunc hostSelectionReversal(s interface{ ReadUpdateSelection() }) { _ = s.ReadUpdateSelection }\n"},
 		{"WithUpdateHost", "budget computation", "update_host_linux.go", "view, err := openInstallationView(", "_ = MeasureUpdateTrust\n\tview, err := openInstallationView(", ""},
 		{"WithUpdateHost", "stage measurement", "update_host_linux.go", "view, err := openInstallationView(", "_ = hostStageMeasurementReversal\n\tview, err := openInstallationView(", "\nfunc hostStageMeasurementReversal(s interface{ measureUpdateStage() }) { _ = s.measureUpdateStage }\n"},
+		{"WithUpdateHost", "stage measurement", "update_host_linux.go", "view, err := openInstallationView(", "_ = hostStageMeasurementMemberReversal\n\tview, err := openInstallationView(", "\nfunc hostStageMeasurementMemberReversal(s interface{ MeasureUpdateStage() }) { _ = s.MeasureUpdateStage }\n"},
 		{"WithUpdateHost", "entry projection", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ProjectEntry() }) { _ = s.ProjectEntry }\n"},
 		{"WithUpdateHost", "binding projection", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ProjectBinding() }) { _ = s.ProjectBinding }\n"},
 		{"WithUpdateHost", "idle names restoration", "update_host_linux.go", "view, err := openInstallationView(", "_ = hostIdleNamesReversal\n\tview, err := openInstallationView(", "\nfunc hostIdleNamesReversal(s UpdateSession) { _ = s.RestoreIdleNames }\n"},
@@ -429,6 +434,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"measureUpdateStage", "settle", "update_idle_names_linux.go", idleRead, idleRead + "\n\t_ = settleProjection", ""},
 		{"measureUpdateStage", "nested session read", "update_idle_names_linux.go", idleRead, idleRead + "\n\t_ = s.RevalidateHostSession", ""},
 		{"measureUpdateStage", "stage sweep", "update_sweep_linux.go", "hash := sha256.New()", "_ = (*updateSession).sweepUpdateStage\n\thash := sha256.New()", ""},
+		{"measureUpdateStage", "save", "update_stage_linux.go", "func encodeStageMetadata(g Generation) ([]byte, error) {", "func encodeStageMetadata(g Generation) ([]byte, error) {\n\t_ = os.WriteFile", ""},
 	} {
 		t.Run("reversal/"+row.entry+"/"+row.name+"/"+row.file, func(t *testing.T) {
 			raw, err := os.ReadFile(row.file)
@@ -770,7 +776,7 @@ func updateSessionCallbackCapabilities(file *ast.File) (fields, wiring []string)
 					name := field.Names[0].Name
 					if _, callable := field.Type.(*ast.FuncType); !callable || name == "PublishActivationIntent" || name == "PublishActivationCommit" || name == "StageUpdate" {
 						name += " " + types.ExprString(field.Type)
-					} else if name == "ProjectEntry" || name == "ProjectBinding" || name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" || name == "ObserveNames" || name == "SettleHandoff" || name == "SettleTrust" || name == "ReadUpdateInput" || name == "LookIdleNames" || name == "RestoreIdleNames" || name == "ReadUpdateSelection" || name == "PublishStage" || name == "FaultBound" {
+					} else if name == "ProjectEntry" || name == "ProjectBinding" || name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" || name == "ObserveNames" || name == "SettleHandoff" || name == "SettleTrust" || name == "ReadUpdateInput" || name == "LookIdleNames" || name == "RestoreIdleNames" || name == "ReadUpdateSelection" || name == "MeasureUpdateStage" || name == "PublishStage" || name == "FaultBound" {
 						name += " " + handoffGuardSyntax(field.Type)
 					}
 					fields = append(fields, name)
@@ -936,6 +942,7 @@ func TestUpdateStageMeasurementWorkBoundary(t *testing.T) {
 		{stage, "measureUpdateStage", "s.measureStageCensus", 1},
 		{stage, "measureStageCensus", "s.stageCensus", 1},
 		{stage, "measureStageCensus", "examineStageCensus", 1},
+		{stage, "measureStageCensus", "measureUpdateStageTree", 1},
 		{sweep, "stageCensus", "s.inspectStage", 1},
 		{sweep, "inspectStage", "observeStageObject", 1},
 		{sweep, "observeStageObject", "stageTree", 2},
@@ -1065,6 +1072,7 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	const idleLookSignature = "func(expected HandoffJournal) (exact bool, err error)"
 	const idleRestoreSignature = "func(expected HandoffJournal) error"
 	const selectionSignature = "func(UpdateObservation) (UpdateSelectionInput, error)"
+	const measurementSignature = "func(work context.Context, expected UpdateObservation, r UpdateStageMeasurementRequest) (UpdateStageMeasurement, error)"
 	const trustSettlementSignature = "func(UpdateObservation) error"
 	const handoffField = "SettleHandoff    func(UpdateObservation) UpdateHandoffSettlement"
 	const trustField = "SettleTrust      " + trustSettlementSignature
@@ -1080,6 +1088,7 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		"GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)",
 		"ReadUpdateInput " + intakeSignature,
 		"ReadUpdateSelection " + selectionSignature,
+		"MeasureUpdateStage " + measurementSignature,
 		"StageUpdate func(UpdateStageRequest) (Generation, error)",
 		"PublishStage " + stageSignature,
 		"PublishActivationIntent " + switchSignature, "PublishActivationCommit " + switchSignature, "FaultBound " + faultSignature}
@@ -1088,7 +1097,7 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		"ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding",
 		"PublishActivationIntent=s.publishActivationIntent", "PublishActivationCommit=s.publishActivationCommit", "FaultBound=s.faultBound",
 		"ObserveStages=s.observeStages", "Sweep=s.sweepStage", "GenerationCapacity=s.generationCapacity", "ReadUpdateInput=s.readUpdateInput",
-		"ReadUpdateSelection=s.readUpdateSelection", "StageUpdate=s.stageUpdate", "PublishStage=s.publishStage"}
+		"ReadUpdateSelection=s.readUpdateSelection", "MeasureUpdateStage=s.measureUpdateStage", "StageUpdate=s.stageUpdate", "PublishStage=s.publishStage"}
 	fields, wiring := updateSessionCallbackCapabilities(entrySourceParse(t, name, source))
 	if !slices.Equal(fields, wantFields) || !slices.Equal(wiring, wantWiring) {
 		t.Fatalf("callback capabilities fields=%q wiring=%q", fields, wiring)
@@ -1137,7 +1146,9 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		{"selection_without_observation", selectionSignature, "func() (UpdateSelectionInput, error)"},
 		{"unreviewed_selection", "s.readUpdateSelection", "s.uncheckedSelection"},
 		{"unreviewed_generation_staging", "s.stageUpdate", "s.uncheckedStageUpdate"},
-		{"saved_stage_measurement", "type UpdateSession struct {", "type UpdateSession struct {\n\tMeasureUpdateStage func() error"},
+		{"saved_stage_measurement", "s.measureUpdateStage", "savedMeasurement"},
+		{"stage_measurement_without_work", measurementSignature, "func(expected UpdateObservation, r UpdateStageMeasurementRequest) (UpdateStageMeasurement, error)"},
+		{"stage_measurement_other_receiver", "s.measureUpdateStage", "other.measureUpdateStage"},
 		{"stage_publication_wired_to_build", "s.publishStage", "s.stageUpdate"},
 		{"missing_stage_publication", "PublishStage: s.publishStage,", ""},
 		{"stage_publication_without_read", stageSignature, "func(expected UpdateObservation, anchor HandoffAnchor) (UpdateSwitchResult, error)"},

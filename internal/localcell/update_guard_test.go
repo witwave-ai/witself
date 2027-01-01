@@ -874,8 +874,15 @@ func updateStartingHoldViolations(name string, declaration ast.Decl) []string {
 	referencesDeclarations(declaration, func(owner string, node ast.Node) {
 		var uses int
 		for child := range ast.Preorder(node) {
-			if id, ok := child.(*ast.Ident); ok && id.Name == hold {
+			id, ok := child.(*ast.Ident)
+			if !ok {
+				continue
+			}
+			if id.Name == hold {
 				uses++
+			}
+			if name == updateStartingHoldFile && (id.Name == "MeasureUpdateStage" || id.Name == "measureUpdateStage") {
+				violations = append(violations, name+": "+owner+" reaches stage measurement "+id.Name)
 			}
 		}
 		var allowed int
@@ -2139,6 +2146,10 @@ func TestUpdateStartingFoundationDeclarations(t *testing.T) {
 			[]string{updateStartingHoldFile + ": makeAnotherHold" + typeUse}},
 		{"second_maker_in_entry", holder + "func (*Cell) WithStartingUpdate() { _ = &startingUpdateHold{}; _ = new(startingUpdateHold) }", "",
 			[]string{updateStartingHoldFile + ": (*Cell).WithStartingUpdate" + typeUse}},
+		{"stage_measurement_call", holder + "func (*Cell) WithStartingUpdate(s any) { _ = &startingUpdateHold{}; s.MeasureUpdateStage() }", "",
+			[]string{updateStartingHoldFile + ": (*Cell).WithStartingUpdate reaches stage measurement MeasureUpdateStage"}},
+		{"stage_measurement_private_value", holder + "func (*Cell) WithStartingUpdate(s any) { _ = &startingUpdateHold{}; _ = s.measureUpdateStage }", "",
+			[]string{updateStartingHoldFile + ": (*Cell).WithStartingUpdate reaches stage measurement measureUpdateStage"}},
 		{"alias", holder + entry + "type otherHold = startingUpdateHold", "", []string{updateStartingHoldFile + ": otherHold" + typeUse}},
 		{"shipped_call", holder + entry, "func shipped(c *Cell) { c.WithStartingUpdate() }", []string{
 			"shipped.go: shipped references update helper WithStartingUpdate",

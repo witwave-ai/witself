@@ -900,7 +900,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 				}
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
 				portDeclaration := updateCommandPortDeclaration(path, owner, node)
-				faultSessionEntry := updateFaultSessionReferences(path, owner, node)
+				faultSessionEntry := updateSessionMemberReferences(path, owner, node, "FaultBound", "faultBound")
+				stageMeasurementEntry := updateSessionMemberReferences(path, owner, node, "MeasureUpdateStage", "measureUpdateStage")
 				faultMethod := path == updateFaultFile && owner == updateFaultOwner
 				entryDeclaration := path == session && owner == "WithUpdateSession" || path == host && owner == "WithUpdateHost" ||
 					path == reader && (owner == "readUpdateTrust" || owner == "revalidateUpdateJournal") ||
@@ -978,6 +979,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "FaultBound", "faultBound":
 						faultDeclaration := faultMethod && isFunction && id == function.Name
 						referenced = !faultSessionEntry[id] && !faultDeclaration
+					case "MeasureUpdateStage", "measureUpdateStage":
+						referenced = !stageMeasurementEntry[id] && updateSweepProductionReference(path, owner, id.Name, isFunction && id == function.Name)
 					case "AdmitDiscard", "ValidHealth":
 						referenced = strings.HasPrefix(path, "internal/localcell/trust/") && !faultMethod
 					case "switchActivation":
@@ -1060,9 +1063,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						faultImage := faultMethod && id.Name == "HandoffUpdateFault"
 						referenced = !declaration && !budgetImage && !switchImage && !stageImage && !faultImage
 					case "MeasureUpdateHandoff", "MeasureUpdateTrust":
-						referenced = path != trustBudget || !isFunction || function.Recv != nil || id != function.Name
+						referenced = (path != trustBudget || !isFunction || function.Recv != nil || id != function.Name) &&
+							(path != updateStageFile || owner != stageCensusMeasurementOwner)
 					case "UpdateHandoffSizes":
-						referenced = path != trustBudget
+						referenced = path != trustBudget && (path != updateStageFile || owner != "UpdateStageMeasurement")
 					case "CheckBudget":
 						referenced = path != pairBudget || !isFunction || function.Recv != nil || id != function.Name
 					case "MeasureMigration":
@@ -1540,7 +1544,7 @@ const updateSelectionFile = "internal/localcell/trust/update_selection_linux.go"
 const updateFaultFile = "internal/localcell/trust/update_fault_linux.go"
 const updateFaultOwner = "(*updateSession).faultBound"
 
-func updateFaultSessionReferences(path, owner string, node ast.Node) map[*ast.Ident]bool {
+func updateSessionMemberReferences(path, owner string, node ast.Node, public, private string) map[*ast.Ident]bool {
 	if path != "internal/localcell/trust/update_session_linux.go" {
 		return nil
 	}
@@ -1550,7 +1554,7 @@ func updateFaultSessionReferences(path, owner string, node ast.Node) map[*ast.Id
 		if spec, ok := node.(*ast.TypeSpec); ok {
 			if session, ok := spec.Type.(*ast.StructType); ok {
 				for _, field := range session.Fields.List {
-					if len(field.Names) == 1 && field.Names[0].Name == "FaultBound" {
+					if len(field.Names) == 1 && field.Names[0].Name == public {
 						allowed[field.Names[0]] = true
 					}
 				}
@@ -1570,7 +1574,7 @@ func updateFaultSessionReferences(path, owner string, node ast.Node) map[*ast.Id
 				if field, ok := element.(*ast.KeyValueExpr); ok {
 					key, named := field.Key.(*ast.Ident)
 					value, selected := field.Value.(*ast.SelectorExpr)
-					if named && key.Name == "FaultBound" && selected && types.ExprString(value) == "s.faultBound" {
+					if named && key.Name == public && selected && types.ExprString(value) == "s."+private {
 						allowed[key], allowed[value.Sel] = true, true
 					}
 				}
@@ -1772,8 +1776,13 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 		return path != updateStageFile || owner != stageMeasurementOwner || !definition
 	case "measureStageCensus":
 		return path != updateStageFile || owner != stageMeasurementOwner && (owner != stageCensusMeasurementOwner || !definition)
-	case "updateStageMeasurementRequest", "updateStageMeasurement":
-		return path != updateStageFile || owner != name && owner != stageMeasurementOwner && owner != stageCensusMeasurementOwner
+	case "measureUpdateStageTree":
+		return path != updateStageFile || owner != stageCensusMeasurementOwner && (owner != name || !definition)
+	case "encodeStageMetadata":
+		return path != updateStageFile || owner != "measureUpdateStageTree" && owner != "(*updateSession).writeStageMetadata" && (owner != name || !definition)
+	case "UpdateStageMeasurementRequest", "UpdateStageMeasurement":
+		return (path != session || owner != "UpdateSession") &&
+			(path != updateStageFile || owner != name && owner != stageMeasurementOwner && owner != stageCensusMeasurementOwner)
 	case "UpdateStageRequest":
 		return (path != session || owner != "UpdateSession") && path != updateStageFile
 	case "stageUpdate":
@@ -1844,7 +1853,7 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 			(path != session || owner != "WithUpdateSession" && owner != "(*updateSession).generationCapacity") &&
 			(path != updateSweepFile || owner != "(*updateSession).generationCapacity")
 	case "PayloadCapacity", "readGenerationCapacity":
-		stageUse := path == updateStageFile && (name == "PayloadCapacity" && owner == "updateStageMeasurement" ||
+		stageUse := path == updateStageFile && (name == "PayloadCapacity" && owner == "UpdateStageMeasurement" ||
 			name == "readGenerationCapacity" && (owner == "(*updateSession).stageUpdate" || owner == "(*updateSession).publishStage"))
 		return !stageUse && (path != payload || owner != name && owner != "readGenerationCapacity") &&
 			(path != session || owner != "UpdateSession" && owner != "(*updateSession).generationCapacity") &&
@@ -1870,8 +1879,8 @@ func TestUpdateSweepProductionReferenceRows(t *testing.T) {
 	for _, name := range []string{"ObserveStages", "Sweep", "GenerationCapacity", "observeStages", "sweepStage", "readGenerationCapacity", "PayloadCapacity",
 		"SweepPlace", "PayloadTemporary", "stageTree", "generationCapacity",
 		"StageAbsence", "StageMove", "StageSettle", "TicketDurable", "TicketKind", "StageTicketID", "OriginalSynced", "TicketSynced", "StageUnsealed",
-		"StageUpdate", "UpdateStageRequest", "stageUpdate", "MeasureUpdateStage", "measureUpdateStage", "measureStageCensus", "updateStageMeasurementRequest",
-		"updateStageMeasurement", "CheckRoom", "checkStageInput", "examineStageCensus", "stageDescriptor", "stageRevisions", "stagedUpdateRow", "sameStagedUpdateGeneration",
+		"StageUpdate", "UpdateStageRequest", "stageUpdate", "MeasureUpdateStage", "measureUpdateStage", "measureStageCensus", "measureUpdateStageTree", "encodeStageMetadata", "UpdateStageMeasurementRequest",
+		"UpdateStageMeasurement", "CheckRoom", "checkStageInput", "examineStageCensus", "stageDescriptor", "stageRevisions", "stagedUpdateRow", "sameStagedUpdateGeneration",
 		"stageStarted", "stageProbe", "checkOrdinaryStaged", "advanceStageTrust", "checkStageInventory",
 		"proveStageClaim", "sweepUpdateStage", "stageBefore", "buildUpdateStage", "introduceUpdateStage", "extractUpdateStage", "stageMutation", "recheckStageAuthority",
 		"writeStageMetadata", "verifyUpdateStageTree", "extractArchive", "archiveWriteFunc", "ReadMembers", "WriteClaim", "StageRecord",
@@ -1887,8 +1896,10 @@ func TestUpdateSweepProductionReferenceRows(t *testing.T) {
 		{updateStageFile, "(*updateSession).stageUpdate", "measureUpdateStage"},
 		{updateStageFile, stageMeasurementOwner, "measureUpdateStage"},
 		{updateStageFile, "(*updateSession).stageUpdate", "measureStageCensus"},
-		{updateStageFile, "(*updateSession).stageUpdate", "updateStageMeasurement"},
-		{updateStageFile, "(*updateSession).stageUpdate", "updateStageMeasurementRequest"},
+		{updateStageFile, "(*updateSession).stageUpdate", "measureUpdateStageTree"},
+		{updateStageFile, "(*updateSession).stageUpdate", "encodeStageMetadata"},
+		{updateStageFile, "(*updateSession).stageUpdate", "UpdateStageMeasurement"},
+		{updateStageFile, "(*updateSession).stageUpdate", "UpdateStageMeasurementRequest"},
 		{updateStageFile, "(*updateSession).publishStage", "CheckRoom"},
 		{updateStageFile, "(*updateSession).publishStage", "checkStageInput"},
 		{updateStageFile, "(*updateSession).publishStage", "examineStageCensus"},
