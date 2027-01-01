@@ -742,7 +742,10 @@ witself operator delete --endpoint URL --token-file OPERATOR_TOKEN --yes OPERATO
 
 `witself operator create` creates a new operator principal and returns that
 operator's first token once. `witself token create --operator` is different: it mints
-another token for the already authenticated operator record.
+another token for the already authenticated operator record. `--out` of
+`operator create` follows the rules of [`witself auth login`](#witself-auth-login):
+a path inside saved accounts is refused before the request, and a token that
+cannot be written is printed once.
 
 An operator can also mint a short-lived, server-enforced curator credential for
 an existing agent. Both an audit name and an expiry are required; 24 hours is
@@ -935,6 +938,7 @@ Flags:
 |---|---|
 | `--endpoint URL` | Specific remote managed, staging, private, localhost, or self-hosted API endpoint. |
 | `--bootstrap-token-file PATH` | Use a one-time self-hosted first-operator bootstrap file outside saved account storage. Login refuses a saved account file before reading it. Login stops at a redirect and reports its status and, when available, the target scheme and host. Check that address independently before retrying with `--endpoint`. |
+| `--out FILE` | Write the operator token to this file (`0600`) instead of stdout. The file is written beside its place and then renamed, so an existing file is replaced. A path inside saved accounts is refused before the request. If the token cannot be written, login prints it once on stdout and exits 1. |
 
 Target flags (not implemented):
 
@@ -1249,7 +1253,7 @@ Flags:
 | `--display-name TEXT` | Customer account display name. |
 | `--email EMAIL` | Primary account/operator email. |
 | `--invite CODE` | Optional invite code; the server decides whether one is required. |
-| `--out FILE` | Also write the operator token to this file. |
+| `--out FILE` | Also write the operator token to this file (`0600`). The file is written beside its place and then renamed. A path inside saved accounts is refused before anything is saved or sent. |
 | `--challenge TOKEN` | Turnstile token copied from the signup challenge page after a challenge-required response. |
 | `--accept-terms` | Record acceptance of the current Terms of Service and Privacy Policy versions with the signup. Required without `--invite`. |
 
@@ -1322,6 +1326,10 @@ If another command removes the sign-up record just after the local save,
 create still writes the requested `--out` file. If the new binding has also
 disappeared, create prints the account ID, reports that the account was
 created and forgotten meanwhile, and exits 1.
+
+If the `--out` file cannot be written, create exits 1. When the account is
+saved, the message names the saved token file and the token is not printed.
+Only when the account is not saved does create print the token once on stdout.
 
 When `--checkout` is used with `--json`, output should use the hosted provider
 session result from [json-contracts.md](json-contracts.md) for the payment setup

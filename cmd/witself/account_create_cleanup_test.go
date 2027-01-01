@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,5 +108,37 @@ func TestAccountCreateConcurrentCleanup(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestAccountCreateOutputFailure(t *testing.T) {
+	for _, forgotten := range []bool{false, true} {
+		t.Run(fmt.Sprintf("forgotten=%t", forgotten), func(t *testing.T) {
+			s := newTokenOutputServer(t)
+			save := func(name string, acct local.Account, operator string) error {
+				err := local.SaveProvisionedAccountDurable(name, acct, operator)
+				if err == nil && forgotten && accountForget([]string{"--account", name, "--yes"}) != 0 {
+					err = errors.New("forget failed")
+				}
+				return err
+			}
+			out := filepath.Join(t.TempDir(), "absent", "out")
+			args := append(accountCreateTestArgs(s.url, "invite-private"), "--out", out)
+			stdout, stderr, code := capturePlanCLI(t, func() int { return accountCreateWithSave(t.Context(), args, save) })
+			saved, err := local.TokenPath("default")
+			liMust(t, err)
+			wantOut, wantEnd := "", "\n    the account is saved as \"default\" and its token is in "+saved+"\n"
+			if forgotten {
+				wantOut, wantEnd = accountCreateTestOperatorToken+"\n", " — printing the token once instead:\n"
+			} else {
+				assertAccountCreateSaved(t, s.home)
+			}
+			if code != 1 || stdout != wantOut || strings.Contains(stderr, accountCreateTestOperatorToken) {
+				t.Errorf("exit %d and stdout of %d bytes", code, len(stdout))
+			}
+			if !strings.Contains(stderr, "witself: writing "+out+": ") || !strings.HasSuffix(stderr, wantEnd) {
+				t.Errorf("unexpected messages:\n%s", stderr)
+			}
+		})
 	}
 }

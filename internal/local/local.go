@@ -30,8 +30,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 // namePattern: lowercase letters, digits, hyphens. No underscore — so a raw
@@ -273,23 +275,114 @@ func writeWithRename(cfg *Config, rename func(string, string) error) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(p), ".config-*.tmp")
+	_, err = replaceFile(p, ".config-*.tmp", append(b, '\n'), os.CreateTemp, rename)
+	return err
+}
+
+// replaceFile writes and flushes a temporary file beside path, then renames it
+// over path. refused means that the temporary file could not be created or
+// renamed, as opposed to a failure to write, flush or close it.
+func replaceFile(path, pattern string, raw []byte, create func(string, string) (*os.File, error), rename func(string, string) error) (refused bool, err error) {
+	tmp, err := create(filepath.Dir(path), pattern)
 	if err != nil {
-		return err
+		return true, err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
+	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
-		return err
+		return false, err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		return false, err
 	}
 	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	err = rename(tmp.Name(), path)
+	return err != nil, err
+}
+
+// writeTokenFile replaces path. Where the folder is closed or the file is a
+// mount of its own, it writes into the file, but never after another failure:
+// on a full disk that would lose the old token as well.
+func writeTokenFile(path, token string, create func(string, string) (*os.File, error), rename func(string, string) error) error {
+	raw := []byte(token + "\n")
+	refused, err := replaceFile(path, ".account-token-*.tmp", raw, create, rename)
+	if refused {
+		if info, statErr := os.Stat(path); statErr == nil && info.Mode().IsRegular() {
+			err = overwriteFile(path, raw)
+		}
+	}
+	if err != nil {
 		return err
 	}
-	return rename(tmp.Name(), p)
+	return flushTokenFolder(filepath.Dir(path))
+}
+
+func overwriteFile(path string, raw []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(raw)
+	return errors.Join(err, file.Truncate(int64(len(raw))), file.Sync(), file.Close())
+}
+
+var syncTokenFolder = syncAccountProvisionJournalDirectory
+
+func flushTokenFolder(dir string) error {
+	return tokenFolderError(runtime.GOOS, syncTokenFolder(dir))
+}
+
+// tokenFolderError lets a token be saved in a folder that cannot be flushed.
+// The Windows flush wants NTFS and write rights, so there no error counts.
+func tokenFolderError(system string, err error) error {
+	if system == "windows" || errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EINVAL) {
+		return nil
+	}
+	return err
+}
+
+// WriteTokenFile durably writes a one-time token to a path without links. A
+// file that refuses writing keeps its bytes, which a rename would replace.
+func WriteTokenFile(path, token string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err == nil {
+		err = file.Close()
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return writeTokenFile(path, token, os.CreateTemp, os.Rename)
+}
+
+// writeOwnerToken also flushes the folders that MkdirAll may have just made,
+// up to the parent of the state folder.
+func writeOwnerToken(path, token string) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	target, create := path, os.CreateTemp
+	if _, err := os.Stat(path); err == nil {
+		// Keep the private access list on Windows, and a link to the file.
+		create = createAccountProvisionPrivateTemp
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			target = resolved
+		}
+	}
+	if err := writeTokenFile(target, token, create, os.Rename); err != nil {
+		return err
+	}
+	for range 4 { // accounts, tokens, the state folder and its parent
+		dir = filepath.Dir(dir)
+		if err := flushTokenFolder(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateLocalName(name string) error {
@@ -348,10 +441,7 @@ func Save(name string, acct Account, operatorToken string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(tp), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(tp, []byte(operatorToken+"\n"), 0o600); err != nil {
+	if err := writeOwnerToken(tp, operatorToken); err != nil {
 		return err
 	}
 	cfg, err := Load()
@@ -359,7 +449,14 @@ func Save(name string, acct Account, operatorToken string) error {
 		return err
 	}
 	cfg.Accounts[name] = acct
-	return write(cfg)
+	if err := write(cfg); err != nil {
+		return err
+	}
+	home, err := root()
+	if err != nil {
+		return err
+	}
+	return flushTokenFolder(home)
 }
 
 // RefreshHostedToken replaces the stored token for an EXISTING binding — the
@@ -383,10 +480,7 @@ func RefreshHostedToken(name, accountID, operatorToken string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(tp), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(tp, []byte(operatorToken+"\n"), 0o600); err != nil {
+	if err := writeOwnerToken(tp, operatorToken); err != nil {
 		return err
 	}
 	// A legacy flat file would now be stale; reads prefer the new path, but

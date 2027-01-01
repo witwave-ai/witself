@@ -336,6 +336,10 @@ func authLogin(args []string) int {
 		fmt.Fprintf(os.Stderr, "witself: --bootstrap-token-file belongs to --account %s. Use a separate bootstrap file outside saved accounts with witself auth login --endpoint URL --bootstrap-token-file FILE\n", owner)
 		return 1
 	}
+	if err := checkNewTokenOutput("auth login", *out); err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		return 1
+	}
 	bootstrap, err := readToken(*tokenFile)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
@@ -347,17 +351,23 @@ func authLogin(args []string) int {
 		return 1
 	}
 
-	fmt.Fprintf(os.Stderr, "logged in as operator %s\n", res.OperatorID)
 	if *out != "" {
-		if err := os.WriteFile(*out, []byte(res.OperatorToken+"\n"), 0o600); err != nil {
-			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
-			return 1
+		if err := writeNewTokenOutput(*out, res.OperatorToken); err != nil {
+			return printUnwrittenToken(*out, res.OperatorToken, err)
 		}
-		fmt.Fprintf(os.Stderr, "wrote operator token to %s\n", *out)
+		fmt.Fprintf(os.Stderr, "logged in as operator %s\nwrote operator token to %s\n", res.OperatorID, *out)
 		return 0
 	}
+	fmt.Fprintf(os.Stderr, "logged in as operator %s\n", res.OperatorID)
 	fmt.Println(res.OperatorToken)
 	return 0
+}
+
+// printUnwrittenToken never strands the only copy of a fresh credential.
+func printUnwrittenToken(out, token string, err error) int {
+	fmt.Fprintf(os.Stderr, "witself: writing %s: %v — printing the token once instead:\n", out, err)
+	fmt.Println(token)
+	return 1
 }
 
 var (
@@ -1199,6 +1209,10 @@ func operatorCreate(args []string) int {
 		fmt.Fprintln(os.Stderr, "usage: witself operator create [--account NAME] --name NAME [--token-name NAME] [--ttl DURATION] [--out FILE]")
 		return 2
 	}
+	if err := checkNewTokenOutput("operator create", *out); err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		return 1
+	}
 	ctx := context.Background()
 	ep, tok, err := connect(ctx, *account, *endpoint, *tokenFile)
 	if err != nil {
@@ -1216,9 +1230,8 @@ func operatorCreate(args []string) int {
 	}
 	fmt.Fprintf(os.Stderr, "created operator %s (%s), token %s\n", res.Operator.ID, res.Operator.DisplayName, tokenID)
 	if *out != "" {
-		if err := os.WriteFile(*out, []byte(res.OperatorToken+"\n"), 0o600); err != nil {
-			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
-			return 1
+		if err := writeNewTokenOutput(*out, res.OperatorToken); err != nil {
+			return printUnwrittenToken(*out, res.OperatorToken, err)
 		}
 		fmt.Fprintf(os.Stderr, "wrote operator token to %s\n", *out)
 		return 0
@@ -1276,8 +1289,8 @@ func tokenCmd(args []string) int {
 	}
 }
 
-func tokenOutputError(owner string) error {
-	return fmt.Errorf("--out belongs to --account %s. Rerun witself token create with --out FILE outside saved accounts", owner)
+func tokenOutputError(command, owner string) error {
+	return fmt.Errorf("--out belongs to --account %s. Rerun witself %s with --out FILE outside saved accounts", owner, command)
 }
 
 // Reject cross-account output before reading the credential or consulting
@@ -1293,7 +1306,7 @@ func (c *connectionSelection) checkTokenCreate(out string) (string, error) {
 	}
 	routeErr := c.checkRoute()
 	if owner != "" && (owner != c.name || c.lookupErr != nil || c.foreignEndpoint()) {
-		return "", tokenOutputError(owner)
+		return "", tokenOutputError("token create", owner)
 	}
 	if c.foreignEndpoint() && !c.managedFile && (c.file == "" || out == "") {
 		return "", fmt.Errorf("this account is routed to %s; to create a token on another server, use --token-file and --out%s", c.acct.Route.Endpoint, c.sources())
@@ -1310,7 +1323,7 @@ func (c connectionSelection) checkTokenWrite(out, owner string) error {
 			return err
 		}
 		if current != owner {
-			return errors.New("the output path changed while creating the token")
+			return errTokenOutputChanged
 		}
 		if owner == "" {
 			return nil
@@ -1407,7 +1420,7 @@ func tokenCreate(args []string) int {
 		}
 		if skipReason == "" && !sameEndpoint(*endpoint, address) {
 			if outputOwner != "" {
-				fmt.Fprintf(os.Stderr, "witself: %v\n", tokenOutputError(outputOwner))
+				fmt.Fprintf(os.Stderr, "witself: %v\n", tokenOutputError("token create", outputOwner))
 				return 1
 			}
 			skipReason = "--endpoint is not that account's server"
@@ -1444,13 +1457,10 @@ func tokenCreate(args []string) int {
 				werr = os.MkdirAll(filepath.Dir(dest), 0o700)
 			}
 			if werr == nil {
-				werr = os.WriteFile(dest, []byte(res.OperatorToken+"\n"), 0o600)
+				werr = writeTokenOutput(dest, res.OperatorToken)
 			}
 			if werr != nil {
-				// Never strand the only copy of a fresh credential.
-				fmt.Fprintf(os.Stderr, "witself: writing %s: %v — printing the token once instead:\n", dest, werr)
-				fmt.Println(res.OperatorToken)
-				return 1
+				return printUnwrittenToken(dest, res.OperatorToken, werr)
 			}
 			fmt.Fprintf(os.Stderr, "wrote operator token for %s to %s\n", res.OperatorID, dest)
 			if manage {
@@ -1516,14 +1526,11 @@ func tokenCreate(args []string) int {
 			if _, err := os.Stat(dest); err == nil && *out == "" {
 				werr = fmt.Errorf("%s already exists", dest)
 			} else {
-				werr = os.WriteFile(dest, []byte(agentTok+"\n"), 0o600)
+				werr = writeTokenOutput(dest, agentTok)
 			}
 		}
 		if werr != nil {
-			// Never strand the only copy of a fresh credential.
-			fmt.Fprintf(os.Stderr, "witself: writing %s: %v — printing the token once instead:\n", dest, werr)
-			fmt.Println(agentTok)
-			return 1
+			return printUnwrittenToken(dest, agentTok, werr)
 		}
 		fmt.Fprintf(os.Stderr, "wrote agent token for %s to %s\n", agentName, dest)
 		return 0
@@ -2547,9 +2554,13 @@ func accountRecover(args []string) int {
 // printUnsavedRecovery never strands the only credential: the code is spent and
 // the old owner tokens are revoked, so it prints the new token and how to keep it.
 func printUnsavedRecovery(err error, accountID, token string) int {
-	fmt.Fprintf(os.Stderr, "witself: saving recovered token: %v\n"+
-		"    the old owner tokens are revoked; put this new one in a file and save it with\n"+
-		"    `witself account adopt --id %s --token-file FILE --name NEW`:\n", err, accountID)
+	return printAdoptableToken("saving recovered token", err, "the old owner tokens are revoked; put this new one", accountID, token)
+}
+
+func printAdoptableToken(action string, err error, advice, accountID, token string) int {
+	fmt.Fprintf(os.Stderr, "witself: %s: %v\n"+
+		"    %s in a file and save it with\n"+
+		"    `witself account adopt --id %s --token-file FILE --name NEW`:\n", action, err, advice, accountID)
 	fmt.Println(token)
 	return 1
 }
@@ -3060,6 +3071,10 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 	if localName == "" {
 		localName = "default"
 	}
+	if err := checkNewTokenOutput("account create", *out); err != nil {
+		fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		return 1
+	}
 
 	// A prior successful local save can be followed by a crash before journal
 	// cleanup. Inspect the journal before rejecting a taken name so that exact
@@ -3176,8 +3191,7 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 			local.Account{ID: journal.AccountID, Email: normalizedEmail},
 			journal.OperatorToken,
 		); err != nil {
-			fmt.Fprintf(os.Stderr, "witself: resume saving local account: %v\n", err)
-			return 1
+			return reportUnsavedSignup("resume saving local account", err)
 		}
 		if !finishAccountCreate(localName, *out, journal, true) {
 			return 1
@@ -3248,7 +3262,6 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 		)
 		return 1
 	}
-	fmt.Fprintf(os.Stderr, "logged in as operator %s\n", res.OperatorID)
 
 	if err := local.SaveAccountProvisionCredential(
 		localName, requestFingerprint, journal.ProvisionID,
@@ -3257,17 +3270,16 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 		// The one-shot bootstrap is already consumed. If the private journal
 		// cannot accept the credential, show it once as the last-resort recovery
 		// path instead of silently stranding the account.
-		fmt.Fprintf(os.Stderr, "witself: saving resumable account credential: %v\n", err)
-		fmt.Println(res.OperatorToken)
-		return 1
+		return printAdoptableToken("saving resumable account credential", err,
+			"this signup cannot be repeated; put this token", acct.AccountID, res.OperatorToken)
 	}
+	fmt.Fprintf(os.Stderr, "logged in as operator %s\n", res.OperatorID)
 	if err := save(
 		localName,
 		local.Account{ID: acct.AccountID, Email: acct.Email},
 		res.OperatorToken,
 	); err != nil {
-		fmt.Fprintf(os.Stderr, "witself: saving local account: %v\n", err)
-		return 1
+		return reportUnsavedSignup("saving local account", err)
 	}
 	journal.AccountID, journal.OperatorToken = acct.AccountID, res.OperatorToken
 	if !finishAccountCreate(localName, *out, journal, false) {
@@ -3286,6 +3298,16 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 		fmt.Fprintf(os.Stderr, "account is %s — activation required before use\nnext: witself account status%s\n", acct.Status, accountRef)
 	}
 	return 0
+}
+
+// The signup record holds the token. A failed settings lock already says to run
+// the same command again, and a taken name would refuse that command as well.
+func reportUnsavedSignup(action string, err error) int {
+	fmt.Fprintf(os.Stderr, "witself: %s: %v\n", action, err)
+	if !errors.Is(err, local.ErrSettingsLock) && !errors.Is(err, local.ErrNameTaken) {
+		fmt.Fprintln(os.Stderr, "    the signup is saved for retry; rerun the same account create command")
+	}
+	return 1
 }
 
 // Once the save has succeeded, a concurrent create or forget can finish
@@ -3318,8 +3340,14 @@ func finishAccountCreate(name, out string, journal local.AccountProvisionJournal
 		}
 	}
 	if out != "" {
-		if err := os.WriteFile(out, []byte(journal.OperatorToken+"\n"), 0o600); err != nil {
-			fmt.Fprintf(os.Stderr, "witself: %v\n", err)
+		if err := writeNewTokenOutput(out, journal.OperatorToken); err != nil {
+			if !saved {
+				printUnwrittenToken(out, journal.OperatorToken, err)
+				return false
+			}
+			path, _ := local.TokenPath(name)
+			fmt.Fprintf(os.Stderr, "witself: writing %s: %v\n"+
+				"    the account is saved as %q and its token is in %s\n", out, err, name, path)
 			return false
 		}
 		fmt.Fprintf(os.Stderr, "wrote operator token to %s\n", out)

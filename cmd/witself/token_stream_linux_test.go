@@ -143,3 +143,31 @@ func TestSavedTokenStreamControls(t *testing.T) {
 		}
 	}
 }
+
+// The program that holds the descriptor reads the token through it, so the
+// file behind it must not be replaced by another one.
+func TestTokenOutputIntoDescriptor(t *testing.T) {
+	for _, mode := range []string{"named", "deleted"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newTokenOutputServer(t)
+			file, err := os.CreateTemp(t.TempDir(), "held")
+			liMust(t, err)
+			t.Cleanup(func() { _ = file.Close() })
+			out := fmt.Sprintf("/dev/fd/%d", file.Fd())
+			if mode == "deleted" {
+				liMust(t, os.Remove(file.Name()))
+				link := filepath.Join(t.TempDir(), "link")
+				liMust(t, os.Symlink(out, link))
+				out = link
+			}
+			if stdout, _, code := s.run(t, "auth login", out); code != 0 || stdout != "" {
+				t.Errorf("exit %d and stdout of %d bytes", code, len(stdout))
+			}
+			raw := make([]byte, 1024)
+			n, _ := file.ReadAt(raw, 0)
+			if string(raw[:n]) != accountCreateTestOperatorToken+"\n" {
+				t.Error("the open file did not get the token")
+			}
+		})
+	}
+}

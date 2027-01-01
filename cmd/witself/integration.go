@@ -67,8 +67,46 @@ func tokenOutputOwner(path string) (string, error) {
 	return tokenPathOwner(path, true)
 }
 
+var errTokenOutputChanged = errors.New("the output path changed while creating the token")
+
+// checkNewTokenOutput keeps a command that has no account to save into out of
+// every saved account, before it asks the server for a token.
+func checkNewTokenOutput(command, out string) error {
+	owner, err := tokenOutputOwner(out)
+	if err == nil && owner != "" {
+		err = tokenOutputError(command, owner)
+	}
+	return err
+}
+
+// writeNewTokenOutput asks again: a link can change while the server answers.
+func writeNewTokenOutput(out, token string) error {
+	if owner, err := tokenOutputOwner(out); err != nil || owner != "" {
+		return errTokenOutputChanged
+	}
+	return writeTokenOutput(out, token)
+}
+
+// writeTokenOutput replaces the file that --out leads to, or creates it. It
+// writes straight into a pipe, a device or an open descriptor: the program
+// that holds one of these would never see a file that takes its place.
+func writeTokenOutput(out, token string) error {
+	info, outErr := os.Stat(out)
+	resolved, err := resolveTokenOutput(out)
+	// A link to the descriptor of a deleted file leads to no name.
+	target, targetErr := os.Stat(resolved)
+	if outErr == nil && (!info.Mode().IsRegular() || targetErr != nil || !os.SameFile(info, target)) ||
+		strings.HasPrefix(out, "/dev/fd/") || strings.HasPrefix(out, "/dev/std") || strings.HasPrefix(out, "/proc/") {
+		return os.WriteFile(out, []byte(token+"\n"), 0o600)
+	}
+	if err != nil {
+		return err
+	}
+	return local.WriteTokenFile(resolved, token)
+}
+
 // Follow links on both sides. Input paths can become persistent integration
-// settings, while --out is used literally by MkdirAll and WriteFile.
+// settings, while --out is used literally by MkdirAll and os.Stat.
 func tokenPathOwner(path string, output bool) (string, error) {
 	if path == "" {
 		return "", nil
