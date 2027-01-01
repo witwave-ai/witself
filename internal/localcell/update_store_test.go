@@ -496,6 +496,7 @@ func TestUpdateStorePreparationCuts(t *testing.T) {
 	for i, point := range cuts {
 		t.Run(point.file+"/"+point.effect, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
+			seedUpdateReapIdleJournal(t, s)
 			p := updateStorePreparationFixture(t, &s)
 			expected, err := s.updatePreparationRecords(p.updatePreparation, p.plan, p.journal)
 			updateHoldCheck(t, err)

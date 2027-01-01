@@ -229,6 +229,12 @@ func updateReapResume(t *testing.T, s updateStore) updateStore {
 	return openUpdateStoreFixture(t, s.cell)
 }
 
+func seedUpdateReapIdleJournal(t *testing.T, s updateStore) {
+	t.Helper()
+	repairSeed(t, s.cell, journalUpdateTestLine("stop", "operation", "started", "")+
+		journalUpdateTestLine("stop", "operation", "done", ""))
+}
+
 func TestUpdateReapWriterCuts(t *testing.T) {
 	for index, name := range updatePreparationNames {
 		for cut, step := range []string{"no_record", "temp_create", "partial_write", "full_write", "temp_sync", "temp_close", "rename", "directory_sync", "zero_filled_write"} {
@@ -240,6 +246,7 @@ func TestUpdateReapWriterCuts(t *testing.T) {
 			}
 			t.Run(name+"/"+step, func(t *testing.T) {
 				s := newUpdateStoreFixture(t)
+				seedUpdateReapIdleJournal(t, s)
 				p := updateStorePreparationFixture(t, &s)
 				records, err := s.updatePreparationRecords(p.updatePreparation, p.plan, p.journal)
 				updateHoldCheck(t, err)
@@ -303,6 +310,7 @@ func TestUpdateReapCounterWriterCuts(t *testing.T) {
 		for _, cut := range cuts {
 			t.Run(image+"/"+cut, func(t *testing.T) {
 				s := newUpdateStoreFixture(t)
+				seedUpdateReapIdleJournal(t, s)
 				wantRetained := 0
 				if image == "later" {
 					spent, err := s.spendUpdateGeneration(t.Context(), 0)
@@ -450,6 +458,7 @@ func TestUpdateReapCounterPendingRefusesAmbiguity(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
+			seedUpdateReapIdleJournal(t, s)
 			dir := s.cell.path("journal", "updates")
 			withoutCounter := strings.HasPrefix(name, "no_counter_")
 			if withoutCounter {
@@ -546,6 +555,7 @@ func TestUpdateReapCounterPendingRechecksBeforeRemoval(t *testing.T) {
 	for _, name := range []string{"file_exchange", "lost_hold", "lost_hold_at_remove", "lost_hold_after_remove"} {
 		t.Run(name, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
+			seedUpdateReapIdleJournal(t, s)
 			seedUpdateStoreCounter(t, s, updateCounter{s.scope, 2})
 			path := s.cell.path("journal", "updates", ".pending-1234")
 			raw := []byte("{")
@@ -609,6 +619,7 @@ func TestUpdateReapCounterPendingSettlesAbsence(t *testing.T) {
 	for _, step := range []string{"removal_cut", "sync_cut", "reappearance", "different_pending"} {
 		t.Run(step, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
+			seedUpdateReapIdleJournal(t, s)
 			dir := s.cell.path("journal", "updates")
 			path := filepath.Join(dir, ".pending-1234")
 			wantNext := 2
@@ -815,6 +826,7 @@ func TestUpdateReapTicketsHold(t *testing.T) {
 	for _, kind := range []string{"public_directory", "regular_file", "symlink", "exchanged_directory", "changed_during_inventory"} {
 		t.Run(kind, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
+			seedUpdateReapIdleJournal(t, s)
 			_, dir, raw := updateReapPublishedFixture(t, &s)
 			tickets := s.cell.path("journal", "updates", "tickets")
 			changed := false
@@ -1046,6 +1058,7 @@ func TestUpdateReapUnknownRefusesAll(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
+			seedUpdateReapIdleJournal(t, s)
 			known := updateStorePreparationFixture(t, &s)
 			// Ensure the unopened folder sorts before the unknown folder.
 			known.OperationID = "update_2222222222222222"
@@ -1122,6 +1135,7 @@ func TestUpdateReapMissingCounterDoesNotBecomeVirgin(t *testing.T) {
 	for _, name := range []string{"empty", "pending", "preparation"} {
 		t.Run(name, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
+			seedUpdateReapIdleJournal(t, s)
 			_, dir, _ := updateReapPublishedFixture(t, &s)
 			file := filepath.Join(dir, "preparation.json")
 			switch name {
@@ -1155,6 +1169,7 @@ func TestUpdateReapMissingCounterDoesNotBecomeVirgin(t *testing.T) {
 
 func TestUpdateReapCounterFloorCannotOwnFolder(t *testing.T) {
 	s := newUpdateStoreFixture(t)
+	seedUpdateReapIdleJournal(t, s)
 	seedUpdateStoreCounter(t, s, updateCounter{Scope: s.scope, Value: 1})
 	dir := s.cell.path("journal", "updates", "update_aaaaaaaaaaaaaaaa")
 	updateHoldCheck(t, os.Mkdir(dir, 0o700))
@@ -1180,6 +1195,7 @@ func preserveUpdateReapHooks(t *testing.T) func() {
 
 func TestUpdateReapSettlesEachFolder(t *testing.T) {
 	s := newUpdateStoreFixture(t)
+	seedUpdateReapIdleJournal(t, s)
 	_, first, _ := updateReapPublishedFixture(t, &s)
 	p, second, _ := updateReapPublishedFixture(t, &s)
 	if second < first {
@@ -1241,6 +1257,7 @@ func TestUpdateReapEveryRemovalCut(t *testing.T) {
 		for cutoff, cut := range steps {
 			t.Run(image.name+"/"+cut, func(t *testing.T) {
 				s := newUpdateStoreFixture(t)
+				seedUpdateReapIdleJournal(t, s)
 				p, dir, _ := updateReapPublishedFixture(t, &s)
 				for i, name := range updatePreparationNames[image.finals:] {
 					path := filepath.Join(dir, name)
@@ -1339,6 +1356,7 @@ func TestUpdateReapRechecksBeforeRemoval(t *testing.T) {
 	for _, row := range []string{"file_exchange", "folder_exchange", "empty_folder_exchange", "lost_hold", "changed_store"} {
 		t.Run(row, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
+			seedUpdateReapIdleJournal(t, s)
 			p, dir, raw := updateReapPublishedFixture(t, &s)
 			file := filepath.Join(dir, "preparation.json")
 			saved := s.cell.path("journal", "saved")
@@ -1411,6 +1429,7 @@ func TestUpdateReapRechecksAfterStoreValidation(t *testing.T) {
 	for _, row := range []string{"file_exchange", "folder_exchange", "lost_effect_hold"} {
 		t.Run(row, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
+			seedUpdateReapIdleJournal(t, s)
 			p, dir, raw := updateReapPublishedFixture(t, &s)
 			file := filepath.Join(dir, "preparation.json")
 			saved := s.cell.path("journal", "saved")
@@ -1473,6 +1492,7 @@ func TestUpdateReapRechecksAfterStoreValidation(t *testing.T) {
 
 func TestUpdateReapProvesAbsenceAfterSync(t *testing.T) {
 	s := newUpdateStoreFixture(t)
+	seedUpdateReapIdleJournal(t, s)
 	_, dir, _ := updateReapPublishedFixture(t, &s)
 	p, second, _ := updateReapPublishedFixture(t, &s)
 	if second < dir {
@@ -1514,6 +1534,7 @@ func TestUpdateReapProvesAbsenceAfterSync(t *testing.T) {
 
 func TestUpdateReapRereadsEmptyInventory(t *testing.T) {
 	s := newUpdateStoreFixture(t)
+	seedUpdateReapIdleJournal(t, s)
 	p := updateStorePreparationFixture(t, &s)
 	parent := s.cell.path("journal", "updates")
 	dir := filepath.Join(parent, p.OperationID)
@@ -1542,6 +1563,7 @@ func TestUpdateReapRereadsEmptyInventory(t *testing.T) {
 
 func TestUpdateReapDoesNotRemoveNestedNames(t *testing.T) {
 	s := newUpdateStoreFixture(t)
+	seedUpdateReapIdleJournal(t, s)
 	p, dir, _ := updateReapPublishedFixture(t, &s)
 	fresh := updateReapResume(t, s)
 	restore := preserveUpdateReapHooks(t)
@@ -1559,4 +1581,237 @@ func TestUpdateReapDoesNotRemoveNestedNames(t *testing.T) {
 	restore()
 	updateReapFileUnchanged(t, inserted, []byte("unclassified"))
 	assertUpdateStoreGeneration(t, fresh, p.Initial.Counter)
+}
+
+func TestUpdateReapThirdTemporaryCuts(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		member  string
+		recheck bool
+	}{
+		{name: "honest"},
+		{name: "counter_initial", member: "counter"},
+		{name: "owner_initial", member: "owner"},
+		{name: "counter_recheck", member: "counter", recheck: true},
+		{name: "owner_recheck", member: "owner", recheck: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			seedUpdateReapIdleJournal(t, s)
+			prep := updateStorePreparationFixture(t, &s)
+			records, err := s.updatePreparationRecords(prep.updatePreparation, prep.plan, prep.journal)
+			updateHoldCheck(t, err)
+			dir := s.cell.path("journal", "updates", prep.OperationID)
+			pending := filepath.Join(dir, ".pending-1")
+			s = updateReapResume(t, s)
+
+			honest, candidate := records[2], records[2]
+			readableAt := len(candidate) + 1
+			if row.member != "" {
+				candidate, readableAt = updateReapContradictoryTemporary(t, prep.updatePreparation, row.member)
+				if len(candidate) != len(honest) {
+					t.Fatal("fixture must preserve the temporary length")
+				}
+			}
+			for cut := range len(candidate) + 1 {
+				name := fmt.Sprintf("cut_%04d", cut)
+				switch cut {
+				case readableAt:
+					name = "first_readable"
+				case readableAt - 1:
+					if row.member != "" {
+						name = "last_unreadable"
+					}
+				}
+				t.Run(name, func(t *testing.T) {
+					updateHoldCheck(t, os.MkdirAll(dir, 0o700))
+					for i, member := range updatePreparationNames[:2] {
+						updateHoldCheck(t, os.WriteFile(filepath.Join(dir, member), records[i], 0o600))
+					}
+					initial := candidate[:cut]
+					if row.recheck {
+						initial = honest[:cut]
+					}
+					updateHoldCheck(t, os.WriteFile(pending, initial, 0o600))
+					stamp := time.Unix(1700000000, 0)
+					updateHoldCheck(t, os.Chtimes(pending, stamp, stamp))
+
+					preserveUpdateReapHooks(t)
+					refuse := cut >= readableAt
+					var before map[string]updateHoldTreeEntry
+					if row.recheck {
+						beforeUpdateReapRemove = func(path string) {
+							if path != pending {
+								return
+							}
+							// Preserve the inode, length, and mtime used by
+							// the removal comparison while changing the bytes.
+							updateHoldCheck(t, os.WriteFile(pending, candidate[:cut], 0o600))
+							updateHoldCheck(t, os.Chtimes(pending, stamp, stamp))
+							if refuse {
+								before = updateHoldTree(t, s.cell)
+							}
+						}
+					} else if refuse {
+						before = updateHoldTree(t, s.cell)
+					}
+					removed, synced := false, false
+					removeUpdateReap = func(path string) error {
+						removed = true
+						return os.Remove(path)
+					}
+					syncUpdateReap = func(path string) error {
+						synced = true
+						return syncDirectory(path)
+					}
+					got := s.reapUpdatePreparations(t.Context())
+					if !refuse {
+						updateHoldCheck(t, got)
+						updateReapAbsent(t, dir)
+						return
+					}
+					if got != errUpdateStoreRecord {
+						t.Fatalf("readable %s contradiction returned %v, want an unproved member", row.member, got)
+					}
+					if before == nil {
+						t.Fatal("fixture did not change the temporary before removal")
+					}
+					if removed || synced {
+						t.Fatal("reap removed or synced a folder despite a readable contradiction")
+					}
+					updateHoldUnchanged(t, s.cell, before)
+				})
+			}
+		})
+	}
+}
+
+// The counter token is complete at its delimiter. The owner evidence is
+// calculable when the whole owner record is present.
+func updateReapContradictoryTemporary(t *testing.T, prep updatePreparation, member string) ([]byte, int) {
+	t.Helper()
+	var readable []byte
+	switch member {
+	case "counter":
+		prep.Initial.Counter++
+		readable = fmt.Appendf(nil, `,"Counter":%d,`, prep.Initial.Counter)
+	case "owner":
+		before := prep.Owner.Evidence()
+		prep.Owner.Host = strings.Repeat("x", len(prep.Owner.Host))
+		if prep.Owner.Evidence() == before {
+			t.Fatal("fixture did not change the owner evidence")
+		}
+		owner, err := json.Marshal(prep.Owner)
+		updateHoldCheck(t, err)
+		readable = append([]byte(`,"Owner":`), owner...)
+	}
+	raw, err := json.Marshal(prep)
+	updateHoldCheck(t, err)
+	start := bytes.Index(raw, readable)
+	if len(readable) == 0 || start < 0 {
+		t.Fatal("fixture is missing the contradictory member")
+	}
+	return raw, start + len(readable)
+}
+
+func TestUpdateReapAbsentJournal(t *testing.T) {
+	for _, row := range []struct {
+		name       string
+		counter    int
+		folder     bool
+		unreadable bool
+		want       error
+	}{
+		{name: "counter", counter: 2, want: errUpdateHistoryMissing},
+		{name: "folder", counter: 1, folder: true, want: errUpdateHistoryMissing},
+		{name: "folder_and_no_counter", folder: true, want: errUpdateHistoryMissing},
+		{name: "both", counter: 2, folder: true, want: errUpdateHistoryMissing},
+		{name: "neither", counter: 1},
+		{name: "unreadable", counter: 2, unreadable: true, want: errUpdateStoreRecord},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			if row.counter == 0 {
+				updateHoldCheck(t, os.Mkdir(s.cell.path("journal", "updates"), 0o700))
+			} else {
+				seedUpdateStoreCounter(t, s, updateCounter{s.scope, row.counter})
+			}
+			if row.folder {
+				updateHoldCheck(t, os.Mkdir(s.cell.path("journal", "updates", "update_aaaaaaaaaaaaaaaa"), 0o700))
+			}
+			pending := s.cell.path("journal", "updates", ".pending-1")
+			updateHoldCheck(t, os.WriteFile(pending, []byte("{"), 0o600))
+			if row.unreadable {
+				repairSeed(t, s.cell, "{,}\n")
+			}
+			s = updateReapResume(t, s)
+			before := updateHoldTree(t, s.cell)
+			preserveUpdateReapHooks(t)
+			removed, synced := false, false
+			removeUpdateReap = func(path string) error {
+				removed = true
+				return os.Remove(path)
+			}
+			syncUpdateReap = func(path string) error {
+				synced = true
+				return syncDirectory(path)
+			}
+			if got := s.reapUpdatePreparations(t.Context()); got != row.want {
+				t.Fatalf("reap returned %v, want %v", got, row.want)
+			}
+			if row.want != nil {
+				if removed || synced {
+					t.Fatal("reap removed or synced a folder before proving the journal")
+				}
+				updateHoldUnchanged(t, s.cell, before)
+				return
+			}
+			updateReapAbsent(t, pending)
+			updateReapAbsent(t, s.cell.path(repairLog))
+			assertUpdateStoreGeneration(t, s, row.counter)
+		})
+	}
+}
+
+func TestUpdateReapAbsentJournalRechecksBeforeRemoval(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	seedUpdateStoreCounter(t, s, updateCounter{s.scope, 1})
+	counter := s.cell.path("journal", "updates", "high-water.json")
+	pending := s.cell.path("journal", "updates", ".pending-1")
+	updateHoldCheck(t, os.WriteFile(pending, []byte("{"), 0o600))
+	stamp := time.Unix(1700000000, 0)
+	updateHoldCheck(t, os.Chtimes(counter, stamp, stamp))
+	next, err := json.Marshal(updateCounter{s.scope, 2})
+	updateHoldCheck(t, err)
+	s = updateReapResume(t, s)
+
+	preserveUpdateReapHooks(t)
+	var before map[string]updateHoldTreeEntry
+	beforeUpdateReapRemove = func(path string) {
+		if path != pending {
+			t.Fatal("reap did not begin with the counter temporary")
+		}
+		updateHoldCheck(t, os.WriteFile(counter, next, 0o600))
+		updateHoldCheck(t, os.Chtimes(counter, stamp, stamp))
+		before = updateHoldTree(t, s.cell)
+	}
+	removed, synced := false, false
+	removeUpdateReap = func(path string) error {
+		removed = true
+		return os.Remove(path)
+	}
+	syncUpdateReap = func(path string) error {
+		synced = true
+		return syncDirectory(path)
+	}
+	if got := s.reapUpdatePreparations(t.Context()); got != errUpdateStoreRecord {
+		t.Fatalf("counter advanced before removal with an absent journal, reap returned %v", got)
+	}
+	if before == nil {
+		t.Fatal("fixture did not change the counter before removal")
+	}
+	if removed || synced {
+		t.Fatal("reap removed or synced a folder after counter advanced without a journal")
+	}
+	updateHoldUnchanged(t, s.cell, before)
 }

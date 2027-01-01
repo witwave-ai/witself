@@ -42,6 +42,7 @@ type updateReapInventory struct {
 	folders                  []updateReapFolder
 	pending                  string
 	pendingFile              os.FileInfo
+	historyMissing           bool
 }
 
 const updateHistoryLimit = 65_536
@@ -93,6 +94,16 @@ func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateRe
 	if err != nil {
 		return view, errUpdateStoreRecord
 	}
+	if view.log.absent {
+		for _, name := range names {
+			if updateReapFolderName(name) {
+				if _, err := updateLockDirectory(filepath.Join(parent, name)); err == nil {
+					view.historyMissing = true
+					break
+				}
+			}
+		}
+	}
 	raw, file, err := readUpdateStoreFile(ctx, filepath.Join(parent, "high-water.json"))
 	var counter updateCounter
 	if !errors.Is(err, os.ErrNotExist) {
@@ -105,6 +116,7 @@ func (s updateStore) readUpdateReapInventory(ctx context.Context) (view updateRe
 		}
 	}
 	view.counter = file
+	view.historyMissing = view.historyMissing || view.log.absent && counter.Value > 1
 	for _, name := range names {
 		if name == "high-water.json" && view.counter != nil {
 			continue
@@ -168,10 +180,14 @@ func (log updateLog) updateReapIdle() bool {
 	return log.pending == nil && !log.competing && !log.tornOpener
 }
 
-func (s updateStore) readUpdateReapFolder(ctx context.Context, dir string, counter int, folder *updateReapFolder) bool {
+func updateReapFolderName(name string) bool {
 	// An unopened name must be one spendUpdateGeneration could have issued.
-	suffix, ok := strings.CutPrefix(folder.name, "update_")
-	if !ok || len(suffix) != 16 || strings.Trim(suffix, "abcdefghijklmnopqrstuvwxyz234567") != "" {
+	suffix, ok := strings.CutPrefix(name, "update_")
+	return ok && len(suffix) == 16 && strings.Trim(suffix, "abcdefghijklmnopqrstuvwxyz234567") == ""
+}
+
+func (s updateStore) readUpdateReapFolder(ctx context.Context, dir string, counter int, folder *updateReapFolder) bool {
+	if !updateReapFolderName(folder.name) {
 		return false
 	}
 	names, err := os.ReadDir(dir)
@@ -230,6 +246,8 @@ func (s updateStore) readUpdateReapFolder(ctx context.Context, dir string, count
 			scope, _ := json.Marshal(s.scope)
 			prefix := []byte(`{"Initial":{"Scope":` + string(scope) + `,`)
 			if !validPreparation(raw) && (!updateReapPendingPrefix(raw, prefix) ||
+				!updateReapPendingCounter(raw, counter) ||
+				!updateReapPendingOwner(raw, s.owner) ||
 				!updateReapPendingString(raw, "OperationID", folder.name) ||
 				!updateReapPendingString(raw, "BindingPlan", update.Digest(records[1]))) {
 				return false
@@ -252,6 +270,33 @@ func updateReapPendingString(raw []byte, name, value string) bool {
 	return !found || bytes.HasPrefix(after, want) || bytes.HasPrefix(want, after)
 }
 
+func updateReapPendingCounter(raw []byte, counter int) bool {
+	_, after, _ := bytes.Cut(raw, []byte(`,"Counter":`))
+	var value json.RawMessage
+	decoder := json.NewDecoder(bytes.NewReader(after))
+	err := decoder.Decode(&value)
+	// A number at the cut can still gain another digit.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		err == nil && decoder.InputOffset() == int64(len(after)) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	issued, err := strconv.Atoi(string(value))
+	return err == nil && issued >= 2 && issued <= counter
+}
+
+func updateReapPendingOwner(raw []byte, want update.OwnerEvidence) bool {
+	_, after, found := bytes.Cut(raw, []byte(`,"Owner":`))
+	if !found {
+		return true
+	}
+	var owner update.StableOwner
+	err := json.NewDecoder(bytes.NewReader(after)).Decode(&owner)
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || err == nil && owner.Evidence() == want
+}
+
 func sameUpdateReapDir(path string, want os.FileInfo) bool {
 	info, err := updateLockDirectory(path)
 	return err == nil && os.SameFile(want, info)
@@ -263,6 +308,9 @@ func (s updateStore) reapUpdatePreparations(ctx context.Context) error {
 		return errUpdateStoreRecord
 	}
 	view, err := s.readUpdateReapInventory(ctx)
+	if view.historyMissing {
+		return errUpdateHistoryMissing
+	}
 	if err != nil || !view.log.updateReapIdle() {
 		return errUpdateStoreRecord
 	}
@@ -346,7 +394,8 @@ func (s updateStore) removeUpdateCounterPending(ctx context.Context, view update
 }
 
 func (view updateReapInventory) sameUpdateReapInventory(now updateReapInventory) bool {
-	return now.log.updateReapIdle() && view.log.absent == now.log.absent && view.log.digest == now.log.digest && view.reference == now.reference &&
+	return now.log.updateReapIdle() && view.historyMissing == now.historyMissing &&
+		view.log.absent == now.log.absent && view.log.digest == now.log.digest && view.reference == now.reference &&
 		(view.log.absent || sameUpdateLogFile(view.log.nameFile, now.log.nameFile) && os.SameFile(view.log.directory, now.log.directory)) &&
 		(view.parent == nil && now.parent == nil || now.parent != nil && os.SameFile(view.parent, now.parent)) &&
 		(view.tickets == nil && now.tickets == nil || view.tickets != nil && now.tickets != nil && os.SameFile(view.tickets, now.tickets)) &&
