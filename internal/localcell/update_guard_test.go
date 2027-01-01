@@ -1021,6 +1021,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_pg_stop", `func shipped(s updateStore) { s.stopUpdatePostgres() }`, "", true},
 		{"shipped_update_pg_hard_abort", `var stop = updateStore.hardAbortUpdatePostgres`, "", true},
 		{"shipped_update_sql", `func shipped(s updateStore) { _ = s.checkUpdateSQLShutdown }`, "", true},
+		{"shipped_update_sql_catalog", `func shipped() { _ = verifyUpdateSQLCatalog }`, "", true},
 		{"shipped_update_proof_create", `func shipped(s updateStore) { _ = s.createUpdateProofRole }`, "", true},
 		{"shipped_update_proof_remove", `func shipped(s updateStore) { _ = s.removeUpdateProofRole }`, "", true},
 		{"shipped_update_sql_evidence", `var read = update.ReadSQLEvidence`, "", true},
@@ -1095,7 +1096,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 				"update_pgconfig.go":       "package localcell\nfunc renderUpdatePGConfig() {}\n",
 				"update_postgres_linux.go": "package localcell\nconst errUpdatePGRecoveryLayout = \"update_postgres_recovery_layout\"\nfunc (s updateStore) startUpdatePostgres() {}\nfunc (s updateStore) removeUpdatePGSettings() {}\n",
 				"update_pgstop_linux.go":   "package localcell\nfunc (s updateStore) stopUpdatePostgres() {}\nfunc (s updateStore) hardAbortUpdatePostgres() {}\n",
-				"update_sql_linux.go":      "package localcell\nfunc (s updateStore) checkUpdateSQLShutdown() {}\n",
+				"update_sql_linux.go":      "package localcell\nfunc (s updateStore) checkUpdateSQLShutdown() {}\nfunc verifyUpdateSQLCatalog() {}\n",
 				"update_prole_linux.go":    "package localcell\nfunc (s updateStore) createUpdateProofRole() {}\nfunc (s updateStore) removeUpdateProofRole() {}\n",
 				"shipped.go":               "package localcell\n" + tc.shipped,
 			}

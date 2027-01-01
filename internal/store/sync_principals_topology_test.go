@@ -249,6 +249,44 @@ func TestSyncPrincipalTopologyCatalogFailuresRefuse(t *testing.T) {
 	}
 }
 
+func TestVerifySyncPrincipalCatalogReader(t *testing.T) {
+	roles := syncPrincipalRoleNames()
+	calls := []struct {
+		query string
+		args  []any
+	}{
+		{syncPrincipalOwnerIdentitySQL, []any{SyncWriterInventory(), roles[0]}},
+		{syncPrincipalFunctionACLSQL, []any{SyncWriterInventory(), roles[0], roles}},
+	}
+	for _, tc := range []struct {
+		name     string
+		refuseAt int
+		want     error
+	}{
+		{"accepted", -1, nil},
+		{"ownership_refused", 0, ErrSyncPrincipalTopologyUnverified},
+		{"function_rights_refused", 1, ErrSyncPrincipalTopologyUnverified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seen := 0
+			err := VerifySyncPrincipalCatalog(func(query string, args ...any) bool {
+				if seen >= len(calls) || query != calls[seen].query || !reflect.DeepEqual(args, calls[seen].args) {
+					t.Fatal("unexpected catalog predicate or arguments")
+				}
+				seen++
+				return seen-1 != tc.refuseAt
+			})
+			wantCalls := len(calls)
+			if tc.want != nil {
+				wantCalls = tc.refuseAt + 1
+			}
+			if err != tc.want || seen != wantCalls {
+				t.Fatalf("got %v after %d calls, want %v after %d calls", err, seen, tc.want, wantCalls)
+			}
+		})
+	}
+}
+
 func TestSyncPrincipalTopologySinglePredicateBypass(t *testing.T) {
 	for _, bypass := range syncPrincipalTopologyPredicates {
 		for _, failing := range syncPrincipalTopologyPredicates {

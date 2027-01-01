@@ -172,6 +172,8 @@ openUpdateCapacityEntry publishUpdateReserveRecord publishUpdatePrivateRecord
 github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation
 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep
 github.com/witwave-ai/witself/internal/localcell/update.DecodeProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidenceKind
+github.com/witwave-ai/witself/internal/store.VerifySyncPrincipalCatalog
+installerOwnerCatalogSQL installerMigratorCatalogSQL installerStartupGrantsSQL installerStartupAccessGrantSQL
 (updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).withUpdateCopy (updateStore).withUpdateCopyReader (*updateCopySession).admitCopyEffects
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
 (updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData readUpdateLandOldControl
@@ -467,7 +469,10 @@ installer_principal_credentials.go
 	openPrincipalCredentialFile openPrivateReader
 installer_principals.go
 	import context github.com/jackc/pgx/v5 github.com/jackc/pgx/v5/pgconn github.com/witwave-ai/witself/internal/runtimeconfig github.com/witwave-ai/witself/internal/store io slices strings time
+	(*Cell).grantInstallerStartupAccess installerStartupAccessGrantSQL
 	(*Cell).prepareSelectedHealthCredential privateDir
+	validateInstallerCatalog installerMigratorCatalogSQL installerOwnerCatalogSQL
+	verifyInstallerStartupGrants installerStartupGrantsSQL
 launch_unix.go
 	import context errors io os os/exec syscall
 	(*Cell).launchChild (*net.UnixListener).Close (*os.File).Write x3 writeAtomic
@@ -1100,8 +1105,9 @@ update_selector.go
 	import github.com/witwave-ai/witself/internal/localcell/update math
 	updateTxnSelectObserved github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment updateTxnSwitchBinding
 update_sql_linux.go
-	import context crypto/sha256 encoding/base32 encoding/json errors github.com/jackc/pgx/v5/pgconn github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix os path/filepath strconv
+	import context crypto/sha256 encoding/base32 encoding/json errors github.com/jackc/pgx/v5 github.com/jackc/pgx/v5/pgconn github.com/jackc/pgx/v5/pgtype github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/store golang.org/x/sys/unix os path/filepath strconv
 	(updateStore).recordUpdateSQL (updateStore).readUpdatePreparationSet openUpdatePGDir
+	verifyUpdateSQLCatalog github.com/witwave-ai/witself/internal/store.VerifySyncPrincipalCatalog installerMigratorCatalogSQL installerOwnerCatalogSQL installerStartupGrantsSQL
 update_store.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath reflect strconv strings time
 	(updateStore).canInitializeUpdateCounter (updateStore).canInitializeUpdateJournalNames os.ReadDir

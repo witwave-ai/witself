@@ -174,6 +174,7 @@ func TestUpdateProofRoleNative(t *testing.T) {
 			t.Fatal("target evidence accepted a default grant to the proof role")
 		}
 	})
+	testUpdateProofNativeStartupCatalog(t, f, bootstrap, oid)
 	target, err := f.store.recordUpdateSQL(ctx, start, process, f.inc, false, nil)
 	if err != nil || target.Reading.ProofOID != oid {
 		t.Fatal("could not publish valid target evidence")
@@ -193,6 +194,50 @@ func TestUpdateProofRoleNative(t *testing.T) {
 	closeUpdateSQLNativeBootstrap(ctx, t, reader)
 	closeUpdateSQLNativeBootstrap(ctx, t, bootstrap)
 	testUpdateProofNativeRecovery(t, f, password, target)
+}
+
+const updateProofNativeRevokeCoreSelect = "REVOKE SELECT ON public.goose_db_version FROM witself_sync_server"
+
+func testUpdateProofNativeStartupCatalog(t *testing.T, f updatePGNativeFixture, bootstrap *pgconn.PgConn, oid uint32) {
+	t.Helper()
+	dir := f.store.cell.path("journal", "updates", f.start.intent.Scope.Operation)
+	targetPath := filepath.Join(dir, updateSQLTargetName)
+	for _, row := range []struct{ name, edit, repair string }{
+		{"missing_server_core_select", updateProofNativeRevokeCoreSelect, installerStartupAccessGrantSQL},
+		{"missing_server_capacity_column_update", "REVOKE UPDATE (admission_bytes) ON public.agent_email_cell_storage_capacity FROM witself_sync_server", installerStartupAccessGrantSQL},
+		{"extra_server_capacity_column_update", "GRANT UPDATE (retained_bytes) ON public.agent_email_cell_storage_capacity TO witself_sync_server", "REVOKE UPDATE (retained_bytes) ON public.agent_email_cell_storage_capacity FROM witself_sync_server"},
+		{"wrong_sync_function_owner", "ALTER FUNCTION public.capture_lock_key(text) OWNER TO localcell", "ALTER FUNCTION public.capture_lock_key(text) OWNER TO witself_sync_owner"},
+		{"public_sync_function_execute", "GRANT EXECUTE ON FUNCTION public.witself_sync_writer_guard() TO PUBLIC", "REVOKE EXECUTE ON FUNCTION public.witself_sync_writer_guard() FROM PUBLIC"},
+		{"owner_login", "ALTER ROLE witself_sync_owner LOGIN", "ALTER ROLE witself_sync_owner NOLOGIN"},
+		{"owner_membership", "GRANT witself_sync_snapshot TO witself_sync_owner", "REVOKE witself_sync_snapshot FROM witself_sync_owner"},
+		{"migrator_second_membership", "GRANT witself_sync_snapshot TO witself_sync_migrator", "REVOKE witself_sync_snapshot FROM witself_sync_migrator"},
+	} {
+		t.Run("target_refuses_"+row.name, func(t *testing.T) {
+			// Clear the fixture record so the next row must also observe the
+			// database before it can obtain target evidence.
+			t.Cleanup(func() {
+				if err := os.Remove(targetPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("could not clear the native fixture target record")
+				}
+			})
+			updateSQLNativeExec(f.ctx, t, bootstrap, row.edit)
+			reading, err := f.store.recordUpdateSQL(f.ctx, f.start, f.process, f.inc, false, nil)
+			updateSQLNativeExec(f.ctx, t, bootstrap, row.repair)
+			if err != errUpdateSQL || reading != (update.SQLEvidence{}) {
+				t.Error("startup catalog defect did not refuse target evidence")
+			}
+			for _, path := range []string{targetPath, filepath.Join(dir, ".pending-"+updateSQLTargetName)} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("startup catalog defect left a target evidence file")
+				}
+			}
+			reading, err = f.store.recordUpdateSQL(f.ctx, f.start, f.process, f.inc, false, nil)
+			if err != nil || reading.Reading.ProofOID != oid {
+				t.Fatal("startup catalog repair did not publish target evidence")
+			}
+			waitUpdateSQLNativeBackend(f.ctx, t, reading.Reading.Backend)
+		})
+	}
 }
 
 func testUpdateProofNativeIdentity(ctx context.Context, t *testing.T, f updatePGNativeFixture, bootstrap *pgconn.PgConn) {
@@ -252,6 +297,7 @@ func testUpdateProofNativeRecovery(t *testing.T, f updatePGNativeFixture, passwo
 	updateHoldCheck(t, f.store.removeUpdateProofRole(ctx, recovery, recovered, inc, departed))
 	updateHoldCheck(t, f.store.removeUpdateProofRole(ctx, recovery, recovered, inc, departed))
 	after := updateSQLNativeBootstrap(ctx, t, recovery, recovered, f.socketDir)
+	defer func() { _ = after.Close(ctx) }()
 	assertUpdateProofNativeAbsent(ctx, t, after, oid)
 	t.Run("replacement_role_left_alone", func(t *testing.T) {
 		updateSQLNativeExec(ctx, t, after, "CREATE ROLE witself_update_proof")
@@ -264,11 +310,14 @@ func testUpdateProofNativeRecovery(t *testing.T, f updatePGNativeFixture, passwo
 			t.Fatal("cleanup modified the replacement role")
 		}
 	})
-	closeUpdateSQLNativeBootstrap(ctx, t, after)
-	final, err := f.store.recordUpdateSQL(ctx, recovery, recovered, inc, true, departed)
-	if err != nil || !final.Follows(target) || final.Reading.ProofOID != 0 {
-		t.Fatal("final evidence did not accept the clean recovered database")
-	}
+	t.Run("final_ignores_missing_server_core_select", func(t *testing.T) {
+		updateSQLNativeExec(ctx, t, after, updateProofNativeRevokeCoreSelect)
+		closeUpdateSQLNativeBootstrap(ctx, t, after)
+		final, err := f.store.recordUpdateSQL(ctx, recovery, recovered, inc, true, departed)
+		if err != nil || !final.Follows(target) || final.Reading.ProofOID != 0 {
+			t.Fatal("startup catalog defect prevented final evidence")
+		}
+	})
 }
 
 func setupUpdateProofNativeSchema(t *testing.T, f updatePGNativeFixture) string {
@@ -306,6 +355,7 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC`)
 	}
 	const account = "account" // The native preparation plan is bound to this account.
 	bootstrap = updateSQLNativeBootstrap(ctx, t, f.start, f.process, f.socketDir)
+	updateSQLNativeExec(ctx, t, bootstrap, installerStartupAccessGrantSQL)
 	updateSQLNativeExec(ctx, t, bootstrap, `INSERT INTO public.accounts(id,is_default,display_name) VALUES ('account',true,'proof fixture');
 CREATE TYPE public.proof_fixture_type AS ENUM ('entry');
 REVOKE USAGE ON TYPE public.proof_fixture_type FROM PUBLIC;

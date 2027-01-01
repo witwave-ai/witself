@@ -140,6 +140,18 @@ type installerCatalog interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
 
+const installerOwnerCatalogSQL = `SELECT NOT rolcanlogin AND NOT EXISTS
+ (SELECT 1 FROM pg_auth_members WHERE member=r.oid) AND NOT
+ has_parameter_privilege(r.oid,'session_replication_role','SET')
+ FROM pg_roles r WHERE rolname='witself_sync_owner'`
+
+const installerMigratorCatalogSQL = `SELECT rolcanlogin AND NOT (rolsuper OR rolinherit OR rolcreaterole
+ OR rolcreatedb OR rolreplication OR rolbypassrls)
+ AND NOT has_parameter_privilege(r.oid,'session_replication_role','SET')
+ AND (SELECT count(*)=1 AND bool_and(roleid='witself_sync_owner'::regrole AND NOT admin_option)
+ FROM pg_auth_members WHERE member=r.oid)
+ FROM pg_roles r WHERE rolname='witself_sync_migrator'`
+
 // C2a validates all six role attributes. The installer independently imposes
 // NOLOGIN on the owner and the single, non-admin owner membership on migrator.
 func validateInstallerCatalog(ctx context.Context, q installerCatalog, verify func(context.Context) error) error {
@@ -147,18 +159,10 @@ func validateInstallerCatalog(ctx context.Context, q installerCatalog, verify fu
 		return errPrincipalProvision
 	}
 	var valid bool
-	if q.QueryRow(ctx, `SELECT NOT rolcanlogin AND NOT EXISTS
- (SELECT 1 FROM pg_auth_members WHERE member=r.oid) AND NOT
- has_parameter_privilege(r.oid,'session_replication_role','SET')
- FROM pg_roles r WHERE rolname='witself_sync_owner'`).Scan(&valid) != nil || !valid {
+	if q.QueryRow(ctx, installerOwnerCatalogSQL).Scan(&valid) != nil || !valid {
 		return errPrincipalProvision
 	}
-	if q.QueryRow(ctx, `SELECT rolcanlogin AND NOT (rolsuper OR rolinherit OR rolcreaterole
- OR rolcreatedb OR rolreplication OR rolbypassrls)
- AND NOT has_parameter_privilege(r.oid,'session_replication_role','SET')
- AND (SELECT count(*)=1 AND bool_and(roleid='witself_sync_owner'::regrole AND NOT admin_option)
- FROM pg_auth_members WHERE member=r.oid)
- FROM pg_roles r WHERE rolname='witself_sync_migrator'`).Scan(&valid) != nil || !valid {
+	if q.QueryRow(ctx, installerMigratorCatalogSQL).Scan(&valid) != nil || !valid {
 		return errPrincipalProvision
 	}
 	return nil
@@ -422,13 +426,15 @@ func (c *Cell) runPrincipalMigration(ctx context.Context, m *Manifest) error {
 	return nil
 }
 
+// These are the only uncovered startup tables. The capacity singleton is
+// read and updated by server startup; it is never inserted or deleted.
+const installerStartupAccessGrantSQL = `GRANT SELECT ON goose_db_version TO witself_sync_server,witself_sync_worker,witself_sync_maintenance;
+GRANT SELECT ON agent_email_cell_storage_capacity TO witself_sync_server;
+GRANT UPDATE (admission_bytes,admission_root_rows,hard_bytes,hard_counted_rows,updated_at) ON agent_email_cell_storage_capacity TO witself_sync_server`
+
 func (c *Cell) grantInstallerStartupAccess(ctx context.Context, m *Manifest) error {
 	return c.installerAdmin(ctx, m, func(conn *pgx.Conn) error {
-		// These are the only uncovered startup tables. The capacity singleton is
-		// read and updated by server startup; it is never inserted or deleted.
-		_, err := conn.Exec(ctx, `GRANT SELECT ON goose_db_version TO witself_sync_server,witself_sync_worker,witself_sync_maintenance;
-GRANT SELECT ON agent_email_cell_storage_capacity TO witself_sync_server;
-GRANT UPDATE (admission_bytes,admission_root_rows,hard_bytes,hard_counted_rows,updated_at) ON agent_email_cell_storage_capacity TO witself_sync_server`)
+		_, err := conn.Exec(ctx, installerStartupAccessGrantSQL)
 		return err
 	})
 }
@@ -487,9 +493,7 @@ func (c *Cell) verifyInstallerStartupCatalog(ctx context.Context, m *Manifest) e
 	return verifyInstallerStartupGrants(ctx, conn)
 }
 
-func verifyInstallerStartupGrants(ctx context.Context, q installerCatalog) error {
-	var valid bool
-	if q.QueryRow(ctx, `SELECT NOT EXISTS(SELECT 1 FROM pg_roles r
+const installerStartupGrantsSQL = `SELECT NOT EXISTS(SELECT 1 FROM pg_roles r
  WHERE r.rolname=ANY($1::text[]) AND (
  has_table_privilege(r.oid,'goose_db_version','SELECT') IS DISTINCT FROM
  (r.rolname=ANY(ARRAY['witself_sync_server','witself_sync_worker','witself_sync_maintenance']))
@@ -510,7 +514,11 @@ func verifyInstallerStartupGrants(ctx context.Context, q installerCatalog) error
  OR EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid='agent_email_cell_storage_capacity'::regclass
  AND a.attnum>0 AND NOT a.attisdropped AND
  has_column_privilege(r.oid,a.attrelid,a.attnum,'UPDATE') IS DISTINCT FROM
- (r.rolname='witself_sync_server' AND a.attname=ANY(ARRAY['admission_bytes','admission_root_rows','hard_bytes','hard_counted_rows','updated_at'])))))`, store.SyncPrincipalRoleNames()[1:]).Scan(&valid) != nil || !valid {
+ (r.rolname='witself_sync_server' AND a.attname=ANY(ARRAY['admission_bytes','admission_root_rows','hard_bytes','hard_counted_rows','updated_at'])))))`
+
+func verifyInstallerStartupGrants(ctx context.Context, q installerCatalog) error {
+	var valid bool
+	if q.QueryRow(ctx, installerStartupGrantsSQL, store.SyncPrincipalRoleNames()[1:]).Scan(&valid) != nil || !valid {
 		return errPrincipalProvision
 	}
 	return nil

@@ -10,8 +10,11 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/store"
 	"golang.org/x/sys/unix"
 )
 
@@ -83,10 +86,30 @@ func observeUpdateSQL(ctx context.Context, session *pgconn.PgConn, oldProof uint
 		result.Principals != ([8]int{127, 0, 1, 1, 1, 1, 1, 1}) {
 		return update.SQLReading{}, 0, errUpdateSQL
 	}
+	if oldProof == 0 && !verifyUpdateSQLCatalog(ctx, session) {
+		return update.SQLReading{}, 0, errUpdateSQL
+	}
 	if _, err := session.Exec(ctx, "COMMIT").ReadAll(); err != nil || session.TxStatus() != 'I' {
 		return update.SQLReading{}, 0, errUpdateSQL
 	}
 	return result.SQLReading, result.Started, nil
+}
+
+func verifyUpdateSQLCatalog(ctx context.Context, session *pgconn.PgConn) bool {
+	// The main reading uses pg_catalog alone. These checks resolve application
+	// tables and current_schema(), with pg_catalog still implicitly searched first.
+	if _, err := session.Exec(ctx, "SET LOCAL search_path TO public").ReadAll(); err != nil {
+		return false
+	}
+	types := pgtype.NewMap()
+	var params pgx.ExtendedQueryBuilder
+	read := func(query string, args ...any) bool {
+		return params.Build(types, nil, args) == nil && updateProofBool(ctx, session, query, params.ParamValues...)
+	}
+	return store.VerifySyncPrincipalCatalog(read) == nil &&
+		read(installerOwnerCatalogSQL) &&
+		read(installerMigratorCatalogSQL) &&
+		read(installerStartupGrantsSQL, store.SyncPrincipalRoleNames()[1:])
 }
 
 func updateSQLLive(p updateLaunchedProcess, inc updatePGIncarnation, socket *os.File, endpoint string) bool {

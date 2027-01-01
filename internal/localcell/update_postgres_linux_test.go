@@ -817,6 +817,7 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 	first, firstID := f.process, f.inc
 	assertUpdatePGNativeSession(ctx, t, first, firstID, f.socketDir, f.profileDir, start, false)
 	assertUpdatePGNativeNoTCP(t, first.PID)
+	setupUpdateProofNativeSchema(t, f)
 	final := testUpdateSQLNative(ctx, t, store, start, first, firstID, f.socketDir)
 
 	second := start
