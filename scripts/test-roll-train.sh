@@ -897,6 +897,11 @@ case "$SCENARIO" in
   postmerge_cancelled_unreadable)
     printf 'nearest-application-run: PASS commit=%s run=8\n' "$DESCENDANT_OID"
     ;;
+  postmerge_cancelled_failed_answer)
+    # A whole answer from a run of the script that then failed is no answer.
+    printf 'nearest-application-run: PASS commit=%s run=8 stepped_over=0\n' "$DESCENDANT_OID"
+    exit 1
+    ;;
   *) printf 'nearest-application-run: PASS commit=%s run=8 stepped_over=0\n' "$DESCENDANT_OID" ;;
 esac
 EOF_NEAREST
@@ -1643,7 +1648,8 @@ bash "$TRAIN" "$VERSION" --no-schema-change --workdir "$TEST_ROOT/work" --ci-tim
   || fail 'the commit that ran the product checks was not checked to contain the roll'
 [ "$(grep -Fc 'gh <pr> <merge>' "$TEST_LOG")" -eq 2 ] || fail 'postmerge_cancelled_lane_above_full did not complete both waves'
 ci_poll_interval=1
-for scenario in postmerge_cancelled_lane postmerge_cancelled_below postmerge_cancelled_unreadable postmerge_cancelled_no_script; do
+for scenario in postmerge_cancelled_lane postmerge_cancelled_below postmerge_cancelled_unreadable postmerge_cancelled_failed_answer \
+    postmerge_cancelled_no_script; do
   reset_case
   SCENARIO=$scenario
   if [ "$scenario" = postmerge_cancelled_no_script ]; then

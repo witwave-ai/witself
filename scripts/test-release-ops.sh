@@ -1172,12 +1172,13 @@ for scenario in post-own-unnumbered post-own-other; do
   later_runs_not_read
 done
 # What scripts/nearest-application-run.sh says is held to its one line, and to the merge commit:
-# without the script, with another line, and with the product's checks found only below the
-# merge commit, a later run proves nothing.
+# without the script, with another line, with a run of it that failed, and with the product's
+# checks found only below the merge commit, a later run proves nothing.
+# nearest_stand_in ANSWER [STATUS]: the script is away, or prints ANSWER and ends with STATUS.
 nearest_stand_in() {
   mv "$REPO/scripts/nearest-application-run.sh" "$TEST_ROOT/nearest-application-run.sh.away"
   if [ -n "$1" ]; then
-    printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' '$1'" > "$REPO/scripts/nearest-application-run.sh"
+    printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' '$1'" "exit ${2:-0}" > "$REPO/scripts/nearest-application-run.sh"
   fi
   merge_case post-cancelled-full
   mv "$TEST_ROOT/nearest-application-run.sh.away" "$REPO/scripts/nearest-application-run.sh"
@@ -1189,6 +1190,8 @@ nearest_stand_in "nearest-application-run: PASS commit=$RO_TEST_HEAD run=64"
 nearest_stand_in "nearest-application-run: PASS commit=$RO_TEST_HEAD run=64 stepped_over=0 and more"
 nearest_stand_in "nearest-application-run: PASS commit=$RO_TEST_PARENT run=59 stepped_over=2"
 contains "$OUT/calls" "<merge-base> <--is-ancestor> <$RO_TEST_MERGE> <$RO_TEST_PARENT>"
+# A whole answer from a run of the script that then failed is no answer.
+nearest_stand_in "nearest-application-run: PASS commit=$RO_TEST_HEAD run=64 stepped_over=0" 1
 pass T4
 
 # Keep deploy's earlier v1.2.4 fixture intact until all 125A1 cases have run.
