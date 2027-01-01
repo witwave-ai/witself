@@ -867,6 +867,8 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 	run("initdb", "", "-D", source, "--username=localcell", "--auth=trust", "--no-locale", "--encoding=UTF8")
 	run("postgres", "ALTER ROLE localcell PASSWORD '"+fixturePassword+"';\nCREATE DATABASE witself;\n", "--single", "-D", source,
 		"-c", "max_connections=31", "-c", "max_worker_processes=5", "-c", "max_wal_senders=3", "-c", "max_locks_per_transaction=71", "postgres")
+	// The checks of the original database accept only the settings that an installation writes.
+	updateHoldCheck(t, cell.configurePostgres(&Manifest{PrincipalLayoutVersion: PrincipalLayoutVersion, Ports: Ports{Postgres: 15432}}))
 	control, inventory, err := cell.readUpdatePGControl(ctx, source)
 	if err != nil || control.State != "shut down" || control.SystemIdentifier == "" || inventory.walSegmentBytes == 0 {
 		t.Fatal("fixture source has no clean measured PostgreSQL control state")
