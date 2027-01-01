@@ -84,6 +84,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:commandProbe:(*Cell).WithCommandUpdate"}},
 	{"starting_entry_method_expression", [][4]string{{"process_linux.go", "append", "", "\nvar startUpdateProbe = (*Cell).WithStartingUpdate\n"}},
 		[]string{"ref:process_linux.go:startUpdateProbe:(*Cell).WithStartingUpdate"}},
+	{"opening_normalization_ordinary_reference", [][4]string{{"process_linux.go", "append", "", "\nvar openUpdateProbe = (*updateCommandScope).normalizeCommandOpening\n"}},
+		[]string{"ref:process_linux.go:openUpdateProbe:(*updateCommandScope).normalizeCommandOpening"}},
 	{"command_scope_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandScopeProbe = (*updateCommandScope).withCommandRead\n"}},
 		[]string{"ref:process_linux.go:commandScopeProbe:(*updateCommandScope).withCommandRead"}},
 	{"command_cold_unit_reader_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandUnitProbe = (*systemdUserAdapter).ownedUnit\n"}},
@@ -642,6 +644,20 @@ func updateNextMarkReference(path, owner, name string) bool {
 	}
 }
 
+func updateNextOpeningReference(path, owner, name string) bool {
+	switch {
+	case path == updateCommandPortLocal && owner == "Opening":
+		return slices.Contains([]string{"NextProof", "NextOperation", "NextFence", "NextCount"}, name)
+	case path == "internal/localcell/"+updatePrefixFile && owner == "(*Cell).readUpdateOpening":
+		return slices.Contains([]string{"NextCount", "NextAbsent", "NextExact", "NextPending", "NextFenceAbsent", "NextFenceForeign",
+			"NextForeign", "NextTornOpener", "NextOpen", "NextNoOperation", "NextFenceUnsynced", "NextFenceExact", "NextUnlinked"}, name)
+	case path == "internal/localcell/"+updatePrefixFile && owner == "(*updateCommandScope).settleCommandOpening":
+		return slices.Contains([]string{"NextFenceAbsent", "NextPending", "NextFacts", "NextUpdateStep", "NextSyncPrefix", "NextReplayFence", "NextSyncFence"}, name)
+	default:
+		return false
+	}
+}
+
 func updateNextPrivatePGReference(path, owner, name string) bool {
 	if path == updateMigrationAttemptPath && owner == "(updateStore).checkHeldUpdateProgress" {
 		return name == "NextExact"
@@ -695,6 +711,32 @@ func TestUpdateMarkNextReferenceFixtures(t *testing.T) {
 		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
 			if got := updateNextMarkReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("mark classifier reference allowed = %v, want %v", got, row.allowed)
+			}
+		})
+	}
+}
+
+func TestUpdateOpeningNextReferenceFixtures(t *testing.T) {
+	const file = "internal/localcell/" + updatePrefixFile
+	const read, settle = "(*Cell).readUpdateOpening", "(*updateCommandScope).settleCommandOpening"
+	for _, row := range []struct {
+		path, owner, name string
+		allowed           bool
+	}{
+		{updateCommandPortLocal, "Opening", "NextProof", true},
+		{updateCommandPortLocal, "Opening", "NextFacts", false},
+		{updateCommandPortLocal, "Local", "NextProof", false},
+		{file, read, "NextFenceUnsynced", true},
+		{file, read, "NextCount", true},
+		{file, read, "NextUpdateStep", false},
+		{file, settle, "NextUpdateStep", true},
+		{file, settle, "NextTrimSuffix", false},
+		{file, "(*updateCommandScope).normalizeCommandOpening", "NextSyncFence", false},
+		{updateCommandFile, settle, "NextUpdateStep", false},
+	} {
+		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+			if got := updateNextOpeningReference(row.path, row.owner, row.name); got != row.allowed {
+				t.Fatalf("opening classifier reference allowed = %v, want %v", got, row.allowed)
 			}
 		})
 	}
@@ -1011,7 +1053,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "readUpdateMark":
 						referenced = (path != markReader || owner != "(*Cell).readUpdateMark" || !isFunction || id != function.Name) &&
 							(path != startGuard || owner != "(*Cell).RemovalBegun") &&
-							(path != updateLandStepPath || owner != updateLandStepOwner)
+							(path != updateLandStepPath || owner != updateLandStepOwner) &&
+							(path != "internal/localcell/"+updatePrefixFile || owner != "(*Cell).readUpdateOpening")
 					case "ReadMoveTicket":
 						referenced = (path != land || owner != "ReadMoveTicket" || !isFunction || id != function.Name) &&
 							(path != progressEvent || owner != "(updateStore).readUpdateEventLanding") &&
@@ -1475,7 +1518,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 								path == reader && owner == "UpdateObservation" || path == namesReader && slices.Contains([]string{"(UpdateObservation).ObserveNames", "(*updateSession).observeNames", "readUpdateNames"}, owner)) ||
 							path == namesReader && owner == "updateNameVersion" && slices.Contains([]string{"NextVersion", "NextOriginal", "NextResult", "NextMissingVersion", "NextNotApplicable", "NextOtherVersion"}, id.Name)
 						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) &&
-							!updateNextMarkReference(path, owner, id.Name) && !updateNextPrivatePGReference(path, owner, id.Name) && !originComparisons[id] ||
+							!updateNextMarkReference(path, owner, id.Name) && !updateNextOpeningReference(path, owner, id.Name) &&
+							!updateNextPrivatePGReference(path, owner, id.Name) && !originComparisons[id] ||
 							updateSweepProductionReference(path, owner, id.Name, isFunction && id == function.Name) || updateInputProductionReference(path, owner, id.Name)
 					}
 					if referenced {
@@ -2862,6 +2906,8 @@ const (
 	updateCommandTest       = "internal/localcell/update_port_linux_test.go"
 	updateAdmissionFile     = "internal/localcell/" + updateAdmissionSourceFile
 	updateAdmissionTest     = "internal/localcell/update_admit_linux_test.go"
+	updateOpeningFile       = "internal/localcell/" + updatePrefixFile
+	updateOpeningTest       = "internal/localcell/update_prefix_linux_test.go"
 	updateStartingEntryName = "WithStartingUpdate"
 	updateStartingFile      = "internal/localcell/update_start_hold_linux.go"
 	updateStartingTest      = "internal/localcell/update_start_hold_linux_test.go"
@@ -2922,7 +2968,7 @@ func updateCommandPortDeclaration(path, owner string, node ast.Node) map[*ast.Id
 func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
 	allowedImport := path == updateCommandFile || path == updateCommandTest || path == updateStartingFile || path == updateStartingTest ||
 		path == updateAdmissionFile || path == updateAdmissionTest ||
-		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" ||
+		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" || path == updateOpeningFile || path == updateOpeningTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile
 	allowedRunImport := path == updateCommandTest || path == updateStagePortTest
@@ -3042,6 +3088,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"renamed_import", updateCommandTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"admission_import", updateAdmissionFile, "import \"" + updateCommandPort + "\"", ""},
 		{"admission_test_import", updateAdmissionTest, "import \"" + updateCommandPort + "\"", ""},
+		{"opening_import", updateOpeningFile, "import \"" + updateCommandPort + "\"", ""},
+		{"opening_test_import", updateOpeningTest, "import \"" + updateCommandPort + "\"", ""},
+		{"opening_renamed_import", updateOpeningFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"stage_record_import", updateStageRecordsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_record_test_import", updateStageRecordsTest, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_run_port_import", updateStageRunFile, "import \"" + updateCommandPort + "\"", ""},

@@ -24,6 +24,7 @@ type updateCommandScope struct {
 	sourceRead      uint64
 	sourceAdmission *updateSourceAdmission
 	coldAdmitting   bool
+	opening         updateOpeningReceipts
 }
 
 // WithCommandUpdate borrows the caller's installation, operation and writer
@@ -42,6 +43,7 @@ func (c *Cell) WithCommandUpdate(
 	return c.withUpdateStore(ctx, hold, installation, host, "", func(scope *updateCommandScope) error {
 		return use(port.Local{
 			Recovery:           port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadTargetVersions: scope.readCommandTargetVersions},
+			Normalize:          scope.normalizeCommandOpening,
 			ReadClaims:         scope.readCommandClaims,
 			ReadVolume:         scope.readCommandVolume,
 			ReadSource:         scope.readUpdateSource,

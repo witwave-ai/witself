@@ -206,6 +206,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"readMaintenanceFenceJSON", "(*Cell).readMaintenanceFence", "acquireLock", "(*Cell).readJournal", "(*Cell).journal", "(*Cell).journalCause",
 	"(*Cell).HoldUpdate", "(*Cell).HoldUpdateForStart", "(*Cell).holdUpdate",
 	"(*Cell).WithCommandUpdate", "(*Cell).WithStartingUpdate", "(*Cell).withUpdateStore", "(*updateCommandScope).checkCommandScope", "(*updateCommandScope).withCommandRead",
+	"(*Cell).readUpdateOpening", "(*updateCommandScope).normalizeCommandOpening", "(*updateCommandScope).settleCommandOpening",
 	"(*startingUpdateHold).RevalidateInstallation", "(*startingUpdateHold).RevalidateHostSession",
 	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume", "(*updateCommandScope).readCommandTargetVersions", "(*updateCommandScope).useCommandTarget",
 	"(*updateCommandScope).readUpdateSource",
@@ -635,6 +636,9 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_port_linux.go:(*updateCommandScope).readCommandClaims":               "readUpdateStageClaims withCommandRead",
 	"update_port_linux.go:(*updateCommandScope).readCommandVolume":               "withCommandRead",
 	"update_port_linux.go:(*updateCommandScope).readCommandTargetVersions":       "readUpdateTargetVersions withCommandRead",
+	updatePrefixFile + ":(*Cell).readUpdateOpening":                              "observeUpdateProgressPrefix readUpdateLog readUpdateMark readUpdatePreparationSet readUpdateStoreFile readUpdateTerminal",
+	updatePrefixFile + ":(*updateCommandScope).normalizeCommandOpening":          "readUpdateOpening settleCommandOpening withCommandRead",
+	updatePrefixFile + ":(*updateCommandScope).settleCommandOpening":             "publishUpdateMaintenance readUpdateStoreFile settleUpdateLog settleUpdateProgress",
 	"update_stage_port_linux.go:(*updateCommandScope).writeCommandStageClaim":    "withCommandRead writeUpdateStageClaim",
 	"update_stage_port_linux.go:(*updateCommandScope).issueCommandStageTicket":   "withCommandRead writeUpdateStageTicket",
 	"update_stage_port_linux.go:(*updateCommandScope).settleCommandStageTicket":  "settleUpdateStageTicket withCommandRead",
@@ -1204,7 +1208,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 			return errUpdateStoreScope
 		}`,
 		`return c.withUpdateStore(ctx, hold, installation, host, "", func(scope *updateCommandScope) error {
-			return use(port.Local{ Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadTargetVersions: scope.readCommandTargetVersions}, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, ReadSource: scope.readUpdateSource,
+			return use(port.Local{ Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadTargetVersions: scope.readCommandTargetVersions}, Normalize: scope.normalizeCommandOpening, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, ReadSource: scope.readUpdateSource,
 				WriteStageClaim: scope.writeCommandStageClaim, IssueStageTicket: scope.issueCommandStageTicket, SettleStageTicket: scope.settleCommandStageTicket,
 				SweepStageRecord: scope.sweepCommandStageRecord, ConsumeStageClaim: scope.consumeCommandStageClaim, AdvanceStageTicket: scope.advanceCommandStageTicket,
 				UseTarget: scope.useCommandTarget,
@@ -1759,8 +1763,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
-
-	"update_port_linux.go:(*Cell).WithCommandUpdate":            12,
+	"update_port_linux.go:(*Cell).WithCommandUpdate":            13,
 	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":      2,
 	leaseWaitUpdateAdmissionSource:                              1,
 	"update_owner.go:openUpdateOwnerRecord":                     1,
@@ -3673,6 +3676,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	}
 	t.Run("update_continuation", func(t *testing.T) { checkDetached(t, "update_event_linux.go") })
 	t.Run("update_abort", func(t *testing.T) { checkDetached(t, "update_abort_linux.go") })
+	t.Run("update_opening", func(t *testing.T) { checkDetached(t, updatePrefixFile) })
 	const reader, writer = "os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)", "os.OpenFile(path, flags|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, mode)"
 	const tree = "\treturn waitOutLease(ctx, label, func(string) (fs.FileInfo, error) { return privateBeneathLstat(t.recovery, t.name(name), t.want) },\n" +
 		"\t\tfunc() (*os.File, error) { return privateBeneathOpen(t.recovery, t.name(name), t.want, label) })"

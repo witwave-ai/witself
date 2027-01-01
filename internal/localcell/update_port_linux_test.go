@@ -305,6 +305,55 @@ func TestCommandUpdateReadTargetVersions(t *testing.T) {
 	}))
 }
 
+func TestCommandUpdateNormalize(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, updateOpenTestInstallation)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		s, err := newUpdateStore(ctx, c, pair)
+		updateHoldCheck(t, err)
+		s.installation = marker
+		s, err = s.underUpdateColdSource(updateColdSource{cell: c, hold: pair, installationID: marker.ID(), hostSession: session.HostSession})
+		updateHoldCheck(t, err)
+		seedUpdateReapIdleJournal(t, s)
+		prep := updateStorePreparationFixture(t, &s)
+		updateHoldCheck(t, s.publishUpdatePreparation(ctx, prep))
+		_, err = s.openUpdateLog(ctx, prep, updateLogObserve(t, c))
+		updateHoldCheck(t, err)
+		normalizeTestPG(t, c)
+		return c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			if local.Normalize == nil {
+				t.Fatal("command port has no normalization member")
+			}
+			got, err := local.Normalize(ctx, port.Subject{})
+			updateHoldCheck(t, err)
+			subject := port.Subject{ID: prep.OperationID, Generation: prep.Fence.Generation}
+			if got.Subject != subject || got.Fence != update.NextFenceAbsent || got.Changed {
+				t.Fatal("command port did not read the prepared opening")
+			}
+			for range 2 {
+				got, err = local.Normalize(ctx, subject)
+				updateHoldCheck(t, err)
+				if got != (port.Opening{Subject: subject, Changed: true}) {
+					t.Fatal("command port did not settle the prefix and then replay the fence")
+				}
+			}
+			got, err = local.Normalize(ctx, subject)
+			updateHoldCheck(t, err)
+			if got.Changed || got.Fence != update.NextFenceExact || got.Prefix != update.NextExact {
+				t.Fatal("command port did not report the exact settled opening")
+			}
+			raw, err := os.ReadFile(c.path("journal", "maintenance.json"))
+			updateHoldCheck(t, err)
+			if string(raw) != string(updateMaintenanceBytes(prep.Fence)) {
+				t.Fatal("command port replayed different fence bytes")
+			}
+			return nil
+		})
+	}))
+}
+
 func TestCommandUpdatePrefix(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	const installation = "lc_abcdefghijklmnop"

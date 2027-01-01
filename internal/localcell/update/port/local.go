@@ -40,9 +40,28 @@ type Target struct {
 	Control, PostgreSQL, Server, Worker string
 }
 
+// Subject identifies an authenticated update. A closed update has no generation.
+type Subject struct {
+	ID         string
+	Generation int
+}
+
+// Opening contains observations of the operation prefix. Zero fields are unread.
+type Opening struct {
+	Subject              Subject
+	Mark, Prefix, Suffix update.NextProof
+	Operation            update.NextOperation
+	Fence                update.NextFence
+	Events               update.NextCount
+	Closed, Changed      bool
+}
+
 // Local provides the local observations and staging records scoped to one command callback.
 type Local struct {
 	Recovery
+	// Normalize reads with a zero subject or performs one due normalization
+	// effect for the observed subject. It accepts no caller-supplied step or choice.
+	Normalize          func(context.Context, Subject) (Opening, error)
 	ReadClaims         func(context.Context) (map[string]update.StageMember, error)
 	ReadVolume         func(context.Context) (Volume, error)
 	ReadSource         func(context.Context, Source) (Layouts, error)
