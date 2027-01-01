@@ -666,6 +666,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const host = "internal/localcell/trust/update_host_linux.go"
 	const reader = "internal/localcell/trust/update_read.go"
 	const namesReader = "internal/localcell/trust/update_names_linux.go"
+	const idleNames = "internal/localcell/trust/update_idle_names_linux.go"
 	const handoff = "internal/localcell/trust/handoff.go"
 	const handoffBridge = "internal/localcell/trust/handoff_bridge.go"
 	const switchSet = "internal/localcell/trust/update_switch.go"
@@ -946,7 +947,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != host || owner != "withUpdateHost") && (path != switchStep || owner != "(*updateSession).activationSwitchImage")
 					case "MarkPublicationUnproved":
 						referenced = (path != session || owner != "UpdateOperationPair") &&
-							(path != switchStep || owner != "(*updateSession).switchActivation")
+							(path != switchStep || owner != "(*updateSession).switchActivation") &&
+							(path != idleNames || owner != "(*updateSession).restoreIdleNames")
 					case "PublicationUnproved":
 						referenced = (path != session || !slices.Contains([]string{"UpdateOperationPair",
 							"(*updateSession).checkPublicationEffect", "(*updateSession).use", "(*updateSession).observe"}, owner)) &&
@@ -1062,17 +1064,29 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != publication || !slices.Contains([]string{"(*managedPublicationProbe).revalidateHolds", "(*managedRecordTarget).createPending",
 							"(*managedRecordTarget).publishRecord", "(*managedRecordTarget).afterFailure", "(*managedRecordTarget).syncDirectory"}, owner)) &&
 							(path != session || owner != "settleManagedUpdateRecord" && owner != "settleObservedUpdateRecord")
-					case "ProjectEntry", "ProjectBinding":
+					case "ProjectEntry", "ProjectBinding", "LookIdleNames", "RestoreIdleNames":
 						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
 					case "projectEntry", "projectBinding":
 						referenced = (path != session || owner != "WithUpdateSession") &&
 							(path != projection || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name)
+					case "lookIdleNames", "restoreIdleNames":
+						referenced = (path != session || owner != "WithUpdateSession") &&
+							(path != idleNames || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name)
+					case "readIdleNames":
+						referenced = path != idleNames || owner != "(*updateSession).lookIdleNames" && owner != "(*updateSession).restoreIdleNames" &&
+							(owner != "(*updateSession).readIdleNames" || !isFunction || id != function.Name)
+					case "readIdleServiceBinding", "expectIdleServiceBinding":
+						referenced = path != idleNames || owner != "(*updateSession).restoreIdleNames" &&
+							(id.Name != "readIdleServiceBinding" || owner != "(*updateSession).readIdleNames") &&
+							(owner != id.Name || !isFunction || id != function.Name)
 					case "projectionProbe":
 						referenced = (path != session || owner != "updateSession") && (path != projection || owner != "(*updateSession).projectionCheck")
 					case "projectionPair", "projectionRelease", "projectionTargetUnavailable", "projectionEntryState", "projectionBindingState", "projectionCheck",
 						"projectUpdateName", "projectServiceBinding", "settleProjection":
 						nameRead := path == namesReader && owner == "readUpdateNames" && slices.Contains([]string{"projectionPair", "projectionEntryState", "projectionBindingState"}, id.Name)
-						referenced = !nameRead && (path != projection || !slices.Contains(projectionOwners, owner))
+						idleUse := path == idleNames && (id.Name == "projectionCheck" && owner == "(*updateSession).readIdleNames" ||
+							(id.Name == "projectionCheck" || id.Name == "settleProjection") && owner == "(*updateSession).restoreIdleNames")
+						referenced = !nameRead && !idleUse && (path != projection || !slices.Contains(projectionOwners, owner))
 					case "ObserveNames":
 						referenced = (path != session || owner != "UpdateSession" && owner != "WithUpdateSession") &&
 							(path != namesReader || owner != "(UpdateObservation).ObserveNames" || !isFunction || id != function.Name)
@@ -1085,15 +1099,18 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "writeInstallationEntry":
 						referenced = (path != entryWriter || owner != "publishInstallationEntry" &&
 							(owner != id.Name || !isFunction || id != function.Name)) &&
-							(path != projection || owner != "(*updateSession).projectUpdateName")
+							(path != projection || owner != "(*updateSession).projectUpdateName") &&
+							(path != idleNames || owner != "(*updateSession).restoreIdleNames")
 					case "expectInstallationEntry":
 						referenced = (path != entryWriter || owner != "writeInstallationEntry" &&
 							(owner != id.Name || !isFunction || id != function.Name)) &&
-							(path != projection || owner != "(*updateSession).projectUpdateName")
+							(path != projection || owner != "(*updateSession).projectUpdateName") &&
+							(path != idleNames || owner != "(*updateSession).restoreIdleNames")
 					case "publishServiceBinding":
 						referenced = (path != bindingWriter || owner != "republishServiceBinding" &&
 							(owner != id.Name || !isFunction || id != function.Name)) &&
-							(path != projection || owner != "(*updateSession).projectServiceBinding")
+							(path != projection || owner != "(*updateSession).projectServiceBinding") &&
+							(path != idleNames || owner != "(*updateSession).restoreIdleNames")
 					case "writeServiceBindingRecord":
 						referenced = path != bindingWriter || owner != "publishServiceBinding" &&
 							(owner != id.Name || !isFunction || id != function.Name)

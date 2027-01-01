@@ -1289,14 +1289,14 @@ func activate() { step := publishInstallationEntry; step() }`)
 		if got := entrySourcePublishers(map[string]*ast.File{"third.go": third}); slices.Equal(got, want) {
 			t.Fatal("S2 the check misses a third user")
 		}
-		shared := []string{"entry_unix.go publishInstallationEntry", "update_project_linux.go updateSession.projectUpdateName"}
+		shared := []string{"entry_unix.go publishInstallationEntry", "update_idle_names_linux.go updateSession.restoreIdleNames", "update_project_linux.go updateSession.projectUpdateName"}
 		if got := bindingSourceUsers(files, "writeInstallationEntry"); !slices.Equal(got, shared) {
 			t.Fatalf("S2 the shared writer is used by %q", got)
 		}
 		with := maps.Clone(files)
 		with["third.go"] = entrySourceParse(t, "third.go", "package trust\nvar step = writeInstallationEntry")
 		if got := bindingSourceUsers(with, "writeInstallationEntry"); slices.Equal(got, shared) {
-			t.Fatal("S2 the check misses a third user of the shared writer")
+			t.Fatal("S2 the check misses an additional user of the shared writer")
 		}
 	})
 	t.Run("S3", func(t *testing.T) {

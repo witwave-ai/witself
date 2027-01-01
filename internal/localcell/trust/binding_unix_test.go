@@ -1015,7 +1015,7 @@ func TestServiceBindingSource(t *testing.T) {
 	if got := bindingSourceUsers(files, "republishServiceBinding"); !slices.Equal(got, caller) {
 		t.Fatalf("B32 the record's step is used by %q", got)
 	}
-	shared := []string{"binding_unix.go republishServiceBinding", "update_project_linux.go updateSession.projectServiceBinding"}
+	shared := []string{"binding_unix.go republishServiceBinding", "update_idle_names_linux.go updateSession.restoreIdleNames", "update_project_linux.go updateSession.projectServiceBinding"}
 	if got := bindingSourceUsers(files, "publishServiceBinding"); !slices.Equal(got, shared) {
 		t.Fatalf("B32 the shared writer is used by %q", got)
 	}
@@ -1031,7 +1031,7 @@ func TestServiceBindingSource(t *testing.T) {
 		t.Fatal("B32 the check misses a second caller")
 	}
 	if got := bindingSourceUsers(extra("other.go", "var step = publishServiceBinding"), "publishServiceBinding"); slices.Equal(got, shared) {
-		t.Fatal("B32 the check misses a third user of the shared writer")
+		t.Fatal("B32 the check misses an additional user of the shared writer")
 	}
 	if got := bindingSourceUsers(extra("other.go", "var step = writeGuardedPrivateRecord"), "writeGuardedPrivateRecord"); slices.Equal(got, writer) {
 		t.Fatal("B32 the check misses a caller of the guarded writer")
@@ -1086,15 +1086,18 @@ func TestServiceBindingProjectionReaders(t *testing.T) {
 	files := entrySourceFiles(t)
 	for reader, want := range map[string][]string{
 		"expectInstallationEntry": {
-			"entry_unix.go writeInstallationEntry", "update_project_linux.go updateSession.projectUpdateName",
+			"entry_unix.go writeInstallationEntry", "update_idle_names_linux.go updateSession.restoreIdleNames",
+			"update_project_linux.go updateSession.projectUpdateName",
 		},
 		"readInstallationEntry": {
 			"entry_unix.go expectInstallationEntry", "entry_unix.go installationEntryReferences", "entry_unix.go readRunningHostEntry",
 			"entry_unix.go republishInstallationEntry", "entry_unix.go writeInstallationEntry", "removal_unix.go Removal.checkEntries",
-			"update_names_linux.go readUpdateNames", "update_project_linux.go updateSession.projectUpdateName",
+			"update_idle_names_linux.go updateSession.readIdleNames", "update_names_linux.go readUpdateNames",
+			"update_project_linux.go updateSession.projectUpdateName",
 		},
 		"readServiceBinding": {
 			"binding_unix.go judgeServiceBinding", "binding_unix.go serviceBindingReferences",
+			"update_idle_names_linux.go expectIdleServiceBinding", "update_idle_names_linux.go readIdleServiceBinding",
 			"update_project_linux.go projectionBindingState",
 		},
 		"readRunningHostEntry": {"activation_pairs.go ReadRegistrationActivation", "host_start.go readHostStartRecords"},

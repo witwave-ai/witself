@@ -171,7 +171,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	// The source's host session is a private interface, with no shipped selector.
 	helpers["RevalidateHostSession"] = true
 	helpers["RevalidateInstallation"] = true
-	for _, name := range []string{"ObserveNames", "SettleHandoff", "SettledHandoff"} {
+	for _, name := range []string{"ObserveNames", "LookIdleNames", "RestoreIdleNames", "SettleHandoff", "SettledHandoff"} {
 		helpers[name] = true
 	}
 	isUpdateFile := func(name string) bool {
@@ -924,6 +924,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_fact_through_selector", `import facts "` + updateFactImport + `"; var result = facts.Selection().Reason`, "", true},
 		{"shipped_dot_import_selection", `import . "` + updateFactImport + `"; var result = Selection`, "", true},
 		{"shipped_name_facts", `func shipped(session any) { _ = session.ObserveNames }`, "", true},
+		{"shipped_idle_names_look", `func shipped(session any) { _ = session.LookIdleNames }`, "", true},
+		{"shipped_idle_names_restore", `func shipped(session any) { _ = session.RestoreIdleNames }`, "", true},
 		{"shipped_handoff_settlement", `func shipped(session any) { _ = session.SettleHandoff }`, "", true},
 		{"shipped_settled_handoff", `func shipped(observation any) { _ = observation.SettledHandoff }`, "", true},
 		{"unrelated_fact_names", `func shipped(other any) { _, _ = other.Selection, other.Claims }`, "", false},

@@ -534,6 +534,18 @@ func TestUpdateProjectionCapabilityScope(t *testing.T) {
 			}
 		})
 	}
+	t.Run("idle-names", func(t *testing.T) {
+		before := checks
+		if exact, err := escaped.LookIdleNames(journal); exact || err != ReasonInstallationInvalid {
+			t.Fatalf("escaped idle look returned exact %t and %v, want installation_invalid", exact, err)
+		}
+		if err := escaped.RestoreIdleNames(journal); err != ReasonInstallationInvalid {
+			t.Fatalf("escaped idle restore returned %v, want installation_invalid", err)
+		}
+		if checks != before {
+			t.Fatal("escaped idle names reached the operation proof")
+		}
+	})
 }
 
 func TestUpdateSessionHandoffSettlementScope(t *testing.T) {

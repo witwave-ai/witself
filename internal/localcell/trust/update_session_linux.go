@@ -35,9 +35,13 @@ type UpdateSession struct {
 	HostSession UpdateHostSession
 	Observe     func() (UpdateObservation, error)
 	// Names read the entry and the binding against the target's signed member.
-	ObserveNames  func(expected UpdateObservation, source, target string, member update.HostMember) (update.NextVersion, update.NextVersion, error)
-	SettleHandoff func(UpdateObservation) UpdateHandoffSettlement
-	Revalidate    func(expected HandoffJournal) error
+	ObserveNames func(expected UpdateObservation, source, target string, member update.HostMember) (update.NextVersion, update.NextVersion, error)
+	// LookIdleNames returns false with no error when the names can be restored.
+	LookIdleNames func(expected HandoffJournal) (exact bool, err error)
+	// RestoreIdleNames settles exact names, restores eligible names, and rereads both.
+	RestoreIdleNames func(expected HandoffJournal) error
+	SettleHandoff    func(UpdateObservation) UpdateHandoffSettlement
+	Revalidate       func(expected HandoffJournal) error
 	// Projection requires a signed member when it relies on the target entry.
 	ProjectEntry       func(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error
 	ProjectBinding     func(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error
@@ -99,6 +103,7 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 	return work(UpdateSession{
 		HostSession: s,
 		Observe:     s.observe, ObserveNames: s.observeNames, Revalidate: s.revalidate,
+		LookIdleNames: s.lookIdleNames, RestoreIdleNames: s.restoreIdleNames,
 		SettleHandoff: s.settleHandoff,
 		ProjectEntry:  s.projectEntry, ProjectBinding: s.projectBinding,
 		PublishActivationIntent: s.publishActivationIntent, PublishActivationCommit: s.publishActivationCommit,
