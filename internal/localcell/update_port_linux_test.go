@@ -442,6 +442,47 @@ func TestCommandUpdateNormalize(t *testing.T) {
 	}))
 }
 
+func (f commandSwitchTestFixture) withCommandAbortTestPort(ctx context.Context, pair *UpdateHold, marker *trust.InstallationHold,
+	sessionPair trust.UpdateOperationPair, use func(port.Local, trust.UpdateSession) error,
+) error {
+	return trust.WithUpdateSession(ctx, marker, sessionPair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		return f.cell.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			return use(local, session)
+		})
+	})
+}
+
+func TestCommandUpdateDecideAbort(t *testing.T) {
+	f := newCommandSwitchTestFixture(t)
+	ctx := t.Context()
+	updateHoldCheck(t, os.WriteFile(f.cell.path("journal", "maintenance.json"), updateMaintenanceBytes(f.preparation.Fence), 0o600))
+	prep, plan, err := f.readUpdatePreparationSet(ctx, f.dir)
+	updateHoldCheck(t, err)
+	evidence := updateEvidenceFixture{updateProgressFixture: f.updateProgressFixture, plan: plan}
+	selection := evidence.selection(update.HandoffPreStaged, false, updateProgressObservation{})
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, f.marker, f.hold, f.marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		return f.cell.WithCommandUpdate(ctx, f.hold, f.marker, session.HostSession, func(local port.Local) error {
+			if local.DecideAbort == nil {
+				t.Fatal("command port has no abort decision member")
+			}
+			if err := local.DecideAbort(ctx, f.want.Subject, func(image port.Switch) (update.HandoffSelection, error) {
+				assertCommandSwitch(t, image, f.want, nil)
+				return selection, nil
+			}); err != nil {
+				t.Fatalf("DecideAbort refused the zero-event update: %v", err)
+			}
+			want := updateAbortDecision{Operation: prep.OperationID, Generation: prep.Fence.Generation,
+				Selected: plan.SourceGeneration, Revision: prep.StopEpoch, Reason: updateAbortFailedStep}
+			var got updateAbortDecision
+			present, err := readUpdateDisposalRecord(ctx, filepath.Join(f.dir, updateAbortName), &got)
+			if !present || err != nil || got != want {
+				t.Fatal("DecideAbort did not write the expected zero-event abort record")
+			}
+			return nil
+		})
+	}))
+}
+
 func TestCommandUpdateCopyMembers(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	t.Setenv("DSH_HOME", t.TempDir())

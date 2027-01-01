@@ -17,6 +17,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/bridge"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 	"github.com/witwave-ai/witself/internal/localcell/update/run"
 )
@@ -1053,6 +1054,409 @@ func TestDiscardWithCommandSwitch(t *testing.T) {
 		journal, good := result.Observed.SettledHandoff(result.Settled)
 		if !good || journal.Generations[f.want.Target].State != "faulted" || journal.Revision != f.journal.Revision+2 {
 			t.Fatal("discard and the real switch reading did not preserve a proved fault")
+		}
+		return nil
+	}))
+}
+
+// The discard driver keeps its comparison private. Use the same bridge here to
+// judge each switch the store supplies, with the journal settled by the driver.
+func judgeCommandAbort(result run.DiscardResult) func(port.Switch) (update.HandoffSelection, error) {
+	return func(seen port.Switch) (update.HandoffSelection, error) {
+		journal, good := result.Observed.SettledHandoff(result.Settled)
+		if !good {
+			return update.HandoffSelection{}, errors.New("abort test journal is unsettled")
+		}
+		old, err := trust.DecodeSavedHandoff(seen.Before)
+		if err != nil {
+			return update.HandoffSelection{}, err
+		}
+		record, err := trust.LoadGeneration(result.Observed.Root, seen.Source)
+		if err != nil {
+			return update.HandoffSelection{}, err
+		}
+		source, err := trust.HandoffSignedHost(record)
+		if err != nil {
+			return update.HandoffSelection{}, err
+		}
+		compared, reason := bridge.Handoff(bridge.HandoffPlan{
+			Old: old, Source: seen.Source, Target: seen.Target, Limit: seen.Limit,
+			TargetAnchor: trust.HandoffAnchor{Document: seen.Document, Installed: seen.Installed},
+		}, journal, bridge.HandoffEvidence{
+			Root: result.Observed.Root, Trust: result.Observed.Trust, Source: source,
+			Count: seen.Count, Binding: seen.Binding,
+			Target: trust.HandoffHostMember{
+				Generation: seen.Target, Document: seen.Document, Path: seen.Member.Path,
+				Role: seen.Member.Role, Digest: seen.Member.Digest, Size: seen.Member.Size,
+			},
+		})
+		if reason != "" {
+			return update.HandoffSelection{}, errors.New(string(reason))
+		}
+		return compared.Projection(), nil
+	}
+}
+
+func (f commandSwitchTestFixture) checkFaultedAbortRecord(t *testing.T) []byte {
+	t.Helper()
+	path := filepath.Join(f.dir, updateAbortName)
+	var got updateAbortDecision
+	present, err := readUpdateDisposalRecord(t.Context(), path, &got)
+	updateHoldCheck(t, err)
+	want := updateAbortDecision{
+		Operation: f.want.Subject.ID, Generation: f.want.Subject.Generation, Selected: f.want.Source,
+		Events: 16, Revision: f.journal.Revision + 2, Reason: "consent to discard",
+	}
+	if !present || got != want {
+		t.Fatal("abort record did not select the source with consent, sixteen events, and the faulted revision")
+	}
+	data, err := os.ReadFile(path)
+	updateHoldCheck(t, err)
+	return data
+}
+
+func TestDecideAbortAfterDiscard(t *testing.T) {
+	f := newCommandSwitchTestFixture(t)
+	f.seedIntent(t)
+	ctx := t.Context()
+	var consent update.DiscardConsent
+	var written []byte
+	updateHoldCheck(t, f.withCommandAbortTestPort(ctx, f.hold, f.marker, f.hold, func(local port.Local, session trust.UpdateSession) error {
+		result, err := run.Discard(ctx, ctx, local, session, run.DiscardRequest{
+			Operation: f.want.Subject.ID, Confirmation: "discard-pending-update",
+		})
+		updateHoldCheck(t, err)
+		if result.Read != update.DiscardReadHappened {
+			t.Fatal("discard did not prove the fault")
+		}
+		consent = result.Consent
+		judge := judgeCommandAbort(result)
+		checks := 0
+		updateHoldCheck(t, local.DecideAbort(ctx, result.Switch.Subject, func(seen port.Switch) (update.HandoffSelection, error) {
+			checks++
+			return judge(seen)
+		}))
+		if checks < 2 {
+			t.Fatal("record writer did not recheck the handoff judgment")
+		}
+		written = f.checkFaultedAbortRecord(t)
+		updateHoldCheck(t, local.DecideAbort(ctx, result.Switch.Subject, judge))
+		if !slices.Equal(f.checkFaultedAbortRecord(t), written) {
+			t.Fatal("repeating the decision in the same hold changed the record bytes")
+		}
+		return nil
+	}))
+	updateHoldCheck(t, f.hold.Close())
+	updateHoldCheck(t, f.marker.Close())
+
+	marker, pair := commandUpdateTestHolds(t, f.cell)
+	updateHoldCheck(t, f.withCommandAbortTestPort(ctx, pair, marker, pair, func(local port.Local, session trust.UpdateSession) error {
+		result, err := run.ReadDiscarded(ctx, local, session, consent)
+		updateHoldCheck(t, err)
+		if result.Read != update.DiscardReadHappened {
+			t.Fatal("fresh holds did not recover the faulted decision")
+		}
+		updateHoldCheck(t, local.DecideAbort(ctx, result.Switch.Subject, judgeCommandAbort(result)))
+		if !slices.Equal(f.checkFaultedAbortRecord(t), written) {
+			t.Fatal("repeating the decision under fresh holds changed the record bytes")
+		}
+		return nil
+	}))
+}
+
+func TestDecideAbortAfterUnprovedDiscard(t *testing.T) {
+	for _, row := range []struct {
+		name     string
+		wantRead update.DiscardReadback
+	}{
+		{"faulted", update.DiscardReadHappened},
+		{"activating", update.DiscardReadStillBound},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newCommandSwitchTestFixture(t)
+			binding := f.seedIntent(t)
+			ctx := t.Context()
+			consent, reason := update.ConsentToDiscard(f.want.Subject.ID, "discard-pending-update", update.DiscardOperation(f.want.Subject))
+			if reason != update.DiscardConsentGranted {
+				t.Fatal("fixture did not obtain consent")
+			}
+			if row.wantRead == update.DiscardReadHappened {
+				predecessor := trust.HandoffPredecessor{Generation: f.want.Source, Revision: f.journal.Generations[f.want.Source].Revision}
+				intent, err := trust.HandoffUpdateIntent(f.journal, predecessor, f.want.Target, update.BindingCommitment(binding))
+				updateHoldCheck(t, err)
+				image := discardTestFixture{cell: f.cell, image: intent, switchAt: f.want}
+				want := image.faultedBytes(t)
+				cut := errors.New("test cut before payload directory sync")
+				reached := false
+				pair := discardTestCutPair{f.hold, func() error {
+					if !reached && image.journalBytes(t) == want {
+						reached = true
+						return cut
+					}
+					return nil
+				}}
+				err = f.withCommandAbortTestPort(ctx, f.hold, f.marker, pair, func(local port.Local, session trust.UpdateSession) error {
+					result, err := run.Discard(ctx, ctx, local, session, run.DiscardRequest{
+						Operation: f.want.Subject.ID, Confirmation: "discard-pending-update",
+					})
+					stages := result.Publication.Publication.Stages
+					if err != cut || result.Read != update.DiscardReadUnknown || result.Publication.Outcome != trust.UpdateSwitchUnproved ||
+						!stages.Renamed || !stages.ParentOpened || stages.ParentSynced || result.Consent != consent {
+						t.Fatal("cut did not leave a renamed and unproved fault with the original consent")
+					}
+					return err
+				})
+				if !reached || err != cut || image.journalBytes(t) != want {
+					t.Fatal("cut did not preserve the faulted bytes for a later holder")
+				}
+			}
+			updateHoldCheck(t, f.hold.Close())
+			updateHoldCheck(t, f.marker.Close())
+			marker, pair := commandUpdateTestHolds(t, f.cell)
+			updateHoldCheck(t, f.withCommandAbortTestPort(ctx, pair, marker, pair, func(local port.Local, session trust.UpdateSession) error {
+				result, err := run.ReadDiscarded(ctx, local, session, consent)
+				updateHoldCheck(t, err)
+				if result.Read != row.wantRead {
+					t.Fatalf("later holder readback = %d, want %d", result.Read, row.wantRead)
+				}
+				err = local.DecideAbort(ctx, result.Switch.Subject, judgeCommandAbort(result))
+				if row.wantRead == update.DiscardReadHappened {
+					updateHoldCheck(t, err)
+					f.checkFaultedAbortRecord(t)
+				} else {
+					if err != errUpdateRecoverySelection {
+						t.Fatalf("activating journal decision = %v, want direction refusal", err)
+					}
+					requireNoCommandAbortFile(t, filepath.Join(f.dir, updateAbortName))
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func requireNoCommandAbortFile(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("%s is still present or could not be checked: %v", filepath.Base(path), err)
+	}
+}
+
+func commandAbortOldProjection(plan updatePlan, prep updatePreparation) update.HandoffSelection {
+	old := update.HandoffProjection{
+		Revision: prep.StopEpoch, Other: plan.OtherRows,
+		Source: update.HandoffRow{Generation: plan.SourceGeneration, Entry: plan.SourceEntry, State: "activated", Receipt: plan.SourceReceipt},
+	}
+	return update.HandoffSelection{Current: old, Old: old, Meaning: update.HandoffOld, Revision: old.Revision}
+}
+
+func TestCommandAbortSteps(t *testing.T) {
+	f := newDisposalFixture(t, nil)
+	c, ctx := f.store.cell, t.Context()
+	root := filepath.Dir(f.copyDir)
+	prep, plan, err := f.store.readUpdatePreparationSet(ctx, root)
+	updateHoldCheck(t, err)
+	writeRemainderFile(t, c.path("journal", "maintenance.json"), updateMaintenanceBytes(prep.Fence))
+	f.seedCopy(t)
+	reserve := filepath.Join(root, "reserve")
+	block, err := updateReserveVolume(f.store.hold.directories[0])
+	if errors.Is(err, errUpdateReserveUnsupported) {
+		t.Skip("reserve disposal needs the supported extent filesystem")
+	}
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, f.store.createUpdateReserve(ctx, f.key, block, plan.ReservedBytes, plan.SettlementBytes))
+	reserveBefore := keptRemainderRecords(t, reserve)
+	scope := updateCommandScope{store: &f.store, ctx: ctx}
+	subject := port.Subject{ID: f.key.operation, Generation: f.key.generation}
+	judge := func(seen port.Switch) (update.HandoffSelection, error) {
+		if seen.Subject != subject || seen.Count != 0 || seen.Later {
+			t.Fatal("abort step supplied the wrong subject, progress count, or later marker")
+		}
+		return commandAbortOldProjection(plan, prep), nil
+	}
+	before := updateHoldTree(t, c)
+	if err := scope.backOutCommandAbort(ctx, subject, judge); err != errUpdateRecoverySelection {
+		t.Fatalf("backout before the abort record = %v, want direction refusal", err)
+	}
+	updateHoldUnchanged(t, c, before)
+	if err := scope.releaseCommandAbort(ctx, subject, judge); err != errUpdateRecoverySelection {
+		t.Fatalf("reserve release before the abort record = %v, want direction refusal", err)
+	}
+	updateHoldUnchanged(t, c, before)
+
+	if err := scope.decideCommandAbort(ctx, subject, judge); err != nil {
+		t.Fatalf("decision step failed before writing the abort record: %v", err)
+	}
+	abortPath := filepath.Join(root, updateAbortName)
+	var decision updateAbortDecision
+	present, err := readUpdateDisposalRecord(ctx, abortPath, &decision)
+	updateHoldCheck(t, err)
+	if !present || decision != f.decision {
+		t.Fatal("decision step did not write the old-image abort record")
+	}
+	after := updateHoldTree(t, c)
+	rel, err := filepath.Rel(filepath.Dir(c.cfg.Root), abortPath)
+	updateHoldCheck(t, err)
+	delete(after, rel)
+	directory := filepath.Dir(rel)
+	changed := after[directory]
+	changed.ctime, changed.mtime = before[directory].ctime, before[directory].mtime
+	after[directory] = changed
+	if !maps.Equal(before, after) {
+		t.Fatal("decision step changed more than the abort record")
+	}
+
+	if err := scope.backOutCommandAbort(ctx, subject, judge); err != nil {
+		t.Fatalf("backout did not reach complete disposal: %v", err)
+	}
+	requireNoCommandAbortFile(t, f.copyDir)
+	requireRemainderComplete(t, f)
+	if !maps.Equal(reserveBefore, keptRemainderRecords(t, reserve)) {
+		t.Fatal("backout changed the retained reserve")
+	}
+	if err := scope.releaseCommandAbort(ctx, subject, judge); err != nil {
+		t.Fatalf("reserve release after complete disposal failed: %v", err)
+	}
+	requireNoCommandAbortFile(t, reserve)
+	requireRemainderComplete(t, f)
+}
+
+func TestCommandAbortReadRefusals(t *testing.T) {
+	f := newDisposalFixture(t, nil)
+	ctx := t.Context()
+	prep, plan, err := f.store.readUpdatePreparationSet(ctx, filepath.Dir(f.copyDir))
+	updateHoldCheck(t, err)
+	scope := updateCommandScope{store: &f.store, ctx: ctx}
+	subject := port.Subject{ID: f.key.operation, Generation: f.key.generation}
+	valid := commandAbortOldProjection(plan, prep)
+	marked := errors.New("test handoff judgment failed")
+	for _, row := range []struct {
+		name  string
+		judge func(port.Switch) (update.HandoffSelection, error)
+		want  error
+		calls int
+		tail  updateTxnTail
+	}{
+		{"judge_error", func(port.Switch) (update.HandoffSelection, error) { return valid, marked }, marked, 1, updateTxnCleanTail},
+		{"foreign_source_entry", func(port.Switch) (update.HandoffSelection, error) {
+			foreign := valid
+			foreign.Current.Source.Entry = update.Digest([]byte("another source entry"))
+			return foreign, nil
+		}, errUpdateRecoverySelection, 1, updateTxnCleanTail},
+		{"nil_judge", nil, errUpdateStoreScope, 0, updateTxnCleanTail},
+		{"torn_progress", func(port.Switch) (update.HandoffSelection, error) {
+			return valid, nil
+		}, errUpdateProgress, 1, updateTxnTornTail},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var got updateTxnSelection
+			var readErr error
+			calls := 0
+			err := scope.withCommandAbortStep(ctx, subject, row.judge, func(
+				_ updateStore, _ context.Context, _ updateTxnKey, read func(updateProgressObservation) (updateTxnSelection, error),
+			) error {
+				calls++
+				if row.judge == nil {
+					return nil
+				}
+				got, readErr = read(updateProgressObservation{
+					progress: updateTxnProgress{head: updateTxnLink{id: plan.IntentID}, tail: row.tail},
+				})
+				return readErr
+			})
+			if calls != row.calls {
+				t.Fatalf("store step calls = %d, want %d", calls, row.calls)
+			}
+			if err != row.want || row.calls > 0 && readErr != row.want || got != (updateTxnSelection{}) {
+				t.Fatalf("abort step = %v, reader = %v, want %v without a selection", err, readErr, row.want)
+			}
+		})
+	}
+}
+
+func TestCommandAbortRereadsPreparation(t *testing.T) {
+	f := newDisposalFixture(t, nil)
+	ctx, root := t.Context(), filepath.Dir(f.copyDir)
+	prep, plan, err := f.store.readUpdatePreparationSet(ctx, root)
+	updateHoldCheck(t, err)
+	scope := updateCommandScope{store: &f.store, ctx: ctx}
+	subject := port.Subject{ID: f.key.operation, Generation: f.key.generation}
+	judgeCalls := 0
+	judge := func(port.Switch) (update.HandoffSelection, error) {
+		judgeCalls++
+		return commandAbortOldProjection(plan, prep), nil
+	}
+	err = scope.withCommandAbortStep(ctx, subject, judge, func(
+		_ updateStore, _ context.Context, _ updateTxnKey, read func(updateProgressObservation) (updateTxnSelection, error),
+	) error {
+		seen := updateProgressObservation{progress: updateTxnProgress{
+			head: updateTxnLink{id: plan.IntentID}, tail: updateTxnCleanTail,
+		}}
+		first, err := read(seen)
+		updateHoldCheck(t, err)
+		if first == (updateTxnSelection{}) {
+			t.Fatal("first read did not admit the old image")
+		}
+		writeRemainderFile(t, filepath.Join(root, updateOldJournalName), []byte("{}"))
+		second, err := read(seen)
+		if err != errUpdateStoreRecord || second != (updateTxnSelection{}) || judgeCalls != 1 {
+			t.Fatal("second read reused the first switch after the saved journal changed")
+		}
+		return nil
+	})
+	updateHoldCheck(t, err)
+}
+
+func TestCommandAbortRefusesAnotherSubject(t *testing.T) {
+	f := newDisposalFixture(t, nil)
+	ctx := t.Context()
+	scope := updateCommandScope{store: &f.store, ctx: ctx}
+	before := updateHoldTree(t, f.store.cell)
+	for _, row := range []struct {
+		name    string
+		subject port.Subject
+	}{
+		{"operation", port.Subject{ID: "update_other", Generation: f.key.generation}},
+		{"generation", port.Subject{ID: f.key.operation, Generation: f.key.generation + 1}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			err := scope.decideCommandAbort(ctx, row.subject, func(port.Switch) (update.HandoffSelection, error) {
+				t.Fatal("foreign subject reached the judge")
+				return update.HandoffSelection{}, nil
+			})
+			if err != errUpdateReserveInvalid {
+				t.Fatalf("foreign subject = %v, want the operation authentication refusal", err)
+			}
+			updateHoldUnchanged(t, f.store.cell, before)
+		})
+	}
+}
+
+func TestCommandAbortRejectsReentrantRead(t *testing.T) {
+	f := newCommandSwitchTestFixture(t)
+	f.seedIntent(t)
+	ctx := t.Context()
+	updateHoldCheck(t, f.withCommandAbortTestPort(ctx, f.hold, f.marker, f.hold, func(local port.Local, session trust.UpdateSession) error {
+		_, err := run.Discard(ctx, ctx, local, session, run.DiscardRequest{
+			Operation: f.want.Subject.ID, Confirmation: "discard-pending-update",
+		})
+		updateHoldCheck(t, err)
+		before := updateHoldTree(t, f.cell)
+		err = local.DecideAbort(ctx, f.want.Subject, func(port.Switch) (update.HandoffSelection, error) {
+			seen, err := local.ReadSwitch(ctx, f.want.Subject)
+			if err != errUpdateCommandUnavailable || seen != (port.Switch{}) {
+				t.Fatal("abort judge could reenter the command scope")
+			}
+			return update.HandoffSelection{}, err
+		})
+		if err != errUpdateCommandUnavailable {
+			t.Fatalf("abort step returned %v, want the nested read refusal", err)
+		}
+		updateHoldUnchanged(t, f.cell, before)
+		seen, err := local.ReadSwitch(ctx, f.want.Subject)
+		updateHoldCheck(t, err)
+		if seen.Subject != f.want.Subject || seen.Count != 16 {
+			t.Fatal("rejected reentry made the command scope unusable")
 		}
 		return nil
 	}))

@@ -108,16 +108,22 @@ type Prepared struct {
 // Local provides the local observations and effects scoped to one command callback.
 type Local struct {
 	Recovery
-	ReadSwitch         func(context.Context, Subject) (Switch, error)
-	ReadClaims         func(context.Context) (map[string]update.StageMember, error)
-	ReadVolume         func(context.Context) (Volume, error)
-	ReadSource         func(context.Context, Source) (Layouts, error)
-	WriteStageClaim    func(context.Context, update.StageClaim) error
-	IssueStageTicket   func(context.Context, []update.StageClaim, update.StageObservation) error
-	SettleStageTicket  func(context.Context, string) (update.StageMember, error)
-	SweepStageRecord   func(context.Context, string, update.StageObservation) error
-	ConsumeStageClaim  func(context.Context, update.StageClaim, update.StageObservation) error
-	AdvanceStageTicket func(context.Context, string, update.StageObservation) error
+	ReadSwitch func(context.Context, Subject) (Switch, error)
+	// Each abort step asks its judge to compare freshly settled facts with the
+	// already durable journal. The judge runs inside the step's scope and
+	// cannot call another port member.
+	DecideAbort         func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
+	BackOut             func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
+	DisposeAbortReserve func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
+	ReadClaims          func(context.Context) (map[string]update.StageMember, error)
+	ReadVolume          func(context.Context) (Volume, error)
+	ReadSource          func(context.Context, Source) (Layouts, error)
+	WriteStageClaim     func(context.Context, update.StageClaim) error
+	IssueStageTicket    func(context.Context, []update.StageClaim, update.StageObservation) error
+	SettleStageTicket   func(context.Context, string) (update.StageMember, error)
+	SweepStageRecord    func(context.Context, string, update.StageObservation) error
+	ConsumeStageClaim   func(context.Context, update.StageClaim, update.StageObservation) error
+	AdvanceStageTicket  func(context.Context, string, update.StageObservation) error
 	// AdmitCold checks the stopped source after the caller has admitted its pair.
 	// The registration reader reports two empty paths for proved absence.
 	AdmitCold func(context.Context, func(context.Context) (string, string, error)) error

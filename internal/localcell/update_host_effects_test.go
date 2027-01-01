@@ -51,7 +51,10 @@ var hostEffectRefusals = []hostEffectCheck{
 	{hostEffectName{"update_copy_port_linux.go", "copyCommandCold"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_copy_port_linux.go", "finishCommandCopy"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_copy_port_linux.go", "startCommandCopy"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
+	{hostEffectName{updateDiscardFile, "backOutCommandAbort"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
+	{hostEffectName{updateDiscardFile, "decideCommandAbort"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{updateDiscardFile, "readCommandSwitch"}, "s.store.heldByStartingHost()", "port.Switch{}, errUpdateStartingHost"},
+	{hostEffectName{updateDiscardFile, "releaseCommandAbort"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_health_linux.go", "withUpdateHealth"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_log.go", "acknowledgeUpdateMaintenance"}, "s.heldByStartingHost()", "updateFenceAcknowledgment{}, errUpdateStartingHost"},
 	{hostEffectName{"update_log.go", "openUpdateLog"}, "s.heldByStartingHost()", "updateLog{}, errUpdateStartingHost"},
@@ -254,7 +257,7 @@ var hostEffectOpenByFile = map[string]string{
 		removeUpdatePGSettings
 	`,
 	"update_prefix_linux.go":     "readUpdateOpening normalizeCommandOpening settleCommandOpening",
-	updateDiscardFile:            "readCommandSwitchPreparation",
+	updateDiscardFile:            "readCommandSwitchPreparation withCommandAbortStep",
 	"update_private_pg_linux.go": "updatePrivatePGOrigin updatePrivatePGLaunchedHere",
 	"update_process_linux.go":    "updateProcessHolds",
 	"update_progress.go":         "settleUpdateProgress",
@@ -386,6 +389,7 @@ var hostEffectCommandAssembly = hostEffectName{"update_port_linux.go", "WithComm
 
 var hostEffectCommandMembers = map[string]bool{
 	"readUpdateSource": true, "admitUpdateCold": true, "reapCommandPreparations": true, "readCommandSwitch": true,
+	"decideCommandAbort": true, "backOutCommandAbort": true, "releaseCommandAbort": true,
 	"prepareCommandUpdate": true, "openCommandUpdate": true, "beginCommandUpdate": true, "quiesceCommandUpdate": true,
 	"startCommandCopy": true, "copyCommandCold": true, "finishCommandCopy": true,
 	"writeCommandStageClaim": true, "issueCommandStageTicket": true, "settleCommandStageTicket": true,

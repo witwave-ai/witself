@@ -140,6 +140,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical (updateStore).readUpdatePhysicalReserve
 (*updateCommandScope).readCommandSwitch (updateStore).readCommandSwitchPreparation commandSwitch updateSwitchLater
 (updateStore).readPhysicalUpdateMoveTicket (updateStore).readUpdatePostgresStopState
+(*updateCommandScope).decideCommandAbort (*updateCommandScope).backOutCommandAbort (*updateCommandScope).releaseCommandAbort (*updateCommandScope).withCommandAbortStep
 (*startingUpdateHold).RevalidateInstallation (*startingUpdateHold).RevalidateHostSession (updateStore).checkStartingHold
 (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 WithUpdateOperation updateOperation
@@ -1048,7 +1049,11 @@ update_forward_pg_linux.go
 	(updateStore).readUpdateForwardPassword (*updateCopySession).readCopyMember (*updateCopySession).readUpdateTicketInventory
 update_discard_linux.go
 	import context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os path/filepath
+	(*updateCommandScope).backOutCommandAbort (*updateCommandScope).withCommandAbortStep (updateStore).backOutUpdate
+	(*updateCommandScope).decideCommandAbort (*updateCommandScope).withCommandAbortStep (updateStore).decideUpdateAbort
 	(*updateCommandScope).readCommandSwitch (*Cell).observeUpdateProgressPrefix (*Cell).readUpdateOpening (*updateCommandScope).withCommandRead (updateStore).readCommandSwitchPreparation commandSwitch updateSwitchLater
+	(*updateCommandScope).releaseCommandAbort (*updateCommandScope).withCommandAbortStep (updateStore).disposeUpdateAbortReserve
+	(*updateCommandScope).withCommandAbortStep (*updateCommandScope).withCommandRead (updateStore).readCommandSwitchPreparation commandSwitch updateTxnScan
 	(updateStore).readCommandSwitchPreparation (updateStore).readUpdatePreparationSet readUpdateStoreBytes
 	commandSwitch updateTxnSwitchBinding
 update_dispose_linux.go
@@ -1187,7 +1192,7 @@ update_physical_read_linux.go
 	updatePhysicalPrograms updatePGPermitRole
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
-	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).beginCommandUpdate x2 (*updateCommandScope).checkCommandCopyRoom x2 (*updateCommandScope).checkCommandMigrationRoom x2 (*updateCommandScope).checkCommandStageRoom x2 (*updateCommandScope).checkCommandSweptRoom x2 (*updateCommandScope).copyCommandCold x2 (*updateCommandScope).finishCommandCopy x2 (*updateCommandScope).openCommandUpdate x2 (*updateCommandScope).prepareCommandUpdate x2 (*updateCommandScope).quiesceCommandUpdate x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPhysical x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandSwitch x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).recheckCommandSource x2 (*updateCommandScope).reapCommandPreparations x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).startCommandCopy x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
+	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).beginCommandUpdate x2 (*updateCommandScope).backOutCommandAbort x2 (*updateCommandScope).checkCommandCopyRoom x2 (*updateCommandScope).checkCommandMigrationRoom x2 (*updateCommandScope).checkCommandStageRoom x2 (*updateCommandScope).checkCommandSweptRoom x2 (*updateCommandScope).copyCommandCold x2 (*updateCommandScope).decideCommandAbort x2 (*updateCommandScope).finishCommandCopy x2 (*updateCommandScope).openCommandUpdate x2 (*updateCommandScope).prepareCommandUpdate x2 (*updateCommandScope).quiesceCommandUpdate x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPhysical x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandSwitch x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).recheckCommandSource x2 (*updateCommandScope).reapCommandPreparations x2 (*updateCommandScope).releaseCommandAbort x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).startCommandCopy x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
 	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
 	(*updateCommandScope).checkCommandScope (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2

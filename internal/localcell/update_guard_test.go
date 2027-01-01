@@ -2933,6 +2933,9 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 	}{
 		{"decision", "./update", storeForbidden, [][]string{{"nextAbort", "NextRecordAbort", "NextSettleRemainder"}, {"nextSettlement", "nextAbort", "NextDisposeReserve"}}},
 		{"store", ".", storeForbidden, [][]string{
+			{"decideCommandAbort", "withCommandAbortStep", "decideUpdateAbort"},
+			{"backOutCommandAbort", "withCommandAbortStep", "backOutUpdate"},
+			{"releaseCommandAbort", "withCommandAbortStep", "disposeUpdateAbortReserve"},
 			{"decideUpdateAbort", "settleUpdateProgress", "recordUpdateAbort"},
 			{"recordUpdateAbort", "writeUpdateDisposalRecord", "saveUpdatePrivateRecord"},
 			{"readUpdateDisposal", "syncUpdateDisposalRecord", "readUpdateDisposalRecords"},
@@ -2969,9 +2972,9 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 		name, file, receiver, function, call string
 		roots                                []string
 	}{
-		{"abort_step_with_staging", "update_abort_linux.go", "updateStore", "decideUpdateAbort", `s.settleUpdateStageOpener(ctx, "")`, []string{"decideUpdateAbort"}},
-		{"remainder_with_staging", "update_remainder_linux.go", "updateDisposalSession", "settleUpdateRemainder", `d.store.settleUpdateStageOpener(d.ctx, "")`, []string{"settleUpdateRemainder"}},
-		{"abort_departure_with_staging", "update_remainder_linux.go", "updateDisposalSession", "readUpdateAbortDeparture", `d.store.settleUpdateStageOpener(d.ctx, "")`, []string{"backOutUpdate", "disposeUpdateAbortReserve"}},
+		{"abort_step_with_staging", "update_abort_linux.go", "updateStore", "decideUpdateAbort", `s.settleUpdateStageOpener(ctx, "")`, []string{"decideUpdateAbort", "decideCommandAbort"}},
+		{"remainder_with_staging", "update_remainder_linux.go", "updateDisposalSession", "settleUpdateRemainder", `d.store.settleUpdateStageOpener(d.ctx, "")`, []string{"settleUpdateRemainder", "backOutCommandAbort"}},
+		{"abort_departure_with_staging", "update_remainder_linux.go", "updateDisposalSession", "readUpdateAbortDeparture", `d.store.settleUpdateStageOpener(d.ctx, "")`, []string{"backOutUpdate", "disposeUpdateAbortReserve", "backOutCommandAbort", "releaseCommandAbort"}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			source := strings.ReplaceAll(sources[row.file], "\r\n", "\n")

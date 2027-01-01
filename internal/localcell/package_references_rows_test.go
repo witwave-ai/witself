@@ -1270,6 +1270,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 				}
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
 				portDeclaration := updateCommandPortDeclaration(path, owner, node)
+				abortPortEntries := updateCommandAbortEntries(path, owner, node)
 				faultSessionEntry := updateSessionMemberReferences(path, owner, node, "FaultBound", "faultBound")
 				stageMeasurementEntry := updateSessionMemberReferences(path, owner, node, "MeasureUpdateStage", "measureUpdateStage")
 				faultMethod := path == updateFaultFile && owner == updateFaultOwner
@@ -1338,6 +1339,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = true
 					case updateCommandEntryName:
 						referenced = path != updateCommandFile || owner != "(*Cell).WithCommandUpdate" || !isFunction || id != function.Name
+					case "DecideAbort", "BackOut", "DisposeAbortReserve":
+						referenced = !abortPortEntries[id] && (path != updateCommandPortLocal || owner != "Local")
 					case updateStartingEntryName:
 						referenced = path != updateStartingFile || owner != "(*Cell).WithStartingUpdate" || !isFunction || id != function.Name
 					case "WithUpdateOperation":
@@ -3265,6 +3268,35 @@ func updateCommandPortDeclaration(path, owner string, node ast.Node) map[*ast.Id
 		}
 	}
 	return nil
+}
+
+func updateCommandAbortEntries(path, owner string, node ast.Node) map[*ast.Ident]bool {
+	if path != updateCommandFile || owner != "(*Cell).WithCommandUpdate" {
+		return nil
+	}
+	methods := map[string]string{
+		"DecideAbort":         "scope.decideCommandAbort",
+		"BackOut":             "scope.backOutCommandAbort",
+		"DisposeAbortReserve": "scope.releaseCommandAbort",
+	}
+	allowed := make(map[*ast.Ident]bool, len(methods))
+	ast.Inspect(node, func(node ast.Node) bool {
+		literal, ok := node.(*ast.CompositeLit)
+		if !ok || types.ExprString(literal.Type) != "port.Local" {
+			return true
+		}
+		for _, element := range literal.Elts {
+			field, ok := element.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			if name, ok := field.Key.(*ast.Ident); ok && methods[name.Name] == types.ExprString(field.Value) {
+				allowed[name] = true
+			}
+		}
+		return false
+	})
+	return allowed
 }
 
 func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {

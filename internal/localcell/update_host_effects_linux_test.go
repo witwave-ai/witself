@@ -245,6 +245,15 @@ func TestStartingUpdateFirstEffectChecks(t *testing.T) {
 			assertStartingUpdateZero(t, got)
 			return err
 		}},
+		{"decideCommandAbort", func(t *testing.T) error {
+			return scope.decideCommandAbort(t.Context(), updateOpeningObservation{}.Subject, nil)
+		}},
+		{"backOutCommandAbort", func(t *testing.T) error {
+			return scope.backOutCommandAbort(t.Context(), updateOpeningObservation{}.Subject, nil)
+		}},
+		{"releaseCommandAbort", func(t *testing.T) error {
+			return scope.releaseCommandAbort(t.Context(), updateOpeningObservation{}.Subject, nil)
+		}},
 		{"admitUpdateCold", func(t *testing.T) error {
 			return scope.admitUpdateCold(t.Context(), nil, nil)
 		}},

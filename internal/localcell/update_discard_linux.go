@@ -12,6 +12,62 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
 
+func (s *updateCommandScope) decideCommandAbort(ctx context.Context, subject port.Subject, judge func(port.Switch) (update.HandoffSelection, error)) error {
+	if s.store.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
+	return s.withCommandAbortStep(ctx, subject, judge, updateStore.decideUpdateAbort)
+}
+
+func (s *updateCommandScope) backOutCommandAbort(ctx context.Context, subject port.Subject, judge func(port.Switch) (update.HandoffSelection, error)) error {
+	if s.store.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
+	return s.withCommandAbortStep(ctx, subject, judge, updateStore.backOutUpdate)
+}
+
+func (s *updateCommandScope) releaseCommandAbort(ctx context.Context, subject port.Subject, judge func(port.Switch) (update.HandoffSelection, error)) error {
+	if s.store.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
+	return s.withCommandAbortStep(ctx, subject, judge, updateStore.disposeUpdateAbortReserve)
+}
+
+func (s *updateCommandScope) withCommandAbortStep(
+	ctx context.Context, subject port.Subject, judge func(port.Switch) (update.HandoffSelection, error),
+	step func(updateStore, context.Context, updateTxnKey, func(updateProgressObservation) (updateTxnSelection, error)) error,
+) error {
+	if judge == nil {
+		return errUpdateStoreScope
+	}
+	return s.withCommandRead(ctx, func() error {
+		store := *s.store
+		key := updateTxnKey{store.scope.InstallationID, subject.ID, subject.Generation}
+		return step(store, ctx, key, func(seen updateProgressObservation) (updateTxnSelection, error) {
+			dir := store.cell.path("journal", "updates", key.operation)
+			input, err := store.readCommandSwitchPreparation(ctx, dir)
+			if err != nil {
+				return updateTxnSelection{}, err
+			}
+			intent := input.plan.updatePlanIntent(input.updatePreparation)
+			txn := updateTxnSubject{intent.id, key, input.updateTxnOwner()}
+			scan, ok := updateTxnScan(txn, seen.progress)
+			if !ok {
+				return updateTxnSelection{}, errUpdateProgress
+			}
+			projected, err := judge(commandSwitch(subject, input, scan))
+			if err != nil {
+				return updateTxnSelection{}, err
+			}
+			selection, ok := updateTxnAdmitSelection(intent.handoff, projected)
+			if !ok {
+				return updateTxnSelection{}, errUpdateRecoverySelection
+			}
+			return selection, nil
+		})
+	})
+}
+
 func (s *updateCommandScope) readCommandSwitch(ctx context.Context, subject port.Subject) (port.Switch, error) {
 	if s.store.heldByStartingHost() {
 		return port.Switch{}, errUpdateStartingHost
