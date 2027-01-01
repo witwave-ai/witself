@@ -704,6 +704,12 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						t.Errorf("%s: %s", fset.PositionFor(node.Pos(), false), issue)
 					}
 				}
+				if path == updateInputFile {
+					if owner == "init" {
+						t.Errorf("%s: private set intake declares init", fset.PositionFor(node.Pos(), false))
+					}
+					checkPrivateProbeInitializer(t.Errorf, fset, node, "set intake")
+				}
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
 				entryDeclaration := path == session && owner == "WithUpdateSession" || path == host && owner == "WithUpdateHost" ||
 					path == reader && (owner == "readUpdateTrust" || owner == "revalidateUpdateJournal") ||
@@ -985,7 +991,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							slices.Contains([]string{"(*updateSession).stageEffect", "(*updateSession).observeStages", "(*updateSession).sweepStage"}, owner)
 						stageEffect := path == updateStageFile && slices.Contains([]string{"(*updateSession).stageUpdate",
 							"(*updateSession).proveStageClaim", "(*updateSession).sweepUpdateStage", "(*updateSession).stageBefore"}, owner)
-						referenced = !sweepEffect && !stageEffect && (path != session || !slices.Contains([]string{"(*updateSession).publishUpdateRecordWith",
+						setInputHolds := path == updateInputFile && owner == "(*updateSession).readUpdateInput"
+						referenced = !sweepEffect && !stageEffect && !setInputHolds && (path != session || !slices.Contains([]string{"(*updateSession).publishUpdateRecordWith",
 							"(*updateSession).settleUpdateRecord", "(*updateSession).checkPublicationEffect", "(*updateSession).settleHandoff"}, owner))
 					case "revalidateHolds":
 						referenced = (path != publication || !slices.Contains([]string{"(*managedPublicationProbe).revalidateHolds", "(*managedRecordTarget).createPending",
@@ -1042,7 +1049,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 								path == reader && owner == "UpdateObservation" || path == namesReader && slices.Contains([]string{"(UpdateObservation).ObserveNames", "(*updateSession).observeNames", "readUpdateNames"}, owner)) ||
 							path == namesReader && owner == "updateNameVersion" && slices.Contains([]string{"NextVersion", "NextOriginal", "NextResult", "NextMissingVersion", "NextNotApplicable", "NextOtherVersion"}, id.Name)
 						claimReader := path == bridge && owner == "Claims" && slices.Contains([]string{"PayloadTemporary", "OriginalSynced", "TicketSynced"}, id.Name)
-						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) || updateSweepProductionReference(path, owner, id.Name) && !claimReader
+						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) ||
+							updateSweepProductionReference(path, owner, id.Name) && !claimReader || updateInputProductionReference(path, owner, id.Name)
 					}
 					if referenced {
 						t.Errorf("%s: production reference to %s in %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
@@ -1194,6 +1202,33 @@ func TestRegistrationStartAdmissionRows(t *testing.T) {
 
 const updateSweepFile = "internal/localcell/trust/update_sweep_linux.go"
 const updateStageFile = "internal/localcell/trust/update_stage_linux.go"
+const updateInputFile = "internal/localcell/trust/update_input_linux.go"
+
+func updateInputProductionReference(path, owner, name string) bool {
+	const session = "internal/localcell/trust/update_session_linux.go"
+	switch name {
+	case "ReadUpdateInput":
+		return path != session || owner != "UpdateSession" && owner != "WithUpdateSession"
+	case "readUpdateInput":
+		return (path != session || owner != "WithUpdateSession") &&
+			(path != updateInputFile || owner != "(*updateSession).readUpdateInput")
+	case "updateInputReceipt", "inputProbe":
+		return (path != session || owner != "updateSession") && path != updateInputFile
+	case "openUpdateInput", "updateInputDirectory", "sameUpdateInput":
+		return path != updateInputFile
+	}
+	return false
+}
+
+func TestUpdateInputProductionReferenceRows(t *testing.T) {
+	for _, name := range []string{"ReadUpdateInput", "readUpdateInput", "updateInputReceipt", "inputProbe", "openUpdateInput", "updateInputDirectory", "sameUpdateInput"} {
+		t.Run(name, func(t *testing.T) {
+			if !updateInputProductionReference("internal/localcell/install/install_linux_amd64.go", "install", name) {
+				t.Fatalf("installation can reach set intake through %s", name)
+			}
+		})
+	}
+}
 
 func updateSweepInitialization(node ast.Node) string {
 	switch declaration := node.(type) {

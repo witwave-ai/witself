@@ -18,6 +18,7 @@ import (
 
 type stageCutFixture struct {
 	input    payloadFixtureInput
+	setDir   string
 	next     Generation
 	marker   *InstallationHold
 	pair     *localcell.UpdateHold
@@ -48,9 +49,9 @@ func newStageCutFixture(t *testing.T) *stageCutFixture {
 		requireInstallationPublishFixture(t, os.MkdirAll(filepath.Join(input.root, "journal", "updates", operation), 0700))
 	}
 	marker, pair := updateSessionHolds(t, input.root)
-	f := &stageCutFixture{input: input, next: next, marker: marker, pair: pair, records: map[string]update.StageMember{}}
+	f := &stageCutFixture{input: input, setDir: writeUpdateInput(t, input), next: next, marker: marker, pair: pair, records: map[string]update.StageMember{}}
 	f.request = UpdateStageRequest{
-		Operation: sweepOrigin, Maintenance: 2, Set: input.set, Components: input.components, Verifier: input.v,
+		Operation: sweepOrigin, Maintenance: 2, Set: input.set, Components: input.components,
 		Archives: archives, Budget: DefaultPayloadBudget,
 		ReadMembers: func() (map[string]update.StageMember, error) { return maps.Clone(f.records), nil },
 		WriteClaim: func(claim update.StageClaim) error {
@@ -127,14 +128,14 @@ func (f *stageCutFixture) resetHolds(t *testing.T) {
 func (f *stageCutFixture) run(t *testing.T, pair UpdateOperationPair, probe func(string) error) error {
 	t.Helper()
 	return WithUpdateSession(t.Context(), f.marker, pair, f.marker.ID(), func(s UpdateSession, state TrustState) error {
-		if err := state.Update(func(snapshot *StateSnapshot) error {
-			*snapshot = cloneState(f.next.Trust)
-			return nil
-		}); err != nil {
+		bundle, err := s.ReadUpdateInput(f.setDir, updateInputRoots(t), f.input.clock, f.next.Tag, f.next.OS, f.next.Arch)
+		if err != nil {
 			return err
 		}
 		state.(*updateSession).stageProbe = probe
-		g, err := s.StageUpdate(f.request)
+		request := f.request
+		request.Verifier = bundle.Verifier
+		g, err := s.StageUpdate(request)
 		f.stageErr = err
 		if err == nil && g.Name != f.next.Name {
 			t.Fatal("staging returned the wrong generation")
@@ -431,6 +432,9 @@ func TestUpdateStageReusesOrdinaryStagingWithoutEffects(t *testing.T) {
 	identity, err := os.Stat(journalName)
 	requireInstallationPublishFixture(t, err)
 	f.request.Set = VerifiedSet{Document: f.next.Document, Envelope: f.next.Envelope}
+	input := f.input
+	input.set = f.request.Set
+	f.setDir = writeUpdateInput(t, input)
 	f.request.Components = nil
 	for _, component := range f.next.Components {
 		f.request.Components = append(f.request.Components, component.Component)

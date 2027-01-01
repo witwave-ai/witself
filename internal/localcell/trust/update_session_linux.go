@@ -44,6 +44,9 @@ type UpdateSession struct {
 	ObserveStages      func(operations []string, members map[string]update.StageMember) (map[string]update.StageObservation, error)
 	Sweep              func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)
 	GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)
+	// ReadUpdateInput accepts a set in memory under the command's existing holds.
+	// Its archive paths are relative and keyed by their signed filenames.
+	ReadUpdateInput func(directory string, roots []PublicKey, clock Clock, expectedTag, targetOS, arch string) (SetBundle, error)
 	// StageUpdate returns a verified sealed tree. A new tree keeps its claim
 	// for a separate handoff publication.
 	StageUpdate func(UpdateStageRequest) (Generation, error)
@@ -100,7 +103,7 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 		ProjectEntry:  s.projectEntry, ProjectBinding: s.projectBinding,
 		PublishActivationIntent: s.publishActivationIntent, PublishActivationCommit: s.publishActivationCommit,
 		ObserveStages: s.observeStages, Sweep: s.sweepStage, GenerationCapacity: s.generationCapacity,
-		StageUpdate: s.stageUpdate,
+		ReadUpdateInput: s.readUpdateInput, StageUpdate: s.stageUpdate,
 	}, s)
 }
 
@@ -130,6 +133,8 @@ type updateSession struct {
 	checkOuter      func(context.Context) error
 	failed          error
 	verification    MemoryState
+	input           updateInputReceipt
+	inputProbe      func(string)
 	stageStarted    bool
 	stageProbe      func(string) error
 	projectionProbe func(string) error

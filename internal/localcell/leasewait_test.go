@@ -45,6 +45,24 @@ func TestLeaseWaitUpdateCapacity(t *testing.T) {
 	})
 }
 
+func TestLeaseWaitUpdateInput(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("trust", "update_input_linux.go"))
+	if err != nil {
+		t.Fatal("cannot read the set input source")
+	}
+	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	for _, row := range []struct{ name, proof string }{
+		{"directory_excludes_links", "Resolve: unix.RESOLVE_NO_SYMLINKS,"},
+		{"member_opens_without_waiting", "unix.Openat(parent, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if strings.Count(source, row.proof) != 1 {
+				t.Fatal("set input does not pin the expected read-only opener")
+			}
+		})
+	}
+}
+
 const leaseWaitDrillCopyOpen = `waitOutLease(ctx, last, func(string) (os.FileInfo, error) {
 			return anchor.Stat()
 		}, func() (int, error) {

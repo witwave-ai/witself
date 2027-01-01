@@ -702,6 +702,22 @@ func TestFileIdentitySourceContractUpdateLandTree(t *testing.T) {
 	}
 }
 
+func TestFileIdentitySourceContractUpdateInput(t *testing.T) {
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["trust/update_input_linux.go"]), "\r\n", "\n")
+	rows := []struct{ name, proof string }{
+		{"folder_after_reads", "unix.Lstat(directory, &named) != nil || !sameUpdateInput(dir.stat, named)"},
+		{"opened_member_matches_name", "unix.Fstat(fd, &opened) != nil || !sameUpdateInput(before, opened)"},
+		{"member_after_read", "unix.Fstatat(parent, name, &after, unix.AT_SYMLINK_NOFOLLOW) != nil || !sameUpdateInput(opened, after)"},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			if strings.Count(source, row.proof) != 1 {
+				t.Fatal("set input identity comparison must match once")
+			}
+		})
+	}
+}
+
 func TestFileIdentitySourceContractDrillCopyMutations(t *testing.T) {
 	sources := fileIdentityReadSources(t)
 	record := strings.ReplaceAll(string(sources[drillCopyRecordFile]), "\r\n", "\n")

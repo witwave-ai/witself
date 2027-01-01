@@ -25,9 +25,12 @@ import (
 // selectors so the create parameter of a reader does not lead to a creator.
 func updateObservationReferences(files map[string]*ast.File, entry string) map[string]bool {
 	methodOwners := []string{"installationView", "unixPrivateRecordOps", "updateObservedRecordOps", "UpdateObservation"}
-	if entry == "observe" {
+	switch entry {
+	case "observe":
 		methodOwners = append(methodOwners, "updateSession", "writerSession", "InstallationHold", "sessionFences")
-	} else {
+	case "readUpdateInput":
+		methodOwners = []string{"updateSession", "writerSession", "InstallationHold", "sessionFences", "updateInputDirectory"}
+	default:
 		methodOwners = append(methodOwners, "managedRecordSite", "managedRecordTarget", "managedPublicationProbe")
 	}
 	bodies := map[string][]ast.Node{}
@@ -81,7 +84,9 @@ func updateObservationReferences(files map[string]*ast.File, entry string) map[s
 		visited[key] = true
 		name := strings.TrimPrefix(key, ".")
 		references[name] = true
-		if updateObservationEffect(entry, name) != "" {
+		// Both set intake verifier calls supply explicit state. The constructor's
+		// fallback applies to callers without a state.
+		if updateObservationEffect(entry, name) != "" || entry == "readUpdateInput" && name == "NewVerifier" {
 			return
 		}
 		for _, body := range bodies[key] {
@@ -99,8 +104,8 @@ func updateObservationReferences(files map[string]*ast.File, entry string) map[s
 		}
 		return true
 	}
-	if entry == "observe" {
-		walk(".observe")
+	if entry == "observe" || entry == "readUpdateInput" {
+		walk("." + entry)
 	} else {
 		walk(entry)
 	}
@@ -128,12 +133,18 @@ func updateObservationEffect(entry, name string) string {
 		return "activation switch"
 	case "StageUpdate", "stageUpdate", "advanceStageTrust":
 		return "generation staging"
+	case "ReadUpdateInput", "readUpdateInput":
+		if entry != "readUpdateInput" {
+			return "set intake"
+		}
 	case "settleUpdateRecord":
 		return "settle"
 	case "withUpdatePublication":
 		return "publication session"
 	case "checkPublicationEffect":
-		return "publication holds"
+		if entry != "readUpdateInput" {
+			return "publication holds"
+		}
 	case "MeasureUpdateHandoff", "MeasureUpdateTrust":
 		return "budget computation"
 	case "ProjectEntry", "projectEntry", "writeInstallationEntry":
@@ -149,10 +160,16 @@ func updateObservationEffect(entry, name string) string {
 	case "WithUpdateSession", "withWriterSession", "openWriterSession", "openWriterSessionWith", "openWriterSessionLooking", "openWriterSessionView", "acquireSessionFences", "acquireSessionFencesWith", "AcquireExisting", "AcquireFirstUse", "Flock":
 		return "session"
 	}
-	if entry == "observe" || entry == "readUpdateNames" {
+	if entry == "observe" || entry == "readUpdateNames" || entry == "readUpdateInput" {
 		switch name {
 		case "WithUpdateHost", "withUpdateHost", "openUpdateRecordTarget", "settleManagedUpdateRecord", "settleObservedUpdateRecord", "SettleHandoff", "settleHandoff", "updateSettlementProbe", "managedSettlementBeforeFileSync", "Sync", "syncDirectory":
 			return "host settlement"
+		}
+	}
+	if entry == "readUpdateInput" {
+		switch name {
+		case "ReadInstallationTrust", "NewMemoryState":
+			return "other verification state"
 		}
 	}
 	if entry == "WithUpdateHost" {
@@ -234,6 +251,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"observe", "activation intent", "update_read.go", trustRead, "_ = (*updateSession).publishActivationIntent\n\t" + trustRead, ""},
 		{"observe", "activation switch", "update_read.go", trustRead, "_ = (*updateSession).switchActivation\n\t" + trustRead, ""},
 		{"observe", "generation staging", "update_read.go", trustRead, "_ = (*updateSession).stageUpdate\n\t" + trustRead, ""},
+		{"observe", "set intake", "update_read.go", trustRead, "_ = (*updateSession).readUpdateInput\n\t" + trustRead, ""},
 		{"observe", "settle", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).settleUpdateRecord", ""},
 		{"observe", "publication session", "update_read.go", trustRead, "_ = (*updateSession).withUpdatePublication\n\t" + trustRead, ""},
 		{"observe", "publication holds", "update_read.go", trustRead, "_ = (*updateSession).checkPublicationEffect\n\t" + trustRead, ""},
@@ -251,6 +269,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"WithUpdateHost", "publication", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ publishUpdateRecord() }) { s.publishUpdateRecord() }\n"},
 		{"WithUpdateHost", "activation commit", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ PublishActivationCommit() }) { _ = s.PublishActivationCommit }\n"},
 		{"WithUpdateHost", "generation staging", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ StageUpdate() }) { _ = s.StageUpdate }\n"},
+		{"WithUpdateHost", "set intake", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ReadUpdateInput() }) { _ = s.ReadUpdateInput }\n"},
 		{"WithUpdateHost", "budget computation", "update_host_linux.go", "view, err := openInstallationView(", "_ = MeasureUpdateTrust\n\tview, err := openInstallationView(", ""},
 		{"WithUpdateHost", "entry projection", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ProjectEntry() }) { _ = s.ProjectEntry }\n"},
 		{"WithUpdateHost", "binding projection", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ProjectBinding() }) { _ = s.ProjectBinding }\n"},
@@ -600,7 +619,7 @@ func updateSessionCallbackCapabilities(file *ast.File) (fields, wiring []string)
 					name := field.Names[0].Name
 					if _, callable := field.Type.(*ast.FuncType); !callable || name == "PublishActivationIntent" || name == "PublishActivationCommit" || name == "StageUpdate" {
 						name += " " + types.ExprString(field.Type)
-					} else if name == "ProjectEntry" || name == "ProjectBinding" || name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" || name == "ObserveNames" || name == "SettleHandoff" {
+					} else if name == "ProjectEntry" || name == "ProjectBinding" || name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" || name == "ObserveNames" || name == "SettleHandoff" || name == "ReadUpdateInput" {
 						name += " " + handoffGuardSyntax(field.Type)
 					}
 					fields = append(fields, name)
@@ -662,6 +681,45 @@ func TestUpdateNamesReadOnlyReachability(t *testing.T) {
 	}
 }
 
+func TestUpdateInputReadOnlyReachability(t *testing.T) {
+	const entry = "readUpdateInput"
+	files := entrySourceFiles(t)
+	references := updateObservationReferences(files, entry)
+	for _, name := range []string{"checkPublicationEffect", "check", "openUpdateInput", "readSetDirectory", "verifySetDirectory", "verifyBundleAuthorities", "AcceptSet", "verifyArchiveBytes"} {
+		if !references[name] {
+			t.Errorf("%s does not reach %s", entry, name)
+		}
+	}
+	if got := updateObservationEffects(files, entry); len(got) != 0 {
+		t.Fatalf("%s reaches forbidden effects %q", entry, got)
+	}
+	const file = "set_directory.go"
+	raw, err := os.ReadFile(file)
+	requireInstallationPublishFixture(t, err)
+	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	const boundary = "opts.State = state"
+	for _, row := range []struct{ name, effect, want string }{
+		{"durable_trust_read", "_ = ReadInstallationTrust", "other verification state"},
+		{"empty_bootstrap", "_ = NewMemoryState", "other verification state"},
+		{"writer_session", "_ = openWriterSessionView", "session"},
+		{"write", "_ = saveHandoff", "save"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			mutant := strings.Replace(source, boundary, row.effect+"\n\t"+boundary, 1)
+			if mutant == source {
+				t.Fatal("set verification boundary is missing")
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				mutated := maps.Clone(files)
+				mutated[file] = entrySourceParse(t, file, strings.ReplaceAll(mutant, "\n", ending))
+				if got := updateObservationEffects(mutated, entry); !slices.Equal(got, []string{row.want}) {
+					t.Fatalf("set intake mutation effects = %q, want %q", got, row.want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	const name = "update_session_linux.go"
 	raw, err := os.ReadFile(name)
@@ -670,18 +728,20 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	const switchSignature = "func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult"
 	const singleCheckSignature = "func(UpdateObservation, HandoffPredecessor, string, string, func() error) UpdateSwitchResult"
 	const projectionSignature = " func(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error"
+	const intakeSignature = "func(directory string, roots []PublicKey, clock Clock, expectedTag, targetOS, arch string) (SetBundle, error)"
 	wantFields := []string{"HostSession UpdateHostSession", "Observe",
 		"ObserveNames func(expected UpdateObservation, source, target string, member update.HostMember) (update.NextVersion, update.NextVersion, error)",
 		"SettleHandoff func(UpdateObservation) UpdateHandoffSettlement", "Revalidate", "ProjectEntry" + projectionSignature, "ProjectBinding" + projectionSignature,
 		"ObserveStages func(operations []string, members map[string]update.StageMember) (map[string]update.StageObservation, error)",
 		"Sweep func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)",
 		"GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)",
+		"ReadUpdateInput " + intakeSignature,
 		"StageUpdate func(UpdateStageRequest) (Generation, error)",
 		"PublishActivationIntent " + switchSignature, "PublishActivationCommit " + switchSignature}
 	wantWiring := []string{"HostSession=s", "Observe=s.observe", "ObserveNames=s.observeNames", "Revalidate=s.revalidate", "SettleHandoff=s.settleHandoff",
 		"ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding",
 		"PublishActivationIntent=s.publishActivationIntent", "PublishActivationCommit=s.publishActivationCommit",
-		"ObserveStages=s.observeStages", "Sweep=s.sweepStage", "GenerationCapacity=s.generationCapacity", "StageUpdate=s.stageUpdate"}
+		"ObserveStages=s.observeStages", "Sweep=s.sweepStage", "GenerationCapacity=s.generationCapacity", "ReadUpdateInput=s.readUpdateInput", "StageUpdate=s.stageUpdate"}
 	fields, wiring := updateSessionCallbackCapabilities(entrySourceParse(t, name, source))
 	if !slices.Equal(fields, wantFields) || !slices.Equal(wiring, wantWiring) {
 		t.Fatalf("callback capabilities fields=%q wiring=%q", fields, wiring)
@@ -709,6 +769,8 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		{"unreviewed_stage_observer", "s.observeStages", "s.uncheckedStageObservation"},
 		{"unreviewed_sweep", "s.sweepStage", "s.uncheckedSweep"},
 		{"unreviewed_generation_capacity", "s.generationCapacity", "s.uncheckedGenerationCapacity"},
+		{"unreviewed_set_intake", "s.readUpdateInput", "s.uncheckedSetIntake"},
+		{"set_intake_without_tag", intakeSignature, "func(directory string, roots []PublicKey, clock Clock, targetOS, arch string) (SetBundle, error)"},
 		{"unreviewed_generation_staging", "s.stageUpdate", "s.uncheckedStageUpdate"},
 		{"unchecked_sweep_records", "read func() (update.StageMember, error)", "member update.StageMember"},
 	} {

@@ -41,9 +41,14 @@ func (s *updateSession) stageUpdate(r UpdateStageRequest) (Generation, error) {
 		}
 		s.stageStarted = true
 		before, err = s.issueSwitchObservation()
-		if err == nil {
-			g, err = checkStage(r.Verifier, &s.verification, r.Set, r.Components, s.writer.root)
+		if err != nil {
+			return err
 		}
+		if r.Verifier == nil || r.Verifier != s.input.verifier ||
+			!bytes.Equal(r.Set.Document, s.input.set.Document) || !bytes.Equal(r.Set.Envelope, s.input.set.Envelope) {
+			return ReasonNotInstalled
+		}
+		g, err = checkStage(&s.input.checker, &MemoryState{state: s.input.state}, r.Set, r.Components, s.writer.root)
 		return err
 	})
 	if err != nil {
