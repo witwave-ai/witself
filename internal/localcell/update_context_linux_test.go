@@ -648,7 +648,7 @@ func updateCancellationPrivateReadiness(work context.Context, t *testing.T, inte
 		}
 		return err
 	}))
-	if state := f.store.observeUpdateExitAttempt(operation, seen, boot, updateExitAbort, unix.PidfdSendSignal, updateProcessTestLimit, nil, updateExitFast); state != updateExitDeparted {
+	if state := f.store.observeUpdateExitAttempt(operation, seen, boot, updateExitAbort, unix.PidfdSendSignal, f.store.cell.cfg.Timeout, nil, updateExitFast); state != updateExitDeparted {
 		t.Fatal("same holder could not prove departure after recording the abort")
 	}
 }
