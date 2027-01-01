@@ -92,10 +92,18 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_budget_linux.go:budgetExtraOwner:measureUpdateCopy"}},
 	{"budget_preparation_extra_owner", [][4]string{{"update_budget_linux.go", "append", "", "\nvar budgetPrepOwner = (updateStore).updatePreparationRecordBytes\n"}},
 		[]string{"ref:update_budget_linux.go:budgetPrepOwner:(updateStore).updatePreparationRecordBytes"}},
+	{"budget_check_extra_owner", [][4]string{{"update_budget_linux.go", "append", "", "\nvar budgetCheckOwner = update.CheckBudget\n"}},
+		[]string{"ref:update_budget_linux.go:budgetCheckOwner:github.com/witwave-ai/witself/internal/localcell/update.CheckBudget"}},
+	{"budget_layout_extra_owner", [][4]string{{"update_budget_linux.go", "append", "", "\nvar budgetLayoutOwner = update.ReserveAllocation\n"}},
+		[]string{"ref:update_budget_linux.go:budgetLayoutOwner:github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation"}},
+	{"budget_hold_extra_owner", [][4]string{{"update_budget_linux.go", "append", "", "\nvar budgetHoldOwner = (*UpdateHold).PublicationUnproved\n"}},
+		[]string{"ref:update_budget_linux.go:budgetHoldOwner:(*UpdateHold).PublicationUnproved"}},
 	{"budget_funded_starts_extra_owner", [][4]string{{"update_budget_linux.go", "append", "", "\nvar budgetStartsOwner = update.FundedRecoveryStarts\n"}},
 		[]string{"ref:update_budget_linux.go:budgetStartsOwner:github.com/witwave-ai/witself/internal/localcell/update.FundedRecoveryStarts"}},
 	{"budget_unlisted_file", [][4]string{{"zz_update_budget_linux.go", "+", "", "package localcell\nvar savedBudgetMeasure = (*updateCommandScope).measureUpdateBudget\n"}},
 		[]string{"file:zz_update_budget_linux.go", "ref:zz_update_budget_linux.go:savedBudgetMeasure:(*updateCommandScope).measureUpdateBudget"}},
+	{"budget_approval_unlisted_file", [][4]string{{"zz_update_budget_approval_linux.go", "+", "", "package localcell\nvar savedBudgetApproval = (*updateCommandScope).approveUpdateBudget\n"}},
+		[]string{"file:zz_update_budget_approval_linux.go", "ref:zz_update_budget_approval_linux.go:savedBudgetApproval:(*updateCommandScope).approveUpdateBudget"}},
 	{"budget_estimate_unlisted_file", [][4]string{{"zz_update_budget_layout_linux.go", "+", "", "package localcell\nvar savedBudgetEstimate = (updateStore).estimateUpdatePreparationRecordBytes\n"}},
 		[]string{"file:zz_update_budget_layout_linux.go", "ref:zz_update_budget_layout_linux.go:savedBudgetEstimate:(updateStore).estimateUpdatePreparationRecordBytes"}},
 	{"budget_extra_import", [][4]string{{"update_budget_linux.go", "after", "import (\n", "\t_ \"container/list\"\n"}},
@@ -1135,7 +1143,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "UpdateHandoffSizes":
 						referenced = path != trustBudget && (path != updateStageFile || owner != "UpdateStageMeasurement")
 					case "CheckBudget":
-						referenced = path != pairBudget || !isFunction || function.Recv != nil || id != function.Name
+						declaration := path == pairBudget && isFunction && function.Recv == nil && id == function.Name
+						referenced = !declaration && (path != localBudget || owner != "(*updateCommandScope).approveUpdateBudget")
 					case "MeasureMigration", "MigratedProgress":
 						declarationFile := migrationEvidence
 						if id.Name == "MigratedProgress" {
@@ -1168,8 +1177,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						inBudget := path == pairBudget && (owner == "CheckBudget" || isFunction && function.Recv == nil && id == function.Name)
 						inReserve := path == reserve && (owner == "(updateReserveRecord).valid" || owner == "(updateStore).createUpdateReserve")
 						inPlan := path == plan && owner == "(updatePlan).validUpdatePlan"
-						inEstimate := path == localBudget && owner == "(updateStore).estimateUpdatePreparationRecordBytes"
-						referenced = !inBudget && !inReserve && !inPlan && !inEstimate
+						inBudgetReading := path == localBudget && (owner == "(updateStore).estimateUpdatePreparationRecordBytes" || owner == "(updateStore).readUpdateBudgetRoom" || owner == "(*updateCommandScope).approveUpdateBudget")
+						referenced = !inBudget && !inReserve && !inPlan && !inBudgetReading
 					case "ReserveLayout":
 						referenced = path != pairBudget
 					case "ReservePieces":
@@ -1233,6 +1242,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != host || owner != "withUpdateHost") &&
 							(path != progressEvent || owner != "(updateStore).updateEventHeld") &&
+							(path != localBudget || owner != "(updateStore).readUpdateBudgetRoom") &&
 							(path != "internal/localcell/update_progress.go" || owner != "(*Cell).settleUpdateProgress") &&
 							(path != log || owner != "(*updateStore).openUpdateLog") &&
 							(path != updateCommandFile || owner != "(*updateCommandScope).checkCommandScope") &&

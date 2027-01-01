@@ -124,7 +124,7 @@ func (s updateStore) useUpdateReserve(ctx context.Context, key updateTxnKey, par
 			return r.err
 		}
 	}
-	r.dir, err = openUpdateCapacityEntry(parent, "reserve", unix.O_RDONLY|unix.O_DIRECTORY)
+	r.dir, err = openUpdateCapacityEntry(parent, "reserve", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOATIME)
 	if err != nil {
 		var st unix.Stat_t
 		if unix.Fstatat(int(parent.Fd()), "reserve", &st, unix.AT_SYMLINK_NOFOLLOW) != unix.ENOENT {
@@ -245,11 +245,7 @@ func (r updateReserveRecord) reserveFileLimit(index int) uint64 {
 }
 
 func (r *updateReserveSession) pinReserveFile(ctx context.Context, name string, settle bool) (*os.File, error) {
-	flags := uint64(unix.O_RDONLY | unix.O_NONBLOCK | unix.O_NOCTTY)
-	if name == updateReserveWorkingName {
-		flags |= unix.O_RDWR
-	}
-	f, err := openUpdateCapacityEntry(r.dir, name, flags)
+	f, err := openUpdateCapacityEntry(r.dir, name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_NOATIME)
 	if err != nil {
 		return nil, errUpdateReserveInvalid
 	}
@@ -377,10 +373,15 @@ func (r *updateReserveSession) syncReserveWorking(ctx context.Context, size, wan
 	f := r.pinned[updateReserveWorkingName]
 	if want != size {
 		r.reserveEffect(ctx, "truncate", func() error {
-			if !updateCopyNamed(r.dir, updateReserveWorkingName, f, false) {
+			writable, err := openUpdateCapacityEntry(r.dir, updateReserveWorkingName, unix.O_RDWR|unix.O_NONBLOCK|unix.O_NOCTTY)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = writable.Close() }()
+			if info, err := writable.Stat(); !drillReserveSame(f, info, err) || !updateCopyNamed(r.dir, updateReserveWorkingName, writable, false) {
 				return errUpdateReserveInvalid
 			}
-			return f.Truncate(int64(want))
+			return writable.Truncate(int64(want))
 		})
 	}
 	r.reserveEffect(ctx, "file-sync", f.Sync)

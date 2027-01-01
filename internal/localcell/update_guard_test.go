@@ -2212,12 +2212,17 @@ func TestUpdateBudgetFoundationGuard(t *testing.T) {
 		{"saved_method", "var measure = (*updateCommandScope).measureUpdateBudget", "package initializer", "measureUpdateBudget"},
 		{"estimate_shipped_selector", "func Start(s updateStore) { s.estimateUpdatePreparationRecordBytes() }", "Start", "estimateUpdatePreparationRecordBytes"},
 		{"estimate_saved_method", "var estimate = (updateStore).estimateUpdatePreparationRecordBytes", "package initializer", "estimateUpdatePreparationRecordBytes"},
+		{"approve_shipped_selector", "func Start(s *updateCommandScope) { s.approveUpdateBudget() }", "Start", "approveUpdateBudget"},
+		{"approve_saved_method", "var approve = (*updateCommandScope).approveUpdateBudget", "package initializer", "approveUpdateBudget"},
+		{"room_shipped_selector", "func Start(s updateStore) { s.readUpdateSettlementRoom() }", "Start", "readUpdateSettlementRoom"},
+		{"room_saved_method", "var readRoom = (updateStore).readUpdateSettlementRoom", "package initializer", "readUpdateSettlementRoom"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			sources := map[string]string{
-				"update_fence.go":        "package localcell\nfunc maintenanceFixture() {}\n",
-				"update_budget_linux.go": "package localcell\nfunc (*updateCommandScope) measureUpdateBudget() {}\nfunc (updateStore) estimateUpdatePreparationRecordBytes() {}\n",
-				"shipped.go":             "package localcell\n" + row.use + "\n",
+				"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+				"update_budget_linux.go": "package localcell\nfunc (*updateCommandScope) measureUpdateBudget() {}\nfunc (updateStore) estimateUpdatePreparationRecordBytes() {}\n" +
+					"func (*updateCommandScope) approveUpdateBudget() {}\nfunc (updateStore) readUpdateSettlementRoom() {}\n",
+				"shipped.go": "package localcell\n" + row.use + "\n",
 			}
 			want := []string{
 				"shipped.go: " + row.owner + " references update helper " + row.method,

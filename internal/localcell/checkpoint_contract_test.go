@@ -2122,7 +2122,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"update_budget_linux.go:measureUpdateBudgetVolume:updateReserveVolume": 1,
 		"update_reserve_linux.go:useUpdateReserve:updateReserveVolume":         1, "update_reserve_linux.go:reserveNamed:drillReserveSame": 1,
 		"update_reserve_linux.go:reserveFileBytes:updateReserveAllocation": 1, "update_reserve_linux.go:allocateReserveFile:drillPlatformAllocate": 1,
-		"update_reserve_linux.go:syncReserveWorking:updateReserveExtent": 1,
+		"update_reserve_linux.go:syncReserveWorking:updateReserveExtent": 1, "update_reserve_linux.go:syncReserveWorking:drillReserveSame": 1,
 
 		// Only fresh admission shares the public checkpoint's custody and room checks.
 		"update_cold_linux.go:admitUpdateSource:checkpointCustody": 1,
@@ -2486,6 +2486,12 @@ func TestCheckpointSourceContract(t *testing.T) {
 	mutations := []mutation{
 		{"update_control_duplicate_parser", "update_cold_linux.go", "control, err := parseCheckpointControl(output.data)",
 			"_, _ = parseCheckpointControl(output.data)\n\tcontrol, err := parseCheckpointControl(output.data)", "reference:update_cold_linux.go:parseCheckpointControl"},
+		{"update_budget_reserve_volume_bypass", "update_budget_linux.go",
+			"if unit, err := updateReserveVolume(root); err != nil || unit != volume.blockSize {",
+			"if unit := volume.blockSize; unit == 0 {", "journal_repair_reference:update_budget_linux.go:measureUpdateBudgetVolume:updateReserveVolume"},
+		{"update_budget_reserve_writer_identity_bypass", "update_reserve_linux.go",
+			"if info, err := writable.Stat(); !drillReserveSame(f, info, err) || !updateCopyNamed",
+			"if !updateCopyNamed", "journal_repair_reference:update_reserve_linux.go:syncReserveWorking:drillReserveSame"},
 		{"process_declaration", drillProcessAdmissionFile, "context.Context", "any", "drill_process_declarations:" + drillProcessAdmissionFile},
 		{"process_context", drillProcessAdmissionFile, "c.drillSourceCold(ctx)", "c.drillSourceCold(h.ctx)", "drill_process_calls:" + drillProcessAdmissionFile + ":admitDrillProcess"},
 		{"process_outside", "lifecycle.go", "func (c *Cell) begin(", "var _ = (*Cell).admitDrillProcess\nfunc (c *Cell) begin(", "reference:lifecycle.go:admitDrillProcess"},
@@ -2860,7 +2866,8 @@ func TestCheckpointSourceContract(t *testing.T) {
 			}
 			for _, ending := range []string{"\n", "\r\n"} {
 				input[row.file] = strings.ReplaceAll(strings.Replace(source, row.before, row.after, 1), "\n", ending)
-				if row.name == "drill_copy_windows_write" || row.name == "update_admitted_inventory_type_missing" || strings.HasPrefix(row.name, "update_recovery_witness_lookup_") {
+				if row.name == "drill_copy_windows_write" || row.name == "update_admitted_inventory_type_missing" ||
+					strings.HasPrefix(row.name, "update_budget_reserve_") || strings.HasPrefix(row.name, "update_recovery_witness_lookup_") {
 					want := []string{row.want}
 					if strings.HasPrefix(row.name, "update_recovery_witness_lookup_") {
 						want = append([]string{"document_reference:checkpointWitnessName:update_recovery_source_linux.go:compareUpdateRecoveryWitness"}, want...)

@@ -214,6 +214,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*updateCommandScope).admitCommandCold", "(*updateCommandScope).recheckCommandCold",
 	"(*updateCommandScope).readUpdateRecoverySource",
 	"(*updateCommandScope).measureUpdateBudget", "measureUpdateBudgetVolume", "measureUpdateCapacityTree", "walkUpdateCapacityTree", "measureUpdateCopy",
+	"(*updateCommandScope).approveUpdateBudget", "(*updateCommandScope).measureUpdateBudgetWith",
+	"(*updateCommandScope).checkUpdateWorkRoom", "(updateStore).readUpdateBudgetRoom", "(updateStore).readUpdateSettlementRoom",
 	"(*Cell).readUpdateStableOwner", "(*Cell).loadUpdateStableOwner", "openUpdateOwnerRecord", "(*Cell).matchesUpdatePreparation",
 	"newUpdateStore", "(updateStore).checkUpdateStore", "(updateStore).checkReadUpdateStore", "readUpdateStoreBytes", "readUpdateStoreFile", "readUpdateStoreFileLimited", "(updateStore).canInitializeUpdateCounter", "(*updateStore).spendUpdateGeneration",
 	"(updateStore).withUpdateLandingNames", "(updateStore).publishUpdateLandingRecord", "(updateStore).updateLandingReference", "clearUpdateReferenceTemps",
@@ -567,7 +569,12 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_sql_linux.go:(updateStore).updateSQLVersions":             "readUpdateSQL",
 	"update_sql_linux.go:(updateStore).checkUpdateSQLShutdown":        "updateProcessHolds updateSQLVersions",
 
-	"update_budget_linux.go:(*updateCommandScope).measureUpdateBudget":     "measureUpdateBudgetVolume measureUpdateCopy measureUpdatePGSource withCommandRead",
+	"update_budget_linux.go:(*updateCommandScope).measureUpdateBudget": "measureUpdateBudgetWith",
+	leaseWaitBudgetApproval:                                                "measureUpdateBudgetWith",
+	leaseWaitBudgetMeasurement:                                             "measureUpdateBudgetVolume measureUpdateCopy measureUpdatePGSource withCommandRead",
+	leaseWaitBudgetWork:                                                    "readUpdateBudgetRoom withCommandRead",
+	leaseWaitBudgetSettlement:                                              "readUpdateBudgetRoom",
+	leaseWaitBudgetRoom:                                                    "checkUpdateStore withUpdateReserve",
 	"update_budget_linux.go:measureUpdateBudgetVolume":                     "measureUpdateCapacityTree",
 	"update_capacity.go:measureUpdateCapacityTree":                         "walkUpdateCapacityTree walkUpdateCapacityTree",
 	"update_capacity.go:walkUpdateCapacityTree":                            "walkUpdateCapacityTree",
@@ -863,8 +870,18 @@ const updateHealthSQLContext = "sqlCtx, cancelSQL := context.WithTimeout(holdCtx
 const updateHealthGateContext = "gateCtx, cancelGate := context.WithDeadline(updateOperation(ctx), proof.hold)"
 const updateHealthExchangeContext = "exchangeCtx, cancel := context.WithTimeout(ctx, limit)"
 
+const (
+	leaseWaitBudgetFile        = "update_budget_linux.go"
+	leaseWaitBudgetApproval    = leaseWaitBudgetFile + ":(*updateCommandScope).approveUpdateBudget"
+	leaseWaitBudgetMeasurement = leaseWaitBudgetFile + ":(*updateCommandScope).measureUpdateBudgetWith"
+	leaseWaitBudgetWork        = leaseWaitBudgetFile + ":(*updateCommandScope).checkUpdateWorkRoom"
+	leaseWaitBudgetSettlement  = leaseWaitBudgetFile + ":(updateStore).readUpdateSettlementRoom"
+	leaseWaitBudgetRoom        = leaseWaitBudgetFile + ":(updateStore).readUpdateBudgetRoom"
+)
+
 // List the immediate destination of every OPERATION read in source order.
 var leaseWaitUpdateContextReaders = map[string]string{
+	leaseWaitBudgetSettlement:                                    "s.readUpdateBudgetRoom(updateOperation(ctx))",
 	"update_event_linux.go:(updateStore).continueUpdateProgress": "ctx = updateOperation(ctx)",
 	updateMigrationAttemptSite:                                   "operation := updateOperation(ctx)",
 	updateMigrationDepartureSite:                                 "operation := updateOperation(ctx)",
@@ -924,6 +941,18 @@ const leaseWaitStartingHoldCheck = `{
 // Pin each admission beside its first effect, and preserve the work context for
 // separate publications and productive steps.
 var leaseWaitUpdateContextPins = map[string][]string{
+	leaseWaitBudgetApproval: {
+		`stage, err := measure(ctx, block)`,
+		`reader := updateCopySession{ctx: ctx, dir: root}
+		manifest, err := reader.readCopyMember("manifest.json", updateStoreMaxBytes, &expected)`,
+	},
+	leaseWaitBudgetSettlement: {
+		`return s.readUpdateBudgetRoom(updateOperation(ctx), key, due, false, release, nil)`,
+	},
+	leaseWaitBudgetRoom: {
+		`s.withUpdateReserve(ctx, key, false,`,
+		`tree, err := measure(r.block)`,
+	},
 	"update_custody_linux.go:(updateStore).settleUpdateCustody": {
 		`c := updateCopySession{ctx: ctx,`,
 	},
@@ -1492,6 +1521,9 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		`s.withUpdateOperation(ctx, key, func(parent *os.File, pinned updatePreparation) error {
 			return s.useUpdateReserve(ctx, key, parent, pinned, settle, use)
 		})`,
+	},
+	"update_reserve_linux.go:(*updateReserveSession).pinReserveFile": {
+		`f, err := openUpdateCapacityEntry(r.dir, name, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_NOCTTY|unix.O_NOATIME)`,
 	},
 	"update_reserve_linux.go:(updateStore).createUpdateReserve": {
 		`if err := ctx.Err(); err != nil { return err }
@@ -2102,6 +2134,7 @@ func leaseWaitTyped(index int, sources map[string]string, row *sourceParses) (ca
 					case "update_postgres_linux.go:(updateStore).prepareUpdatePGProfile/updateProcessHolds":
 						own = own || leaseWaitUpdateSelectedContext(info, holder, call, "dirCtx := ctx", "dirCtx = updateOperation(ctx)")
 					case "update_port_linux.go:(*Cell).withUpdateStore/checkCommandScope",
+						leaseWaitBudgetSettlement + "/readUpdateBudgetRoom",
 						"update_reserve_linux.go:(updateStore).shrinkUpdateReserve/syncReserveWorking",
 						"update_claim.go:(updateStore).settleUpdateStageOpener/settleUpdateLog":
 						inner, _ := call.Args[0].(*ast.CallExpr)
@@ -3384,6 +3417,18 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			[]string{"lease_wait_update_context:update_reserve_linux.go:(updateStore).withUpdateReserve"}},
 		{"reserve_use_detached", "update_reserve_linux.go", "s.useUpdateReserve(ctx, key,", "s.useUpdateReserve(context.WithoutCancel(ctx), key,",
 			[]string{"lease_wait_update_context:update_reserve_linux.go:(updateStore).withUpdateReserve"}},
+		{"budget_stage_measurement_detached", leaseWaitBudgetFile, "measure(ctx, block)", "measure(context.Background(), block)",
+			[]string{"lease_wait_update_context:" + leaseWaitBudgetApproval}},
+		{"budget_manifest_read_detached", leaseWaitBudgetFile, "reader := updateCopySession{ctx: ctx, dir: root}", "reader := updateCopySession{ctx: context.Background(), dir: root}",
+			[]string{"lease_wait_update_context:" + leaseWaitBudgetApproval}},
+		{"budget_settlement_uses_work", leaseWaitBudgetFile, "s.readUpdateBudgetRoom(updateOperation(ctx),", "s.readUpdateBudgetRoom(ctx,",
+			[]string{"lease_wait_update_context:" + leaseWaitBudgetSettlement}},
+		{"budget_reserve_reader_syncs", leaseWaitBudgetFile, "s.withUpdateReserve(ctx, key, false,", "s.withUpdateReserve(ctx, key, true,",
+			[]string{"lease_wait_update_context:" + leaseWaitBudgetRoom}},
+		{"budget_stage_uses_unproved_unit", leaseWaitBudgetFile, "tree, err := measure(r.block)", "tree, err := measure(1)",
+			[]string{"lease_wait_update_context:" + leaseWaitBudgetRoom}},
+		{"budget_reserve_working_opens_writable", "update_reserve_linux.go", "openUpdateCapacityEntry(r.dir, name, unix.O_RDONLY|", "openUpdateCapacityEntry(r.dir, name, unix.O_RDWR|",
+			[]string{"lease_wait_update_context:update_reserve_linux.go:(*updateReserveSession).pinReserveFile"}},
 		{"command_operation_too_early", "update_port_linux.go", "if err := scope.checkCommandScope(ctx); err != nil", "if err := scope.checkCommandScope(updateOperation(ctx)); err != nil",
 			[]string{"lease_wait_update_context:update_port_linux.go:(*Cell).withUpdateStore"}},
 		{"command_cold_uses_outer_context", "update_port_linux.go", "scope.admitUpdateCold(work,", "scope.admitUpdateCold(ctx,",
@@ -3668,10 +3713,16 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"boot_closure_detached", "service_supervisor.go", "c.acquireServiceLeaseWithBoot(ctx, d, s.hooks.boot)", "c.acquireServiceLeaseWithBoot(context.Background(), d, s.hooks.boot)", "lease_wait_live:service_supervisor.go:(*Cell).Run"},
 		{"admission_lock", "service_adapter_admission.go", "lock, err = cell.own(ctx, false)", "lock, err = cell.own(context.Background(), false)", "lease_wait_placeholder:service_adapter_admission.go:serviceAdapterAdmissionForStep"},
 		{"update_hold_detached", "update_hold_linux.go", "acquireLock(ctx, c.cfg.Root, false)", "acquireLock(context.Background(), c.cfg.Root, false)", "lease_wait_live:update_hold_linux.go:(*Cell).holdUpdate"},
-		{"budget_scope_detached", "update_budget_linux.go", "s.withCommandRead(ctx,", "s.withCommandRead(context.Background(),", "lease_wait_live:update_budget_linux.go:(*updateCommandScope).measureUpdateBudget"},
-		{"budget_volume_detached", "update_budget_linux.go", "measureUpdateBudgetVolume(ctx, root)", "measureUpdateBudgetVolume(context.Background(), root)", "lease_wait_live:update_budget_linux.go:(*updateCommandScope).measureUpdateBudget"},
-		{"budget_source_detached", "update_budget_linux.go", "w.measureUpdatePGSource(ctx)", "w.measureUpdatePGSource(context.Background())", "lease_wait_live:update_budget_linux.go:(*updateCommandScope).measureUpdateBudget"},
-		{"budget_copy_detached", "update_budget_linux.go", "measureUpdateCopy(ctx, root,", "measureUpdateCopy(context.Background(), root,", "lease_wait_live:update_budget_linux.go:(*updateCommandScope).measureUpdateBudget"},
+		{"budget_scope_detached", leaseWaitBudgetFile, "err := s.withCommandRead(ctx, func() error {\n\t\thold :=", "err := s.withCommandRead(context.Background(), func() error {\n\t\thold :=", "lease_wait_live:" + leaseWaitBudgetMeasurement},
+		{"budget_volume_detached", leaseWaitBudgetFile, "measureUpdateBudgetVolume(ctx, root)", "measureUpdateBudgetVolume(context.Background(), root)", "lease_wait_live:" + leaseWaitBudgetMeasurement},
+		{"budget_source_detached", leaseWaitBudgetFile, "w.measureUpdatePGSource(ctx)", "w.measureUpdatePGSource(context.Background())", "lease_wait_live:" + leaseWaitBudgetMeasurement},
+		{"budget_copy_detached", leaseWaitBudgetFile, "measureUpdateCopy(ctx, root,", "measureUpdateCopy(context.Background(), root,", "lease_wait_live:" + leaseWaitBudgetMeasurement},
+		{"budget_gate_detached", leaseWaitBudgetFile, "s.measureUpdateBudgetWith(ctx, installation, admission, nil)", "s.measureUpdateBudgetWith(context.Background(), installation, admission, nil)", "lease_wait_live:update_budget_linux.go:(*updateCommandScope).measureUpdateBudget"},
+		{"budget_approval_detached", leaseWaitBudgetFile, "s.measureUpdateBudgetWith(ctx, installation, admission, func(", "s.measureUpdateBudgetWith(context.Background(), installation, admission, func(", "lease_wait_live:" + leaseWaitBudgetApproval},
+		{"budget_work_scope_detached", leaseWaitBudgetFile, "return s.withCommandRead(ctx,", "return s.withCommandRead(context.Background(),", "lease_wait_live:" + leaseWaitBudgetWork},
+		{"budget_work_reader_detached", leaseWaitBudgetFile, "s.store.readUpdateBudgetRoom(ctx,", "s.store.readUpdateBudgetRoom(context.Background(),", "lease_wait_live:" + leaseWaitBudgetWork},
+		{"budget_reserve_read_detached", leaseWaitBudgetFile, "s.withUpdateReserve(ctx, key, false,", "s.withUpdateReserve(context.Background(), key, false,", "lease_wait_live:" + leaseWaitBudgetRoom},
+		{"budget_reserve_hold_detached", leaseWaitBudgetFile, "s.checkUpdateStore(ctx)", "s.checkUpdateStore(context.Background())", "lease_wait_live:" + leaseWaitBudgetRoom},
 		{"budget_installation_tree_detached", "update_budget_linux.go", "measureUpdateCapacityTree(ctx, root,", "measureUpdateCapacityTree(context.Background(), root,", "lease_wait_live:update_budget_linux.go:measureUpdateBudgetVolume"},
 		{"budget_private_tree_detached", "update_copy_linux.go", "measureUpdateCapacityTree(ctx, root,", "measureUpdateCapacityTree(context.Background(), root,", "lease_wait_live:update_copy_linux.go:measureUpdateCopy"},
 		{"capacity_first_walk_detached", "update_capacity.go", "walkUpdateCapacityTree(ctx, root, name, name, blockSize, policy, 0, before,", "walkUpdateCapacityTree(context.Background(), root, name, name, blockSize, policy, 0, before,", "lease_wait_live:update_capacity.go:measureUpdateCapacityTree"},
@@ -4048,10 +4099,13 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 					strings.HasPrefix(row.name, "update_forward_pg_") ||
 					strings.HasPrefix(row.name, "update_migration_") || row.name == "update_process_observe_detached" ||
 					strings.HasPrefix(row.name, "update_land_step_") || strings.HasPrefix(row.name, "update_target_") ||
-					row.name == "update_sql_history_read_detached" {
+					row.name == "update_sql_history_read_detached" || strings.HasPrefix(row.name, "budget_") && row.name != "budget_private_tree_detached" {
 					want := []string{row.want}
 					if site, live := strings.CutPrefix(row.want, "lease_wait_live:"); live {
 						want = append(want, "lease_wait_placeholder:"+site)
+					}
+					if row.name == "budget_reserve_read_detached" {
+						want = append(want, "lease_wait_update_context:"+leaseWaitBudgetRoom)
 					}
 					if !slices.Equal(failures, want) {
 						t.Fatalf("reversed context boundary reported keys %v, want %v", failures, want)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -194,6 +195,229 @@ func (f *updateReserveTestFixture) fresh(t *testing.T) {
 
 func (f updateReserveTestFixture) create(ctx context.Context) error {
 	return f.store.createUpdateReserve(ctx, f.key, f.block, 3*f.block, 2*updateReserveTestPieces*f.block)
+}
+
+func TestUpdateBudgetRemainingWork(t *testing.T) {
+	ctx := t.Context()
+	f := newUpdateReserveTestFixture(t, bindStoppedUpdateStore(t, newUpdateStoreFixture(t)))
+	scope := &updateCommandScope{store: &f.store, ctx: ctx}
+	check := func(due updateRecordBudgetUse, measure func(uint64) (updateRecordBudgetUse, error)) error {
+		return scope.checkUpdateWorkRoom(ctx, f.key, due, false, measure)
+	}
+	updateHoldCheck(t, scope.checkUpdateWorkRoom(ctx, f.key, updateRecordBudgetUse{1, 1}, true, nil))
+	for _, due := range []updateRecordBudgetUse{{blocks: math.MaxUint64}, {names: math.MaxUint64}} {
+		if err := scope.checkUpdateWorkRoom(ctx, f.key, due, true, nil); err != errUpdateCapacityUnknown {
+			t.Fatalf("09a did not add the authenticated reserve to outstanding use: %v", err)
+		}
+	}
+	updateHoldCheck(t, f.create(ctx))
+	if err := scope.checkUpdateWorkRoom(ctx, f.key, updateRecordBudgetUse{}, true, nil); err != errUpdateReserveInvalid {
+		t.Fatalf("09a answered after allocation began: %v", err)
+	}
+	updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, f.block))
+	if err := check(updateRecordBudgetUse{1, 1}, nil); err != errUpdateReserveInvalid {
+		t.Fatalf("10 admitted a partial working return: %v", err)
+	}
+	updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, 3*f.block))
+	effects := 0
+	updateReserveTestHook(t, func(string) error { effects++; return nil })
+	updateHoldCheck(t, check(updateRecordBudgetUse{1, 1}, nil)) // 10
+	for _, due := range []updateRecordBudgetUse{{blocks: math.MaxUint64}, {names: math.MaxUint64}} {
+		calls := 0
+		err := check(due, func(unit uint64) (updateRecordBudgetUse, error) {
+			calls++
+			if unit != f.block {
+				t.Fatal("12f inherited the wrong allocation unit")
+			}
+			return updateRecordBudgetUse{1, 1}, nil
+		})
+		if err != errUpdateCapacityUnknown || calls != 1 {
+			t.Fatalf("12f did not add the freshly measured tree: %v, %d callbacks", err, calls)
+		}
+	}
+	for _, tree := range []updateRecordBudgetUse{{blocks: 1 << 40}, {names: 1 << 50}} {
+		err := check(updateRecordBudgetUse{1, 1}, func(uint64) (updateRecordBudgetUse, error) { return tree, nil })
+		if err != errUpdateReserveInsufficient {
+			t.Fatalf("12f approved the newly measured shortage: %v", err)
+		}
+	}
+	work, stop := context.WithCancel(ctx)
+	defer stop()
+	err := scope.checkUpdateWorkRoom(WithUpdateOperation(work, ctx), f.key, updateRecordBudgetUse{1, 1}, false,
+		func(uint64) (updateRecordBudgetUse, error) {
+			stop()
+			return updateRecordBudgetUse{}, nil
+		})
+	if err != context.Canceled {
+		t.Fatalf("12f approved an ended work context: %v", err)
+	}
+	updateHoldCheck(t, check(updateRecordBudgetUse{1, 1}, nil)) // 20
+	if err := check(updateRecordBudgetUse{0, math.MaxUint64}, nil); err != errUpdateReserveInsufficient {
+		t.Fatalf("20 approved a shortage of free inodes: %v", err)
+	}
+	err = check(updateRecordBudgetUse{1, 1}, func(uint64) (updateRecordBudgetUse, error) {
+		updateHoldCheck(t, os.Rename(f.dir, f.dir+"-held"))
+		updateHoldCheck(t, os.Mkdir(f.dir, 0o700))
+		return updateRecordBudgetUse{1, 1}, nil
+	})
+	if err != errUpdateCapacityUnknown {
+		t.Fatalf("12f approved an exchanged reserve directory: %v", err)
+	}
+	if effects != 0 {
+		t.Fatalf("remaining work took %d reserve effects", effects)
+	}
+}
+
+func TestUpdateBudgetRemainingExtents(t *testing.T) {
+	ctx := t.Context()
+	f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+	updateHoldCheck(t, f.create(ctx))
+	for _, returned := range []uint64{0, f.block, 3 * f.block} {
+		updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, returned))
+		updateHoldCheck(t, updateCopyTestHooks(nil, func(stage string) error {
+			t.Fatalf("read-only reserve attempted %s", stage)
+			return nil
+		}, func() error {
+			return f.store.withUpdateReserve(ctx, f.key, false, func(r *updateReserveSession, seen updateReserveState) error {
+				if want := 3*f.block - returned; seen.files[updateReserveWorkingName] != want {
+					t.Fatalf("read-only working extent = %d, want %d", seen.files[updateReserveWorkingName], want)
+				}
+				for name, file := range r.pinned {
+					flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
+					updateHoldCheck(t, err)
+					if flags&unix.O_ACCMODE != unix.O_RDONLY {
+						t.Fatalf("read-only reserve opened %s for writing", name)
+					}
+				}
+				return nil
+			})
+		}))
+	}
+	// Fix the available counts independently while reading real extents
+	// through FIEMAP after each removal.
+	volume := updateCapacityVolume{blockSize: f.block, availableBlocks: 9, freeInodes: 11}
+	for remaining := uint64(updateReserveTestPieces); ; remaining-- {
+		updateHoldCheck(t, f.store.withUpdateReserve(ctx, f.key, false, func(_ *updateReserveSession, seen updateReserveState) error {
+			due := updateRecordBudgetUse{volume.availableBlocks + 2*remaining, volume.freeInodes + remaining}
+			for _, release := range []bool{false, true} {
+				var want updateBudgetShortage
+				if !release {
+					want = updateBudgetShortage{Bytes: 2 * remaining * f.block, Inodes: remaining}
+				}
+				actual, err := calculateUpdateBudgetShortage(volume, due, seen, release)
+				if err != nil || actual != want {
+					t.Fatalf("remaining %d pieces, release %t: shortage %+v, want %+v: %v", remaining, release, actual, want, err)
+				}
+			}
+			for i, tooMuch := range []updateRecordBudgetUse{{due.blocks + 1, 0}, {0, due.names + 1}} {
+				want := [...]updateBudgetShortage{{Bytes: f.block}, {Inodes: 1}}[i]
+				actual, err := calculateUpdateBudgetShortage(volume, tooMuch, seen, true)
+				if err != nil || actual != want {
+					t.Fatalf("remaining %d pieces incorrectly funded %+v: %+v, want %+v: %v", remaining, tooMuch, actual, want, err)
+				}
+			}
+			return nil
+		}))
+		if remaining == 0 {
+			break
+		}
+		updateHoldCheck(t, f.store.releaseUpdateReserve(ctx, f.key, updateReserveForward, 2*f.block, 1))
+	}
+}
+
+func TestUpdateBudgetSettlementHeldOperation(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	for _, name := range []string{"command", "starting"} {
+		t.Run(name, func(t *testing.T) {
+			work, operation, _, stopWork, stopOperation := updateCancellationContexts(t)
+			c := newStartingUpdateTestCell(t, commandAuthorityFirst)
+			f := newUpdateReserveTestFixture(t, openUpdateStoreFixture(t, c))
+			updateHoldCheck(t, f.create(operation))
+			updateHoldCheck(t, f.store.shrinkUpdateReserve(operation, f.key, 3*f.block))
+			testRead := func(scope *updateCommandScope) error {
+				stopWork()
+				return scope.withCommandRead(operation, func() error {
+					for _, release := range []bool{false, true} {
+						short, err := scope.store.readUpdateSettlementRoom(work, f.key, updateRecordBudgetUse{1, 1}, release)
+						if err != nil || short != (updateBudgetShortage{}) {
+							t.Fatalf("settlement refused under live OPERATION: %+v, %v", short, err)
+						}
+					}
+					return nil
+				})
+			}
+			if name == "starting" {
+				updateHoldCheck(t, f.store.hold.Close())
+				host := startingUpdateTestGuard(t, c, updateHoldHostFile)
+				pair, err := c.HoldUpdateForStart(operation)
+				updateHoldCheck(t, err)
+				defer func() { updateHoldCheck(t, pair.Close()) }()
+				authority := &startingUpdateHold{root: c.cfg.Root, guard: host, pair: pair, starting: true}
+				updateHoldCheck(t, c.withUpdateStore(operation, pair, authority, authority, commandAuthorityFirst, testRead))
+			} else {
+				bound := bindStoppedUpdateStore(t, f.store)
+				updateHoldCheck(t, testRead(&updateCommandScope{store: &bound, ctx: operation}))
+				stopOperation()
+				if short, err := bound.readUpdateSettlementRoom(work, f.key, updateRecordBudgetUse{}, false); err == nil || short != (updateBudgetShortage{}) {
+					t.Fatalf("settlement accepted an ended OPERATION: %+v, %v", short, err)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateBudgetRemainingExactVolume(t *testing.T) {
+	for _, name := range []string{"09a", "10", "12f", "20", "28h", "49f"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			point := updateReserveTestVolume(t)
+			f := newUpdateReserveTestFixture(t, bindStoppedUpdateStore(t, updateReserveTestStoreOnVolume(t, point)))
+			due := updateRecordBudgetUse{8, 8}
+			available := due
+			beforeAllocation := name == "09a"
+			if beforeAllocation {
+				available.blocks += 3 + 2*updateReserveTestPieces + 2
+				available.names += updateReserveTestPieces + 3
+			} else {
+				updateHoldCheck(t, f.create(ctx))
+				updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, 3*f.block))
+			}
+			updateReserveTestFillTo(t, point, available.blocks, available.names)
+			if name == "49f" {
+				due.blocks += 2 * updateReserveTestPieces
+				due.names += updateReserveTestPieces
+			}
+			scope := &updateCommandScope{store: &f.store, ctx: ctx}
+			var measure func(uint64) (updateRecordBudgetUse, error)
+			if name == "12f" {
+				measure = func(uint64) (updateRecordBudgetUse, error) { return updateRecordBudgetUse{1, 1}, nil }
+				due.blocks--
+				due.names--
+			}
+			for _, row := range []struct {
+				demand updateRecordBudgetUse
+				want   updateBudgetShortage
+			}{
+				{due, updateBudgetShortage{}},
+				{updateRecordBudgetUse{blocks: due.blocks + 1}, updateBudgetShortage{Bytes: f.block}},
+				{updateRecordBudgetUse{names: due.names + 1}, updateBudgetShortage{Inodes: 1}},
+			} {
+				if name == "28h" || name == "49f" {
+					release := name == "49f"
+					got, err := f.store.readUpdateSettlementRoom(ctx, f.key, row.demand, release)
+					if err != nil || got != row.want {
+						t.Fatalf("settlement shortage %+v, want %+v: %v", got, row.want, err)
+					}
+				} else {
+					err := scope.checkUpdateWorkRoom(ctx, f.key, row.demand, beforeAllocation, measure)
+					if row.want == (updateBudgetShortage{}) && err != nil ||
+						row.want != (updateBudgetShortage{}) && err != errUpdateReserveInsufficient {
+						t.Fatalf("work shortage %+v returned %v", row.want, err)
+					}
+				}
+			}
+		})
+	}
 }
 
 func (f updateReserveTestFixture) read(t *testing.T) updateReserveState {

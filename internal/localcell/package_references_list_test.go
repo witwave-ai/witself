@@ -145,6 +145,8 @@ WithUpdateOperation updateOperation
 (*updateCommandScope).sweepCommandStageRecord (*updateCommandScope).consumeCommandStageClaim (*updateCommandScope).advanceCommandStageTicket
 (*updateCommandScope).admitCommandCold (*updateCommandScope).recheckCommandCold
 (*updateCommandScope).readUpdateRecoverySource (*updateCommandScope).measureUpdateBudget
+(*updateCommandScope).approveUpdateBudget (*updateCommandScope).measureUpdateBudgetWith makeUpdateBudgetObservation (*updateRecordBudgetUse).add calculateUpdateBudgetShortage
+(*updateCommandScope).checkUpdateWorkRoom (updateStore).readUpdateBudgetRoom (updateStore).readUpdateSettlementRoom
 updateAdmissionIdentities (updateColdWitness).readUpdateAdmissionPG (updateStore).readUpdateAdmissionService readUpdateAdmissionDescriptor
 renderUpdatePGConfig updatePGClientConfig updatePGStartRoles
 (updateStore).underUpdateColdSource (updateStore).underUpdateTarget (updateStore).withUpdateTargetPostgres observeUpdateCapacityVolume
@@ -213,6 +215,7 @@ openUpdateProcessLog runUpdateProcessHelper openUpdatePGDir updatePGStopEntry (*
 openUpdateCapacityEntry publishUpdateReserveRecord publishUpdatePrivateRecord
 github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation
 github.com/witwave-ai/witself/internal/localcell/update.FundedRecoveryStarts
+github.com/witwave-ai/witself/internal/localcell/update.CheckBudget github.com/witwave-ai/witself/internal/localcell/update.CheckpointSpace
 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep
 github.com/witwave-ai/witself/internal/localcell/update.DecodeProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidenceKind
 github.com/witwave-ai/witself/internal/localcell/update.MeasureMigration github.com/witwave-ai/witself/internal/localcell/update.MigratedProgress github.com/witwave-ai/witself/internal/localcell/update.MigrationFirstAttemptDeparted
@@ -259,6 +262,7 @@ checkpoint.go
 	(*Cell).refuseBeforeLockNames acquireLock
 	(*Cell).validateRecovery os.ReadDir privateDir
 	(*Cell).witnessCheckpoint (*Cell).openCheckpointSource
+	(*checkpointPlan).need github.com/witwave-ai/witself/internal/localcell/update.CheckpointSpace
 	checkpointComplete openRegular
 checkpoint_journal_binding_other.go
 	import context os
@@ -926,8 +930,14 @@ update_barrier.go
 	(updateColdObservation).proveUpdateBarrier (*Cell).readUpdateBarrierBoot (*processSurvey).updateNamespace (updateColdSource).checkUpdateColdHolds x2
 update_budget_linux.go
 	import context encoding/json github.com/witwave-ai/witself/internal/localcell/servicebinding github.com/witwave-ai/witself/internal/localcell/update math os strconv strings time
-	(*updateCommandScope).measureUpdateBudget (*updateCommandScope).withCommandRead (updateColdWitness).measureUpdatePGSource measureUpdateBudgetVolume measureUpdateCopy
+	(*updateCommandScope).approveUpdateBudget (*updateCommandScope).measureUpdateBudgetWith (*updateCopySession).readCopyMember (updateStore).estimateUpdatePreparationRecordBytes github.com/witwave-ai/witself/internal/localcell/update.CheckBudget github.com/witwave-ai/witself/internal/localcell/update.CheckpointSpace github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation makeUpdateBudgetObservation measureUpdateRecordBudget observeUpdateCapacityVolume
+	(*updateCommandScope).checkUpdateWorkRoom (*updateCommandScope).withCommandRead (updateStore).readUpdateBudgetRoom
+	(*updateCommandScope).measureUpdateBudget (*updateCommandScope).measureUpdateBudgetWith
+	(*updateCommandScope).measureUpdateBudgetWith (*updateCommandScope).withCommandRead (updateColdWitness).measureUpdatePGSource measureUpdateBudgetVolume measureUpdateCopy
 	(updateStore).estimateUpdatePreparationRecordBytes (updatePlan).updatePlanBytes (updateStore).updatePreparationRecordBytes github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation updateBudgetFenceTime updateCopyEstimateOperation x2 updatePlanOperationDigest
+	(updateStore).readUpdateBudgetRoom (*UpdateHold).PublicationUnproved (*updateRecordBudgetUse).add x2 (*updateReserveSession).reserveNamed (updateStore).checkUpdateStore (updateStore).withUpdateReserve calculateUpdateBudgetShortage github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation observeUpdateCapacityVolume
+	(updateStore).readUpdateSettlementRoom (updateStore).readUpdateBudgetRoom updateOperation
+	makeUpdateBudgetObservation (*updateRecordBudgetUse).add x2
 	measureUpdateBudgetVolume measureUpdateCapacityTree observeUpdateCapacityVolume updateReserveVolume
 	measureUpdateRecordBudget github.com/witwave-ai/witself/internal/localcell/servicebinding.Encode github.com/witwave-ai/witself/internal/localcell/update.FundedRecoveryStarts renderUpdatePGConfig updateDisposalRecordBytes x3 updateMaintenanceBytes updateTerminalLine
 update_capacity.go
@@ -1282,7 +1292,7 @@ update_reserve_linux.go
 	(*updateReserveSession).pinReserveFile (*updateReserveSession).reserveEffect openUpdateCapacityEntry
 	(*updateReserveSession).removeReserveFile (*updateReserveSession).reserveEffect x2 (*updateReserveSession).reserveFileBytes golang.org/x/sys/unix.Unlinkat
 	(*updateReserveSession).reserveEffect (*updateReserveSession).reserveNamed x2 (updateStore).checkUpdateStore updateOperation x2
-	(*updateReserveSession).syncReserveWorking (*os.File).Truncate (*updateReserveSession).reserveEffect x2
+	(*updateReserveSession).syncReserveWorking (*os.File).Truncate (*updateReserveSession).reserveEffect x2 openUpdateCapacityEntry
 	(updateReserveRecord).valid github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation
 	(updateStore).clearUpdateReserve (*updateReserveSession).removeReserveFile x3 (*updateReserveSession).reserveEffect x3 (*updateReserveSession).syncReserveWorking (updateStore).withUpdateReserve golang.org/x/sys/unix.Unlinkat
 	(updateStore).createUpdateReserve (*updateReserveSession).allocateReserveFile (*updateReserveSession).reserveEffect (updateStore).withUpdateReserve github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation golang.org/x/sys/unix.Mkdirat openUpdateCapacityEntry publishUpdateReserveRecord readUpdateStoreBytes updateOperation

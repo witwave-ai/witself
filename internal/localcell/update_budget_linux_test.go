@@ -493,7 +493,7 @@ func TestUpdateRecordBudgetStageAmounts(t *testing.T) {
 	}
 	plan.TargetStaged = true
 	got = measure(updateCapacityUsage{}, updateCapacityUsage{})
-	if got[0].names+5 != base[0].names || got[1] != base[1] || got[2] != base[2] {
+	if got[0].names+4 != base[0].names || got[1] != base[1] || got[2] != base[2] {
 		t.Fatalf("pre-staging changed counts %+v from %+v", got, base)
 	}
 	for _, stage := range []updateCapacityUsage{{copyBytes: block + 1}, {inodes: math.MaxUint64}} {
@@ -516,4 +516,284 @@ func TestUpdateRecordBudgetVirginCounter(t *testing.T) {
 	if !ok || virgin != afterSpend {
 		t.Fatalf("virgin counter room %+v, want %+v for directory and simultaneous counter files", virgin, afterSpend)
 	}
+}
+
+const updateBudgetOperandBlock = uint64(4096)
+
+type updateBudgetOperandFixture struct {
+	measurement updateBudgetMeasurement
+	stage       updateStageBudget
+	counter     int
+	revision    uint64
+	sizes       [3]uint64
+	rows        []updateRecordBudgetRow
+	use         [3]updateRecordBudgetUse
+	settlement  uint64
+}
+
+func updateBudgetOperands() updateBudgetOperandFixture {
+	const block = updateBudgetOperandBlock
+	return updateBudgetOperandFixture{
+		measurement: updateBudgetMeasurement{
+			volume: updateCapacityVolume{blockSize: block, availableBlocks: 1 << 35, freeInodes: 1 << 30},
+			copy:   updateCapacityUsage{copyBytes: 3 * block, occupiedBytes: 63 * block, inodes: 4},
+		},
+		stage: updateStageBudget{
+			revision: 17, rows: 991, trust: 765, folders: 3, inventory: 314, target: 159,
+			binding: 51, movements: 2, images: [4]uint64{146, 193, 291, 317},
+			tree: updateRecordBudgetUse{blocks: 3, names: 6},
+		},
+		counter: 1, revision: 29, sizes: [3]uint64{block + 1, 3, block},
+		rows:       []updateRecordBudgetRow{{name: "bounded private record", bytes: 989, limit: 1019}},
+		use:        [3]updateRecordBudgetUse{{4, 2}, {33, 21}, {11, 11}},
+		settlement: 33 * block,
+	}
+}
+
+func (f updateBudgetOperandFixture) observation() (update.BudgetObservation, update.BudgetLimits) {
+	sizes := []*uint64{&f.sizes[0], &f.sizes[1], &f.sizes[2]}
+	return makeUpdateBudgetObservation(f.measurement, f.stage, f.counter, f.revision, sizes, f.rows, &f.use, f.settlement)
+}
+
+func TestUpdateBudgetObservationSources(t *testing.T) {
+	f := updateBudgetOperands()
+	f.stage.staged = true
+	o, limits := f.observation()
+	const block = updateBudgetOperandBlock
+	for _, row := range []struct {
+		name string
+		got  *uint64
+		want uint64
+	}{
+		{"virgin counter", o.Counter, 1},
+		{"journal revision", o.JournalRevision, 17},
+		{"journal rows", o.JournalRows, 991},
+		{"S image", o.JournalImages[0], 146},
+		{"I image", o.JournalImages[1], 193},
+		{"C image", o.JournalImages[2], 291},
+		{"X image", o.JournalImages[3], 317},
+		{"trust", o.TrustBytes, 765},
+		{"generation folders", o.GenerationFolders, 3},
+		{"retained inventory", o.GenerationBytes, 314},
+		{"target inventory", o.TargetBytes, 159},
+		{"binding basis", o.BindingRevision, 51},
+		{"binding movements", o.BindingMoves, 2},
+		{"allocation unit", o.BlockSize, block},
+		{"Bavail", o.FreeBlocks, 1 << 35},
+		{"Ffree", o.FreeInodes, 1 << 30},
+		{"full rounded copy", o.SourceBytes, 3 * block},
+		{"working peak", o.MeasuredPeakBytes, 0},
+		{"settlement bytes before piece rounding", o.SettlementBytes, 33 * block},
+		{"four record blocks, three tree blocks and four individually rounded preparation blocks", o.OtherBlocks, 11},
+		{"two record, six tree, three preparation and four copy inodes", o.NeededInodes, 15},
+	} {
+		if row.got == nil || *row.got != row.want {
+			t.Errorf("wrong operand for %s, want %d", row.name, row.want)
+		}
+	}
+	if o.TargetExists == nil || !*o.TargetExists {
+		t.Fatal("the pre-staged target is missing from the observation")
+	}
+	if len(o.RecordBytes) != 4 || len(limits.RecordBytes) != 4 {
+		t.Fatalf("protected and private record operands = %d, limits = %d, want four of each", len(o.RecordBytes), len(limits.RecordBytes))
+	}
+	for i, want := range [...]uint64{block + 1, 3, block, 989} {
+		if o.RecordBytes[i] == nil || *o.RecordBytes[i] != want {
+			t.Errorf("record %d operand must be %d", i, want)
+		}
+	}
+	for i, want := range [...]uint64{8 << 20, 1 << 20, 1 << 20, 1019} {
+		if limits.RecordBytes[i] != want {
+			t.Errorf("record %d limit = %d, want %d", i, limits.RecordBytes[i], want)
+		}
+	}
+}
+
+func TestUpdateBudgetObservationInclusiveLimits(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		limit  uint64
+		reason update.BudgetReason
+		set    func(*updateBudgetOperandFixture, uint64)
+	}{
+		{"counter", math.MaxInt - 1, update.BudgetCounter, func(f *updateBudgetOperandFixture, n uint64) { f.counter = int(n) }},
+		{"journal revision", 26, update.BudgetJournalRevisions, func(f *updateBudgetOperandFixture, n uint64) { f.stage.revision = n }},
+		{"pre-staged journal revision", 26, update.BudgetJournalRevisions, func(f *updateBudgetOperandFixture, n uint64) {
+			f.stage.staged, f.stage.revision = true, n
+		}},
+		{"journal rows", 1024, update.BudgetJournalRows, func(f *updateBudgetOperandFixture, n uint64) { f.stage.rows = n }},
+		{"S image", 8 << 20, update.BudgetStageImage, func(f *updateBudgetOperandFixture, n uint64) { f.stage.images[0] = n }},
+		{"I image", 8 << 20, update.BudgetIntentImage, func(f *updateBudgetOperandFixture, n uint64) { f.stage.images[1] = n }},
+		{"C image", 8 << 20, update.BudgetCommitImage, func(f *updateBudgetOperandFixture, n uint64) { f.stage.images[2] = n }},
+		{"X image", 8 << 20, update.BudgetFaultImage, func(f *updateBudgetOperandFixture, n uint64) { f.stage.images[3] = n }},
+		{"trust", 8 << 20, update.BudgetTrust, func(f *updateBudgetOperandFixture, n uint64) { f.stage.trust = n }},
+		{"new generation folder", 3, update.BudgetGenerationFolders, func(f *updateBudgetOperandFixture, n uint64) { f.stage.folders = n }},
+		{"pre-staged folders", 4, update.BudgetGenerationFolders, func(f *updateBudgetOperandFixture, n uint64) {
+			f.stage.staged, f.stage.folders = true, n
+		}},
+		{"new inventory", 2<<30 - 314, update.BudgetGenerationBytes, func(f *updateBudgetOperandFixture, n uint64) { f.stage.target = n }},
+		{"retained inventory", 2<<30 - 159, update.BudgetGenerationBytes, func(f *updateBudgetOperandFixture, n uint64) { f.stage.inventory = n }},
+		{"pre-staged inventory", 2 << 30, update.BudgetGenerationBytes, func(f *updateBudgetOperandFixture, n uint64) {
+			f.stage.staged, f.stage.inventory = true, n
+		}},
+		{"original journal", 8 << 20, update.BudgetRecords, func(f *updateBudgetOperandFixture, n uint64) { f.sizes[0] = n }},
+		{"plan", 1 << 20, update.BudgetRecords, func(f *updateBudgetOperandFixture, n uint64) { f.sizes[1] = n }},
+		{"preparation", 1 << 20, update.BudgetRecords, func(f *updateBudgetOperandFixture, n uint64) { f.sizes[2] = n }},
+		{"private record", 1019, update.BudgetRecords, func(f *updateBudgetOperandFixture, n uint64) { f.rows[0].bytes = n }},
+		{"binding basis", math.MaxUint64 - 2, update.BudgetBinding, func(f *updateBudgetOperandFixture, n uint64) { f.stage.binding = n }},
+		{"binding movements", 2, update.BudgetBinding, func(f *updateBudgetOperandFixture, n uint64) {
+			f.stage.binding, f.stage.movements = math.MaxUint64-2, n
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := updateBudgetOperands()
+			row.set(&f, row.limit)
+			o, limits := f.observation()
+			if got := update.CheckBudget(o, limits); got != update.BudgetFits {
+				t.Fatalf("inclusive limit = %s, want fits", got)
+			}
+			row.set(&f, row.limit+1)
+			o, limits = f.observation()
+			if got := update.CheckBudget(o, limits); got != row.reason {
+				t.Fatalf("one over = %s, want %s", got, row.reason)
+			}
+		})
+	}
+}
+
+func TestUpdateBudgetObservationRoom(t *testing.T) {
+	const block = updateBudgetOperandBlock
+	const checkpointBlocks = (1 << 30) / block
+	// Six working blocks fund twice the three-block copy, and every one of the
+	// 32 settlement pieces needs two blocks for a 33-block total demand.
+	const fullBlocks, fullInodes = 11 + checkpointBlocks + 6 + 64 + 2, 15 + 35
+	for _, row := range []struct {
+		name   string
+		change func(*updateBudgetOperandFixture)
+		reason update.BudgetReason
+	}{
+		{"exact", func(*updateBudgetOperandFixture) {}, update.BudgetFits},
+		{"tree block", func(f *updateBudgetOperandFixture) { f.stage.tree.blocks++ }, update.BudgetSettlement},
+		{"tree inode", func(f *updateBudgetOperandFixture) { f.stage.tree.names++ }, update.BudgetInodes},
+		{"records block", func(f *updateBudgetOperandFixture) { f.use[0].blocks++ }, update.BudgetSettlement},
+		{"records inode", func(f *updateBudgetOperandFixture) { f.use[0].names++ }, update.BudgetInodes},
+		{"protected record individual rounding", func(f *updateBudgetOperandFixture) { f.sizes[2]++ }, update.BudgetSettlement},
+		{"copy working block", func(f *updateBudgetOperandFixture) {
+			f.measurement.volume.availableBlocks = 11 + checkpointBlocks + 6 - 1
+		}, update.BudgetPrivateCopy},
+		{"copy inode", func(f *updateBudgetOperandFixture) { f.measurement.copy.inodes++ }, update.BudgetInodes},
+		{"reserve block", func(f *updateBudgetOperandFixture) { f.measurement.volume.availableBlocks-- }, update.BudgetSettlement},
+		{"reserve inode", func(f *updateBudgetOperandFixture) { f.measurement.volume.freeInodes-- }, update.BudgetInodes},
+		{"unreleased existing allocation", func(f *updateBudgetOperandFixture) {
+			f.measurement.volume.availableBlocks--
+			f.measurement.copy.occupiedBytes = 125 * block
+		}, update.BudgetSettlement},
+		{"unrepresentable tree blocks", func(f *updateBudgetOperandFixture) { f.stage.tree.blocks = math.MaxUint64 }, update.BudgetUnknown},
+		{"unrepresentable nonreserve inodes", func(f *updateBudgetOperandFixture) { f.measurement.copy.inodes = math.MaxUint64 }, update.BudgetUnknown},
+		{"measured zero copy", func(f *updateBudgetOperandFixture) { f.measurement.copy.copyBytes = 0 }, update.BudgetFits},
+		{"measured zero counter", func(f *updateBudgetOperandFixture) { f.counter = 0 }, update.BudgetCounter},
+		{"measured zero settlement", func(f *updateBudgetOperandFixture) { f.settlement = 0 }, update.BudgetSettlement},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := updateBudgetOperands()
+			f.measurement.volume.availableBlocks, f.measurement.volume.freeInodes = fullBlocks, fullInodes
+			row.change(&f)
+			o, limits := f.observation()
+			if got := update.CheckBudget(o, limits); got != row.reason {
+				t.Fatalf("budget = %s, want %s", got, row.reason)
+			}
+		})
+	}
+	t.Run("missing protected image", func(t *testing.T) {
+		f := updateBudgetOperands()
+		sizes := []*uint64{&f.sizes[0], nil, &f.sizes[2]}
+		o, limits := makeUpdateBudgetObservation(f.measurement, f.stage, f.counter, f.revision, sizes, f.rows, &f.use, f.settlement)
+		if got := update.CheckBudget(o, limits); got != update.BudgetUnknown {
+			t.Fatalf("missing plan size = %s, want unknown", got)
+		}
+	})
+}
+
+func TestApproveUpdateBudgetHeldObservation(t *testing.T) {
+	withColdAdmissionScope(t, seedUpdateColdAdmissionJournal(t), func(c *Cell, scope *updateCommandScope) {
+		volume := requireUpdateBudgetTestVolume(t, scope)
+		ctx := t.Context()
+		cold, err := scope.admitCommandCold(ctx, true, coldAdmissionNoService)
+		updateHoldCheck(t, err)
+		owner, why := c.readUpdateStableOwner(ctx, scope.store.hold)
+		if why != 0 {
+			t.Fatal("test installation owner was not established")
+		}
+		barrier := cold.witness.barrier
+		witness, ok := update.PreparationWitnessFromLinuxLease(barrier.BootID, barrier.BootID+":42", 42)
+		if !ok {
+			t.Fatal("fixture witness invalid")
+		}
+		prep := updatePreparation{
+			Initial: updateRetainedReference{Scope: scope.store.scope, Counter: 2}, Owner: owner,
+			OperationID: updateCopyEstimateOperation, StopEpoch: 7, Witness: witness, Barrier: barrier,
+			SourceInventory: barrier.SourceDigest, SourceSystem: cold.sourceSystem,
+			Target:     updateComponentSetIdentity{ManifestDigest: strings.Repeat("a", 64), Sequence: 2, Tag: "v2", Channel: "stable"},
+			Generation: "stable-2-aaaaaaaaaaaaaaaa", Data: "candidate-data",
+		}
+		plan, journal := updatePlanFixture(prep)
+		plan.SchemaFrom.Core, plan.SchemaTo.Core = cold.coreVersion, cold.coreVersion
+		plan.SourcePostgreSQL, plan.Account = "16.7", cold.account
+		plan.ServiceEnabled, plan.PriorDescriptor = cold.enabled, cold.priorDescriptor
+		selection := updateAdmissionTestSource()
+		selection.Generation, selection.Receipt = plan.SourceGeneration, plan.SourceReceipt
+		_, err = scope.readUpdateSource(ctx, selection)
+		updateHoldCheck(t, err)
+		scope.sourceAdmission.cold = &cold
+		prep.Initial.Lineage, prep.Initial.Data = scope.sourceAdmission.reference.Lineage, scope.sourceAdmission.reference.Data
+		prep.Entry = plan.TargetMember.EntryIdentity(prep.Generation, plan.TargetAnchor.Document)
+		input := updatePreparationInput{prep, plan, journal}
+		pair := update.Pair{Source: update.Set(plan.Source), Target: update.Set(prep.Target), Platform: plan.Platform,
+			TargetSchemas: plan.SchemaTo, LayoutVersion: owner.LayoutVersion, PrincipalLayoutVersion: owner.PrincipalLayoutVersion}
+		before := updateHoldTree(t, c)
+		work, _, _, endWork, _ := updateCancellationContexts(t)
+		calls := 0
+		stage := updateStageBudget{revision: prep.StopEpoch, rows: 2, trust: 5000, folders: 1, inventory: 300,
+			target: 700, binding: 4, movements: 3, images: [4]uint64{101, 102, 103, 104}, tree: updateRecordBudgetUse{10, 9}}
+		measure := func(got context.Context, block uint64) (updateStageBudget, error) {
+			calls++
+			if got != work || block != volume.blockSize || scope.reader == nil {
+				t.Fatal("staging measurement lacks WORK, the volume unit or the single held reading")
+			}
+			return stage, nil
+		}
+		approved, reason, err := scope.approveUpdateBudget(work, coldAdmissionInstallation, pair, input, measure)
+		updateHoldCheck(t, err)
+		if reason != update.BudgetFits || approved.scope != scope.store.scope || approved.stage != stage ||
+			approved.plan.ReserveBlockSize != volume.blockSize || approved.plan.ReservedBytes < update.CheckpointReserve ||
+			approved.plan.SettlementBytes == 0 || calls != 1 {
+			t.Fatalf("approval reason %s, %d adapter calls, or approved layout was wrong", reason, calls)
+		}
+		refuse := func(rejected updatePreparationInput, want update.BudgetReason) {
+			t.Helper()
+			got, reason, err := scope.approveUpdateBudget(work, coldAdmissionInstallation, pair, rejected, measure)
+			if err != nil || reason != want || got.plan.ReservedBytes != 0 {
+				t.Fatalf("refusal = %s, %v, want %s without a layout", reason, err, want)
+			}
+		}
+		stage.trust = updatePlanJournalMaxBytes + 1
+		refuse(input, update.BudgetTrust)
+		shortRevision := input
+		shortRevision.plan.RevisionLimit--
+		refuse(shortRevision, update.BudgetJournalRevisions)
+		stage.trust = 5000
+		largeJournal := input
+		largeJournal.journal = makeUpdatePlanJournal(&largeJournal.plan, prep, updatePlanJournalMaxBytes+1)
+		refuse(largeJournal, update.BudgetRecords)
+		approved, reason, err = scope.approveUpdateBudget(work, coldAdmissionInstallation, pair, input,
+			func(ctx context.Context, block uint64) (updateStageBudget, error) {
+				reading, err := measure(ctx, block)
+				endWork()
+				return reading, err
+			})
+		if err != context.Canceled || reason != update.BudgetUnknown || approved.plan.ReservedBytes != 0 {
+			t.Fatalf("cancelled reading published a layout: %s, %v", reason, err)
+		}
+		updateHoldUnchanged(t, c, before)
+	})
 }
