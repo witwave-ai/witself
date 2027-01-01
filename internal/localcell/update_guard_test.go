@@ -1212,16 +1212,24 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 		{"update_dispose_linux.go", "*updateDisposalSession", "publishUpdateDisposal"},
 		{"update_dispose_linux.go", "*updateDisposalSession", "settleUpdateDisposal"},
 		{"update_dispose_linux.go", "*updateDisposalSession", "readUpdateDisposal"},
+		{"update_dispose_linux.go", "*updateDisposalSession", "proveDisposalSource"},
+		{"update_dispose_linux.go", "*updateDisposalSession", "recheckDisposalSource"},
+		{"update_dispose_linux.go", "", "walkUpdateDisposalChildren"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
+			receiver, reference := "", row.name
+			if row.receiver != "" {
+				receiver = "(" + row.receiver + ") "
+				reference = "(" + row.receiver + ")." + row.name
+			}
 			sources := map[string]string{
 				"update_fence.go": "package localcell\ntype maintenanceFence struct{}\n",
-				row.path:          "package localcell\nfunc (" + row.receiver + ") " + row.name + "() {}\n",
-				"shipped.go":      "package localcell\nvar leaked = (" + row.receiver + ")." + row.name,
+				row.path:          "package localcell\nfunc " + receiver + row.name + "() {}\n",
+				"shipped.go":      "package localcell\nvar leaked = " + reference,
 			}
-			want := []string{
-				"shipped.go: package initializer references update helper " + row.name,
-				"shipped.go: package initializer selects update helper " + row.name,
+			want := []string{"shipped.go: package initializer references update helper " + row.name}
+			if row.receiver != "" {
+				want = append(want, "shipped.go: package initializer selects update helper "+row.name)
 			}
 			for _, ending := range []string{"\n", "\r\n"} {
 				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {

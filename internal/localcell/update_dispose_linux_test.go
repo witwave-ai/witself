@@ -8,7 +8,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
@@ -23,7 +25,12 @@ type disposalFixture struct {
 
 func newDisposalFixture(t *testing.T, cell *Cell) disposalFixture {
 	t.Helper()
-	f := disposalFixture{updateCopyTestFixture: newUpdateCopyTestFixture(t, cell, 0)}
+	return newDisposalFixtureFromCopy(t, newUpdateCopyTestFixture(t, cell, 0))
+}
+
+func newDisposalFixtureFromCopy(t *testing.T, fixture updateCopyTestFixture) disposalFixture {
+	t.Helper()
+	f := disposalFixture{updateCopyTestFixture: fixture}
 	f.bind(t)
 	prep, plan, err := f.store.readUpdatePreparationSet(t.Context(), filepath.Dir(f.copyDir))
 	updateHoldCheck(t, err)
@@ -81,6 +88,11 @@ func (f disposalFixture) seedCopy(t *testing.T) {
 	t.Helper()
 	updateHoldCheck(t, os.MkdirAll(filepath.Join(f.copyDir, "pg"), 0o700))
 	updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "pg", "unlisted-file"), []byte("candidate"), 0o600))
+}
+
+func (f disposalFixture) fill(t *testing.T) {
+	t.Helper()
+	updateHoldCheck(t, f.store.copyUpdateCold(t.Context(), f.key, f.witness))
 }
 
 func (f disposalFixture) ticket(t *testing.T) {
@@ -528,4 +540,430 @@ func TestUpdateDisposalEffectsRequireTheirPredecessors(t *testing.T) {
 	}
 	_, err := os.Stat(filepath.Join(f.copyDir, "pg", "unlisted-file"))
 	updateHoldCheck(t, err)
+}
+
+func TestUpdateDisposalRequiresSourceBytes(t *testing.T) {
+	for _, name := range []string{"before_ticket", "new_holder", "after_unlink", "unreadable_relation", "damaged_inventory", "unreadable_inventory", "damaged_inventory_after_ticket"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDisposalFixtureFromCopy(t, newUpdateCopyTestFixture(t, nil, updateCopyTestWorking))
+			f.fill(t)
+			updateHoldCheck(t, f.apply(t, update.NextRecordAbort))
+			step := update.NextPublishDisposal
+			switch name {
+			case "new_holder", "after_unlink", "unreadable_relation", "damaged_inventory_after_ticket":
+				updateHoldCheck(t, f.apply(t, update.NextPublishDisposal))
+				step = update.NextRemoveCandidate
+				if name == "after_unlink" {
+					f.cutFirstUnlink(t)
+				}
+				f.renew(t)
+			}
+			relation := f.store.cell.path(updateCopyTestRelation)
+			inventory := filepath.Join(f.copyDir, checkpointInventoryName)
+			switch name {
+			case "unreadable_relation":
+				// The cold walk can open the relation. It becomes unreadable
+				// after that walk, when the fixture measures pg_control.
+				tool := filepath.Join(f.store.cell.cfg.Binaries.PostgresDir, "pg_controldata")
+				raw, err := os.ReadFile(tool)
+				updateHoldCheck(t, err)
+				script := string(raw) + "\n/bin/chmod 000 -- " + updateCopyTestRelation + "\n"
+				updateHoldCheck(t, os.WriteFile(tool, []byte(script), 0o700))
+				t.Cleanup(func() { updateHoldCheck(t, os.Chmod(relation, 0o600)) })
+			case "damaged_inventory", "damaged_inventory_after_ticket":
+				updateHoldCheck(t, os.WriteFile(inventory, []byte("incomplete"), 0o600))
+			case "unreadable_inventory":
+				updateHoldCheck(t, os.Chmod(inventory, 0))
+				t.Cleanup(func() { updateHoldCheck(t, os.Chmod(inventory, 0o600)) })
+				if _, err := os.ReadFile(inventory); !errors.Is(err, os.ErrPermission) {
+					t.Fatalf("fixture inventory is readable: %v", err)
+				}
+			default:
+				mutateUpdateWitnessRelation(t, relation)
+			}
+			before := f.cutMembers(t)
+			if err := f.apply(t, step); !errors.Is(err, errUpdateDisposalSource) {
+				t.Fatalf("disposal accepted unproved source bytes: %v", err)
+			}
+			if name == "unreadable_relation" {
+				if _, err := os.ReadFile(relation); !errors.Is(err, os.ErrPermission) {
+					t.Fatalf("fixture relation is readable: %v", err)
+				}
+			}
+			if !maps.Equal(before, f.cutMembers(t)) {
+				t.Fatal("disposal changed the copy or reserve after refusing the source")
+			}
+			for _, path := range []string{relation, f.copyDir, inventory} {
+				_, err := os.Stat(path)
+				updateHoldCheck(t, err)
+			}
+			if step == update.NextPublishDisposal {
+				if _, err := os.Lstat(filepath.Join(filepath.Dir(f.copyDir), updateDisposalName)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("disposal ticket became visible with an unproved source: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func (f disposalFixture) cutFirstUnlink(t *testing.T) {
+	t.Helper()
+	afterUpdateDisposalEffect = func(site string) error {
+		if site == "unlink" {
+			return unix.EIO
+		}
+		return nil
+	}
+	defer func() { afterUpdateDisposalEffect = nil }()
+	if err := f.apply(t, update.NextRemoveCandidate); !errors.Is(err, errUpdateDisposalEffect) {
+		t.Fatalf("first unlink cut returned %v", err)
+	}
+}
+
+func TestUpdateDisposalIgnoresUnneededSourceChanges(t *testing.T) {
+	for _, name := range []string{"file_times", "folder_times", "transient_file", "unfinished", "copy_gone"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDisposalFixtureFromCopy(t, newUpdateCopyTestFixture(t, nil, updateCopyTestWorking))
+			switch name {
+			case "unfinished":
+				f.seedCopy(t)
+			case "copy_gone":
+				f.seedCopy(t)
+				f.ticket(t)
+				updateHoldCheck(t, f.apply(t, update.NextRemoveCandidate))
+				f.renew(t)
+			default:
+				f.fill(t)
+			}
+			cell := f.store.cell
+			change := func() {
+				switch name {
+				case "file_times":
+					now := time.Unix(200, 0)
+					updateHoldCheck(t, os.Chtimes(cell.path(updateCopyTestRelation), now, now))
+				case "folder_times":
+					now := time.Unix(300, 0)
+					updateHoldCheck(t, os.Chtimes(cell.path("pg", "base"), now, now))
+				case "transient_file":
+					path := cell.path("pg", "base", "temporary")
+					updateHoldCheck(t, os.WriteFile(path, nil, 0o600))
+					updateHoldCheck(t, os.Remove(path))
+				default:
+					updateHoldCheck(t, os.WriteFile(cell.path(updateCopyTestRelation), []byte("changed relation"), 0o600))
+				}
+			}
+			change()
+			if name != "copy_gone" {
+				f.ticket(t)
+				change()
+				f.renew(t)
+			}
+			f.runToTerminal(t, false)
+		})
+	}
+}
+
+func TestUpdateDisposalDoesNotRecompareBetweenUnlinks(t *testing.T) {
+	f := newDisposalFixtureFromCopy(t, newUpdateCopyTestFixture(t, nil, updateCopyTestWorking))
+	f.fill(t)
+	f.ticket(t)
+	relation := f.store.cell.path(updateCopyTestRelation)
+	unlinks := 0
+	t.Cleanup(func() { afterUpdateDisposalEffect = nil })
+	afterUpdateDisposalEffect = func(site string) error {
+		if site == "unlink" {
+			unlinks++
+			if unlinks <= 2 {
+				mutateUpdateWitnessRelation(t, relation)
+			}
+		}
+		return nil
+	}
+	if err := f.apply(t, update.NextRemoveCandidate); err != nil || unlinks <= 2 {
+		t.Fatalf("disposal rechecked relation bytes between unlinks: %v after %d unlinks", err, unlinks)
+	}
+	f.runToTerminal(t, false)
+}
+
+func TestUpdateDisposalAcceptsChangedCandidate(t *testing.T) {
+	f := newDisposalFixtureFromCopy(t, completeUpdateWitnessFixture(t))
+	publishUpdateWitnessFixture(t, f.updateCopyTestFixture)
+	updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, updateCopyTestRelation), []byte("new transaction"), 0o600))
+	updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "pg", "base", "101"), []byte("new relation"), 0o600))
+	if err := f.store.verifyUpdateCopyBytes(t.Context(), f.key, f.witness); err == nil {
+		t.Fatal("fixture still matches the cold copy inventory")
+	}
+	f.runToTerminal(t, false)
+}
+
+func TestUpdateDisposalCutsEveryRemovalEffect(t *testing.T) {
+	for _, shape := range []string{"unfinished", "complete", "pending_witness", "final_witness"} {
+		t.Run(shape, func(t *testing.T) {
+			fixture := func(t *testing.T) disposalFixture {
+				t.Helper()
+				f := newDisposalFixtureFromCopy(t, newUpdateCopyTestFixture(t, nil, updateCopyTestWorking))
+				if shape == "unfinished" {
+					f.seedCopy(t)
+				} else {
+					f.fill(t)
+				}
+				if shape == "pending_witness" || shape == "final_witness" {
+					cut := "witness-sync"
+					if shape == "final_witness" {
+						cut = "witness-directory-sync"
+					}
+					err := updateCopyTestHooks(func(site string) error {
+						if site == cut {
+							return unix.EIO
+						}
+						return nil
+					}, nil, func() error {
+						_, err := f.store.publishUpdateCopyWitness(t.Context(), f.key, f.witness)
+						return err
+					})
+					if err == nil {
+						t.Fatal("witness publication passed its cut")
+					}
+					witness := updateCopyPendingWitness
+					if shape == "final_witness" {
+						witness = checkpointWitnessName
+					}
+					_, err = os.Stat(filepath.Join(f.copyDir, witness))
+					updateHoldCheck(t, err)
+					f.renew(t)
+				}
+				f.ticket(t)
+				return f
+			}
+			var effects []string
+			trace := func(t *testing.T) {
+				f := fixture(t)
+				start, err := os.ReadDir(f.copyDir)
+				updateHoldCheck(t, err)
+				syncedPG := false
+				defer func() { afterUpdateDisposalEffect = nil }()
+				afterUpdateDisposalEffect = func(site string) error {
+					effects = append(effects, site)
+					if site == "copy-sync" {
+						if _, err := os.Stat(filepath.Join(f.copyDir, "pg")); !errors.Is(err, os.ErrNotExist) {
+							t.Fatalf("copy synced before its pg folder was gone: %v", err)
+						}
+						for _, e := range start {
+							if e.Name() != "pg" {
+								_, err := os.Stat(filepath.Join(f.copyDir, e.Name()))
+								updateHoldCheck(t, err)
+							}
+						}
+						syncedPG = true
+					}
+					if site == "unlink" && shape != "unfinished" {
+						inventory := filepath.Join(f.copyDir, checkpointInventoryName)
+						if _, err := os.Stat(inventory); errors.Is(err, os.ErrNotExist) {
+							if !syncedPG {
+								t.Fatal("inventory removed before pg folder deletion was synced")
+							}
+							remaining, err := os.ReadDir(f.copyDir)
+							if !errors.Is(err, os.ErrNotExist) {
+								updateHoldCheck(t, err)
+								if len(remaining) != 0 {
+									t.Fatal("inventory removed before another copy member")
+								}
+							}
+						} else {
+							updateHoldCheck(t, err)
+						}
+					}
+					return nil
+				}
+				f.runToTerminal(t, false)
+				if !syncedPG {
+					t.Fatal("removal lacked a sync after pg folder deletion")
+				}
+				for i, effect := range effects {
+					if effect == "unlink" && (i+1 == len(effects) || effects[i+1] != "unlink-sync") {
+						t.Fatalf("unlink %d did not sync its parent", i)
+					}
+				}
+			}
+			t.Run("trace", trace)
+			if len(effects) == 0 && !t.Failed() {
+				trace(t)
+			}
+			for cut, site := range effects {
+				t.Run(fmt.Sprintf("%02d_%s", cut+1, site), func(t *testing.T) {
+					f := fixture(t)
+					t.Cleanup(func() { afterUpdateDisposalEffect = nil })
+					at := 0
+					var interrupted map[string]updateCopyCutMember
+					afterUpdateDisposalEffect = func(site string) error {
+						if at >= len(effects) || site != effects[at] {
+							t.Fatalf("removal effect %d diverged at %s", at+1, site)
+						}
+						at++
+						if at == cut+1 {
+							interrupted = f.cutMembers(t)
+							return unix.EIO
+						}
+						return nil
+					}
+					step := update.NextRemoveCandidate
+					if site == "absence-sync" {
+						updateHoldCheck(t, f.apply(t, step))
+						step = update.NextSyncDisposal
+					}
+					if err := f.apply(t, step); !errors.Is(err, errUpdateDisposalEffect) || at != cut+1 {
+						t.Fatalf("disposal passed its cut at %s: %v after %d effects", site, err, at)
+					}
+					if !maps.Equal(interrupted, f.cutMembers(t)) {
+						t.Fatal("copy or reserve changed after the cut")
+					}
+					afterUpdateDisposalEffect = nil
+					f.renew(t)
+					inventory := filepath.Join(f.copyDir, checkpointInventoryName)
+					_, pgPresent := interrupted[filepath.Join(f.copyDir, "pg")]
+					_, inventoryPresent := interrupted[inventory]
+					if !pgPresent && inventoryPresent {
+						first := true
+						afterUpdateDisposalEffect = func(site string) error {
+							if first && site != "copy-sync" {
+								t.Fatal("new holder deleted from copy before syncing the absent pg folder")
+							}
+							first = false
+							return nil
+						}
+					}
+					f.runToTerminal(t, false)
+					if _, err := os.Stat(f.copyDir); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("copy survived recovery: %v", err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestUpdateDisposalStopsAtFenceChangeBetweenUnlinks(t *testing.T) {
+	f := newDisposalFixtureFromCopy(t, completeUpdateWitnessFixture(t))
+	f.ticket(t)
+	prep, _, err := f.store.readUpdatePreparationSet(t.Context(), filepath.Dir(f.copyDir))
+	updateHoldCheck(t, err)
+	prep.Fence.Since = prep.Fence.Since.Add(time.Second)
+	t.Cleanup(func() { afterUpdateDisposalEffect = nil })
+	unlinks := 0
+	afterUpdateDisposalEffect = func(site string) error {
+		if site == "unlink" {
+			unlinks++
+			if unlinks == 1 {
+				return writeAtomic(f.store.cell.path("journal", "maintenance.json"), prep.Fence, nil)
+			}
+		}
+		return nil
+	}
+	if err := f.apply(t, update.NextRemoveCandidate); err == nil || unlinks != 1 {
+		t.Fatalf("disposal passed a changed fence: %v after %d unlinks", err, unlinks)
+	}
+	_, err = os.Stat(filepath.Join(f.copyDir, checkpointInventoryName))
+	updateHoldCheck(t, err)
+}
+
+func TestUpdateDisposalReopensAbsenceAfterSync(t *testing.T) {
+	f := newDisposalFixture(t, nil)
+	f.seedCopy(t)
+	f.ticket(t)
+	updateHoldCheck(t, f.apply(t, update.NextRemoveCandidate))
+	t.Cleanup(func() { afterUpdateDisposalEffect = nil })
+	afterUpdateDisposalEffect = func(site string) error {
+		if site == "absence-sync" {
+			return os.Mkdir(f.copyDir, 0o700)
+		}
+		return nil
+	}
+	if err := f.apply(t, update.NextSyncDisposal); !errors.Is(err, errUpdateDisposalBoundary) {
+		t.Fatalf("absence sync accepted a reappeared copy: %v", err)
+	}
+}
+
+func TestUpdateDisposalStopsWhenHostHoldIsLost(t *testing.T) {
+	f := newDisposalFixtureFromCopy(t, completeUpdateWitnessFixture(t))
+	f.ticket(t)
+	t.Cleanup(func() { afterUpdateDisposalEffect = nil })
+	var atLoss map[string]updateCopyCutMember
+	advanced := false
+	afterUpdateDisposalEffect = func(site string) error {
+		if atLoss != nil {
+			advanced = true
+		} else if site == "unlink" {
+			atLoss = f.cutMembers(t)
+			updateHoldCheck(t, f.host.Close())
+		}
+		return nil
+	}
+	if err := f.apply(t, update.NextRemoveCandidate); err == nil || atLoss == nil || advanced {
+		t.Fatalf("disposal advanced after losing host hold: %v", err)
+	}
+	if !maps.Equal(atLoss, f.cutMembers(t)) {
+		t.Fatal("copy or reserve changed after the host hold was lost")
+	}
+}
+
+func TestUpdateDisposalStopsWhenCopyPGMoves(t *testing.T) {
+	f := newDisposalFixtureFromCopy(t, completeUpdateWitnessFixture(t))
+	f.ticket(t)
+	moved := f
+	moved.copyDir = filepath.Join(filepath.Dir(f.copyDir), "moved-pg")
+	t.Cleanup(func() { afterUpdateDisposalEffect = nil })
+	var atMove map[string]updateCopyCutMember
+	unlinks := 0
+	afterUpdateDisposalEffect = func(site string) error {
+		if site == "unlink" {
+			unlinks++
+			if unlinks == 1 {
+				updateHoldCheck(t, os.Rename(filepath.Join(f.copyDir, "pg"), moved.copyDir))
+				atMove = moved.cutMembers(t)
+				updateHoldCheck(t, os.Mkdir(filepath.Join(f.copyDir, "pg"), 0o700))
+			}
+		}
+		return nil
+	}
+	if err := f.apply(t, update.NextRemoveCandidate); err == nil || unlinks != 1 {
+		t.Fatalf("disposal accepted a replaced pg: %v after %d unlinks", err, unlinks)
+	}
+	if !maps.Equal(atMove, moved.cutMembers(t)) {
+		t.Fatal("disposal changed members under pg after it moved outside the copy")
+	}
+}
+
+func TestUpdateDisposalChecksFallbackControl(t *testing.T) {
+	for _, row := range []struct{ name, before, changed string }{
+		{"wrong_system", "7161146583039329445", "7161146583039329446"},
+		{"dirty_database", "Database cluster state: shut down", "Database cluster state: in production"},
+	} {
+		for _, phase := range []string{"ticket", "removal"} {
+			t.Run(row.name+"/"+phase, func(t *testing.T) {
+				f := newDisposalFixture(t, nil)
+				f.seedCopy(t)
+				step := update.NextPublishDisposal
+				if phase == "ticket" {
+					updateHoldCheck(t, f.apply(t, update.NextRecordAbort))
+				} else {
+					f.ticket(t)
+					f.renew(t)
+					step = update.NextRemoveCandidate
+				}
+				tool := filepath.Join(f.store.cell.cfg.Binaries.PostgresDir, "pg_controldata")
+				raw, err := os.ReadFile(tool)
+				updateHoldCheck(t, err)
+				changed := strings.Replace(string(raw), row.before, row.changed, 1)
+				if changed == string(raw) {
+					t.Fatal("fixture did not change the reported control value")
+				}
+				updateHoldCheck(t, os.WriteFile(tool, []byte(changed), 0o700))
+				if err := f.apply(t, step); !errors.Is(err, errUpdateDisposalSource) {
+					t.Fatalf("fallback accepted an unproved system or shutdown: %v", err)
+				}
+				_, err = os.Stat(filepath.Join(f.copyDir, "pg", "unlisted-file"))
+				updateHoldCheck(t, err)
+			})
+		}
+	}
 }

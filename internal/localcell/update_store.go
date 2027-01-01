@@ -429,7 +429,8 @@ func (s updateStore) readUpdateDisposalRecords(ctx context.Context, parent *os.F
 	if err != nil || !abort.matchesUpdateAbort(prep, plan, progress.head.revision) {
 		return updateAbortDecision{}, ticket, false, errUpdateStoreRecord
 	}
-	if damaged || present[1] && (ticket.Operation != prep.OperationID || ticket.Generation != prep.Fence.Generation || ticket.Data != prep.Data || ticket.Custody != plan.Custody || ticket.Control[3] != "shut down" ||
+	if damaged || present[1] && (ticket.Operation != prep.OperationID || ticket.Generation != prep.Fence.Generation || ticket.Data != prep.Data || ticket.Custody != plan.Custody ||
+		ticket.Control[2] != prep.SourceSystem || ticket.Control[3] != "shut down" ||
 		ticket.Copy.Inode == 0 && (ticket.Copy.Device != 0 || ticket.PG != (updateDisposalIdentity{})) ||
 		ticket.PG.Inode == 0 && ticket.PG.Device != 0 || ticket.PG.Inode != 0 && (ticket.PG.Device != ticket.Copy.Device || ticket.PG == ticket.Copy)) ||
 		present[2] && completion.Ticket != update.Digest(updateDisposalRecordBytes(ticket)) {
@@ -658,6 +659,7 @@ type updateRetainedReference struct {
 type updatePreparation struct {
 	Initial                              updateRetainedReference
 	OperationID, SourceInventory         string
+	SourceSystem                         string
 	Owner                                update.StableOwner
 	Witness                              update.PreparationWitness
 	Fence                                maintenanceFence
@@ -681,7 +683,7 @@ func (p updatePreparation) updateReferenceImage(observed updateRetainedReference
 func (s updateStore) updatePreparationBytes(p updatePreparation) ([]byte, error) {
 	if p.Initial.Scope != s.scope || p.Initial.Counter < 2 || p.Fence.Generation != p.Initial.Counter ||
 		p.Fence.OperationID != p.OperationID || !p.Fence.valid() || p.Fence.Since.Location() != time.UTC ||
-		!p.Witness.Valid() || p.StopEpoch == 0 || p.Data == p.Initial.Data ||
+		!p.Witness.Valid() || p.StopEpoch == 0 || p.Data == p.Initial.Data || !checkpointDigits(p.SourceSystem, 20) ||
 		!updateTxnIDs(p.Initial.Lineage, p.Initial.Data, p.SourceInventory, p.Generation, p.Entry, p.Data) ||
 		!update.ValidDigest(p.BindingPlan) ||
 		!validUpdateSetIdentity(p.Target, false) || !p.Barrier.validUpdateBarrier() ||

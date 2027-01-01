@@ -170,7 +170,7 @@ openUpdateProcessLog runUpdateProcessHelper openUpdatePGDir updatePGStopEntry (*
 openUpdateCapacityEntry publishUpdateReserveRecord publishUpdatePrivateRecord
 github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation
 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep
-(updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).removeUpdateCopy (updateStore).withUpdateCopy (updateStore).withUpdateCopyReader (*updateCopySession).admitCopyEffects
+(updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).withUpdateCopy (updateStore).withUpdateCopyReader (*updateCopySession).admitCopyEffects
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
 (updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData readUpdateLandOldControl
 (updateStore).verifyUpdateTicketTrees (*Cell).verifyUpdateTicketCold lastUpdatePostgres
@@ -863,6 +863,7 @@ update_cold_linux.go
 	(*Cell).readUpdateColdPGTree (*Cell).readUpdatePGControl (*os.File).Write x2 os.Mkdir os.MkdirTemp os.Remove os.WriteFile x2
 	(updateColdSource).admitUpdateSource openRegularBy
 	(updateColdSource).checkUpdateColdHolds (*UpdateHold).RevalidatePair
+	(updateColdObservation).recheckUpdateCold (updateColdSource).observeUpdateColdWithPrior
 	(updateColdSource).observeUpdateCold (updateColdSource).observeUpdateColdWithPrior
 	(updateColdSource).observeUpdateColdWithPrior (updateColdSource).checkUpdateColdHolds
 	(updateColdSource).observeUpdateColdData (*Cell).observeUpdateService (*Cell).observeUpdateStoppedProcesses (updateColdSource).checkUpdateColdHolds
@@ -870,7 +871,7 @@ update_cold_linux.go
 	(updateColdObservation).syncUpdateCold (updateColdSource).checkUpdateColdHolds
 	(updateColdWitness).measureUpdatePGSource (updateColdSource).checkUpdateColdHolds x2
 	(updateStore).checkUpdateColdBeforeSwitch (*Cell).observeUpdateService (updateStore).checkUpdateStore (updateStore).withUpdateOperation
-	(updateStore).rebuildUpdateCopyPlan (updateStore).checkUpdateStore (updateStore).withUpdateOperation
+	(updateStore).rebuildUpdateCopyPlan (updateColdSource).observeUpdateColdWithPrior (updateStore).checkUpdateStore (updateStore).withUpdateOperation
 	confirmUpdateDeparture golang.org/x/sys/unix.PidfdOpen
 	openUpdateColdReader os.OpenFile
 	readUpdateColdRecord decodeUpdateLocalRecord openRegularBy
@@ -885,11 +886,9 @@ update_copy_linux.go
 	(*updateCopySession).makeDirectory golang.org/x/sys/unix.Mkdirat
 	(*updateCopySession).openDirectory openUpdateCapacityEntry
 	(*updateCopySession).sealCopyRecord golang.org/x/sys/unix.Renameat2
-	(*updateCopySession).removeMember golang.org/x/sys/unix.Unlinkat
 	(*updateCopySession).writeUpdateCopyChunk (*os.File).Write golang.org/x/sys/unix.Fallocate
 	(updateStore).copyUpdateCold (*updateCopySession).admitCopyEffects (updateStore).readUpdateReserve (updateStore).withUpdateCopy
 	(updateStore).readUpdateCopy (updateStore).withUpdateCopy
-	(updateStore).removeUpdateCopy (*updateCopySession).admitCopyEffects (updateStore).withUpdateCopy
 	(updateStore).withUpdateCopy (updateStore).withUpdateCopyReader
 	(updateStore).withUpdateCopyReader (updateStore).withUpdateOperation
 	planUpdateCopy readManifestBy
@@ -898,13 +897,16 @@ update_dispose_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os reflect
 	(*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld statUpdateDisposal
 	(*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalHeld x2
-	(*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).disposalHeld x4 (*updateDisposalSession).syncDisposalRecord (updateColdSource).observeUpdateDisposalSource (updateStore).readUpdateDisposalRecords (updateStore).readUpdatePreparationSet (updateStore).writeUpdateDisposalRecord statUpdateDisposal x4 walkUpdateDisposal x2
+	(*updateDisposalSession).proveDisposalSource (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalSourceInPlace (updateColdSource).observeUpdateDisposalSource statUpdateDisposal
+	(*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).disposalHeld x4 (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).readUpdatePreparationSet (updateStore).writeUpdateDisposalRecord statUpdateDisposal x4 walkUpdateDisposal x2
 	(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).syncUpdateDisposalRecord statUpdateDisposal x2
-	(*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).disposalAbsent x2 (*updateDisposalSession).disposalEffect x2 (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).disposalSourceInPlace (*updateDisposalSession).syncDisposalRecord (updateColdSource).observeUpdateDisposalSource (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord golang.org/x/sys/unix.Unlinkat statUpdateDisposal x2 walkUpdateDisposal x2
+	(*updateDisposalSession).recheckDisposalSource (updateColdSource).observeUpdateDisposalSource
+	(*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).disposalAbsent x2 (*updateDisposalSession).disposalEffect x6 (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).disposalSourceInPlace x2 (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord golang.org/x/sys/unix.Unlinkat x2 statUpdateDisposal x2 walkUpdateDisposal x2
 	(*updateDisposalSession).syncDisposalRecord (*updateDisposalSession).disposalHeld (updateStore).syncUpdateDisposalRecord
 	(updateStore).withUpdateDisposal (updateStore).withUpdateOperation
 	statUpdateDisposal golang.org/x/sys/unix.Openat2
-	walkUpdateDisposal openUpdateCapacityEntry statUpdateDisposal x2 walkUpdateDisposal
+	walkUpdateDisposal (*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalSourceInPlace golang.org/x/sys/unix.Unlinkat openUpdateCapacityEntry statUpdateDisposal
+	walkUpdateDisposalChildren (*updateDisposalSession).disposalEffect statUpdateDisposal x2 walkUpdateDisposal
 update_exit_linux.go
 	import cmp context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath slices strconv strings time
 	(updateStore).proveUpdateDeparture golang.org/x/sys/unix.PidfdSendSignal

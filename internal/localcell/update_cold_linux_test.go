@@ -447,7 +447,7 @@ func TestUpdateColdRecheckRejectsDurablyEquivalentReplacement(t *testing.T) {
 	if before.pg.updateColdDurableDigest() != after.pg.updateColdDurableDigest() {
 		t.Fatal("fixture replacement changed the durable identity")
 	}
-	if err := before.recheckUpdateCold(t.Context(), nil); err != errUpdateColdChanged {
+	if err := before.recheckUpdateCold(t.Context(), nil, true); err != errUpdateColdChanged {
 		t.Fatalf("in-run recheck accepted a replacement with matching durable identity: %v", err)
 	}
 	if _, err := source.observeUpdateDisposalSource(t.Context(), nil, before.pg); err != errUpdateColdChanged {
@@ -500,6 +500,115 @@ func TestUpdateDisposalSourceReadsWithoutProjection(t *testing.T) {
 			t.Fatalf("accepted a source with a postmaster PID: %v", err)
 		}
 	})
+}
+
+func writeUpdateColdServiceRefusal(t *testing.T, f disposalFixture, want error) {
+	t.Helper()
+	cell := f.store.cell
+	d := ServiceDescriptor{
+		Version: 1, Root: cell.cfg.Root, UID: strconv.Itoa(os.Geteuid()), InstallationID: f.key.installation,
+		Scope: "user", Runtime: "local", Adapter: "foreground", ResourceProfile: "unconfigured",
+		Revision: 3, RepairRevision: 2, Payload: ServicePayload{Host: cell.path("host"), Generation: "fixture"},
+		DesiredState: "stopped", Faulted: want == errUpdateServiceFault,
+	}
+	if want == errUpdateServiceMaint {
+		d.DesiredState = "maintenance"
+	}
+	updateHoldCheck(t, writeAtomic(cell.path("service", "descriptor.json"), d, nil))
+	switch want {
+	case errUpdateServiceTransition:
+		updateHoldCheck(t, os.WriteFile(cell.path("service", "transition.json"), []byte("transition"), 0o600))
+	case errUpdateServiceCircuit:
+		updateHoldCheck(t, writeAtomic(cell.path("service", "supervisor.json"), repairFaultFailures(5, d.RepairRevision), nil))
+	}
+}
+
+func TestUpdateDisposalServiceState(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		want error
+		cut  bool
+	}{
+		{"transition", errUpdateServiceTransition, false},
+		{"fault", errUpdateServiceFault, false},
+		{"five_failures", errUpdateServiceCircuit, false},
+		{"maintenance", errUpdateServiceMaint, false},
+		{"transition_after_unlink", errUpdateServiceTransition, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newDisposalFixture(t, nil)
+			f.seedCopy(t)
+			if row.cut {
+				f.ticket(t)
+				f.cutFirstUnlink(t)
+				f.renew(t)
+			}
+			writeUpdateColdServiceRefusal(t, f, row.want)
+			prep, _, err := f.store.readUpdatePreparationSet(t.Context(), filepath.Dir(f.copyDir))
+			updateHoldCheck(t, err)
+			source := f.witness.initial.source
+			if _, err := source.observeUpdateCold(t.Context(), &prep.Fence); err != row.want {
+				t.Fatalf("fresh source admission returned %v, want %v", err, row.want)
+			}
+			f.runToTerminal(t, false)
+			if _, err := os.Lstat(f.copyDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("abort left the private copy in place")
+			}
+			if err := f.store.cell.observeUpdateService(t.Context(), f.key.installation); err != row.want {
+				t.Fatalf("abort changed the service refusal: got %v, want %v", err, row.want)
+			}
+		})
+	}
+}
+
+func TestUpdateDisposalSourceStillRequiresExclusion(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		want error
+	}{
+		{"live_process", errUpdateProcessAlive},
+		{"postmaster_pid", errUpdatePGPID},
+		{"wrong_fence", errUpdateColdMaintenance},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newDisposalFixture(t, nil)
+			f.seedCopy(t)
+			updateHoldCheck(t, f.apply(t, update.NextRecordAbort))
+			c := f.store.cell
+			prep, _, err := f.store.readUpdatePreparationSet(t.Context(), filepath.Dir(f.copyDir))
+			updateHoldCheck(t, err)
+			switch row.name {
+			case "live_process":
+				pid := os.Getpid()
+				start, live, err := updateColdProcessIdentity(pid)
+				updateHoldCheck(t, err)
+				if !live {
+					t.Fatal("fixture process has no live identity")
+				}
+				record := ProcessRecord{Root: c.cfg.Root, Component: "server", InstallationID: f.key.installation, PID: pid, StartTime: start}
+				updateHoldCheck(t, writeAtomic(c.path("run", "server.json"), record, nil))
+			case "postmaster_pid":
+				updateHoldCheck(t, os.WriteFile(c.path("pg", "postmaster.pid"), nil, 0o600))
+			case "wrong_fence":
+				wrong := prep.Fence
+				wrong.Since = wrong.Since.Add(time.Second)
+				updateHoldCheck(t, writeAtomic(c.path("journal", "maintenance.json"), wrong, nil))
+			}
+			if _, err := f.store.cold.observeUpdateDisposalSource(t.Context(), &prep.Fence, updateColdPG{}); err != row.want {
+				t.Fatalf("disposal source observation returned %v, want %v", err, row.want)
+			}
+			if err := f.apply(t, update.NextPublishDisposal); !errors.Is(err, errUpdateDisposalSource) {
+				t.Fatalf("ticket publication returned %v without stopped, fenced source evidence", err)
+			}
+			if _, err := os.Lstat(filepath.Join(filepath.Dir(f.copyDir), updateDisposalName)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("disposal ticket exists without stopped, fenced source evidence")
+			}
+			for _, path := range []string{c.path("pg", "PG_VERSION"), filepath.Join(f.copyDir, "pg", "unlisted-file")} {
+				_, err := os.Lstat(path)
+				updateHoldCheck(t, err)
+			}
+		})
+	}
 }
 
 func TestUpdateColdSourceContinuity(t *testing.T) {
@@ -625,16 +734,16 @@ func TestUpdateColdPlanRebuildInNewProcess(t *testing.T) {
 			hostSession: updateColdTestHost(func(ctx context.Context, root string) error {
 				return host.RevalidateAt(ctx, root, updateHoldHostFile)
 			})}
-		store, err = store.underUpdateColdSource(source)
+		reader, err := store.underUpdateColdSource(source)
 		updateHoldCheck(t, err)
-		rebuilt, err := store.rebuildUpdateCopyPlan(t.Context(), key)
+		rebuilt, err := reader.rebuildUpdateCopyPlan(t.Context(), key)
 		updateHoldCheck(t, err)
 		expected, err := os.ReadFile(os.Getenv("WITSELF_TEST_COLD_REBUILD_EXPECTED"))
 		updateHoldCheck(t, err)
 		if fmt.Sprintf("%#v\n%#v\n%#v", rebuilt.plan.entries, rebuilt.plan.source, rebuilt.barrier) != string(expected) {
 			t.Fatal("the writer's plan or barrier differed in a new process")
 		}
-		seen, err := store.readUpdateCopy(t.Context(), key, rebuilt)
+		seen, err := reader.readUpdateCopy(t.Context(), key, rebuilt)
 		updateHoldCheck(t, err)
 		phase, err := strconv.Atoi(os.Getenv("WITSELF_TEST_COLD_REBUILD_PHASE"))
 		updateHoldCheck(t, err)
@@ -642,10 +751,13 @@ func TestUpdateColdPlanRebuildInNewProcess(t *testing.T) {
 			t.Fatalf("recovered copy phase = %v, want %d", seen.phase, phase)
 		}
 		if seen.phase == updateCopyWitnessed {
-			updateHoldCheck(t, store.verifyUpdateCopyBytes(t.Context(), key, rebuilt))
-			updateHoldCheck(t, store.verifyUpdateSourceBytes(t.Context(), key, rebuilt))
+			updateHoldCheck(t, reader.verifyUpdateCopyBytes(t.Context(), key, rebuilt))
+			updateHoldCheck(t, reader.verifyUpdateSourceBytes(t.Context(), key, rebuilt))
 		}
-		updateHoldCheck(t, store.removeUpdateCopy(t.Context(), key, rebuilt, updateCopyAbort))
+		disposal := newDisposalFixtureFromCopy(t, updateCopyTestFixture{
+			store: store, key: key, witness: rebuilt, copyDir: cell.path("journal", "updates", key.operation, updateCopyDirectory),
+		})
+		disposal.runToTerminal(t, false)
 		return
 	}
 	for _, row := range []struct {
@@ -700,7 +812,39 @@ func TestUpdateColdPlanRebuildInNewProcess(t *testing.T) {
 				t.Fatal("the new-process reader refused the stopped source or private copy")
 			}
 			if _, err := os.Lstat(f.copyDir); !errors.Is(err, os.ErrNotExist) {
-				t.Fatal("the new holder did not remove the private copy")
+				t.Fatal("the new holder did not settle disposal of the private copy")
+			}
+		})
+	}
+}
+
+func TestUpdateColdPlanRebuildIgnoresServiceAdmission(t *testing.T) {
+	for _, name := range []string{"before_plan", "after_plan"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDisposalFixture(t, nil)
+			f.fresh(t)
+			source := &f.witness.initial.source
+			if name == "before_plan" {
+				writeUpdateColdServiceRefusal(t, f, errUpdateServiceTransition)
+			} else {
+				underlying := source.hostSession
+				calls := 0
+				source.hostSession = updateColdTestHost(func(ctx context.Context, path string) error {
+					calls++
+					// The fourth hold check starts the recheck after building the plan.
+					if calls == 4 {
+						writeUpdateColdServiceRefusal(t, f, errUpdateServiceTransition)
+					}
+					return underlying.RevalidateHostSession(ctx, path)
+				})
+			}
+			f.bind(t)
+			rebuilt, err := f.store.rebuildUpdateCopyPlan(t.Context(), f.key)
+			if err != nil || rebuilt.plan == nil {
+				t.Fatalf("plan reconstruction required service admission: %v", err)
+			}
+			if err := f.store.cell.observeUpdateService(t.Context(), f.key.installation); err != errUpdateServiceTransition {
+				t.Fatalf("plan reconstruction did not leave the service transition in place: %v", err)
 			}
 		})
 	}

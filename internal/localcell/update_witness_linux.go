@@ -211,6 +211,9 @@ func (s updateStore) publishUpdateCopyWitness(ctx context.Context, key updateTxn
 		if err != nil || !reflect.DeepEqual(stored, c.prep) || plan.Custody != witness.Custody || w.checkUpdateColdAfterCopy(ctx, c.fence) != nil {
 			return errUpdateCopyInvalid
 		}
+		if err := c.compareCopyTree(inv, true); err != nil {
+			return errUpdateCopyInvalid
+		}
 		defer func() { c.store.hold.failUpdatePublication(err) }()
 		if err := c.writeUpdateCopyWitness(canonical); err != nil {
 			return err

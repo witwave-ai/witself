@@ -86,22 +86,22 @@ func missingUpdateColdHold(hold any) bool {
 }
 
 func (s updateColdSource) observeUpdateCold(ctx context.Context, expected *maintenanceFence) (updateColdObservation, error) {
-	return s.observeUpdateColdWithPrior(ctx, expected, updateColdPG{})
+	return s.observeUpdateColdWithPrior(ctx, expected, updateColdPG{}, true)
 }
 
 func (s updateColdSource) observeUpdateDisposalSource(ctx context.Context, fence *maintenanceFence, prior updateColdPG) (updateColdPG, error) {
-	o, err := s.observeUpdateColdWithPrior(ctx, fence, prior)
+	o, err := s.observeUpdateColdWithPrior(ctx, fence, prior, false)
 	return o.pg, err
 }
 
-func (s updateColdSource) observeUpdateColdWithPrior(ctx context.Context, expected *maintenanceFence, prior updateColdPG) (updateColdObservation, error) {
+func (s updateColdSource) observeUpdateColdWithPrior(ctx context.Context, expected *maintenanceFence, prior updateColdPG, checkService bool) (updateColdObservation, error) {
 	if err := s.checkUpdateColdHolds(ctx); err != nil {
 		return updateColdObservation{}, err
 	}
 	if matches, err := s.updateColdFenceMatches(ctx, expected); err != nil || !matches {
 		return updateColdObservation{}, errUpdateColdMaintenance
 	}
-	return s.observeUpdateColdData(ctx, true, prior)
+	return s.observeUpdateColdData(ctx, checkService, prior)
 }
 
 func (s updateColdSource) updateColdFenceMatches(ctx context.Context, expected *maintenanceFence) (bool, error) {
@@ -159,7 +159,7 @@ func (o updateColdObservation) syncUpdateColdWith(ctx context.Context, survey *p
 		return updateColdWitness{}, err
 	}
 	plan, planErr := planUpdateCopy(ctx, o.source.cell, o.source.installationID)
-	if err := o.recheckUpdateCold(ctx, nil); err != nil {
+	if err := o.recheckUpdateCold(ctx, nil, true); err != nil {
 		return updateColdWitness{}, err
 	}
 	if planErr != nil {
@@ -196,8 +196,8 @@ func (s updateColdSource) admitUpdateSource(ctx context.Context) error {
 	return s.cell.checkpointRoom(ctx)
 }
 
-func (o updateColdObservation) recheckUpdateCold(ctx context.Context, fence *maintenanceFence) error {
-	examined, err := o.source.observeUpdateCold(ctx, fence)
+func (o updateColdObservation) recheckUpdateCold(ctx context.Context, fence *maintenanceFence, checkService bool) error {
+	examined, err := o.source.observeUpdateColdWithPrior(ctx, fence, updateColdPG{}, checkService)
 	if err == nil && (examined.host != o.host || examined.pg != o.pg || examined.launches != o.launches) {
 		return errUpdateColdChanged
 	}
@@ -205,11 +205,11 @@ func (o updateColdObservation) recheckUpdateCold(ctx context.Context, fence *mai
 }
 
 func (w updateColdWitness) checkUpdateColdAfterCopy(ctx context.Context, fence maintenanceFence) error {
-	return w.initial.recheckUpdateCold(ctx, &fence)
+	return w.initial.recheckUpdateCold(ctx, &fence, true)
 }
 
 func (w updateColdWitness) checkUpdateColdBeforeActivation(ctx context.Context, fence maintenanceFence) error {
-	return w.initial.recheckUpdateCold(ctx, &fence)
+	return w.initial.recheckUpdateCold(ctx, &fence, true)
 }
 
 // A new holder reads the durable barrier and rebuilds the original plan from
@@ -220,7 +220,7 @@ func (s updateStore) rebuildUpdateCopyPlan(ctx context.Context, key updateTxnKey
 		return witness, errUpdateColdChanged
 	}
 	if s.withUpdateOperation(ctx, key, func(parent *os.File, prep updatePreparation) error {
-		cold, err := s.cold.observeUpdateCold(ctx, &prep.Fence)
+		cold, err := s.cold.observeUpdateColdWithPrior(ctx, &prep.Fence, updateColdPG{}, false)
 		boot, bootErr := serviceBootID()
 		if err != nil || bootErr != nil || recoverUpdateBarrier(prep.Barrier, updateBarrierObservation{
 			installationID: key.installation, bootID: boot, pg: cold.pg, excluded: true,
@@ -228,7 +228,7 @@ func (s updateStore) rebuildUpdateCopyPlan(ctx context.Context, key updateTxnKey
 			return errUpdateColdChanged
 		}
 		plan, err := planUpdateCopy(ctx, s.cell, key.installation)
-		if err != nil || cold.recheckUpdateCold(ctx, &prep.Fence) != nil || !s.checkUpdateStore(ctx) ||
+		if err != nil || cold.recheckUpdateCold(ctx, &prep.Fence, false) != nil || !s.checkUpdateStore(ctx) ||
 			!updateCopyNamed(s.hold.directories[0], "journal/updates/"+key.operation, parent, true) {
 			return errUpdateColdChanged
 		}

@@ -166,8 +166,6 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:copyProbe:(updateStore).copyUpdateCold"}},
 	{"update_copy_reader_alias", [][4]string{{"process_linux.go", "append", "", "\nvar copyProbe = (updateStore).readUpdateCopy\n"}},
 		[]string{"ref:process_linux.go:copyProbe:(updateStore).readUpdateCopy"}},
-	{"update_copy_removal_alias", [][4]string{{"process_linux.go", "append", "", "\nvar copyProbe = (updateStore).removeUpdateCopy\n"}},
-		[]string{"ref:process_linux.go:copyProbe:(updateStore).removeUpdateCopy"}},
 	{"start_guard_reader_alias", [][4]string{{"service_health.go", "append", "", "\nvar startReader = (*Cell).updateLineAllows\n"}},
 		[]string{"ref:service_health.go:startReader:(*Cell).updateLineAllows"}},
 	{"start_guard_registration_alias", [][4]string{{"service_health.go", "append", "", "\nvar registrationGuard = (*Cell).AdmitServiceRegistration\n"}},

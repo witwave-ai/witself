@@ -147,17 +147,16 @@ func (d *updateDisposalSession) publishUpdateDisposal(gone *updateAllGone) error
 	if err != nil || pg.Ino != 0 && pg.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return errUpdateDisposalKind
 	}
-	o, err := s.cold.observeUpdateCold(d.ctx, &p.Fence)
-	if err != nil || o.pg.updateColdDurableDigest() != p.SourceInventory || pg.Ino != 0 && pg.Ino == o.pg.directory {
-		return errUpdateDisposalSource
+	source, err := d.proveDisposalSource(st, pg)
+	if err != nil {
+		return err
 	}
 	ticket := updateDisposalTicket{Operation: p.OperationID, Generation: p.Fence.Generation, Data: p.Data, Custody: plan.Custody,
-		Copy: updateDisposalID(st), PG: updateDisposalID(pg), Control: [5]string{o.pg.control.version, o.pg.control.catalog, o.pg.control.system, o.pg.control.state, o.pg.control.checkpoint}}
+		Copy: updateDisposalID(st), PG: updateDisposalID(pg), Control: [5]string{source.control.version, source.control.catalog, source.control.system, source.control.state, source.control.checkpoint}}
 	err = s.writeUpdateDisposalRecord(d.ctx, d.parent, updateDisposalName, ticket, func() bool {
 		copyNow, copyErr := statUpdateDisposal(d.parent, updateCopyDirectory)
 		pgNow, pgErr := statUpdateDisposal(d.parent, updateCopyDirectory+"/pg")
-		source, sourceErr := s.cold.observeUpdateDisposalSource(d.ctx, &p.Fence, o.pg)
-		return copyErr == nil && pgErr == nil && sourceErr == nil && source.updateColdDurableDigest() == p.SourceInventory &&
+		return copyErr == nil && pgErr == nil && d.recheckDisposalSource(source) &&
 			updateDisposalID(copyNow) == ticket.Copy && updateDisposalID(pgNow) == ticket.PG && d.disposalHeld() &&
 			(copyNow.Ino == 0 || walkUpdateDisposal(d.parent, updateCopyDirectory, copyNow, 0, d.disposalHeld, nil) == nil)
 	})
@@ -165,8 +164,46 @@ func (d *updateDisposalSession) publishUpdateDisposal(gone *updateAllGone) error
 	return err
 }
 
+func (d *updateDisposalSession) proveDisposalSource(copyStat, pg unix.Stat_t) (updateColdPG, error) {
+	source, err := d.store.cold.observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{})
+	if err != nil || source.control.system != d.prep.SourceSystem || source.directory == pg.Ino {
+		return updateColdPG{}, errUpdateDisposalSource
+	}
+	member, err := statUpdateDisposal(d.parent, updateCopyDirectory+"/"+checkpointInventoryName)
+	if err != nil {
+		return updateColdPG{}, errUpdateDisposalSource
+	}
+	if member.Ino == 0 {
+		return source, nil
+	}
+	c := updateCopySession{ctx: d.ctx, store: d.store, key: updateTxnKey{operation: d.prep.OperationID}}
+	c.dir, err = c.openDirectory(d.parent, updateCopyDirectory)
+	if err != nil {
+		return updateColdPG{}, errUpdateDisposalSource
+	}
+	defer func() { _ = c.dir.Close() }()
+	var opened unix.Stat_t
+	inv, _, _, err := c.readCopyInventory()
+	if err != nil || unix.Fstat(int(c.dir.Fd()), &opened) != nil || updateDisposalID(opened) != updateDisposalID(copyStat) ||
+		c.compareCopyTree(inv, true) != nil || !updateCopyNamed(d.parent, updateCopyDirectory, c.dir, true) ||
+		!d.disposalSourceInPlace(source.directory) || !d.disposalHeld() {
+		return updateColdPG{}, errUpdateDisposalSource
+	}
+	return source, nil
+}
+
+func (d *updateDisposalSession) recheckDisposalSource(source updateColdPG) bool {
+	current, err := d.store.cold.observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{control: source.control})
+	return err == nil && current.directory == source.directory && current.controlDigest == source.controlDigest
+}
+
+type updateDisposalRemoval struct {
+	unlink   func(*os.File, string, int, func() bool) error
+	syncCopy func(*os.File) error
+}
+
 // Entries are read in bounded batches, and held ancestry is checked at unlink.
-func walkUpdateDisposal(parent *os.File, name string, st unix.Stat_t, depth int, held func() bool, remove func(*os.File, string, int, func() bool) error) error {
+func walkUpdateDisposal(parent *os.File, name string, st unix.Stat_t, depth int, held func() bool, remove *updateDisposalRemoval) error {
 	if depth > updateDisposalDepth {
 		return errUpdateDisposalBoundary
 	}
@@ -207,37 +244,74 @@ func walkUpdateDisposal(parent *os.File, name string, st unix.Stat_t, depth int,
 		if unix.Fstat(int(dir.Fd()), &opened) != nil || updateDisposalID(opened) != updateDisposalID(st) {
 			return errUpdateDisposalBoundary
 		}
-		for {
-			entries, err := dir.ReadDir(1)
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				return errUpdateDisposalBoundary
-			}
-			leaf := entries[0].Name()
-			member, err := statUpdateDisposal(dir, leaf)
-			if err != nil || member.Ino == 0 {
-				return errUpdateDisposalBoundary
-			}
-			if err := walkUpdateDisposal(dir, leaf, member, depth+1, named, remove); err != nil {
-				return err
-			}
+		if err := walkUpdateDisposalChildren(dir, depth, named, remove); err != nil {
+			return err
 		}
 	}
 	if remove != nil {
-		return remove(parent, name, flags, named)
+		return remove.unlink(parent, name, flags, named)
+	}
+	return nil
+}
+
+func walkUpdateDisposalChildren(dir *os.File, depth int, named func() bool, remove *updateDisposalRemoval) error {
+	visit := func(leaf string, mayBeAbsent bool) error {
+		member, err := statUpdateDisposal(dir, leaf)
+		if err != nil {
+			return err
+		}
+		if member.Ino == 0 {
+			if mayBeAbsent {
+				return nil
+			}
+			return errUpdateDisposalBoundary
+		}
+		return walkUpdateDisposal(dir, leaf, member, depth+1, named, remove)
+	}
+	ordered := depth == 0 && remove != nil
+	if ordered {
+		if err := visit("pg", true); err != nil {
+			return err
+		}
+		// A previous run may have unlinked pg without syncing this name.
+		if err := remove.syncCopy(dir); err != nil {
+			return err
+		}
+	}
+	for {
+		entries, err := dir.ReadDir(1)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return errUpdateDisposalBoundary
+		}
+		leaf := entries[0].Name()
+		if ordered && (leaf == "pg" || leaf == checkpointInventoryName) {
+			continue
+		}
+		if err := visit(leaf, false); err != nil {
+			return err
+		}
+	}
+	if ordered {
+		pg, err := statUpdateDisposal(dir, "pg")
+		if err != nil || pg.Ino != 0 {
+			return errUpdateDisposalBoundary
+		}
+		return visit(checkpointInventoryName, true)
 	}
 	return nil
 }
 
 // disposalSourceInPlace is the short look before each deletion: the compared
 // folder still stands at pg, and no server has put its process file there. The
-// full comparison frames a run. One for every deletion would read the whole
+// full comparison starts a run. One for every deletion would read the whole
 // database as often as the copy has members.
 func (d *updateDisposalSession) disposalSourceInPlace(directory uint64) bool {
 	var st, pid unix.Stat_t
-	return unix.Lstat(d.store.cell.path("pg"), &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR && st.Ino == directory &&
+	matches, err := d.store.cold.updateColdFenceMatches(d.ctx, &d.prep.Fence)
+	return err == nil && matches && unix.Lstat(d.store.cell.path("pg"), &st) == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR && st.Ino == directory &&
 		unix.Lstat(d.store.cell.path("pg", "postmaster.pid"), &pid) == unix.ENOENT
 }
 
@@ -274,26 +348,17 @@ func (d *updateDisposalSession) settleUpdateDisposal(step update.NextStep) error
 	if err != nil || pg.Ino != 0 && pg.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return errUpdateDisposalKind
 	}
-	prior := updateColdPG{control: updateColdControl{ticket.Control[0], ticket.Control[1], ticket.Control[2], ticket.Control[3], ticket.Control[4]}}
 	if pg.Ino != 0 && ticket.PG.Inode == 0 ||
 		d.issued && (st.Ino != 0 && updateDisposalID(st) != ticket.Copy || pg.Ino != 0 && updateDisposalID(pg) != ticket.PG) {
 		return errUpdateDisposalBoundary
-	}
-	checkSource := func() error {
-		source, err := d.store.cold.observeUpdateDisposalSource(d.ctx, &d.prep.Fence, prior)
-		if err != nil || source.updateColdDurableDigest() != d.prep.SourceInventory ||
-			(pg.Ino != 0 && source.directory == pg.Ino) {
-			return errUpdateDisposalSource
-		}
-		prior = source
-		return nil
 	}
 	if st.Ino != 0 {
 		if err := walkUpdateDisposal(d.parent, updateCopyDirectory, st, 0, d.disposalHeld, nil); err != nil {
 			return err
 		}
 	}
-	if err := checkSource(); err != nil {
+	source, err := d.proveDisposalSource(st, pg)
+	if err != nil {
 		return err
 	}
 	switch step {
@@ -302,20 +367,29 @@ func (d *updateDisposalSession) settleUpdateDisposal(step update.NextStep) error
 			return nil
 		}
 		remove := func(parent *os.File, name string, flags int, named func() bool) error {
-			if !d.disposalSourceInPlace(prior.directory) {
+			if !d.disposalSourceInPlace(source.directory) {
 				return errUpdateDisposalSource
 			}
-			return d.disposalEffect("unlink", func() error {
+			if err := d.disposalEffect("unlink", func() error {
 				if !named() {
 					return errUpdateDisposalBoundary
 				}
 				return unix.Unlinkat(int(parent.Fd()), name, flags)
-			})
+			}); err != nil {
+				return err
+			}
+			return d.disposalEffect("unlink-sync", parent.Sync)
 		}
-		if err := walkUpdateDisposal(d.parent, updateCopyDirectory, st, 0, d.disposalHeld, remove); err != nil {
+		removal := updateDisposalRemoval{unlink: remove, syncCopy: func(dir *os.File) error {
+			return d.disposalEffect("copy-sync", dir.Sync)
+		}}
+		if err := walkUpdateDisposal(d.parent, updateCopyDirectory, st, 0, d.disposalHeld, &removal); err != nil {
 			return err
 		}
-		return checkSource()
+		if !d.recheckDisposalSource(source) {
+			return errUpdateDisposalSource
+		}
+		return nil
 	case update.NextSyncDisposal:
 		if err := d.disposalEffect("absence-sync", d.parent.Sync); err != nil {
 			return err

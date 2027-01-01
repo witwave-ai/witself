@@ -310,6 +310,7 @@ func newUpdateCopyTestFixture(t *testing.T, cell *Cell, working uint64, edit ...
 	updateHoldCheck(t, err)
 	prep.Barrier = witness.barrier
 	prep.SourceInventory = witness.barrier.SourceDigest
+	prep.SourceSystem = witness.initial.pg.control.system
 	prep.plan.Custody = update.CustodyIdentifier(installation, prep.OperationID, uint64(prep.Initial.Counter), prep.SourceInventory)
 	for _, change := range edit {
 		change(&prep)
@@ -494,78 +495,25 @@ func TestUpdateCopyColdCuts(t *testing.T) {
 			}
 			f.fresh(t)
 			f.expect(t, want)
+			disposal := newDisposalFixtureFromCopy(t, f)
 			if want != updateCopyAbsent {
-				interrupted := false
-				err := updateCopyTestHooks(func(stage string) error {
-					if stage == "remove-sync" {
-						interrupted = true
+				disposal.ticket(t)
+				afterUpdateDisposalEffect = func(site string) error {
+					if site == "unlink-sync" {
 						return unix.EIO
 					}
 					return nil
-				}, nil, func() error {
-					return f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort)
-				})
-				if !interrupted || err == nil {
-					t.Fatal("cleanup passed the second cut")
 				}
-				f.fresh(t)
-				f.expect(t, f.expectedCutPhase(t))
-			}
-			updateHoldCheck(t, f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort))
-			f.expect(t, updateCopyAbsent)
-			updateHoldCheck(t, f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort))
-		})
-	}
-}
-
-func TestUpdateCopyRemovalCuts(t *testing.T) {
-	var effects []string
-	t.Run("complete", func(t *testing.T) {
-		f := newUpdateCopyTestFixture(t, nil, updateCopyTestWorking)
-		updateHoldCheck(t, f.store.copyUpdateCold(t.Context(), f.key, f.witness))
-		updateHoldCheck(t, updateCopyTestHooks(func(stage string) error {
-			effects = append(effects, stage)
-			return nil
-		}, nil, func() error {
-			return f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyDisposal)
-		}))
-		f.expect(t, updateCopyAbsent)
-	})
-	for _, needed := range []string{"remove", "remove-sync"} {
-		if !slices.Contains(effects, needed) {
-			t.Errorf("removal trace lacks %s", needed)
-		}
-	}
-	for cut, stage := range effects {
-		t.Run(fmt.Sprintf("%03d_%s", cut, stage), func(t *testing.T) {
-			f := newUpdateCopyTestFixture(t, nil, updateCopyTestWorking)
-			updateHoldCheck(t, f.store.copyUpdateCold(t.Context(), f.key, f.witness))
-			steps := 0
-			var before map[string]updateCopyCutMember
-			var want updateCopyPhase
-			err := updateCopyTestHooks(func(stage string) error {
-				if steps >= len(effects) || stage != effects[steps] {
-					t.Fatalf("removal effect %d diverged at %s", steps, stage)
+				t.Cleanup(func() { afterUpdateDisposalEffect = nil })
+				err := disposal.apply(t, update.NextRemoveCandidate)
+				afterUpdateDisposalEffect = nil
+				if !errors.Is(err, errUpdateDisposalEffect) {
+					t.Fatalf("cleanup passed the second cut: %v", err)
 				}
-				steps++
-				if steps == cut+1 {
-					want, before = f.expectedCutPhase(t), f.cutMembers(t)
-					return unix.EIO
-				}
-				return nil
-			}, nil, func() error {
-				return f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyDisposal)
-			})
-			if err == nil || steps != cut+1 {
-				t.Fatalf("removal passed cut %d (visited %d)", cut, steps)
+				disposal.renew(t)
 			}
-			if !maps.Equal(before, f.cutMembers(t)) {
-				t.Fatal("copy or working reserve changed after the removal cut")
-			}
-			f.fresh(t)
-			f.expect(t, want)
-			updateHoldCheck(t, f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyDisposal))
-			f.expect(t, updateCopyAbsent)
+			disposal.runToTerminal(t, false)
+			disposal.expect(t, updateCopyAbsent)
 		})
 	}
 }
@@ -741,7 +689,7 @@ func TestUpdateCopySourceChanges(t *testing.T) {
 				t.Fatal("mutation was refused at the wrong source check")
 			}
 			f.expect(t, updateCopyPartial)
-			updateHoldCheck(t, f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort))
+			newDisposalFixtureFromCopy(t, f).runToTerminal(t, false)
 			f.expect(t, updateCopyAbsent)
 		})
 	}
@@ -801,7 +749,7 @@ func TestUpdateCopyRefusesExistingAndIncompleteReserve(t *testing.T) {
 	}
 }
 
-func TestUpdateCopyReaderRefusesForeignBeforeRemoval(t *testing.T) {
+func TestUpdateCopyReaderRefusesForeign(t *testing.T) {
 	for _, row := range []string{"foreign_name", "symbolic_link", "hard_link", "wrong_mode", "wrong_kind", "oversized_file", "foreign_inventory", "malformed_digest"} {
 		t.Run(row, func(t *testing.T) {
 			var cell *Cell
@@ -847,18 +795,6 @@ func TestUpdateCopyReaderRefusesForeignBeforeRemoval(t *testing.T) {
 				updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "inventory.json"), append(data, '\n'), 0o600))
 			}
 			f.expect(t, updateCopyInvalid)
-			removed := false
-			err := updateCopyTestHooks(func(stage string) error {
-				if stage == "remove" {
-					removed = true
-				}
-				return nil
-			}, nil, func() error {
-				return f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort)
-			})
-			if err == nil || removed {
-				t.Fatalf("foreign copy entered removal: effect=%t; error=%v", removed, err)
-			}
 		})
 	}
 }
@@ -870,7 +806,7 @@ func (f updateCopyTestPair) RevalidatePair(ctx context.Context, root string) err
 }
 
 func TestUpdateCopyHoldsBeforeEveryEffect(t *testing.T) {
-	for _, row := range []string{"store", "pair", "host", "host_inside_reserve", "host_during_removal", "reason"} {
+	for _, row := range []string{"store", "pair", "host", "host_inside_reserve"} {
 		t.Run(row, func(t *testing.T) {
 			f := newUpdateCopyTestFixture(t, nil, updateCopyTestWorking)
 			marker := f.store.cell.path(updateHoldMarker)
@@ -889,7 +825,7 @@ func TestUpdateCopyHoldsBeforeEveryEffect(t *testing.T) {
 				if lost {
 					advanced = true
 				}
-				if stage != "write" || row == "host_inside_reserve" || row == "host_during_removal" || row == "reason" {
+				if stage != "write" || row == "host_inside_reserve" {
 					return nil
 				}
 				lost = true
@@ -918,40 +854,17 @@ func TestUpdateCopyHoldsBeforeEveryEffect(t *testing.T) {
 			}, func() error {
 				return f.store.copyUpdateCold(t.Context(), f.key, f.witness)
 			})
-			switch row {
-			case "reason", "host_during_removal":
-				updateHoldCheck(t, err)
-				reason := updateCopyAbort
-				if row == "reason" {
-					reason = 0
-				}
-				err = updateCopyTestHooks(func(stage string) error {
-					if lost || row == "reason" {
-						advanced = true
-					}
-					if stage == "remove" {
-						lost = true
-						updateHoldCheck(t, f.host.Close())
-					}
-					return nil
-				}, nil, func() error {
-					return f.store.removeUpdateCopy(t.Context(), f.key, f.witness, reason)
-				})
-				f.fresh(t)
-				f.expect(t, updateCopyComplete)
-			default:
-				if row == "store" {
-					updateHoldCheck(t, os.Chmod(marker, 0o600))
-				}
-				if !lost {
-					t.Fatal("test never reached the hold loss")
-				}
-				if !maps.Equal(atLoss, f.cutMembers(t)) {
-					t.Fatal("copy or working reserve changed after hold loss")
-				}
-				f.fresh(t)
-				f.expect(t, updateCopyPartial)
+			if row == "store" {
+				updateHoldCheck(t, os.Chmod(marker, 0o600))
 			}
+			if !lost {
+				t.Fatal("test never reached the hold loss")
+			}
+			if !maps.Equal(atLoss, f.cutMembers(t)) {
+				t.Fatal("copy or working reserve changed after hold loss")
+			}
+			f.fresh(t)
+			f.expect(t, updateCopyPartial)
 			if err == nil || advanced {
 				t.Fatalf("operation advanced with missing authority: advanced=%t error=%v", advanced, err)
 			}
@@ -996,7 +909,7 @@ func TestUpdateCopyVolumeExhaustion(t *testing.T) {
 			}
 			f.fresh(t)
 			f.expect(t, updateCopyPartial)
-			updateHoldCheck(t, f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort))
+			newDisposalFixtureFromCopy(t, f).runToTerminal(t, false)
 			f.expect(t, updateCopyAbsent)
 		})
 	}
@@ -1048,7 +961,7 @@ func TestUpdateCopyInventoryCutPrefix(t *testing.T) {
 				updateHoldCheck(t, os.Rename(final, pending))
 				updateHoldCheck(t, os.Truncate(pending, info.Size()/2))
 				f.expect(t, updateCopyPartial)
-				updateHoldCheck(t, f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort))
+				newDisposalFixtureFromCopy(t, f).runToTerminal(t, false)
 				f.expect(t, updateCopyAbsent)
 			case "foreign_prefix":
 				updateHoldCheck(t, os.Rename(final, pending))
@@ -1065,7 +978,7 @@ func TestUpdateCopyInventoryCutPrefix(t *testing.T) {
 }
 
 func TestUpdateCopyRefusesMovedDestination(t *testing.T) {
-	for _, row := range []string{"parent_before_create", "file_before_write", "parent_before_remove"} {
+	for _, row := range []string{"parent_before_create", "file_before_write"} {
 		t.Run(row, func(t *testing.T) {
 			f := newUpdateCopyTestFixture(t, nil, updateCopyTestWorking)
 			copyFile := filepath.Join(f.copyDir, updateCopyTestRelation)
@@ -1074,14 +987,6 @@ func TestUpdateCopyRefusesMovedDestination(t *testing.T) {
 			target := filepath.Dir(copyFile)
 			if row == "file_before_write" {
 				stage, target = "write", copyFile
-			}
-			remove := row == "parent_before_remove"
-			if remove {
-				updateHoldCheck(t, f.store.copyUpdateCold(t.Context(), f.key, f.witness))
-				stage = "remove"
-				entries := f.witness.plan.bottomUp()
-				copyFile = filepath.Join(f.copyDir, entries[0].path)
-				target = filepath.Dir(copyFile)
 			}
 			movedMember := false
 			err := updateCopyTestHooks(func(effect string) error {
@@ -1093,13 +998,6 @@ func TestUpdateCopyRefusesMovedDestination(t *testing.T) {
 					return nil
 				}
 				updateHoldCheck(t, infoErr)
-				if remove {
-					// The inventory is unlinked first. Wait until the first
-					// attempt to remove a member inside the copied PGDATA.
-					if _, err := os.Stat(filepath.Join(f.copyDir, "inventory.json")); err == nil {
-						return nil
-					}
-				}
 				movedMember = true
 				updateHoldCheck(t, os.Rename(target, moved))
 				if row != "file_before_write" {
@@ -1109,9 +1007,6 @@ func TestUpdateCopyRefusesMovedDestination(t *testing.T) {
 				}
 				return nil
 			}, nil, func() error {
-				if remove {
-					return f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort)
-				}
 				return f.store.copyUpdateCold(t.Context(), f.key, f.witness)
 			})
 			if !movedMember || err == nil {
@@ -1122,10 +1017,6 @@ func TestUpdateCopyRefusesMovedDestination(t *testing.T) {
 				updateHoldCheck(t, err)
 				if info.Size() != 0 {
 					t.Fatal("the copy wrote through a file moved outside its folder")
-				}
-			} else if remove {
-				if _, err := os.Stat(filepath.Join(moved, filepath.Base(copyFile))); err != nil {
-					t.Fatal("cleanup removed a member after its parent left the private copy")
 				}
 			} else {
 				entries, err := os.ReadDir(moved)
@@ -1169,61 +1060,6 @@ func TestUpdateCopyPublicationOrder(t *testing.T) {
 			t.Fatal("a data write did not follow allocation and precede file sync")
 		}
 	}
-
-	effects = nil
-	updateHoldCheck(t, updateCopyTestHooks(func(stage string) error {
-		effects = append(effects, stage)
-		return nil
-	}, nil, func() error {
-		return f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyDisposal)
-	}))
-	for i, stage := range effects {
-		if stage == "remove" && (i+1 == len(effects) || effects[i+1] != "remove-sync") {
-			t.Fatal("a removal was followed by another effect before syncing its parent")
-		}
-	}
-}
-
-func TestUpdateCopyRemovalChecksFence(t *testing.T) {
-	f := newUpdateCopyTestFixture(t, nil, updateCopyTestWorking)
-	updateHoldCheck(t, f.store.copyUpdateCold(t.Context(), f.key, f.witness))
-	before := f.cutMembers(t)
-	cut := false
-	err := updateCopyTestHooks(func(stage string) error {
-		if stage == "remove" && !cut {
-			cut = true
-			updateHoldCheck(t, os.Remove(f.store.cell.path("journal", "maintenance.json")))
-		}
-		return nil
-	}, nil, func() error {
-		return f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyDisposal)
-	})
-	if !cut || !maps.Equal(f.cutMembers(t), before) || !errors.Is(err, errUpdateColdMaintenance) {
-		t.Fatalf("removal advanced after the fence disappeared: %v", err)
-	}
-	f.expect(t, updateCopyComplete)
-}
-
-func TestUpdateCopyRemovalReopensAbsence(t *testing.T) {
-	f := newUpdateCopyTestFixture(t, nil, updateCopyTestWorking)
-	updateHoldCheck(t, f.store.copyUpdateCold(t.Context(), f.key, f.witness))
-	recreated := false
-	err := updateCopyTestHooks(func(stage string) error {
-		if stage == "remove-sync" && !recreated {
-			if _, statErr := os.Lstat(f.copyDir); errors.Is(statErr, fs.ErrNotExist) {
-				recreated = true
-				updateHoldCheck(t, os.Mkdir(f.copyDir, 0o700))
-				updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "foreign"), nil, 0o600))
-			}
-		}
-		return nil
-	}, nil, func() error {
-		return f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyDisposal)
-	})
-	if !recreated || !errors.Is(err, errUpdateCopyInvalid) {
-		t.Fatalf("removal claimed absence after the root reappeared: %v", err)
-	}
-	f.expect(t, updateCopyInvalid)
 }
 
 func TestUpdateCopyWriterRereadsPublishedInventory(t *testing.T) {
@@ -1255,5 +1091,6 @@ func TestUpdateCopyWriterRereadsPublishedInventory(t *testing.T) {
 	if !rewritten || !errors.Is(err, errUpdateCopyInvalid) {
 		t.Fatalf("writer acknowledged a different inventory than it published: %v", err)
 	}
+	f.fresh(t)
 	f.expect(t, updateCopyComplete)
 }

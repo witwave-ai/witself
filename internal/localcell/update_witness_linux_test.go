@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -306,6 +307,41 @@ func TestUpdateCopyWitnessInventory(t *testing.T) {
 	})
 }
 
+func TestUpdateCopyWitnessRejectsSelfConsistentCopy(t *testing.T) {
+	for _, name := range []string{"missing_relation", "changed_relation", "changed_source"} {
+		t.Run(name, func(t *testing.T) {
+			f := completeUpdateWitnessFixture(t)
+			inventory := f.expect(t, updateCopyComplete).inventory
+			path := filepath.Join(f.copyDir, updateCopyTestRelation)
+			switch name {
+			case "missing_relation":
+				index := slices.IndexFunc(inventory.Entries, func(e checkpointInventoryEntry) bool { return e.Path == updateCopyTestRelation })
+				if index == -1 {
+					t.Fatal("relation fixture was missing")
+				}
+				updateHoldCheck(t, os.Remove(path))
+				inventory.Entries = slices.Delete(inventory.Entries, index, index+1)
+			case "changed_relation":
+				raw, err := os.ReadFile(path)
+				updateHoldCheck(t, err)
+				raw[0] ^= 1
+				writeUpdateWitnessInventoryFile(t, f, &inventory, updateCopyTestRelation, raw)
+			case "changed_source":
+				mutateUpdateWitnessRelation(t, f.store.cell.path(updateCopyTestRelation))
+				f.fresh(t)
+				// Refresh the cold observation to isolate the byte comparison from the ctime check.
+				prep, _, err := f.store.readUpdatePreparationSet(t.Context(), filepath.Dir(f.copyDir))
+				updateHoldCheck(t, err)
+				cold, err := f.witness.initial.source.observeUpdateCold(t.Context(), &prep.Fence)
+				updateHoldCheck(t, err)
+				f.witness.initial = cold
+			}
+			writeUpdateWitnessInventory(t, f, inventory)
+			assertUpdateWitnessRefused(t, f)
+		})
+	}
+}
+
 func writeUpdateWitnessInventory(t *testing.T, f updateCopyTestFixture, i checkpointInventory) {
 	t.Helper()
 	raw, err := json.Marshal(i)
@@ -576,7 +612,7 @@ func TestUpdateCopyWitnessCuts(t *testing.T) {
 				want = updateCopyWitnessed
 			}
 			f.expect(t, want)
-			updateHoldCheck(t, f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort))
+			newDisposalFixtureFromCopy(t, f).runToTerminal(t, false)
 			f.expect(t, updateCopyAbsent)
 		})
 	}
@@ -598,7 +634,7 @@ func TestUpdateCopyWitnessCuts(t *testing.T) {
 		}
 		f.fresh(t)
 		f.expect(t, updateCopyComplete)
-		updateHoldCheck(t, f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort))
+		newDisposalFixtureFromCopy(t, f).runToTerminal(t, false)
 		f.expect(t, updateCopyAbsent)
 	})
 	t.Run("foreign_pending", func(t *testing.T) {
@@ -607,79 +643,108 @@ func TestUpdateCopyWitnessCuts(t *testing.T) {
 		updateHoldCheck(t, os.WriteFile(pending, []byte(`{"unexpected":`), 0o600))
 		f.fresh(t)
 		f.expect(t, updateCopyInvalid)
-		if f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort) == nil {
-			t.Fatal("recovery attributed an unrelated pending witness to the operation")
-		}
-		_, err := os.Lstat(pending)
-		updateHoldCheck(t, err)
+		newDisposalFixtureFromCopy(t, f).runToTerminal(t, false)
+		f.expect(t, updateCopyAbsent)
 	})
 	t.Run("after_write", func(t *testing.T) {
 		f := completeUpdateWitnessFixture(t)
 		publishUpdateWitnessFixture(t, f)
 		f.fresh(t)
 		f.expect(t, updateCopyWitnessed)
-		updateHoldCheck(t, f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort))
+		newDisposalFixtureFromCopy(t, f).runToTerminal(t, false)
 		f.expect(t, updateCopyAbsent)
 	})
 }
 
-func TestUpdateCopyWitnessRemovalCuts(t *testing.T) {
-	for _, first := range []struct {
-		name, stage string
-		phase       updateCopyPhase
+func TestUpdateCopyInventoryPublicationEndsHold(t *testing.T) {
+	for _, row := range []struct {
+		name, stage, member string
+		want                error
+		keepsHold           bool
 	}{
-		{"pending_witness", "witness-sync", updateCopyComplete},
-		{"final_witness", "witness-directory-sync", updateCopyWitnessed},
+		{"relation-write", "write", updateCopyTestRelation, errUpdateCopyEffect, true},
+		{"before-record-create", "record-create", "", errUpdateCopyEffect, true},
+		{"record-create", "record-create", "", errUpdateCopyEffect, false},
+		{"record-allocate", "allocate", updateCopyPending, errUpdateCopyEffect, false},
+		{"record-write", "record-write", "", errUpdateCopyEffect, false},
+		{"record-sync", "record-sync", "", errUpdateCopyEffect, false},
+		{"record-close", "record-close", "", errUpdateCopyEffect, false},
+		{"record-rename", "record-rename", "", errUpdateCopyEffect, false},
+		{"record-directory-sync", "record-directory-sync", "", errUpdateCopyEffect, false},
+		{"operation-sync", "operation-sync", "", errUpdateCopyEffect, false},
+		{"reread", "operation-sync", "", errUpdateCopyInvalid, false},
 	} {
-		t.Run(first.name, func(t *testing.T) {
-			effects := []struct {
-				name, stage string
-				phase       updateCopyPhase
-			}{
-				{"witness_unlink", "remove", first.phase},
-				{"witness_sync", "remove-sync", updateCopyComplete},
-				{"inventory_unlink", "remove", updateCopyComplete},
-				{"inventory_sync", "remove-sync", updateCopyPartial},
-			}
-			for cut, row := range effects {
-				t.Run(row.name, func(t *testing.T) {
-					f := completeUpdateWitnessFixture(t)
-					err := updateCopyTestHooks(func(stage string) error {
-						if stage == first.stage {
-							return unix.EIO
-						}
+		t.Run(row.name, func(t *testing.T) {
+			f := newDisposalFixtureFromCopy(t, newUpdateCopyTestFixture(t, nil, updateCopyTestWorking))
+			inventory := filepath.Join(f.copyDir, checkpointInventoryName)
+			var original []byte
+			cut := false
+			hook := func(stage string) error {
+				if stage != row.stage {
+					return nil
+				}
+				if row.member != "" {
+					_, err := os.Lstat(filepath.Join(f.copyDir, row.member))
+					if errors.Is(err, fs.ErrNotExist) {
 						return nil
-					}, nil, func() error {
-						_, err := f.store.publishUpdateCopyWitness(t.Context(), f.key, f.witness)
-						return err
-					})
-					if err == nil {
-						t.Fatal("publication passed the first cut")
 					}
-					f.fresh(t)
-					f.expect(t, first.phase)
-					at := 0
-					err = updateCopyTestHooks(func(stage string) error {
-						if at >= len(effects) || stage != effects[at].stage {
-							t.Fatal("recovery effects diverged before the second cut")
-						}
-						at++
-						if at == cut+1 {
-							return unix.EIO
-						}
-						return nil
-					}, nil, func() error {
-						return f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort)
-					})
-					if err == nil || at != cut+1 {
-						t.Fatal("recovery passed its cut")
-					}
-					f.fresh(t)
-					f.expect(t, row.phase)
-					updateHoldCheck(t, f.store.removeUpdateCopy(t.Context(), f.key, f.witness, updateCopyAbort))
-					f.expect(t, updateCopyAbsent)
-				})
+					updateHoldCheck(t, err)
+				}
+				cut = true
+				if row.name == "record-create" {
+					// Force O_EXCL to fail inside the first inventory effect.
+					updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, updateCopyPending), nil, 0o600))
+					return nil
+				}
+				if row.name != "reread" {
+					return unix.EIO
+				}
+				var err error
+				original, err = os.ReadFile(inventory)
+				updateHoldCheck(t, err)
+				const prefix = `"sha256":"`
+				i := bytes.Index(original, []byte(prefix))
+				if i < 0 {
+					t.Fatal("published inventory had no file digest")
+				}
+				changed := bytes.Clone(original)
+				i += len(prefix)
+				if changed[i] == '0' {
+					changed[i] = '1'
+				} else {
+					changed[i] = '0'
+				}
+				updateHoldCheck(t, os.WriteFile(inventory, changed, 0o600))
+				return nil
 			}
+			err := updateCopyTestHooks(hook, nil, func() error {
+				return f.store.copyUpdateCold(t.Context(), f.key, f.witness)
+			})
+			if !cut || !errors.Is(err, row.want) {
+				t.Fatalf("copy publication returned %v at the cut, want %v", err, row.want)
+			}
+			if !row.keepsHold {
+				before := f.cutMembers(t)
+				if f.apply(t, update.NextRecordAbort) == nil {
+					t.Fatal("holder retained write authority after inventory publication failed")
+				}
+				assertUpdateWitnessRefused(t, f.updateCopyTestFixture)
+				if !maps.Equal(before, f.cutMembers(t)) {
+					t.Fatal("failed holder changed the copy or reserve")
+				}
+				if _, err := os.Lstat(filepath.Join(filepath.Dir(f.copyDir), updateAbortName)); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal("failed holder published an abort record")
+				}
+				if original != nil {
+					// Restore the original inventory so the new holder can compare it.
+					updateHoldCheck(t, os.WriteFile(inventory, original, 0o600))
+				}
+				f.renew(t)
+			} else if err := f.apply(t, update.NextRecordAbort); err != nil {
+				t.Fatalf("failure before the first inventory effect stopped the same holder from recording the abort: %v", err)
+			}
+			f.runToTerminal(t, false)
+			f.expect(t, updateCopyAbsent)
 		})
 	}
 }

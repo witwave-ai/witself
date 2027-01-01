@@ -37,13 +37,6 @@ const (
 	updateCopyInvalid
 )
 
-type updateCopyReason uint8
-
-const (
-	updateCopyAbort updateCopyReason = iota + 1
-	updateCopyDisposal
-)
-
 type updateCopyState struct {
 	phase     updateCopyPhase
 	inventory checkpointInventory
@@ -133,6 +126,8 @@ type updateCopySession struct {
 	writing   bool
 	inventory checkpointInventory
 	template  []byte
+
+	inventoryCreateAttempted bool
 }
 
 func (s updateStore) withUpdateCopy(ctx context.Context, key updateTxnKey, w updateColdWitness, use func(*updateCopySession) error) error {
@@ -288,6 +283,9 @@ func (c *updateCopySession) makeDirectory(parent *os.File, name string) error {
 
 func (c *updateCopySession) createCopyFile(parent *os.File, name, stage string) (f *os.File, err error) {
 	err = c.effect(stage, parent, nil, func() error {
+		if parent == c.dir && name == updateCopyPending {
+			c.inventoryCreateAttempted = true
+		}
 		fd, err := unix.Openat(int(parent.Fd()), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
 		if err == nil {
 			f = os.NewFile(uintptr(fd), name)
@@ -435,7 +433,7 @@ func (s updateStore) copyUpdateCold(ctx context.Context, key updateTxnKey, w upd
 	})
 }
 
-func (c *updateCopySession) fill(buffer []byte) error {
+func (c *updateCopySession) fill(buffer []byte) (err error) {
 	byName := make(map[string]string)
 	for _, e := range c.witness.plan.entries {
 		parent, err := c.openDirectory(c.dir, path.Dir(e.path))
@@ -481,6 +479,11 @@ func (c *updateCopySession) fill(buffer []byte) error {
 		item.SHA256 = byName[item.Path]
 	}
 	data, _ := json.Marshal(c.inventory)
+	defer func() {
+		if c.inventoryCreateAttempted {
+			c.store.hold.failUpdatePublication(err)
+		}
+	}()
 	if err := c.publishInventory(append(data, '\n'), len(buffer)); err != nil {
 		return err
 	}
@@ -708,101 +711,4 @@ func (c *updateCopySession) inventoryPrefix(data []byte) bool {
 		data, template = data[n:], template[n:]
 	}
 	return true
-}
-
-func (s updateStore) removeUpdateCopy(ctx context.Context, key updateTxnKey, w updateColdWitness, reason updateCopyReason) error {
-	if reason != updateCopyAbort && reason != updateCopyDisposal {
-		return errUpdateCopyInvalid
-	}
-	return s.withUpdateCopy(ctx, key, w, func(c *updateCopySession) error {
-		if err := c.admitCopyEffects(ctx); err != nil {
-			return err
-		}
-		seen, err := c.observe()
-		if err != nil {
-			return err
-		}
-		if seen.phase == updateCopyAbsent {
-			if err := c.effect("remove-sync", c.parent, nil, c.parent.Sync); err != nil {
-				return err
-			}
-			return c.verifyCopyAbsent()
-		}
-		// Drop the inventory before deleting any file it describes. Settle
-		// even an already absent inventory before continuing a previous cut.
-		for _, record := range []string{checkpointWitnessName, updateCopyPendingWitness, checkpointInventoryName, updateCopyPending} {
-			if st, ok := seen.members[record]; ok {
-				if err := c.removeMember(c.dir, record, st); err != nil {
-					return err
-				}
-				delete(seen.members, record)
-			}
-		}
-		if err := c.effect("remove-sync", c.dir, nil, c.dir.Sync); err != nil {
-			return err
-		}
-		for _, entry := range w.plan.bottomUp() {
-			name := entry.path
-			st, ok := seen.members[name]
-			if !ok {
-				continue
-			}
-			parent, err := c.openDirectory(c.dir, path.Dir(name))
-			if err != nil {
-				return err
-			}
-			err = errUpdateCopyInvalid
-			parentName := path.Dir(name)
-			parentBefore, known := seen.members[parentName]
-			var opened unix.Stat_t
-			if parentName == "." || known && unix.Fstat(int(parent.Fd()), &opened) == nil &&
-				parentBefore.Dev == opened.Dev && parentBefore.Ino == opened.Ino {
-				err = c.removeMember(parent, path.Base(name), st)
-			}
-			_ = parent.Close()
-			if err != nil {
-				return err
-			}
-		}
-		var root unix.Stat_t
-		if unix.Fstat(int(c.dir.Fd()), &root) != nil {
-			return errUpdateCopyInvalid
-		}
-		if err := c.removeMember(c.parent, updateCopyDirectory, root); err != nil {
-			return err
-		}
-		return c.verifyCopyAbsent()
-	})
-}
-
-func (c *updateCopySession) verifyCopyAbsent() error {
-	if err := c.checkCopyHolds(); err != nil {
-		return err
-	}
-	var st unix.Stat_t
-	if unix.Fstatat(int(c.parent.Fd()), updateCopyDirectory, &st, unix.AT_SYMLINK_NOFOLLOW) != unix.ENOENT {
-		return errUpdateCopyInvalid
-	}
-	return nil
-}
-
-func (c *updateCopySession) removeMember(parent *os.File, name string, before unix.Stat_t) error {
-	flags := 0
-	if before.Mode&unix.S_IFMT == unix.S_IFDIR {
-		flags = unix.AT_REMOVEDIR
-	}
-	if err := c.effect("remove", parent, nil, func() error {
-		after, err := updateCopyStat(parent, name)
-		if err != nil || after.Ino != before.Ino || after.Dev != before.Dev ||
-			!updateCopyMember(after, uint64(before.Dev), flags != 0, before.Size) {
-			return errUpdateCopyInvalid
-		}
-		return unix.Unlinkat(int(parent.Fd()), name, flags)
-	}); err != nil {
-		return err
-	}
-	if parent == c.parent {
-		c.dir = nil // the held copy basename has just been removed
-	}
-	return c.effect("remove-sync", parent, nil, parent.Sync)
 }
