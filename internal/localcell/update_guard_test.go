@@ -804,6 +804,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_proof_peer", `func shipped(process updateLaunchedProcess) { _ = process.verifyUpdateProofPeer }`, "", true},
 		{"shipped_update_proof_grant", `func shipped(process updateLaunchedProcess) { _ = process.sendUpdateProofGrant }`, "", true},
 		{"shipped_update_exit", `func shipped(s updateStore) { _ = s.proveUpdateExit }`, "", true},
+		{"shipped_update_cold_admission", `func shipped(s updateColdSource) { _ = s.admitUpdateSource }`, "", true},
 		{"shipped_restricted_exit", `func shipped(s updateStore) { _ = s.proveUpdateRestrictedExit }`, "", true},
 		{"shipped_update_pg_config", `var render = renderUpdatePGConfig`, "", true},
 		{"shipped_update_pg_start", `func shipped(s updateStore) { _ = s.startUpdatePostgres }`, "", true},
@@ -873,6 +874,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		t.Run(tc.name, func(t *testing.T) {
 			sources := map[string]string{
 				"update_fence.go":          foundation + tc.extraFoundation,
+				"update_cold_linux.go":     "package localcell\nfunc (updateColdSource) admitUpdateSource() {}\n",
 				"update_log.go":            "package localcell\nfunc (c *Cell) readUpdateLog() {}\n",
 				"update_exit_linux.go":     "package localcell\nfunc (s updateStore) proveUpdateExit() {}\nfunc (s updateStore) proveUpdateRestrictedExit() {}\n",
 				"update_process_linux.go":  "package localcell\nfunc launchUpdateProcess() {}\nfunc (updateLaunchedProcess) verifyUpdateProofPeer() {}\nfunc (updateLaunchedProcess) sendUpdateProofGrant() {}\ntype updateProcessLog struct{}\nfunc (*updateProcessLog) Write(p []byte) (int, error) { return len(p), nil }\n",

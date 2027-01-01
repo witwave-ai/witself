@@ -249,7 +249,7 @@ func (s updateStore) updateExitInertHelper(p updatePermitObservation, boot strin
 		unix.Stat("/proc/self/exe", &self) != nil || helper.Dev != self.Dev || helper.Ino != self.Ino {
 		return false
 	}
-	n, pollErr := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0)
+	n, pollErr := pollUpdateNow([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}})
 	return pollErr == nil && n == 0
 }
 

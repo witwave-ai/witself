@@ -150,6 +150,124 @@ func snapshotUpdateCopyNative(ctx context.Context, t *testing.T, c *Cell) map[st
 
 const updateCopyTestRelation = "pg/base/100"
 
+func TestUpdateColdAdmission(t *testing.T) {
+	editManifest := func(edit func(*Manifest)) func(*testing.T, *Cell, *Manifest) {
+		return func(t *testing.T, c *Cell, m *Manifest) {
+			t.Helper()
+			edit(m)
+			updateHoldCheck(t, writeAtomic(c.path("manifest.json"), m, nil))
+		}
+	}
+	credential := func(t *testing.T, c *Cell, purpose credentialPurpose) string {
+		t.Helper()
+		name, err := c.credentialPath(purpose)
+		updateHoldCheck(t, err)
+		return name
+	}
+	for _, row := range []struct {
+		name   string
+		want   string
+		change func(*testing.T, *Cell, *Manifest)
+	}{
+		{"not_installed", "update_manifest_installed", editManifest(func(m *Manifest) { m.Installed = false })},
+		{"cleanup_open", "update_manifest_cleanup", editManifest(func(m *Manifest) {
+			m.Cleanup = &journalEntry{Operation: "remove", Step: "runtime_cleanup", State: "started", At: time.Now().UTC()}
+		})},
+		{"removal_retained", "update_manifest_removal_retained", editManifest(func(m *Manifest) { m.RemovalRetained = true })},
+		{"no_principal_layout", "update_manifest_principal_layout_version", editManifest(func(m *Manifest) {
+			m.PrincipalLayoutVersion, m.PrincipalRoles = 0, nil
+		})},
+		{"no_account", "update_manifest_account_id", editManifest(func(m *Manifest) { m.AccountID = "" })},
+		{"schema_zero", "update_manifest_last_verified_schema_version", editManifest(func(m *Manifest) { m.LastVerifiedSchemaVersion = 0 })},
+		{"manifest_duplicate_key", "update_manifest_member", func(t *testing.T, c *Cell, _ *Manifest) {
+			path := c.path("manifest.json")
+			raw, err := os.ReadFile(path)
+			updateHoldCheck(t, err)
+			duplicate := bytes.Replace(raw, []byte(`"installed": true`), []byte(`"installed": true, "installed": true`), 1)
+			if bytes.Equal(raw, duplicate) {
+				t.Fatal("could not introduce a duplicate manifest member")
+			}
+			updateHoldCheck(t, os.WriteFile(path, duplicate, 0o600))
+		}},
+		{"bootstrap_missing", "local cell password file is unavailable or not private", func(t *testing.T, c *Cell, _ *Manifest) {
+			updateHoldCheck(t, os.Remove(credential(t, c, credentialBootstrap)))
+		}},
+		{"bootstrap_malformed", "local cell password file is invalid", func(t *testing.T, c *Cell, _ *Manifest) {
+			checkpointWrite(t, c, "run/postgres.password", "short")
+		}},
+		{"credential_missing", "local_principal_credentials_refused", func(t *testing.T, c *Cell, _ *Manifest) {
+			updateHoldCheck(t, os.Remove(credential(t, c, credentialWorker)))
+		}},
+		{"credential_malformed", "local_principal_credentials_refused", func(t *testing.T, c *Cell, _ *Manifest) {
+			updateHoldCheck(t, os.WriteFile(credential(t, c, credentialWorker), []byte(strings.Repeat("!", 43)+"\n"), 0o600))
+		}},
+		{"credential_duplicate", "local_principal_credentials_refused", func(t *testing.T, c *Cell, _ *Manifest) {
+			for _, purpose := range []credentialPurpose{credentialServer, credentialWorker} {
+				updateHoldCheck(t, os.WriteFile(credential(t, c, purpose), []byte(strings.Repeat("A", 43)+"\n"), 0o600))
+			}
+		}},
+		{"credential_seventh", "local_principal_credentials_refused", func(t *testing.T, c *Cell, _ *Manifest) {
+			checkpointWrite(t, c, "run/credentials/extra", "extra")
+		}},
+		{"recovery_boundary", "local_checkpoint_state_unsupported", func(t *testing.T, c *Cell, _ *Manifest) {
+			checkpointWrite(t, c, "recovery", "synthetic file at the recovery name")
+		}},
+		{"checkpoint_incomplete", "local_checkpoint_incomplete", func(t *testing.T, c *Cell, _ *Manifest) {
+			checkpointPlant(t, c, locklessTarget, "")
+		}},
+		{"checkpoint_unknown", "local_checkpoint_state_unsupported", func(t *testing.T, c *Cell, _ *Manifest) {
+			checkpointPlant(t, c, "unknown", "")
+		}},
+		{"checkpoint_limit", "local_checkpoint_limit_reached", func(t *testing.T, c *Cell, _ *Manifest) {
+			checkpointPlant(t, c, locklessTarget, locklessTarget)
+			checkpointPlant(t, c, locklessAbsent, locklessAbsent)
+		}},
+		{"one_checkpoint", "", func(t *testing.T, c *Cell, _ *Manifest) {
+			checkpointPlant(t, c, locklessTarget, locklessTarget)
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, m := unitCell(t)
+			m.AccountID, m.LastVerifiedSchemaVersion = "acc_aaaaaaaaaaaaaaaa", 100
+			m.PrincipalLayoutVersion, m.PrincipalRoles = PrincipalLayoutVersion, installerRoleNames()
+			updateHoldCheck(t, writeAtomic(c.path("manifest.json"), m, nil))
+			updateHoldCheck(t, c.makePassword())
+			updateHoldCheck(t, c.makePrincipalPasswords(t.Context(), m))
+			writeUpdateBarrierPG(t, c)
+			source, _ := holdUpdateColdSource(t, c)
+			source.installationID = m.InstallationID
+			updateHoldCheck(t, os.MkdirAll(c.path("service"), 0o700))
+			updateHoldCheck(t, writeAtomic(c.path("service", "boot.json"), serviceBootRecord{source.installationID, updateStoppedEarlierBoot}, nil))
+			observation, err := source.observeUpdateCold(t.Context(), nil)
+			updateHoldCheck(t, err)
+
+			row.change(t, c, m)
+			before := updateHoldTree(t, c)
+			proc := newCensusFake()
+			proc.namespace = "nested"
+			reachedBoot := false
+			witness, err := observation.syncUpdateColdWith(t.Context(), c.processSurvey(proc), func() (string, error) {
+				reachedBoot = true
+				return serviceBootID()
+			}, true)
+			updateHoldUnchanged(t, c, before)
+			if row.want == "" {
+				if err != nil || !reachedBoot || witness.plan == nil {
+					t.Fatal("one complete checkpoint prevented cold admission")
+				}
+				return
+			}
+			if !checkpointSameError(err, row.want) || reachedBoot || witness.plan != nil {
+				t.Fatal("admission did not give the expected refusal before the barrier")
+			}
+			reasons := map[string]string{"recovery_boundary": "boundary_not_private", "checkpoint_unknown": "unknown_entries"}
+			if reason := reasons[row.name]; reason != "" && ClassifyCheckpointFailure(err).Reason != reason {
+				t.Fatal("admission did not identify the expected recovery refusal")
+			}
+		})
+	}
+}
+
 type updateCopyTestFixture struct {
 	store   updateStore
 	key     updateTxnKey
@@ -230,6 +348,35 @@ func (f *updateCopyTestFixture) fresh(t *testing.T) {
 	source.hostSession = updateColdTestHost(func(ctx context.Context, root string) error {
 		return host.RevalidateAt(ctx, root, updateHoldHostFile)
 	})
+}
+
+func TestUpdateColdAdmissionIsForFreshUpdate(t *testing.T) {
+	for _, name := range []string{"manifest", "custody", "room"} {
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateCopyTestFixture(t, nil, 0)
+			c := f.store.cell
+			f.fresh(t)
+			switch name {
+			case "manifest":
+				m, err := readManifest(t.Context(), c.cfg.Root)
+				updateHoldCheck(t, err)
+				m.AccountID, m.LastVerifiedSchemaVersion = "", 0
+				updateHoldCheck(t, writeAtomic(c.path("manifest.json"), m, nil))
+			case "custody":
+				checkpointWrite(t, c, "run/postgres.password", "short")
+			case "room":
+				checkpointPlant(t, c, locklessTarget, locklessTarget)
+				checkpointPlant(t, c, locklessAbsent, locklessAbsent)
+			}
+
+			store, err := f.store.underUpdateColdSource(f.witness.initial.source)
+			updateHoldCheck(t, err)
+			witness, err := store.rebuildUpdateCopyPlan(t.Context(), f.key)
+			if err != nil || witness.plan == nil || witness.barrier != f.witness.barrier {
+				t.Fatal("a restarted holder did not recover the stopped source plan")
+			}
+		})
+	}
 }
 
 func (f updateCopyTestFixture) expect(t *testing.T, want updateCopyPhase) updateCopyState {

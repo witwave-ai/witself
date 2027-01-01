@@ -506,10 +506,14 @@ func TestUpdateColdSourceContinuity(t *testing.T) {
 	for _, row := range []string{"flush_cut", "changed_after_flush", "changed_after_copy", "changed_before_activation", "wrong_fence", "unknown_barrier", "launch_after_census", "unchanged"} {
 		t.Run(row, func(t *testing.T) {
 			cell := updateColdNativeFixture(t)
-			updateHoldCheck(t, os.WriteFile(cell.path("run", "postgres.password"), []byte("fixture-password"), 0o600))
-			source, _ := holdUpdateColdSource(t, cell)
 			m, err := readManifest(t.Context(), cell.cfg.Root)
 			updateHoldCheck(t, err)
+			m.AccountID, m.LastVerifiedSchemaVersion = "acc_aaaaaaaaaaaaaaaa", 100
+			m.PrincipalLayoutVersion, m.PrincipalRoles = PrincipalLayoutVersion, installerRoleNames()
+			updateHoldCheck(t, writeAtomic(cell.path("manifest.json"), m, nil))
+			updateHoldCheck(t, cell.makePassword())
+			updateHoldCheck(t, cell.makePrincipalPasswords(t.Context(), m))
+			source, _ := holdUpdateColdSource(t, cell)
 			source.installationID = m.InstallationID
 			updateHoldCheck(t, os.MkdirAll(cell.path("service"), 0o700))
 			updateHoldCheck(t, writeAtomic(cell.path("service", "boot.json"), serviceBootRecord{source.installationID, updateStoppedEarlierBoot}, nil))
@@ -825,8 +829,12 @@ func TestUpdateColdBeforeSwitchAnswers(t *testing.T) {
 		{"started_candidate_after_restart", true, updateColdSwitchUnchanged},
 		{"descriptor_bytes", false, updateColdSwitchChanged},
 		{"descriptor_bytes_after_restart", true, updateColdSwitchChanged},
+		{"descriptor_none", false, updateColdSwitchUnchanged},
+		{"descriptor_none_after_restart", true, updateColdSwitchUnchanged},
+		{"descriptor_appeared", false, updateColdSwitchChanged},
 		{"descriptor_absent", false, updateColdSwitchChanged},
 		{"descriptor_unproved", false, updateColdSwitchLost},
+		{"descriptor_none_unreadable", true, updateColdSwitchLost},
 		{"manifest_bytes", false, updateColdSwitchChanged},
 		{"manifest_bytes_after_restart", true, updateColdSwitchChanged},
 		{"fence", false, updateColdSwitchChanged},
@@ -850,15 +858,21 @@ func TestUpdateColdBeforeSwitchAnswers(t *testing.T) {
 		{"source_loss_precedes_descriptor_change", false, updateColdSwitchLost},
 	} {
 		t.Run(row.name, func(t *testing.T) {
+			var descriptor ServiceDescriptor
 			f := newUpdateCopyTestFixture(t, nil, updateCopyTestWorking, func(p *updatePreparationInput) {
 				root := p.Initial.Scope.Root
-				descriptor := ServiceDescriptor{
+				descriptor = ServiceDescriptor{
 					Version: 1, Root: root, UID: strconv.Itoa(os.Geteuid()), InstallationID: p.Initial.Scope.InstallationID,
 					Scope: "user", Runtime: "local", Adapter: "foreground", ResourceProfile: "unconfigured",
 					Revision: 3, RepairRevision: 2, Payload: ServicePayload{Host: filepath.Join(root, "host"), Generation: "fixture"},
 					DesiredState: "stopped",
 				}
 				path := filepath.Join(root, "service", "descriptor.json")
+				switch row.name {
+				case "descriptor_none", "descriptor_none_after_restart", "descriptor_appeared", "descriptor_none_unreadable":
+					p.plan.PriorDescriptor = updatePlanNoPriorDescriptor
+					return
+				}
 				updateHoldCheck(t, writeAtomic(path, descriptor, nil))
 				raw, err := os.ReadFile(path)
 				updateHoldCheck(t, err)
@@ -866,10 +880,8 @@ func TestUpdateColdBeforeSwitchAnswers(t *testing.T) {
 			})
 			c := f.store.cell
 			path := c.path("service", "descriptor.json")
-			raw, err := os.ReadFile(path)
-			updateHoldCheck(t, err)
 			updateHoldCheck(t, f.store.copyUpdateCold(t.Context(), f.key, f.witness))
-			_, err = f.store.publishUpdateCopyWitness(t.Context(), f.key, f.witness)
+			_, err := f.store.publishUpdateCopyWitness(t.Context(), f.key, f.witness)
 			updateHoldCheck(t, err)
 			prior := &f.witness
 			if row.restart {
@@ -882,7 +894,14 @@ func TestUpdateColdBeforeSwitchAnswers(t *testing.T) {
 			switch row.name {
 			case "started_candidate", "started_candidate_after_restart":
 				updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "pg", "postmaster.pid"), nil, 0o600))
+			case "descriptor_appeared", "descriptor_none_unreadable":
+				updateHoldCheck(t, writeAtomic(path, descriptor, nil))
+				if row.name == "descriptor_none_unreadable" {
+					updateHoldCheck(t, os.Chmod(path, 0o644))
+				}
 			case "descriptor_bytes", "descriptor_bytes_after_restart", "source_loss_precedes_descriptor_change":
+				raw, err := os.ReadFile(path)
+				updateHoldCheck(t, err)
 				updateHoldCheck(t, os.WriteFile(path, append(raw, ' '), 0o600))
 				if row.name == "source_loss_precedes_descriptor_change" {
 					updateHoldCheck(t, os.WriteFile(c.path("pg", "postmaster.pid"), nil, 0o600))
@@ -900,7 +919,7 @@ func TestUpdateColdBeforeSwitchAnswers(t *testing.T) {
 				path := c.path("manifest.json")
 				raw, err := os.ReadFile(path)
 				updateHoldCheck(t, err)
-				changed := strings.Replace(string(raw), `"last_verified_schema_version":0`, `"last_verified_schema_version":1`, 1)
+				changed := strings.Replace(string(raw), `"last_verified_schema_version":100`, `"last_verified_schema_version":101`, 1)
 				if changed == string(raw) {
 					t.Fatal("fixture did not change the manifest schema version")
 				}

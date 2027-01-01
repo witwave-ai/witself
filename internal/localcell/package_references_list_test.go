@@ -856,9 +856,10 @@ update_claim.go
 	readUpdateStageNames readUpdateHistoryNames
 update_cold.go
 update_cold_linux.go
-	import bytes context crypto/sha256 errors fmt github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os os/exec path/filepath reflect regexp slices strconv strings syscall unicode/utf8
+	import bytes context crypto/sha256 encoding/json errors fmt github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os os/exec path/filepath reflect regexp slices strconv strings syscall unicode/utf8
 	(*Cell).observeUpdateStopped (*Cell).observeUpdateService (*Cell).observeUpdateStoppedProcesses
 	(*Cell).readUpdateColdPGTree (*Cell).readUpdatePGControl (*os.File).Write x2 os.Mkdir os.MkdirTemp os.Remove os.WriteFile x2
+	(updateColdSource).admitUpdateSource openRegularBy
 	(updateColdSource).checkUpdateColdHolds (*UpdateHold).RevalidatePair
 	(updateColdSource).observeUpdateCold (updateColdSource).observeUpdateColdWithPrior
 	(updateColdSource).observeUpdateColdWithPrior (updateColdSource).checkUpdateColdHolds

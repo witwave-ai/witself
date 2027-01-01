@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -144,6 +145,9 @@ func (o updateColdObservation) syncUpdateCold(ctx context.Context, bootStampedSo
 }
 
 func (o updateColdObservation) syncUpdateColdWith(ctx context.Context, survey *processSurvey, readBoot func() (string, error), bootStampedSource bool) (updateColdWitness, error) {
+	if err := o.source.admitUpdateSource(ctx); err != nil {
+		return updateColdWitness{}, err
+	}
 	barrier, err := o.proveUpdateBarrier(ctx, survey, readBoot, bootStampedSource)
 	if err != nil {
 		return updateColdWitness{}, err
@@ -162,6 +166,34 @@ func (o updateColdObservation) syncUpdateColdWith(ctx context.Context, survey *p
 		return updateColdWitness{}, planErr
 	}
 	return updateColdWitness{initial: o, barrier: barrier.record, plan: plan}, nil
+}
+
+// Admission is for a fresh update, before committing to its publication.
+func (s updateColdSource) admitUpdateSource(ctx context.Context) error {
+	const refusal = errUpdateManifestMember
+	f, err := openRegularBy(ctx, openUpdateColdReader, privateUpdateLockFile, s.cell.path("manifest.json"), refusal, refusal, refusal)
+	if err != nil {
+		return err
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, updateStoreMaxBytes+1))
+	closeErr := f.Close()
+	var m Manifest
+	if err != nil || closeErr != nil || len(raw) > updateStoreMaxBytes || json.Unmarshal(raw, &m) != nil {
+		return refusal
+	}
+	// Check whether publication can preserve this source manifest. The
+	// actual target tuple is checked when it becomes available.
+	current := update.ManifestTuple{
+		PostgreSQLVersion: m.PostgreSQLVersion, ServerVersion: m.ServerVersion, WorkerVersion: m.WorkerVersion,
+		LastVerifiedSchemaVersion: m.LastVerifiedSchemaVersion,
+	}
+	if _, err := updateManifestBytes(raw, current); err != nil {
+		return err
+	}
+	if err := s.cell.checkpointCustody(ctx, &m); err != nil {
+		return err
+	}
+	return s.cell.checkpointRoom(ctx)
 }
 
 func (o updateColdObservation) recheckUpdateCold(ctx context.Context, fence *maintenanceFence) error {
@@ -245,7 +277,8 @@ func (s updateStore) checkUpdateColdBeforeSwitch(ctx context.Context, key update
 		descriptor, descriptorErr := live.readCopyMember("service/descriptor.json", updateStoreMaxBytes, nil)
 		fenceMatches, fenceErr := s.cold.updateColdFenceMatches(ctx, &prep.Fence)
 		serviceErr := s.cell.observeUpdateService(ctx, key.installation)
-		sameDescriptor := descriptorErr == nil && update.Digest(descriptor) == priorDescriptor
+		sameDescriptor := descriptorErr == nil && update.Digest(descriptor) == priorDescriptor ||
+			descriptorErr == os.ErrNotExist && priorDescriptor == updatePlanNoPriorDescriptor
 		if manifestErr != nil || copyErr != nil || fenceErr != nil || descriptorErr != nil && descriptorErr != os.ErrNotExist ||
 			sameDescriptor && serviceErr == errUpdateServiceUnverified ||
 			!updateCopyNamed(parent, updateCopyDirectory, copied.dir, true) ||
@@ -689,6 +722,9 @@ func parseUpdatePGSettings(control string) (updatePGSettings, error) {
 }
 
 func updateColdConfigAllowed(data []byte, automatic bool) bool {
+	if automatic {
+		return updatePGAutomaticAllowed(data)
+	}
 	prepared := regexp.MustCompile(`(?im)^[ \t]*max_prepared_transactions[ \t]*=[ \t]*([0-9]+|'[0-9]+')[ \t]*(#[^\r\n]*)?\r?$`)
-	return drillOldConfig(prepared.ReplaceAll(data, nil), automatic) == ""
+	return drillOldConfig(prepared.ReplaceAll(data, nil), false) == ""
 }

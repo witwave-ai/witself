@@ -109,7 +109,7 @@ func TestUpdateRestrictedMigrationPostgres(t *testing.T) {
 				foreign = newForeignMigrationListener(t, pg)
 				directory = filepath.Dir(foreign.Addr().String())
 			}
-			sessions := migrationFixtureSessions(ctx, t, pg, admin)
+			stats := readMigrationFixtureStats(ctx, t, pg, admin)
 			var blocker pgx.Tx
 			if row.name == "killed_in_core_file" {
 				blocker = lockMigrationFixtureFile(ctx, t, admin)
@@ -142,11 +142,17 @@ func TestUpdateRestrictedMigrationPostgres(t *testing.T) {
 				if row.name == "sync_only_repair" && after.pending {
 					t.Fatal("approved sync-only step did not finish its core data repair")
 				}
-				if row.name == "none" && (after != before || migrationFixtureSessions(ctx, t, pg, admin) != sessions+1) {
-					t.Fatal("no-migration proof changed SQL state or opened other connections")
+				if row.name == "none" {
+					afterStats := readMigrationFixtureStats(ctx, t, pg, admin)
+					if after != before || afterStats.sessions != stats.sessions+1 {
+						t.Fatal("no-migration proof changed SQL state or opened other connections")
+					}
+					if afterStats.rollbacks != stats.rollbacks {
+						t.Fatal("no-migration proof rolled back a database transaction")
+					}
 				}
 			case "assigned_xid":
-				if status != 1 || wireErr == nil || after != before || migrationFixtureSessions(ctx, t, pg, admin) != sessions+1 {
+				if status != 1 || wireErr == nil || after != before || readMigrationFixtureStats(ctx, t, pg, admin).sessions != stats.sessions+1 {
 					t.Fatal("assigned-XID snapshot did not refuse after exactly one database connection")
 				}
 			default:
@@ -154,7 +160,7 @@ func TestUpdateRestrictedMigrationPostgres(t *testing.T) {
 					t.Fatal("unapproved migration answered, changed the copy, or returned a different status")
 				}
 				if row.name == "wrong_target" || row.name == "wrong_digest" || row.name == "repair_missing_from_digest" {
-					if migrationFixtureSessions(ctx, t, pg, admin) != sessions {
+					if readMigrationFixtureStats(ctx, t, pg, admin).sessions != stats.sessions {
 						t.Fatal("invalid compiled range or digest reached a PostgreSQL session")
 					}
 				}
@@ -310,7 +316,12 @@ func readMigrationFixtureState(ctx context.Context, t *testing.T, admin *pgx.Con
 	return observed
 }
 
-func migrationFixtureSessions(ctx context.Context, t *testing.T, pg *probePostgres, admin *pgx.Conn) int64 {
+type migrationFixtureStats struct {
+	sessions  int64
+	rollbacks int64
+}
+
+func readMigrationFixtureStats(ctx context.Context, t *testing.T, pg *probePostgres, admin *pgx.Conn) migrationFixtureStats {
 	t.Helper()
 	probePostgresExec(ctx, t, admin, "SELECT pg_stat_force_next_flush()")
 	ticker := time.NewTicker(10 * time.Millisecond)
@@ -331,11 +342,12 @@ func migrationFixtureSessions(ctx context.Context, t *testing.T, pg *probePostgr
 		}
 	}
 	probePostgresExec(ctx, t, pg.control, "SELECT pg_stat_clear_snapshot()")
-	var sessions int64
-	if err := pg.control.QueryRow(ctx, "SELECT sessions FROM pg_stat_database WHERE datname=$1", migrationFixtureDB).Scan(&sessions); err != nil {
-		t.Fatal("fixture could not observe the number of database connections")
+	var stats migrationFixtureStats
+	if err := pg.control.QueryRow(ctx, "SELECT sessions, xact_rollback FROM pg_stat_database WHERE datname=$1", migrationFixtureDB).
+		Scan(&stats.sessions, &stats.rollbacks); err != nil {
+		t.Fatal("fixture could not observe the database connection and rollback counts")
 	}
-	return sessions
+	return stats
 }
 
 func migrationFixtureDigest(t *testing.T, interval update.MigrationRange) string {

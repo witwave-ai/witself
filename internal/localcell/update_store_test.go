@@ -34,6 +34,7 @@ func writeUpdateStoreFixtureOwner(t *testing.T, c *Cell, id string) {
 		CreatedAt: time.Unix(1700000000, 0).UTC(), Database: localDatabaseName, Role: "localcell",
 		Ports:                  Ports{Postgres: 10101, ServerAPI: 10102, ServerHealth: 10103, ServerMetrics: 10104, WorkerHealth: 10105, WorkerMetrics: 10106},
 		PrincipalLayoutVersion: PrincipalLayoutVersion, PrincipalRoles: installerRoleNames(),
+		AccountID: "acc_aaaaaaaaaaaaaaaa", LastVerifiedSchemaVersion: 100,
 	}
 	data, err := json.Marshal(manifest)
 	updateHoldCheck(t, err)

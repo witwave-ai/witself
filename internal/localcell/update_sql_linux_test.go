@@ -30,6 +30,12 @@ func TestUpdateSQLTargetProofResidueText(t *testing.T) {
 }
 
 func TestUpdateSQLSnapshotWire(t *testing.T) {
+	testUpdateSQLSnapshotWire(t, 0)
+	t.Run("final", func(t *testing.T) { testUpdateSQLSnapshotWire(t, 42) })
+}
+
+func testUpdateSQLSnapshotWire(t *testing.T, oldProof uint32) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	client, server := net.Pipe()
@@ -50,6 +56,7 @@ func TestUpdateSQLSnapshotWire(t *testing.T) {
 		if wire.Flush() != nil {
 			return
 		}
+		var parsed string
 		for {
 			message, err := wire.Receive()
 			if err != nil {
@@ -59,10 +66,13 @@ func TestUpdateSQLSnapshotWire(t *testing.T) {
 			switch message := message.(type) {
 			case *pgproto3.Query:
 				statement = strings.Join(strings.Fields(strings.ToUpper(message.String)), " ")
-			case *pgproto3.Parse, *pgproto3.Bind, *pgproto3.Describe, *pgproto3.Execute:
+			case *pgproto3.Parse:
+				parsed = message.Query
+				continue
+			case *pgproto3.Bind, *pgproto3.Describe, *pgproto3.Execute:
 				continue
 			case *pgproto3.Sync:
-				statement = "SELECT"
+				statement = "SELECT " + parsed
 			default:
 				return
 			}
@@ -91,7 +101,7 @@ func TestUpdateSQLSnapshotWire(t *testing.T) {
 	config.DialFunc = func(context.Context, string, string) (net.Conn, error) { return client, nil }
 	session, err := pgconn.ConnectConfig(ctx, config)
 	updateHoldCheck(t, err)
-	_, _, readErr := observeUpdateSQL(ctx, session, 0)
+	_, _, readErr := observeUpdateSQL(ctx, session, oldProof)
 	_ = session.Close(ctx)
 	select {
 	case seen := <-commands:
@@ -112,6 +122,12 @@ func TestUpdateSQLSnapshotWire(t *testing.T) {
 			prefix, _, _ := strings.Cut(strings.Join(seen, ";"), ";SELECT")
 			if !strings.Contains(prefix, "SET LOCAL SEARCH_PATH TO PG_CATALOG") {
 				t.Fatal("SQL observation could resolve names outside the PostgreSQL catalog")
+			}
+		})
+		t.Run("logged_public_relations_target_only", func(t *testing.T) {
+			const condition = "WHERE n.nspname='public' AND c.relpersistence='u'"
+			if strings.Contains(strings.Join(seen, "\n"), condition) != (oldProof == 0) {
+				t.Fatal("only target evidence must refuse unlogged public relations")
 			}
 		})
 		t.Run("unknown_refused", func(t *testing.T) {
@@ -197,6 +213,7 @@ func testUpdateSQLNativeCatalogRefusals(ctx context.Context, t *testing.T, sessi
 		{"proof_attribute", "ALTER ROLE witself_update_proof INHERIT", "ALTER ROLE witself_update_proof NOINHERIT"},
 		{"proof_setting", "ALTER ROLE witself_update_proof SET statement_timeout = '1s'", "ALTER ROLE witself_update_proof RESET statement_timeout"},
 		{"proof_membership", "GRANT witself_sync_owner TO witself_update_proof", "REVOKE witself_sync_owner FROM witself_update_proof"},
+		{"unlogged_public_relation", "CREATE UNLOGGED TABLE public.update_unlogged (id integer)", "DROP TABLE public.update_unlogged"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			updateSQLNativeExec(ctx, t, session, row.edit)
@@ -279,6 +296,9 @@ func testUpdateSQLNative(ctx context.Context, t *testing.T, store updateStore, s
 				t.Fatal("final evidence accepted a second client session")
 			}
 		})
+		// A fresh final observation must succeed even with the target-only
+		// refusal present. The recovery observation also reads this database.
+		updateSQLNativeExec(ctx, t, bootstrap, "CREATE UNLOGGED TABLE public.update_unlogged (id integer)")
 		closeUpdateSQLNativeBootstrap(ctx, t, bootstrap)
 		t.Run("restricted_programs_departed", func(t *testing.T) {
 			if _, err := readFinal(false); err == nil {
@@ -286,6 +306,11 @@ func testUpdateSQLNative(ctx context.Context, t *testing.T, store updateStore, s
 			}
 		})
 		final, err := readFinal(true)
+		t.Run("final_ignores_unlogged_public_relation", func(t *testing.T) {
+			if err != nil {
+				t.Fatal("an unlogged public relation prevented final evidence")
+			}
+		})
 		updateHoldCheck(t, err)
 		if !final.Follows(target) || final.Start != target.Start || final.Reading.ProofOID != 0 || final.Reading.OtherSessions != 0 {
 			t.Fatal("durable final evidence did not link to the same start and exact target")

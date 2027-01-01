@@ -1640,6 +1640,10 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"update_reserve_linux.go:reserveFileBytes:updateReserveAllocation": 1, "update_reserve_linux.go:allocateReserveFile:drillPlatformAllocate": 1,
 		"update_reserve_linux.go:syncReserveWorking:updateReserveExtent": 1,
 
+		// Only fresh admission shares the public checkpoint's custody and room checks.
+		"update_cold_linux.go:admitUpdateSource:checkpointCustody": 1,
+		"update_cold_linux.go:admitUpdateSource:checkpointRoom":    1,
+
 		// The private copy shares the plan and inventory format.
 		"update_copy_linux.go:planUpdateCopy:planCheckpointWith":             1,
 		"update_copy_linux.go:planUpdateCopy:checkpointVerifyPath":           1,
@@ -2542,6 +2546,7 @@ func TestCheckpointSourceContract(t *testing.T) {
 		{"snapshot_path_walker", "checkpoint.go", "recoveryTreeFailure(tree.snapshot())", "recoveryTreeFailure(validatePrivateTreeSnapshot(c.recoveryDir(), filepath.WalkDir, validateRecoveryObject, os.Lstat))", "checkpoint_tree_bypass:checkpoint.go:filepath.WalkDir"},
 		{"snapshot_tree_unclosed", "checkpoint.go", "defer tree.close()\n\tif tree.hold() != nil", "if tree.hold() != nil", "checkpoint_reader:checkpoint.go:validateRecovery:tree"},
 		{"listing_stage_missing", "checkpoint.go", "c.checkpointStage(\"listed\")", "", "checkpoint_reader:checkpoint.go:listCheckpoints:listed"},
+		{"rebuild_rechecks_checkpoint_room", "update_cold_linux.go", "plan, err := planUpdateCopy(ctx, s.cell, key.installation)", "_ = s.cell.checkpointRoom(ctx)\n\t\tplan, err := planUpdateCopy(ctx, s.cell, key.installation)", "reference:update_cold_linux.go:checkpointRoom"},
 		{"adopt_without_retention", "checkpoint_tree_unix.go", "\t\tif err := t.retain(fd); err != nil {\n\t\t\treturn err\n\t\t}\n", "", "checkpoint_reader:checkpoint_tree_unix.go:adopt:record"},
 		{"witness_missing_parent", "checkpoint_tree_unix.go", "return checkpointWitness{}, false, cut\n\t}\n\tif err != nil", "return checkpointWitness{}, false, cut\n\t}\n\tif errors.Is(err, fs.ErrNotExist) { return checkpointWitness{}, false, nil }\n\tif err != nil", "checkpoint_reader:checkpoint_tree_unix.go:witness:cut"},
 		// The copy reaches every name below recovery/ through its tree (LC-CKPT-WALK-1B).

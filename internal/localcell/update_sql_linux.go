@@ -55,6 +55,9 @@ FROM pg_control_system(), principals WHERE current_user='localcell' AND session_
    AND (deptype='o' OR classid='pg_default_acl'::regclass))
  AND NOT EXISTS (SELECT FROM pg_shdepend WHERE $1::oid<>0 AND refclassid='pg_authid'::regclass AND refobjid=$1::oid)`
 
+const updateSQLTargetLogged = ` AND NOT EXISTS (SELECT FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE n.nspname='public' AND c.relpersistence='u')`
+
 func observeUpdateSQL(ctx context.Context, session *pgconn.PgConn, oldProof uint32) (update.SQLReading, int64, error) {
 	var result struct {
 		update.SQLReading
@@ -69,7 +72,12 @@ func observeUpdateSQL(ctx context.Context, session *pgconn.PgConn, oldProof uint
 			_, _ = session.Exec(ctx, "ROLLBACK").ReadAll()
 		}
 	}()
-	row := session.ExecParams(ctx, updateSQLRead, [][]byte{strconv.AppendUint(nil, uint64(oldProof), 10)}, nil, nil, nil).Read()
+	query := updateSQLRead
+	// A final reading always carries the target's nonzero proof-role OID.
+	if oldProof == 0 {
+		query += updateSQLTargetLogged
+	}
+	row := session.ExecParams(ctx, query, [][]byte{strconv.AppendUint(nil, uint64(oldProof), 10)}, nil, nil, nil).Read()
 	if row.Err != nil || len(row.Rows) != 1 || len(row.Rows[0]) != 1 || json.Unmarshal(row.Rows[0][0], &result) != nil ||
 		result.Backend != int(session.PID()) || result.Account == "" || result.Schemas.Core <= 0 || result.Schemas.Sync <= 0 ||
 		result.Principals != ([8]int{127, 0, 1, 1, 1, 1, 1, 1}) {

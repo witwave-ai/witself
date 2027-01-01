@@ -42,6 +42,9 @@ func TestUpdateColdPGSourceShape(t *testing.T) {
 		{"external_config", func(t *testing.T, c *Cell) {
 			updateColdNativeWrite(t, c.path("pg", "postgresql.auto.conf"), []byte("include '/dev/null'\n"))
 		}, errUpdatePGConfig},
+		{"automatic_prepared_assignment", func(t *testing.T, c *Cell) {
+			updateColdNativeWrite(t, c.path("pg", "postgresql.auto.conf"), []byte("max_prepared_transactions = 0\n"))
+		}, errUpdatePGConfig},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			cell := updateColdNativeFixture(t)
@@ -57,9 +60,26 @@ func TestUpdateColdPreparedAssignment(t *testing.T) {
 	if _, err := cell.readUpdateColdPG(t.Context()); err != nil {
 		t.Fatalf("absent auto configuration refused: %v", err)
 	}
-	updateColdNativeWrite(t, cell.path("pg", "postgresql.auto.conf"), []byte("max_prepared_transactions = '9'\n"))
-	_, err := cell.readUpdateColdPG(t.Context())
+	main := cell.path("pg", "postgresql.conf")
+	raw, err := os.ReadFile(main)
+	updateHoldCheck(t, err)
+	updateColdNativeWrite(t, main, append(append(raw, '\n'), "max_prepared_transactions = 0\n"...))
+	if _, err := cell.readUpdateColdPG(t.Context()); err != nil {
+		t.Fatalf("a disabled assignment in the main configuration refused: %v", err)
+	}
+	updateColdNativeWrite(t, main, append(append(raw, '\n'), "max_prepared_transactions = '9'\n"...))
+	_, err = cell.readUpdateColdPG(t.Context())
 	if !errors.Is(err, errUpdatePGSetting) {
-		t.Fatalf("quoted auto configuration missed the effective-setting refusal: %v", err)
+		t.Fatalf("quoted main configuration missed the effective-setting refusal: %v", err)
+	}
+}
+
+func TestUpdateColdConfigPreparedFileDistinction(t *testing.T) {
+	data := []byte("max_prepared_transactions = 0\n")
+	if updateColdConfigAllowed(data, true) {
+		t.Fatal("admitted an active prepared-transaction setting in the automatic file")
+	}
+	if !updateColdConfigAllowed(data, false) {
+		t.Fatal("refused a prepared-transaction setting in the main file")
 	}
 }

@@ -214,7 +214,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).readUpdatePGControl", "(*Cell).readUpdateColdPGTree", "(updateColdWitness).measureUpdatePGSource",
 	"(updateColdObservation).syncUpdateCold", "(updateColdObservation).recheckUpdateCold", "(updateColdWitness).checkUpdateColdAfterCopy", "(updateColdWitness).checkUpdateColdBeforeActivation",
 	"(updateColdSource).updateColdFenceMatches", "(updateColdSource).observeUpdateColdData", "(updateStore).rebuildUpdateCopyPlan", "(updateStore).checkUpdateColdBeforeSwitch",
-	"(updateColdObservation).proveUpdateBarrier", "(updateColdObservation).syncUpdateColdWith", "(*Cell).readUpdateBarrierBoot",
+	"(updateColdObservation).proveUpdateBarrier", "(updateColdObservation).syncUpdateColdWith", "(updateColdSource).admitUpdateSource", "(*Cell).readUpdateBarrierBoot",
 	"(*Cell).observeUpdateProgress", "(*Cell).observeUpdateProgressPrefix", "(*Cell).settleUpdateProgress", "(updateStore).appendUpdateProgress", "readUpdateProgressRecord", "(*Cell).updateProgressFenceAllows", "readUpdateTerminal",
 	"readUpdateStageNames", "(updateStore).readUpdateStageClaims", "(updateStore).readUpdateStageMembers", "(updateStore).readUpdateStageTickets", "(updateStore).readUpdateStageTemporary", "(updateStore).ensureUpdateStageDir",
 	"(*Cell).readUpdateEvidence", "(*Cell).observeUpdateEvidence", "(*Cell).collectUpdateEvidence", "(*Cell).joinUpdateEvidence",
@@ -240,7 +240,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).postmaster", "(*Cell).observePostmaster", "(*Cell).maintenanceFenceAllows", "(*Cell).OrdinaryWriterAdvice", "(*Cell).updateLineAllows", "(*Cell).settleUpdateJournalClosure", "(*Cell).refuseBeforeLockNames", "(*Cell).password", "(*Cell).logFile", "(*Cell).childEnvironment", "(*Cell).RemovalAllows",
 	"(*Cell).prepareComponentPorts", "(*Cell).prepareComponentPortsFor", "(*Cell).credentialPassword", "(*Cell).validatePrincipalPasswords", "(*Cell).makePrincipalPasswords",
 	"(*Cell).principalDSN", "(*Cell).maintenanceDSN", "(*Cell).lastValueFreeDiagnostic", "(*Cell).admitReinstall", "(*Cell).reinstallAvailable", "(*Cell).finishReinstall",
-	"(*Cell).checkpointOps", "(*Cell).checkpointSummaries", "(*Cell).closeCheckpointFailure", "(*Cell).closeCheckpointLeftover", "(*Cell).listCheckpoints",
+	"(*Cell).checkpointOps", "(*Cell).checkpointSummaries", "(*Cell).checkpointCustody", "(*Cell).checkpointRoom", "(*Cell).closeCheckpointFailure", "(*Cell).closeCheckpointLeftover", "(*Cell).listCheckpoints",
 	"(*Cell).openCheckpointEntry", "(*Cell).admitDeleteCheckpoint", "openPrincipalCredentialFile", "(*checkpointTree).open", "(*checkpointTree).witness",
 	"readJSON", "readManifest", "readManifestBy", "readServiceRecordJSON", "readManifestJSON", "openAdmissionRecord", "(*Cell).readServiceControlEndpointRecordBy", "(*Cell).serviceControlSecretBy", "(*Cell).cleanupInterruption", "(*Cell).processState", "(*Cell).processStateWithRecord", "serviceAdapterRemovalHostLock", "(*Cell).checkpointCold",
 	"(*Cell).own", "(*Cell).ownExisting", "(*Cell).verifyAll", "(*Cell).recoverPostgresRecord", "drillCopyOpen", "drillCopyOpenRetry", "checkpointVerifyRead",
@@ -433,7 +433,10 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_postgres_linux.go:(updateStore).removeUpdatePGSettings":  "removeUpdatePGProfile updateProcessHolds withUpdateOperation",
 	"update_postgres_linux.go:removeUpdatePGProfile":                 "readUpdateStoreFileLimited",
 
-	"update_cold_linux.go:(updateColdObservation).syncUpdateColdWith": "planUpdateCopy proveUpdateBarrier recheckUpdateCold syncUpdateColdPG",
+	"checkpoint.go:(*Cell).checkpointCustody":                         "password validatePrincipalPasswords",
+	"checkpoint.go:(*Cell).checkpointRoom":                            "listCheckpoints",
+	"update_cold_linux.go:(updateColdSource).admitUpdateSource":       "checkpointCustody checkpointRoom openRegularBy",
+	"update_cold_linux.go:(updateColdObservation).syncUpdateColdWith": "admitUpdateSource planUpdateCopy proveUpdateBarrier recheckUpdateCold syncUpdateColdPG",
 	"update_cold_linux.go:(updateStore).rebuildUpdateCopyPlan":        "checkUpdateStore observeUpdateCold planUpdateCopy recheckUpdateCold withUpdateOperation",
 	"update_cold_linux.go:(updateStore).checkUpdateColdBeforeSwitch":  "checkUpdateStore observeUpdateColdData observeUpdateService updateColdFenceMatches withUpdateOperation",
 	"update_copy_linux.go:planUpdateCopy":                             "openUpdateColdReader readManifestBy walkUpdateColdPG",
@@ -719,11 +722,12 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
 
-	"update_owner.go:openUpdateOwnerRecord":           1,
-	"update_store.go:readUpdateStoreFileLimited":      1,
-	"update_cold_linux.go:readUpdateColdRecord":       1,
-	"update_barrier.go:(*Cell).readUpdateBarrierBoot": 1,
-	"update_copy_linux.go:planUpdateCopy":             1,
+	"update_owner.go:openUpdateOwnerRecord":                     1,
+	"update_store.go:readUpdateStoreFileLimited":                1,
+	"update_cold_linux.go:readUpdateColdRecord":                 1,
+	"update_barrier.go:(*Cell).readUpdateBarrierBoot":           1,
+	"update_copy_linux.go:planUpdateCopy":                       1,
+	"update_cold_linux.go:(updateColdSource).admitUpdateSource": 1,
 	// The census asks for the holds between its passes.
 	"update_barrier.go:(updateColdObservation).proveUpdateBarrier": 1,
 	"service_foreground.go:(*heldServiceLease).admit":              1,

@@ -109,7 +109,10 @@ func TestUpdateColdNativeOffline(t *testing.T) {
 			updateColdNativeWrite(t, c.path("pg", "PG_VERSION"), []byte("15\n"))
 		}},
 		{"effective_setting", errUpdatePGSetting, func(t *testing.T, c *Cell) {
-			updateColdNativeWrite(t, c.path("pg", "postgresql.auto.conf"), []byte("max_prepared_transactions = '9'\n"))
+			main := c.path("pg", "postgresql.conf")
+			raw, err := os.ReadFile(main)
+			updateHoldCheck(t, err)
+			updateColdNativeWrite(t, main, append(raw, "\nmax_prepared_transactions = '9'\n"...))
 		}},
 	} {
 		t.Run(row.name, func(t *testing.T) {

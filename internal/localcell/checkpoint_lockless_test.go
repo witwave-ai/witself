@@ -390,6 +390,76 @@ func TestCheckpointLocklessHealthy(t *testing.T) {
 	}
 }
 
+func TestCheckpointCustodyAndRoomOrder(t *testing.T) {
+	c, recorder := locklessStopped(t, "selected", true)
+	manifest, err := readManifest(t.Context(), c.cfg.Root)
+	if err != nil {
+		t.Fatal("cannot read checkpoint fixture manifest")
+	}
+	options := CheckpointOptions{InstallationID: manifest.InstallationID}
+	worker, err := c.credentialPath(credentialWorker)
+	if err != nil {
+		t.Fatal("cannot locate the synthetic worker credential")
+	}
+	if err := removePrivateFile(c.path("run", "postgres.password")); err != nil {
+		t.Fatal("cannot remove the synthetic bootstrap password")
+	}
+	if err := os.WriteFile(worker, []byte("malformed"), 0o600); err != nil {
+		t.Fatal("cannot damage the synthetic worker credential")
+	}
+	checkpointWrite(t, c, "pg/PG_VERSION", "15\n")
+	checkpointPlant(t, c, locklessAbsent, locklessAbsent)
+	const incomplete = "ckpt_cccccccccccccccc"
+	checkpointPlant(t, c, incomplete, "")
+	checkpointPlant(t, c, "unknown", "")
+	remove := func(name string) func(*testing.T) {
+		return func(t *testing.T) {
+			t.Helper()
+			if err := os.Remove(c.path("recovery", name)); err != nil {
+				t.Fatal("cannot remove the synthetic recovery directory")
+			}
+		}
+	}
+	for _, row := range []struct {
+		name, want, reason string
+		fix                func(*testing.T)
+	}{
+		{"password_before_credentials", "local cell password file is unavailable or not private", "", func(t *testing.T) {
+			if err := c.makePassword(); err != nil {
+				t.Fatal("cannot restore the synthetic bootstrap password")
+			}
+		}},
+		{"credentials_before_pg", "local_principal_credentials_refused", "", func(t *testing.T) {
+			if err := os.WriteFile(worker, []byte(strings.Repeat("A", 43)+"\n"), 0o600); err != nil {
+				t.Fatal("cannot restore the synthetic worker credential")
+			}
+		}},
+		{"pg_before_room", "local_checkpoint_source_unsupported", "", func(t *testing.T) {
+			checkpointWrite(t, c, "pg/PG_VERSION", "16\n")
+		}},
+		{"incomplete_before_unknown", "local_checkpoint_incomplete", "", remove(incomplete)},
+		{"unknown_before_limit", "local_checkpoint_state_unsupported", "unknown_entries", remove("unknown")},
+		{"limit_before_probe", "local_checkpoint_limit_reached", "", func(*testing.T) {}},
+	} {
+		passed := t.Run(row.name, func(t *testing.T) {
+			before := checkpointTreeState(t, c)
+			err := c.Checkpoint(t.Context(), options)
+			if !checkpointSameError(err, row.want) || err.Error() != row.want ||
+				row.reason != "" && ClassifyCheckpointFailure(err).Reason != row.reason {
+				t.Fatal("checkpoint refused with a different answer")
+			}
+			checkpointUnchanged(t, c, before)
+			if recorder.calls["control"] != 0 || recorder.calls["free"] != 0 {
+				t.Fatal("a refused checkpoint reached its control or free-space probe")
+			}
+			row.fix(t)
+		})
+		if !passed {
+			return
+		}
+	}
+}
+
 // locklessFirst is each verb's statement after its detach (LC-LEASE-2C2).
 var locklessFirst = map[string]string{
 	"Checkpoint":       `if err := c.refuseBeforeLockNames(ctx, func() error { return c.admitCheckpointDry(ctx, options) }); err != nil { return err }`,

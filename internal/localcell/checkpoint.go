@@ -461,13 +461,8 @@ func (c *Cell) admitCheckpoint(ctx context.Context, options CheckpointOptions, o
 			return nil, errCheckpointState
 		}
 	}
-	if _, err := c.password(ctx); err != nil {
+	if err := c.checkpointCustody(ctx, m); err != nil {
 		return nil, err
-	}
-	if m.PrincipalLayoutVersion != 0 {
-		if err := c.validatePrincipalPasswords(ctx, m); err != nil {
-			return nil, err
-		}
 	}
 	if !filepath.IsAbs(c.cfg.Binaries.PostgresDir) {
 		return nil, errors.New("explicit PostgreSQL binary directory is required")
@@ -483,18 +478,8 @@ func (c *Cell) admitCheckpoint(ctx context.Context, options CheckpointOptions, o
 	if version, err := readRegular(ctx, openPostgresReader, func(info os.FileInfo) bool { return info.Size() <= 64 }, c.path("pg", "PG_VERSION"), errCheckpointSource, errCheckpointSource, errCheckpointSource); err != nil || strings.TrimSuffix(string(version), "\n") != "16" {
 		return nil, errCheckpointSource
 	}
-	if err := c.validateRecovery(); err != nil {
+	if err := c.checkpointRoom(ctx); err != nil {
 		return nil, err
-	}
-	switch summaries, unknown, err := c.listCheckpoints(ctx); {
-	case err != nil:
-		return nil, err
-	case slices.ContainsFunc(summaries, func(summary CheckpointSummary) bool { return !summary.Complete }):
-		return nil, errCheckpointIncomplete
-	case unknown != 0:
-		return nil, checkpointStateError{reason: "unknown_entries"}
-	case len(summaries) >= checkpointLimit:
-		return nil, errCheckpointLimit
 	}
 	plan, err := c.planCheckpoint(m)
 	if err != nil {
@@ -516,6 +501,33 @@ func (c *Cell) admitCheckpoint(ctx context.Context, options CheckpointOptions, o
 		return nil, errCheckpointStorage
 	}
 	return plan, nil
+}
+
+func (c *Cell) checkpointCustody(ctx context.Context, m *Manifest) error {
+	if _, err := c.password(ctx); err != nil {
+		return err
+	}
+	if m.PrincipalLayoutVersion != 0 {
+		return c.validatePrincipalPasswords(ctx, m)
+	}
+	return nil
+}
+
+func (c *Cell) checkpointRoom(ctx context.Context) error {
+	if err := c.validateRecovery(); err != nil {
+		return err
+	}
+	switch summaries, unknown, err := c.listCheckpoints(ctx); {
+	case err != nil:
+		return err
+	case slices.ContainsFunc(summaries, func(summary CheckpointSummary) bool { return !summary.Complete }):
+		return errCheckpointIncomplete
+	case unknown != 0:
+		return checkpointStateError{reason: "unknown_entries"}
+	case len(summaries) >= checkpointLimit:
+		return errCheckpointLimit
+	}
+	return nil
 }
 
 // checkpointCold proves no recorded postgres, server or worker is alive.
