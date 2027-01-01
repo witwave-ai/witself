@@ -367,8 +367,13 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 	}
 	revision, head := event.link.revision, seen.progress.head.revision
 	dir := s.cell.path("journal", "updates", subject.key.operation)
-	if _, err := os.Lstat(filepath.Join(dir, "terminal.json")); !errors.Is(err, os.ErrNotExist) ||
-		!s.cell.updateProgressFenceAllows(ctx, revision, seen.preparation.Fence) {
+	// A terminal, abort or disposal record ends the journal, even a damaged one.
+	for _, name := range [...]string{"terminal.json", updateAbortName, updateDisposalName, updateDisposedName} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return errUpdateProgress
+		}
+	}
+	if !s.cell.updateProgressFenceAllows(ctx, revision, seen.preparation.Fence) {
 		return errUpdateProgress
 	}
 	if revision == 6 {

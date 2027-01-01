@@ -23,6 +23,8 @@ type UpdateOperationPair interface {
 	PublicationAttempted() bool
 	MarkPublicationUnproved()
 	PublicationUnproved() bool
+	// PublicationWithdrawn reports that the pair may publish no further handoff.
+	PublicationWithdrawn() bool
 }
 
 // UpdateHostSession proves the session still holds the host fence for a root.

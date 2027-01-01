@@ -317,6 +317,23 @@ func TestUpdateStagePublishAuthorityRefusals(t *testing.T) {
 	}
 }
 
+func TestUpdateStagePublishAfterWithdrawal(t *testing.T) {
+	f := newStageCutFixture(t)
+	pair := &updateWithdrawnPair{UpdateOperationPair: f.pair}
+	managedTestOK(t, WithUpdateSession(t.Context(), f.marker, pair, f.marker.ID(), func(session UpdateSession, _ TrustState) error {
+		authorRequireSettlement(t, session, stagePublishObservation(t, session))
+		g := f.stageForPublication(t, session)
+		before := stagePublishObservation(t, session)
+		pair.withdrawn = true
+		result, err := session.PublishStage(before, stagePublishAnchor(g, before), f.request.ReadMembers)
+		if err != ReasonHandoffTransition {
+			t.Fatalf("staged publication after a withdrawal returned %v", err)
+		}
+		requireWithdrawnRefusal(t, session, before, result)
+		return nil
+	}))
+}
+
 func TestUpdateStagePublishMissingTree(t *testing.T) {
 	for _, doStage := range []bool{false, true} {
 		name := "never-staged"

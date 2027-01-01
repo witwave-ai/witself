@@ -29,6 +29,7 @@ type UpdateHold struct {
 	failure     error
 	attempted   bool
 	unproved    bool
+	withdrawn   bool
 	starting    bool
 
 	commandReserved bool
@@ -260,6 +261,21 @@ func (h *UpdateHold) PublicationUnproved() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.unproved
+}
+
+// withdrawUpdatePublication ends this acquisition's right to publish a handoff.
+// It is never undone. Settlement and disposal stay possible.
+func (h *UpdateHold) withdrawUpdatePublication() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.withdrawn = true
+}
+
+// PublicationWithdrawn reports whether this acquisition recorded an abort.
+func (h *UpdateHold) PublicationWithdrawn() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.withdrawn
 }
 
 // Close releases both locks in reverse acquisition order. It is idempotent.

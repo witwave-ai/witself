@@ -1392,6 +1392,50 @@ func TestUpdateSwitchWithLiveGate(t *testing.T) {
 	}
 }
 
+func TestUpdateSwitchAfterWithdrawal(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		moment probe.LiveMoment
+		next   probe.SwitchNext
+	}{
+		{"intent", probe.BeforeIntent, probe.SwitchGiveUp},
+		{"commit", probe.BeforeCommit, probe.SwitchHold},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateSwitchFixture(t)
+			rounds, commit := 0, row.moment == probe.BeforeCommit
+			gate, _, _ := switchPublisherGate(t, f.proofBinding, func(context.Context) error {
+				rounds++
+				return nil
+			}, false)
+			pair := &updateWithdrawnPair{UpdateOperationPair: f.pair}
+			f.pair = pair
+			managedTestOK(t, f.run(t, func(s UpdateSession, _ *updateSession) {
+				before := f.ready(t, s, false)
+				authorRequireSettlement(t, s, before)
+				if commit {
+					intent := f.applyProof(s, false, before, gate.SwitchProof(probe.BeforeIntent))
+					requireSwitchOutcome(t, intent, UpdateSwitchReplaced)
+					if next := gate.Resolve(probe.BeforeIntent, switchGatePublication(intent.Outcome)); next != probe.SwitchCommit {
+						t.Fatalf("intent before the withdrawal has next step %v, want commit", next)
+					}
+					before = intent.After
+				}
+				pair.withdrawn, rounds = true, 0
+				result := f.applyProof(s, commit, before, gate.SwitchProof(row.moment))
+				next := gate.Resolve(row.moment, switchGatePublication(result.Outcome))
+				requireWithdrawnRefusal(t, s, before, result)
+				if rounds != 0 {
+					t.Fatal("a withdrawn pair still asked the live programs")
+				}
+				if next != row.next {
+					t.Fatalf("switch after a withdrawal has next step %v, want %v", next, row.next)
+				}
+			}))
+		})
+	}
+}
+
 func switchGatePublication(outcome UpdateSwitchOutcome) probe.SwitchPublication {
 	switch outcome {
 	case UpdateSwitchNotReplaced:

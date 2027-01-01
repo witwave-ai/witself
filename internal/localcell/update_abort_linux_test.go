@@ -178,6 +178,37 @@ func TestRecordUpdateAbortBindsReason(t *testing.T) {
 	}
 }
 
+func TestRecordUpdateAbortWithdrawsPublication(t *testing.T) {
+	f := newUpdateAbortFixture(t, 9, false)
+	key := f.events[0].subject.key
+	read := updateAbortReader(t, f, update.HandoffOwnStaged, false)
+	if f.hold.PublicationWithdrawn() {
+		t.Fatal("a hold without an abort is withdrawn")
+	}
+	seen, err := f.observe(t)
+	updateHoldCheck(t, err)
+	assertUpdateAbortRefused(t, f, "the wrong reason at the writer", func() error {
+		return f.recordUpdateAbort(t.Context(), key, expectedUpdateAbort(f, 9, 8, "consent to discard"),
+			func() (updateTxnSelection, error) { return read(seen) })
+	})
+	if f.hold.PublicationWithdrawn() {
+		t.Fatal("an abort refused before its effect withdrew the hold")
+	}
+	updateHoldCheck(t, f.decideUpdateAbort(t.Context(), key, read))
+	if !f.hold.PublicationWithdrawn() {
+		t.Fatal("a recorded abort left its hold free to publish")
+	}
+	updateHoldCheck(t, f.hold.Close())
+	f.updateStore = bindStoppedUpdateStore(t, openUpdateStoreFixture(t, f.cell))
+	if f.hold.PublicationWithdrawn() {
+		t.Fatal("a later hold inherited the withdrawal")
+	}
+	updateHoldCheck(t, f.decideUpdateAbort(t.Context(), key, read))
+	if !f.hold.PublicationWithdrawn() {
+		t.Fatal("an equal abort repeated by a later hold left it free to publish")
+	}
+}
+
 func TestDecideUpdateAbortUsesCompleteEvents(t *testing.T) {
 	for _, row := range []struct {
 		name     string

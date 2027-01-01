@@ -587,7 +587,12 @@ func (s updateStore) recordUpdateAbort(ctx context.Context, key updateTxnKey, ab
 			decision, ok := updateAbortFor(plan, prep, progress, selection)
 			return ok && decision == abort
 		}
-		return s.writeUpdateDisposalRecord(ctx, parent, updateAbortName, abort, check)
+		if err := s.writeUpdateDisposalRecord(ctx, parent, updateAbortName, abort, check); err != nil {
+			return err
+		}
+		// Only a record that stands ends the way forward.
+		s.hold.withdrawUpdatePublication()
+		return nil
 	})
 }
 

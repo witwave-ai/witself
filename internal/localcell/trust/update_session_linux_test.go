@@ -25,6 +25,32 @@ func (pair updatePairTestAdapter) RevalidatePair(ctx context.Context, root strin
 	return pair.UpdateOperationPair.RevalidatePair(ctx, root)
 }
 
+// updateWithdrawnPair is a real pair that a row can withdraw.
+type updateWithdrawnPair struct {
+	UpdateOperationPair
+	withdrawn bool
+}
+
+func (pair *updateWithdrawnPair) PublicationWithdrawn() bool { return pair.withdrawn }
+
+// requireWithdrawnRefusal checks the refused handoff and its later settlement.
+func requireWithdrawnRefusal(t *testing.T, s UpdateSession, before UpdateObservation, result UpdateSwitchResult) {
+	t.Helper()
+	requireSwitchOutcome(t, result, UpdateSwitchNotReplaced)
+	if p := result.Publication; p.FirstError != ReasonHandoffTransition || p.Attempt != 0 || p.Stages != (UpdatePublicationStages{}) {
+		t.Fatalf("a withdrawn pair was refused at the wrong boundary: attempt %d, stages %+v, first error %v", p.Attempt, p.Stages, p.FirstError)
+	}
+	if switchNamedBytes(t, filepath.Join(before.Root, "payload", "handoff.json")) != before.handoffRecord.bytes {
+		t.Fatal("a withdrawn pair changed the handoff bytes")
+	}
+	after, err := s.Observe()
+	managedTestOK(t, err)
+	if after.handoffRecord.identity != before.handoffRecord.identity {
+		t.Fatal("a withdrawn pair replaced the handoff file")
+	}
+	authorRequireSettlement(t, s, after)
+}
+
 type permissiveNilUpdatePair struct{}
 
 func (*permissiveNilUpdatePair) RevalidatePair(context.Context, string) error { return nil }
@@ -32,6 +58,7 @@ func (*permissiveNilUpdatePair) MarkPublicationAttempted()                    {}
 func (*permissiveNilUpdatePair) PublicationAttempted() bool                   { return false }
 func (*permissiveNilUpdatePair) MarkPublicationUnproved()                     {}
 func (*permissiveNilUpdatePair) PublicationUnproved() bool                    { return false }
+func (*permissiveNilUpdatePair) PublicationWithdrawn() bool                   { return false }
 
 func updateSessionHolds(t *testing.T, root string) (*InstallationHold, *localcell.UpdateHold) {
 	t.Helper()

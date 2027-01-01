@@ -423,6 +423,55 @@ func TestStageTargetStopsAfterStageError(t *testing.T) {
 	}))
 }
 
+func TestStageTargetAfterAbort(t *testing.T) {
+	f := newRealStageTargetFixture(t)
+	normalizeTestPG(t, f.cell)
+	work, operation, _, _, _ := updateCancellationContexts(t)
+	updateHoldCheck(t, f.withOperation(operation, t, nil, func(session trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+		dir := f.cell.path("journal", "updates", store.operation)
+		prep, plan, err := store.readUpdatePreparationSet(operation, dir)
+		updateHoldCheck(t, err)
+		evidence := updateEvidenceFixture{plan: plan, updateProgressFixture: updateProgressFixture{
+			updateStore: *store, dir: dir, preparation: prep, events: updateTxnFixture(updateTxnEventLimit).progress.entries,
+		}}
+		key := updateTxnKey{store.scope.InstallationID, prep.OperationID, prep.Initial.Counter}
+		evidence.events[0].previous.id = plan.IntentID
+		for i := range evidence.events[:9] {
+			event := &evidence.events[i]
+			event.subject, event.proof = updateTxnSubject{plan.IntentID, key, prep.updateTxnOwner()}, ""
+			updateHoldCheck(t, evidence.append(t, *event, progressTestLine(*event)))
+		}
+		// The selection follows the handoff journal as it stands at each read.
+		read := func(seen updateProgressObservation) (updateTxnSelection, error) {
+			current, err := session.Observe()
+			updateHoldCheck(t, err)
+			meaning := update.HandoffOld
+			if current.Journal.Generations[f.generation].State == "staged" {
+				meaning = update.HandoffOwnStaged
+			}
+			return updateAbortReader(t, evidence, meaning, false)(seen)
+		}
+		publish := session.PublishStage
+		session.PublishStage = func(observed trust.UpdateObservation, anchor trust.HandoffAnchor, members func() (map[string]update.StageMember, error)) (trust.UpdateSwitchResult, error) {
+			updateHoldCheck(t, store.decideUpdateAbort(operation, key, read))
+			return publish(observed, anchor, members)
+		}
+		result, err := run.StageTarget(work, session, local, req)
+		if result.Publication.Outcome != trust.UpdateSwitchNotReplaced || result.Publication.Publication.Attempt != 0 || err != trust.ReasonHandoffTransition {
+			t.Errorf("staged publication after the abort has outcome %v and error %v", result.Publication.Outcome, err)
+		}
+		if err := store.withUpdateDisposal(operation, key, func(d *updateDisposalSession) error {
+			input, err := d.readUpdateAbortDeparture(read)
+			updateHoldCheck(t, err)
+			_, err = store.checkUpdatePGDeparture(d.ctx, input)
+			return err
+		}); err != nil {
+			t.Fatalf("the departure no longer accepts the recorded abort: %v", err)
+		}
+		return nil
+	}))
+}
+
 func TestStageTargetStopsAfterObservationError(t *testing.T) {
 	f := newRealStageTargetFixture(t)
 	work, operation, _, _, _ := updateCancellationContexts(t)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
 
 // commandQuietFixture is a real command scope behind its own opening line.
@@ -307,6 +308,33 @@ func TestCommandQuiesceExchangedPreparation(t *testing.T) {
 		f.assertLines(t, 1)
 		f.assertRecords(t, 1)
 		assertCommandQuietFailure(t, err, errUpdateStoreRecord)
+	})
+}
+
+func TestCommandQuiesceAfterAbort(t *testing.T) {
+	withCommandQuiet(t, func(f commandQuietFixture) {
+		updateHoldCheck(t, f.beginCommandUpdate(t.Context()))
+		evidence := updateEvidenceFixture{plan: f.input.plan}
+		evidence.preparation = f.input.updatePreparation
+		subject := port.Subject{ID: f.input.OperationID, Generation: f.input.Fence.Generation}
+		abort := func() error {
+			return f.decideCommandAbort(t.Context(), subject, func(image port.Switch) (update.HandoffSelection, error) {
+				var seen updateProgressObservation
+				seen.progress.head.revision = image.Count
+				return evidence.selection(update.HandoffPreStaged, false, seen), nil
+			})
+		}
+		updateHoldCheck(t, abort())
+		before := updateHoldTree(t, f.cell)
+		assertCommandQuietFailure(t, f.quiesceCommandUpdate(t.Context()), errUpdateProgress)
+		updateHoldUnchanged(t, f.cell, before)
+		f.assertLines(t, 1)
+		if f.store.hold.PublicationUnproved() {
+			t.Fatal("a quiesce refused by the abort marked the hold unproved")
+		}
+		if err := abort(); err != nil {
+			t.Fatalf("the same holder cannot repeat its exact abort: %v", err)
+		}
 	})
 }
 

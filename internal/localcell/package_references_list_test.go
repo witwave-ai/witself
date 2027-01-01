@@ -218,7 +218,7 @@ updateTxnScan updateTxnSelect updateProcessHolds validUpdatePermitAttempt update
 (*Cell).processSurvey (*processSurvey).updateNamespace (*processSurvey).runUpdatePass (*processSurvey).look (*processSurvey).isUpdatePostgres
 updateExitOrder openUpdateExitProcess (updateStore).updateExitInertHelper classifyUpdateExit
 openUpdateProcessLog runUpdateProcessHelper openUpdatePGDir updatePGStopEntry (*Cell).readUpdatePGControl
-(*UpdateHold).check (*UpdateHold).RevalidatePair (*UpdateHold).PublicationUnproved (*Cell).updateFenceAbsent writeUpdateJournalLine writeUpdateJournalBytes
+(*UpdateHold).check (*UpdateHold).RevalidatePair (*UpdateHold).PublicationUnproved (*UpdateHold).withdrawUpdatePublication (*Cell).updateFenceAbsent writeUpdateJournalLine writeUpdateJournalBytes
 (updateStore).readUpdateReference (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory readUpdateHistoryNames
 (updateStore).readUpdateEvidence (*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence
 (*Cell).readUpdateEvidenceScope (*Cell).joinUpdateEvidence (*Cell).readUpdateIdleEvidence (*Cell).sameUpdateEvidenceLog
@@ -1432,7 +1432,7 @@ update_store.go
 	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory updateOperation
 	(updateStore).readUpdateDisposalProgress (*Cell).observeUpdateProgressPrefix (*Cell).readUpdateLog (updateStore).checkUpdateStore (updateStore).readUpdatePreparationSet
 	(updateStore).readUpdateDisposalRecords (updateStore).readUpdateDisposalProgress readUpdateDisposalRecord updateDisposalRecordBytes
-	(updateStore).recordUpdateAbort (updateStore).readUpdateDisposalProgress (updateStore).withUpdateOperation (updateStore).writeUpdateDisposalRecord updateAbortFor
+	(updateStore).recordUpdateAbort (*UpdateHold).withdrawUpdatePublication (updateStore).readUpdateDisposalProgress (updateStore).withUpdateOperation (updateStore).writeUpdateDisposalRecord updateAbortFor
 	(updateStore).writeUpdateDisposalRecord (updateStore).saveUpdatePrivateRecord updateDisposalRecordBytes
 	(updateStore).syncUpdateDisposalRecord (updateStore).saveUpdatePrivateRecord updateDisposalRecordBytes
 	(updateStore).saveUpdatePrivateRecord golang.org/x/sys/unix.Unlinkat openUpdateCapacityEntry publishUpdatePrivateRecord readUpdateStoreFile x3 updateProcessHolds x3

@@ -140,6 +140,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_progress.go:(*Cell).settleUpdateProgress:(*UpdateHold).RevalidatePair"}},
 	{"update_progress_other_publication_owner", [][4]string{{"update_progress.go", "append", "", "\nfunc updateProgressPublicationElsewhere() { _ = (*UpdateHold).PublicationUnproved }\n"}},
 		[]string{"ref:update_progress.go:updateProgressPublicationElsewhere:(*UpdateHold).PublicationUnproved"}},
+	{"update_abort_other_withdrawal_owner", [][4]string{{"update_abort_linux.go", "append", "", "\nfunc withdrawPublicationElsewhere(h *UpdateHold) { h.withdrawUpdatePublication() }\n"}},
+		[]string{"ref:update_abort_linux.go:withdrawPublicationElsewhere:(*UpdateHold).withdrawUpdatePublication"}},
 	{"update_evidence_status_settlement", [][4]string{{"update_evidence.go", "append", "", "\nvar unheldSettlement = (*Cell).settleUpdateProgress\n"}},
 		[]string{"ref:update_evidence.go:unheldSettlement:(*Cell).settleUpdateProgress"}},
 	{"update_binding_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryBinding() { _ = update.BindingCommitment }\n"}},
@@ -1569,6 +1571,11 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != log || owner != "(*updateStore).openUpdateLog") &&
 							(path != updateCommandFile || owner != "(*updateCommandScope).checkCommandScope") &&
 							(path != pgDeparture || owner != "(updatePGDeparture).updatePGDepartureHeld")
+					case "PublicationWithdrawn":
+						referenced = (path != session || owner != "UpdateOperationPair") &&
+							(path != switchStep || owner != "(*updateSession).publishHandoff")
+					case "withdrawUpdatePublication":
+						referenced = path != store || owner != "(updateStore).recordUpdateAbort"
 					case "migrationTurnTaken":
 						referenced = path != pair || owner != "UpdateHold" && owner != "(*UpdateHold).takeUpdateMigrationTurn"
 					case "UpdateOperationPair":

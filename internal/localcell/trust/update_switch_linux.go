@@ -102,7 +102,7 @@ func (s *updateSession) publishHandoff(expected UpdateObservation, beforeRename,
 		result.Publication.FirstError = ReasonStateInvalid
 		return result, nil
 	}
-	if s.handoffPublicationRefused {
+	if s.handoffPublicationRefused || s.pair.PublicationWithdrawn() {
 		result.Outcome = UpdateSwitchNotReplaced
 		result.Publication.FirstError = ReasonHandoffTransition
 		return result, nil

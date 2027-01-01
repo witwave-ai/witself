@@ -210,6 +210,23 @@ func faultRequireRefusal(t *testing.T, result UpdateSwitchResult, readErr, wantE
 	}
 }
 
+func TestUpdateFaultAfterWithdrawal(t *testing.T) {
+	f := newUpdateSwitchFixture(t)
+	f.diskIntent(t, f.binding)
+	pair := &updateWithdrawnPair{UpdateOperationPair: f.pair}
+	f.pair = pair
+	managedTestOK(t, f.run(t, func(s UpdateSession, _ *updateSession) {
+		before := f.ready(t, s, false)
+		authorRequireSettlement(t, s, before)
+		pair.withdrawn = true
+		result, err := f.fault(t, s, before)
+		if err != nil {
+			t.Fatalf("bound fault after a withdrawal returned a second error %v", err)
+		}
+		requireWithdrawnRefusal(t, s, before, result)
+	}))
+}
+
 func TestUpdateFaultRefusesInexactConsentOrBinding(t *testing.T) {
 	for _, row := range []struct {
 		name           string

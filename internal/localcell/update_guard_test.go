@@ -116,6 +116,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		{"process_census_linux.go", "processSurvey", "updateNamespace"}:        true,
 		{"process_census_linux.go", "processSurvey", "unrestrictedUpdateProc"}: true,
 		{"process_census_linux.go", "processSurvey", "isUpdatePostgres"}:       true,
+		{"update_hold_linux.go", "UpdateHold", "withdrawUpdatePublication"}:    true,
+		{"update_hold_linux.go", "UpdateHold", "PublicationWithdrawn"}:         true,
 		ordinaryWriter: true,
 		opener:         true,
 	}
@@ -1421,6 +1423,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_publication_query", `var result = (*UpdateHold).PublicationAttempted`, "", true},
 		{"shipped_unproved_author", `func shipped(h *UpdateHold) { h.MarkPublicationUnproved() }`, "", true},
 		{"shipped_unproved_query", `var result = (*UpdateHold).PublicationUnproved`, "", true},
+		{"shipped_withdrawal_author", `func shipped(h *UpdateHold) { h.withdrawUpdatePublication() }`, "", true},
+		{"shipped_withdrawal_query", `var result = (*UpdateHold).PublicationWithdrawn`, "", true},
 		{"shipped_activation_intent", `func shipped(session any) { _ = session.PublishActivationIntent }`, "", true},
 		{"shipped_activation_commit", `func shipped(session any) { _ = session.PublishActivationCommit }`, "", true},
 		{"shipped_switch_gate", `func shipped() { _ = probe.NewSwitchGate }`, "", true},
@@ -3419,7 +3423,7 @@ func TestUpdatePhysicalObservationReachability(t *testing.T) {
 
 var updateAttemptObservationEffects = slices.Concat(updateProgressWriteEffects, []string{
 	"PidfdSendSignal", "Kill", "Signal", "Wait", "Start", "Command", "CommandContext", "Exec",
-	"acquireLock", "AcquireExisting", "AcquireFirstUse", "MarkPublicationAttempted",
+	"acquireLock", "AcquireExisting", "AcquireFirstUse", "MarkPublicationAttempted", "withdrawUpdatePublication",
 	"stopUpdateExitProcess", "waitUpdateExitProcess", "observeUpdateExitAttempt",
 	"proveUpdateRestrictedExit", "proveUpdateExit", "proveUpdateDeparture", "proveUpdateExitWithMode", "proveUpdateExitStage",
 	"updateAllGone", "restrictedGone",

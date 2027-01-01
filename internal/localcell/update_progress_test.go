@@ -851,6 +851,49 @@ func TestUpdateProgressRefusesTerminalPublication(t *testing.T) {
 	}
 }
 
+func TestUpdateProgressRefusesEndedOperation(t *testing.T) {
+	// Only the name decides, so the records need not describe this operation.
+	whole := func(record any) string { return string(updateDisposalRecordBytes(record)) }
+	for _, row := range []struct {
+		name, file, bytes string
+		ended             bool
+	}{
+		{"abort", updateAbortName, whole(updateAbortDecision{Reason: updateAbortFailedStep}), true},
+		{"damaged_abort", updateAbortName, "{", true},
+		{"disposal_ticket", updateDisposalName, whole(updateDisposalTicket{}), true},
+		{"disposal_completion", updateDisposedName, whole(updateDisposalCompletion{}), true},
+		{"pending_abort", updateAbortPendingName, "{", false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateProgressFixture(t)
+			updateHoldCheck(t, f.append(t, f.events[0], progressTestLine(f.events[0])))
+			updateHoldCheck(t, f.publishUpdateMaintenance(t.Context(), f.preparation, updateLogObserve(t, f.cell)))
+			updateHoldCheck(t, os.WriteFile(filepath.Join(f.dir, row.file), []byte(row.bytes), 0o600))
+			journal, line := f.cell.path(repairLog), progressTestLine(f.events[1])
+			prefix := updateLogContents(t, journal)
+			err := f.append(t, f.events[1], line)
+			if !row.ended {
+				if err != nil || updateLogContents(t, journal) != prefix+line {
+					t.Fatalf("an abort that was never published stopped the next event: %v", err)
+				}
+				return
+			}
+			if err != errUpdateProgress {
+				t.Fatalf("append beside %s returned %v", row.file, err)
+			}
+			if updateLogContents(t, journal) != prefix {
+				t.Fatal("refused append changed the journal")
+			}
+			if _, err := os.Lstat(f.path("proof", 2)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("refused append left a proof")
+			}
+			if err := f.hold.RevalidatePair(t.Context(), f.cell.cfg.Root); err != nil {
+				t.Fatalf("refused append spoiled its hold: %v", err)
+			}
+		})
+	}
+}
+
 func TestUpdateProgressReadsAcknowledgmentEpoch(t *testing.T) {
 	for _, state := range []string{"orphan", "proposed", "complete"} {
 		t.Run(state, func(t *testing.T) {
