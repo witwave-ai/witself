@@ -175,11 +175,13 @@ updatePermitNextNumber (updateStore).readUpdateFinalSQL updateSQLPrincipals
 (updateStore).readUpdateAttempts (updateStore).readUpdateAttemptsWith (updateStore).checkUpdateAttemptPreparation updateAttemptExpectations
 (updateStore).observeUpdateAttempts compareUpdateExitExpectations
 (updateStore).updatePrivatePGOrigin
+(updateStore).checkUpdatePGDeparture (updatePGDeparture).recheckUpdatePGDeparture
+(updatePGDeparture).readUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld
 updateTxnScan updateTxnSelect updateProcessHolds validUpdatePermitAttempt updatePGPermitRole isUpdatePGPermitRole
 (*Cell).processSurvey (*processSurvey).updateNamespace (*processSurvey).runUpdatePass (*processSurvey).look (*processSurvey).isUpdatePostgres
 updateExitOrder openUpdateExitProcess (updateStore).updateExitInertHelper classifyUpdateExit
 openUpdateProcessLog runUpdateProcessHelper openUpdatePGDir updatePGStopEntry (*Cell).readUpdatePGControl
-(*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent writeUpdateJournalLine writeUpdateJournalBytes
+(*UpdateHold).check (*UpdateHold).RevalidatePair (*UpdateHold).PublicationUnproved (*Cell).updateFenceAbsent writeUpdateJournalLine writeUpdateJournalBytes
 (updateStore).readUpdateReference (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory readUpdateHistoryNames
 (*Cell).readUpdateEvidence (*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence
 (*Cell).readUpdateEvidenceScope (*Cell).joinUpdateEvidence (*Cell).readUpdateIdleEvidence (*Cell).sameUpdateEvidenceLog
@@ -985,7 +987,7 @@ update_event_linux.go
 	(updateStore).readUpdateEventLanding (updateLanding).recheckUpdateLandParents (updateLanding).recheckUpdateLandTrees (updateStore).readUpdateLandingNames (updateStore).withUpdateLandingNames github.com/witwave-ai/witself/internal/localcell/update.LandedProgress github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket openUpdateLandDir readUpdateLandOldControl readUpdateStoreBytes x3 updateLandingPublicationReceipt
 	(updateStore).readUpdateEventSelection (*Cell).joinUpdateEvidence readUpdateStoreBytes updateTxnSelect
 	(updateStore).readUpdateEventStart (*Cell).readUpdateLog (*Cell).updateFenceAbsent (*Cell).updateProgressFenceAllows (updateStore).readUpdatePreparationSet (updateStore).updateEventHeld
-	(updateStore).updateEventHeld (updateStore).checkUpdateStore
+	(updateStore).updateEventHeld (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore
 update_evidence.go
 	import context crypto/rand github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update reflect
 	(*Cell).collectUpdateEvidence (*Cell).joinUpdateEvidence (*Cell).loadUpdateStableOwner (*Cell).readUpdateEvidenceScope (*Cell).readUpdateIdleEvidence (*Cell).readUpdateLog (*Cell).readUpdateStableOwner (*UpdateHold).RevalidatePair x2 (updateStore).readUpdatePreparationSet x2 privateDir readUpdateStoreBytes updateOperation x2
@@ -1060,7 +1062,7 @@ update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
 	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandVolume x2
 	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
-	(*updateCommandScope).checkCommandScope (updateStore).checkUpdateStore updateOperation x3
+	(*updateCommandScope).checkCommandScope (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2
 	(*updateCommandScope).readCommandPrefix (*Cell).readUpdateLog (*updateCommandScope).withCommandRead
 	(*updateCommandScope).readCommandClaims (*updateCommandScope).withCommandRead (updateStore).readUpdateStageClaims
@@ -1081,6 +1083,13 @@ update_postgres_linux.go
 	removeUpdatePGProfile golang.org/x/sys/unix.Unlinkat openUpdatePGDir x3 readUpdateStoreFileLimited
 	withUpdatePGSession (*net.UnixListener).Close
 	sameUpdatePGDir openUpdatePGDir
+update_pgdepart_linux.go
+	import bytes context golang.org/x/sys/unix maps os reflect slices
+	(updateStore).checkUpdatePGDeparture (updatePGDeparture).readUpdatePGDeparture x2 (updateStore).syncUpdateDisposalRecord (updateStore).withUpdateOperation updateAttemptExpectations updateOperation updateTxnScan
+	(updatePGDeparture).readUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateDisposalRecords compareUpdateExitExpectations readUpdatePermits statUpdateDisposal x4 updateAttemptExpectations updateTxnScan updateTxnSelect
+	(updatePGDeparture).readUpdatePGDepartureProgress (*Cell).observeUpdateProgress (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdatePreparationSet readUpdateStoreBytes statUpdateDisposal
+	(updatePGDeparture).recheckUpdatePGDeparture (updatePGDeparture).readUpdatePGDeparture (updateStore).withUpdateOperation
+	(updatePGDeparture).updatePGDepartureHeld (*UpdateHold).PublicationUnproved updateProcessHolds
 update_pgstop_linux.go
 	import context errors golang.org/x/sys/unix io os path/filepath slices strconv strings
 	(updateStore).finishUpdatePGStop updateProcessHolds

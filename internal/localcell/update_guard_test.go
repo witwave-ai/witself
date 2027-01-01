@@ -190,7 +190,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
-			"update_sql_history_linux.go", "update_attempts_linux.go", updatePrivatePGOriginFile, "update_event_linux.go",
+			"update_sql_history_linux.go", "update_attempts_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go",
 			"update_recovery_source_linux.go", "update_context_linux.go", updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
@@ -1342,6 +1342,31 @@ func TestUpdateAttemptFoundationEntryStaysUnwired(t *testing.T) {
 	}
 }
 
+func TestUpdatePGDepartureFoundationEntryStaysUnwired(t *testing.T) {
+	const file = "update_pgdepart_linux.go"
+	for _, row := range []struct{ name, source, owner string }{
+		{"shipped_selector", "func shipped(s updateStore) { s.checkUpdatePGDeparture() }", "shipped"},
+		{"saved_method", "var shipped = updateStore.checkUpdatePGDeparture", "package initializer"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+				file:              "package localcell\nfunc (updateStore) checkUpdatePGDeparture() {}\n",
+				"shipped.go":      "package localcell\n" + row.source + "\n",
+			}
+			want := []string{
+				"shipped.go: " + row.owner + " references update helper checkUpdatePGDeparture",
+				"shipped.go: " + row.owner + " selects update helper checkUpdatePGDeparture",
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+					t.Fatalf("departure foundation with %q yielded %v, want %v", ending, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateFoundationGuardOrdinaryWriter(t *testing.T) {
 	const writer = `package localcell
 func (c *Cell) OrdinaryWriterAdvice(ctx context.Context) MaintenanceAdvice {
@@ -1565,6 +1590,7 @@ func (s updateStore) proveUpdateExitWithMode() updateExitResult { return updateE
 		{"same_file", "update_exit_linux.go", "\nfunc forged() { _ = &updateAllGone{} }\n", "update_exit_linux.go: forged can author an update departure proof"},
 		{"restricted_only", "update_exit_linux.go", "\nfunc (updateStore) proveUpdateRestrictedExit() updateExitResult { return updateExitResult{gone: &updateAllGone{}} }\n", "update_exit_linux.go: (updateStore).proveUpdateRestrictedExit can author an update departure proof"},
 		{"private_stop_constructor", "update_pgstop_linux.go", "package localcell\nfunc (updateStore) stopUpdatePostgres() { _ = new(updateAllGone) }\n", "update_pgstop_linux.go: (updateStore).stopUpdatePostgres can author an update departure proof"},
+		{"direction_constructor", "update_pgdepart_linux.go", "package localcell\nfunc (updateStore) checkUpdatePGDeparture() { _ = new(updateAllGone) }\n", "update_pgdepart_linux.go: (updateStore).checkUpdatePGDeparture can author an update departure proof"},
 		{"other_foundation", "update_log.go", "package localcell\nfunc forged() { _ = new(updateAllGone) }\n", "update_log.go: forged can author an update departure proof"},
 		{"recovery_consumer", "update_postgres_linux.go", "package localcell\nfunc (s updateStore) recoverUpdatePostgres(gone *updateAllGone) { s.runUpdatePostgres(gone) }\nfunc (s updateStore) runUpdatePostgres(gone *updateAllGone) {}\n", ""},
 		{"recovery_constructor", "update_postgres_linux.go", "package localcell\nfunc (s updateStore) recoverUpdatePostgres(gone *updateAllGone) { _ = new(updateAllGone) }\n", "update_postgres_linux.go: (updateStore).recoverUpdatePostgres can author an update departure proof"},

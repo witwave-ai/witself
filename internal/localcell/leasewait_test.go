@@ -247,6 +247,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).proveUpdateRestrictedExit", "(updateStore).proveUpdateExit", "(updateStore).proveUpdateDeparture", "(updateStore).proveUpdateExitWithMode",
 	"(updateStore).proveUpdateExitStage", "(updateStore).observeUpdateExitAttempt", "(updateStore).stopUpdateExitProcess", "(*processSurvey).runUpdatePass",
 	"(*processSurvey).look",
+	"(updateStore).checkUpdatePGDeparture", "(updatePGDeparture).recheckUpdatePGDeparture",
+	"(updatePGDeparture).readUpdatePGDeparture", "(updatePGDeparture).readUpdatePGDepartureProgress", "(updatePGDeparture).updatePGDepartureHeld",
 	"(updateStore).stopUpdatePostgres", "(updateStore).hardAbortUpdatePostgres", "(updateStore).finishUpdatePGStop", "(updateStore).readStoppedUpdatePostgres", "(updateStore).reapUpdatePGStopEntries",
 	"(updateStore).removeUpdatePGSettings", "removeUpdatePGProfile",
 	"(*Cell).step", "(*Cell).begin", "(*Cell).syncLifecycleJournalPrefix", "(*Cell).finish", "(*Cell).discardJournalTail", "(*Cell).finishRemoval", "(*Cell).finishRetainedRemoval",
@@ -437,7 +439,12 @@ var leaseWaitServiceCalls = map[string]string{
 	"service_launchd.go:(*launchdAgentAdapter).Remove":            "exitServiceHostForRemoval maintenanceFenceAllows ownedPlist serviceAdapterRemovalAdmission serviceAdapterRemovalHostLock",
 	"service_launchd.go:(*launchdAgentAdapter).ownedPlist":        "openPlainReader",
 
-	"update_exit_linux.go:(updateStore).proveUpdateRestrictedExit": "proveUpdateDeparture",
+	"update_exit_linux.go:(updateStore).proveUpdateRestrictedExit":               "proveUpdateDeparture",
+	"update_pgdepart_linux.go:(updateStore).checkUpdatePGDeparture":              "readUpdatePGDeparture readUpdatePGDeparture syncUpdateDisposalRecord withUpdateOperation",
+	"update_pgdepart_linux.go:(updatePGDeparture).recheckUpdatePGDeparture":      "readUpdatePGDeparture withUpdateOperation",
+	"update_pgdepart_linux.go:(updatePGDeparture).readUpdatePGDeparture":         "readUpdateDisposalRecords readUpdatePGDepartureProgress readUpdatePermits updatePGDepartureHeld",
+	"update_pgdepart_linux.go:(updatePGDeparture).readUpdatePGDepartureProgress": "observeUpdateProgress readUpdateLog readUpdatePreparationSet readUpdateStoreBytes updatePGDepartureHeld",
+	"update_pgdepart_linux.go:(updatePGDeparture).updatePGDepartureHeld":         "updateProcessHolds",
 
 	"update_manifest_linux.go:updateManifestBytes":                      "readManifestBy",
 	"update_manifest_linux.go:(updateStore).withUpdateLandingNames":     "readUpdateLandOldControl readUpdateStoreBytes",
@@ -781,6 +788,7 @@ var leaseWaitUpdateContextReaders = map[string]string{
 	"update_log.go:(updateStore).publishUpdateMaintenance":           "ctx = updateOperation(ctx)",
 	"update_log.go:(updateStore).settleUpdateStoreRecord":            "ctx = updateOperation(ctx)",
 	"update_owner.go:(*Cell).readUpdateStableOwner":                  "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
+	"update_pgdepart_linux.go:(updateStore).checkUpdatePGDeparture":  "ctx = updateOperation(ctx)",
 	"update_permit.go:(updateStore).beginUpdatePermit":               "ctx = updateOperation(ctx)",
 	"update_port_linux.go:(*Cell).withUpdateStore":                   "scope.checkCommandScope(updateOperation(ctx))",
 	"update_port_linux.go:(*updateCommandScope).checkCommandScope":   "operation := updateOperation(ctx); operation = updateOperation(s.ctx); updateOperation(parent)",
@@ -1038,6 +1046,41 @@ var leaseWaitUpdateContextPins = map[string][]string{
 	"update_postgres_linux.go:withUpdatePGSession": {
 		`if used.Swap(true) || ctx.Err() != nil { return nil, errUpdatePGLogin }
 		return conn, nil`,
+	},
+	"update_pgdepart_linux.go:(updateStore).checkUpdatePGDeparture": {
+		`if err := ctx.Err(); err != nil { return updatePGDeparture{}, err }
+		ctx = updateOperation(ctx)`,
+		`d := updatePGDeparture{store: s, operation: ctx,`,
+		`s.withUpdateOperation(ctx, in.subject.key,`,
+		`view, err := d.readUpdatePGDeparture(ctx, parent, prep)`,
+		`check := func() bool {
+			seen, err := d.readUpdatePGDeparture(ctx, parent, prep)
+			return err == nil && seen == view
+		}`,
+		`s.syncUpdateDisposalRecord(ctx, parent, updateAbortName, view.abort, check)`,
+	},
+	"update_pgdepart_linux.go:(updatePGDeparture).recheckUpdatePGDeparture": {
+		`if err := ctx.Err(); err != nil { return err }`,
+		`ctx = d.operation`,
+		`d.store.withUpdateOperation(ctx, d.input.subject.key,`,
+		`d.readUpdatePGDeparture(ctx, parent, prep)`,
+	},
+	"update_pgdepart_linux.go:(updatePGDeparture).readUpdatePGDeparture": {
+		`d.readUpdatePGDepartureProgress(ctx, parent, prep)`,
+		`in.readSelection(ctx)`,
+		`s.readUpdateDisposalRecords(ctx, parent, prep)`,
+		`readUpdatePermits(ctx, s.scope.Root, d.scope)`,
+		`d.updatePGDepartureHeld(ctx)`,
+	},
+	"update_pgdepart_linux.go:(updatePGDeparture).readUpdatePGDepartureProgress": {
+		`d.updatePGDepartureHeld(ctx)`,
+		`s.readUpdatePreparationSet(ctx, dir)`,
+		`readUpdateStoreBytes(ctx, s.cell.path("journal", "maintenance.json"))`,
+		`s.cell.readUpdateLog(ctx)`,
+		`s.cell.observeUpdateProgress(ctx, log, in.subject)`,
+	},
+	"update_pgdepart_linux.go:(updatePGDeparture).updatePGDepartureHeld": {
+		`updateProcessHolds(ctx, s) && !s.hold.PublicationUnproved()`,
 	},
 	"update_process_linux.go:updateProcessHolds": {
 		`return s.checkUpdateStore(op) && s.hold.RevalidatePair(op, s.cell.cfg.Root) == nil && ctx.Err() == nil`,
@@ -2165,6 +2208,9 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		if site == "service_control_exit.go:(*Cell).ExitServiceHost" || site == "lifecycle.go:(*Cell).Remove" {
 			want = 1 // the transaction or shutdown deadline derives from the caller
 		}
+		if site == "update_pgdepart_linux.go:(updatePGDeparture).recheckUpdatePGDeparture" {
+			want = 1 // the lease context pin requires the saved operation
+		}
 		if site == "service_supervisor.go:(*supervisor).command" {
 			// The whole command body is pinned in maintenanceHostSupervisorPins:
 			// its optional health timeout and command marker both derive from ctx.
@@ -2492,6 +2538,32 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 		}
 	}
 
+	// Detach each departure call separately, including the settlement closure's reread.
+	const pgDeparture = "update_pgdepart_linux.go"
+	pgSource := sources[pgDeparture]
+	fset := token.NewFileSet()
+	pgFile, err := parser.ParseFile(fset, pgDeparture, pgSource, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, declaration := range pgFile.Decls {
+		referencesDeclarations(declaration, func(owner string, node ast.Node) {
+			index := 0
+			for node := range ast.Preorder(node) {
+				call, ok := node.(*ast.CallExpr)
+				if !ok || len(call.Args) == 0 || types.ExprString(call.Args[0]) != "ctx" || types.ExprString(call.Fun) == "updateOperation" {
+					continue
+				}
+				index++
+				t.Run("pg_departure_detached/"+owner+"/"+types.ExprString(call.Fun)+"/"+strconv.Itoa(index), func(t *testing.T) {
+					start, end := fset.Position(call.Args[0].Pos()).Offset, fset.Position(call.Args[0].End()).Offset
+					edited := pgSource[:start] + "context.WithoutCancel(ctx)" + pgSource[end:]
+					check(t, pgDeparture, edited, "lease_wait_update_context:"+pgDeparture+":"+owner)
+				})
+			}
+		})
+	}
+
 	for _, row := range []struct {
 		name, file, before, after string
 		want                      []string
@@ -2550,6 +2622,16 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			[]string{"lease_wait_update_context:update_postgres_linux.go:(updateStore).waitUpdatePG"}},
 		{"permit_admission", "update_permit.go", "!updateProcessHolds(ctx, s) || ctx.Err() != nil", "!updateProcessHolds(ctx, s)",
 			[]string{"lease_wait_update_context:update_permit.go:(updateStore).beginUpdatePermit"}},
+		{"pg_departure_unbound_settlement", pgDeparture, "view.abort, check)", "view.abort, func() bool { return check != nil })",
+			[]string{"lease_wait_update_context:" + pgDeparture + ":(updateStore).checkUpdatePGDeparture"}},
+		{"pg_departure_detached_saved_operation", pgDeparture, "operation: ctx, input: in", "operation: context.WithoutCancel(ctx), input: in",
+			[]string{"lease_wait_update_context:" + pgDeparture + ":(updateStore).checkUpdatePGDeparture"}},
+		{"pg_departure_detached_recheck_operation", pgDeparture, "ctx = d.operation", "ctx = context.WithoutCancel(d.operation)",
+			[]string{"lease_wait_update_context:" + pgDeparture + ":(updatePGDeparture).recheckUpdatePGDeparture"}},
+		{"pg_departure_detached_recheck_admission", pgDeparture,
+			"recheckUpdatePGDeparture(ctx context.Context) error {\n\tif err := ctx.Err()",
+			"recheckUpdatePGDeparture(ctx context.Context) error {\n\tif err := context.WithoutCancel(ctx).Err()",
+			[]string{"lease_wait_update_context:" + pgDeparture + ":(updatePGDeparture).recheckUpdatePGDeparture"}},
 		{"log_admission_order", "update_log.go", "\tif appendLine != \"\" {\n\t\tif current.tornTail", "\tctx = updateOperation(ctx)\n\tif appendLine != \"\" {\n\t\tif current.tornTail",
 			[]string{"lease_wait_update_context:update_log.go:(*Cell).changeUpdateLog"}},
 		{"reserve_admission_between_files", "update_reserve_linux.go", "if err := ctx.Err(); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tr.allocateReserveFile",
@@ -2687,6 +2769,8 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"admission_lock", "service_adapter_admission.go", "lock, err = cell.own(ctx, false)", "lock, err = cell.own(context.Background(), false)", "lease_wait_placeholder:service_adapter_admission.go:serviceAdapterAdmissionForStep"},
 		{"update_hold_detached", "update_hold_linux.go", "acquireLock(ctx, c.cfg.Root, false)", "acquireLock(context.Background(), c.cfg.Root, false)", "lease_wait_live:update_hold_linux.go:(*Cell).holdUpdate"},
 		{"command_prefix_detached", "update_port_linux.go", "readUpdateLog(ctx)", "readUpdateLog(context.Background())", "lease_wait_live:update_port_linux.go:(*updateCommandScope).readCommandPrefix"},
+		{"pg_departure_reassigned_again", "update_pgdepart_linux.go", "\tctx = d.operation\n", "\tctx = d.operation\n\tctx = context.WithoutCancel(ctx)\n",
+			"lease_wait_reassigned:update_pgdepart_linux.go:(updatePGDeparture).recheckUpdatePGDeparture"},
 		{"update_fresh_scope_detached", "update_admit_cold_linux.go", "var admission updateColdAdmission\n\terr := s.withCommandRead(ctx,", "var admission updateColdAdmission\n\terr := s.withCommandRead(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).admitCommandCold"},
 		{"update_fresh_recheck_scope_detached", "update_admit_cold_linux.go", "var current updateColdAdmission\n\terr := s.withCommandRead(ctx,", "var current updateColdAdmission\n\terr := s.withCommandRead(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).recheckCommandCold"},
 		{"update_fresh_observation_detached", "update_admit_cold_linux.go", "source.observeUpdateCold(ctx,", "source.observeUpdateCold(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).admitCommandCold"},
@@ -2987,7 +3071,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 				if row.name == "update_sql_ordinary_uses_history_selector" && !slices.Equal(failures, []string{row.want}) {
 					t.Fatalf("SQL history selector reported keys %v, want only %s", failures, row.want)
 				}
-				if row.name == "command_prefix_detached" || row.name == "update_switch_plan_detached" ||
+				if row.name == "pg_departure_reassigned_again" || row.name == "command_prefix_detached" || row.name == "update_switch_plan_detached" ||
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
 					strings.HasPrefix(row.name, "update_attempt_") || strings.HasPrefix(row.name, "update_ticket_") ||

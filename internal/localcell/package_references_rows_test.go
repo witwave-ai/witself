@@ -54,6 +54,14 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:updateContextProbe:WithUpdateOperation"}},
 	{"update_operation_setter_call", [][4]string{{"process_linux.go", "append", "", "\nfunc updateContextProbe() { _ = WithUpdateOperation(nil, nil) }\n"}},
 		[]string{"ref:process_linux.go:updateContextProbe:WithUpdateOperation"}},
+	{"update_pg_departure_saved_method", [][4]string{{"process_linux.go", "append", "", "\nvar savePGDirection = (updateStore).checkUpdatePGDeparture\n"}},
+		[]string{"ref:process_linux.go:savePGDirection:(updateStore).checkUpdatePGDeparture"}},
+	{"update_pg_departure_other_settlement_owner", [][4]string{{"update_pgdepart_linux.go", "append", "", "\nvar misplacedPGSettlement = (updateStore).syncUpdateDisposalRecord\n"}},
+		[]string{"ref:update_pgdepart_linux.go:misplacedPGSettlement:(updateStore).syncUpdateDisposalRecord"}},
+	{"update_pg_departure_other_publication_owner", [][4]string{{"update_pgdepart_linux.go", "append", "", "\nfunc misplacedPGPublication(h *UpdateHold) bool { return h.PublicationUnproved() }\n"}},
+		[]string{"ref:update_pgdepart_linux.go:misplacedPGPublication:(*UpdateHold).PublicationUnproved"}},
+	{"update_pg_departure_shipped_selector", [][4]string{{"process_linux.go", "append", "", "\nvar shippedPGSelection = updateTxnSelect\n"}},
+		[]string{"ref:process_linux.go:shippedPGSelection:updateTxnSelect"}},
 	{"command_entry_method_expression", [][4]string{{"process_linux.go", "append", "", "\nvar commandProbe = (*Cell).WithCommandUpdate\n"}},
 		[]string{"ref:process_linux.go:commandProbe:(*Cell).WithCommandUpdate"}},
 	{"starting_entry_method_expression", [][4]string{{"process_linux.go", "append", "", "\nvar startUpdateProbe = (*Cell).WithStartingUpdate\n"}},
@@ -775,6 +783,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const claimStore = "internal/localcell/update_claim.go"
 	const plan = "internal/localcell/update_plan.go"
 	const store = "internal/localcell/update_store.go"
+	const pgDeparture = "internal/localcell/update_pgdepart_linux.go"
 	const recoverySource = "internal/localcell/update_recovery_source_linux.go"
 	const sqlEvidence = "internal/localcell/update/sql_evidence.go"
 	const evidenceJoin = "internal/localcell/update_evidence.go"
@@ -1082,7 +1091,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != host || owner != "withUpdateHost") &&
 							(path != progressEvent || owner != "(updateStore).updateEventHeld") &&
-							(path != updateCommandFile || owner != "(*updateCommandScope).checkCommandScope")
+							(path != updateCommandFile || owner != "(*updateCommandScope).checkCommandScope") &&
+							(path != pgDeparture || owner != "(updatePGDeparture).updatePGDepartureHeld")
 					case "UpdateOperationPair":
 						referenced = (path != session || !slices.Contains([]string{"UpdateOperationPair", "missingUpdateOperationPair", "revalidateUpdateOperationPair", "WithUpdateSession", "updateSession"}, owner)) &&
 							(path != host || owner != "WithUpdateHost" && owner != "withUpdateHost")
