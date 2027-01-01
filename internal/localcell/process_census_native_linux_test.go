@@ -1008,21 +1008,36 @@ func TestProcessCensusSession(t *testing.T) {
 	t.Logf("%d names, %d processes of this user, %d unreadable; census median %v, longest %v", len(entries), own, hidden, times[50].Round(10*time.Microsecond), times[99].Round(10*time.Microsecond))
 }
 
-// Three hundred more processes of this user, as in a full session.
+// Three hundred more processes of this user, as in a full session. One process
+// costs the census no more than it did before, however slow the machine is.
 func TestProcessCensusTime(t *testing.T) {
 	c := censusSmallCell(t)
+	measure := func(when string) (processes int, fastest time.Duration) {
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if _, err := strconv.Atoi(entry.Name()); err == nil {
+				processes++
+			}
+		}
+		for range 15 {
+			start := time.Now()
+			censusExpect(t, c, when, censusEmpty, 0, "")
+			if took := time.Since(start); fastest == 0 || took < fastest {
+				fastest = took
+			}
+		}
+		return processes, fastest
+	}
+	few, before := measure("among few")
 	for range 300 {
 		censusRun(t, "/", "sleep", "600")
 	}
-	var times []time.Duration
-	for range 100 {
-		start := time.Now()
-		censusExpect(t, c, "among many", censusEmpty, 0, "")
-		times = append(times, time.Since(start))
-	}
-	slices.Sort(times)
-	t.Logf("300 processes more: census median %v, longest %v", times[50].Round(10*time.Microsecond), times[99].Round(10*time.Microsecond))
-	if times[50] > time.Second {
-		t.Fatal("the census takes longer than a second")
+	many, after := measure("among many")
+	t.Logf("fastest census: %v of %d processes, %v of %d", before, few, after, many)
+	if after/time.Duration(many) > 4*before/time.Duration(few) {
+		t.Fatal("a process costs the census more among many others")
 	}
 }
