@@ -690,6 +690,8 @@ func updateNextMarkReference(path, owner, name string) bool {
 		return slices.Contains([]string{"NextProof", "NextAbsent", "NextOther", "NextExact"}, name)
 	case path == "internal/localcell/update_writer.go" && owner == "(*Cell).RemovalBegun":
 		return name == "NextExact"
+	case path == updateStatusFile && owner == updateStatusLook:
+		return name == "NextExact" || name == "NextAbsent"
 	case path == updateLandStepPath && owner == updateLandStepOwner:
 		return name == "NextAbsent"
 	default:
@@ -833,6 +835,10 @@ func TestUpdateMarkNextReferenceFixtures(t *testing.T) {
 		{updateLandStepPath, updateLandStepOwner, "NextAbsent", true},
 		{updateLandStepPath, updateLandStepOwner, "NextExact", false},
 		{updateLandStepPath, "(updateStore).landUpdateData", "NextAbsent", false},
+		{updateStatusFile, updateStatusLook, "NextExact", true},
+		{updateStatusFile, updateStatusLook, "NextAbsent", true},
+		{updateStatusFile, updateStatusLook, "NextOther", false},
+		{updateStatusFile, "(*Cell).readUpdateStatusRecords", "NextExact", false},
 	} {
 		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
 			if got := updateNextMarkReference(row.path, row.owner, row.name); got != row.allowed {
@@ -1318,7 +1324,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != markReader || owner != "(*Cell).readUpdateMark" || !isFunction || id != function.Name) &&
 							(path != startGuard || owner != "(*Cell).RemovalBegun") &&
 							(path != updateLandStepPath || owner != updateLandStepOwner) &&
-							(path != "internal/localcell/"+updatePrefixFile || owner != "(*Cell).readUpdateOpening")
+							(path != "internal/localcell/"+updatePrefixFile || owner != "(*Cell).readUpdateOpening") &&
+							(path != updateStatusFile || owner != updateStatusLook)
 					case "ReadMoveTicket":
 						referenced = (path != land || owner != "ReadMoveTicket" || !isFunction || id != function.Name) &&
 							(path != progressEvent || owner != "(updateStore).readUpdateEventLanding") &&
@@ -1348,6 +1355,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = true
 					case updateCommandEntryName:
 						referenced = path != updateCommandFile || owner != "(*Cell).WithCommandUpdate" || !isFunction || id != function.Name
+					case "ReadUpdateStatus":
+						referenced = path != updateStatusFile || owner != "(*Cell).ReadUpdateStatus" || !isFunction || id != function.Name
 					case "DecideAbort", "BackOut", "DisposeAbortReserve":
 						referenced = !abortPortEntries[id] && (path != updateCommandPortLocal || owner != "Local")
 					case updateStartingEntryName:
@@ -3212,6 +3221,9 @@ const (
 	updateCandidateFile     = "internal/localcell/" + updateCandidateSourceFile
 	updateCandidateTest     = "internal/localcell/update_candidate_linux_test.go"
 	updateReserveTest       = "internal/localcell/update_reserve_linux_test.go"
+	updateStatusFile        = "internal/localcell/" + updateStatusSourceFile
+	updateStatusTest        = "internal/localcell/update_status_linux_test.go"
+	updateStatusLook        = "(*Cell).readUpdateStatusOnce"
 	updateStartingEntryName = "WithStartingUpdate"
 	updateStartingFile      = "internal/localcell/update_start_hold_linux.go"
 	updateStartingTest      = "internal/localcell/update_start_hold_linux_test.go"
@@ -3320,7 +3332,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 	allowedImport := path == updateCommandFile || path == updateCommandTest || path == updateStartingFile || path == updateStartingTest ||
 		path == updateAdmissionFile || path == updateAdmissionTest || path == updatePreparationFile || path == updatePreparationTest ||
 		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" || path == updateOpeningFile || path == updateOpeningTest ||
-		path == updateCommandSwitchFile || path == updateCommandSwitchTest || path == updateCandidateFile || path == updateCandidateTest ||
+		path == updateCommandSwitchFile || path == updateCommandSwitchTest || path == updateCandidateFile || path == updateCandidateTest || path == updateStatusFile || path == updateStatusTest ||
 		path == updateDiscardRunFile || path == updateDiscardRunTest ||
 		path == updateNormalizeFile || path == updateNormalizeTest ||
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
@@ -3466,6 +3478,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"candidate_import", updateCandidateFile, "import \"" + updateCommandPort + "\"", ""},
 		{"candidate_test_import", updateCandidateTest, "import \"" + updateCommandPort + "\"", ""},
 		{"candidate_renamed_import", updateCandidateFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"status_port_import", updateStatusFile, "import \"" + updateCommandPort + "\"", ""},
+		{"status_test_port_import", updateStatusTest, "import \"" + updateCommandPort + "\"", ""},
+		{"status_renamed_port_import", updateStatusFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"discard_port_import", updateDiscardRunFile, "import \"" + updateCommandPort + "\"", ""},
 		{"discard_test_port_import", updateDiscardRunTest, "import \"" + updateCommandPort + "\"", ""},
 		{"discard_renamed_port_import", updateDiscardRunFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},

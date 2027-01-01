@@ -139,6 +139,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*Cell).readUpdateOpening (*updateCommandScope).normalizeCommandOpening (*updateCommandScope).settleCommandOpening updateOpeningObservation updateOpeningReceipts
 (*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical (updateStore).readUpdatePhysicalReserve
 (*updateCommandScope).readCommandSwitch (updateStore).readCommandSwitchPreparation commandSwitch updateSwitchLater
+(*Cell).ReadUpdateStatus (*Cell).readUpdateStatusOnce (*Cell).readUpdateStatusRecords (*Cell).updateStatusServer updateStatusPhase
 (updateStore).readPhysicalUpdateMoveTicket (updateStore).readUpdatePostgresStopState
 (*updateCommandScope).decideCommandAbort (*updateCommandScope).backOutCommandAbort (*updateCommandScope).releaseCommandAbort (*updateCommandScope).withCommandAbortStep
 (*startingUpdateHold).RevalidateInstallation (*startingUpdateHold).RevalidateHostSession (updateStore).checkStartingHold
@@ -1108,7 +1109,7 @@ update_event_linux.go
 update_evidence.go
 	import context crypto/rand github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update reflect
 	(*Cell).collectUpdateEvidence (*Cell).joinUpdateEvidence (*Cell).loadUpdateStableOwner (*Cell).readUpdateEvidenceScope (*Cell).readUpdateIdleEvidence (*Cell).readUpdateLog (*Cell).readUpdateStableOwner (*UpdateHold).RevalidatePair x2 (updateStore).readUpdatePreparationSet x2 privateDir readUpdateStoreBytes updateOperation x2
-	(*Cell).joinUpdateEvidence (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (*UpdateHold).RevalidatePair x3 (updateStore).currentUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment updateEvidenceObserver updateOperation x3
+	(*Cell).joinUpdateEvidence (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (*UpdateHold).RevalidatePair x3 (updateStore).currentUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment commandSwitch x2 updateEvidenceObserver updateOperation x3 updateSwitchLater x2
 	(*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence (*Cell).observeUpdateProgress
 	(*Cell).readUpdateEvidenceScope readUpdateStoreFileLimited
 	(*Cell).readUpdateIdleEvidence (*Cell).readUpdateEvidenceScope (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog x2 (*UpdateHold).RevalidatePair x2 (updateStore).readUpdateReapInventory newUpdateStore updateOperation x2
@@ -1496,6 +1497,12 @@ update_witness_linux.go
 update_mark.go
 	import context errors github.com/witwave-ai/witself/internal/localcell/update os path/filepath
 	(*Cell).readUpdateMark github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket openPrivateReader privateDir readRegular
+update_status_linux.go
+	import context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os path/filepath strings
+	(*Cell).ReadUpdateStatus (*Cell).readUpdateStatusOnce
+	(*Cell).readUpdateStatusOnce (*Cell).readUpdateLog x2 (*Cell).readUpdateMark (*Cell).readUpdateStatusRecords (*Cell).sameUpdateEvidenceLog (*Cell).updateFenceAbsent
+	(*Cell).readUpdateStatusRecords (*Cell).observeUpdateEvidence (*Cell).observeUpdateProgressPrefix (*Cell).readUpdateEvidenceScope (*Cell).updateStatusServer (updateStore).readCommandSwitchPreparation commandSwitch x2 readUpdateTerminal updateStatusPhase x2 updateSwitchLater x2
+	(*Cell).updateStatusServer isUpdatePGPermitRole readUpdatePermits
 update_writer.go
 	import bytes context crypto/sha256 errors github.com/witwave-ai/witself/internal/localcell/update os
 	(*Cell).AdmitServiceRegistration (*Cell).updateLineAllows

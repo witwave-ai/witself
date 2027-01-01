@@ -264,6 +264,7 @@ var hostEffectOpenByFile = map[string]string{
 	`,
 	"update_prefix_linux.go":     "readUpdateOpening normalizeCommandOpening settleCommandOpening",
 	updateDiscardFile:            "readCommandSwitchPreparation withCommandAbortStep",
+	updateStatusSourceFile:       "readUpdateStatusRecords",
 	"update_private_pg_linux.go": "updatePrivatePGOrigin updatePrivatePGLaunchedHere",
 	"update_process_linux.go":    "updateProcessHolds",
 	"update_progress.go":         "settleUpdateProgress",

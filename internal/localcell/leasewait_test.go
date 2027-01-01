@@ -229,6 +229,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).readUpdateOpening", "(*updateCommandScope).normalizeCommandOpening", "(*updateCommandScope).settleCommandOpening",
 	"(*updateCommandScope).readCommandPhysical", "(*updateCommandScope).observeCommandPhysical", "(*updateCommandScope).readClosedUpdateDirection", "(*updateDisposalSession).readUpdatePhysicalTerminal",
 	"(*updateCommandScope).readCommandSwitch", "(updateStore).readCommandSwitchPreparation",
+	"(*Cell).ReadUpdateStatus", "(*Cell).readUpdateStatusOnce", "(*Cell).readUpdateStatusRecords", "(*Cell).updateStatusServer",
 	"(*updateDisposalSession).readUpdatePhysicalData", "(*updateDisposalSession).readUpdatePhysicalLayout", "(*updateDisposalSession).readUpdatePhysicalCandidate",
 	"(*updateDisposalSession).readUpdatePhysicalSQL", "(*updateDisposalSession).readUpdatePhysicalSettings", "(*updateDisposalSession).readUpdatePhysicalReference",
 	"(*updateDisposalSession).readUpdatePhysicalNames",
@@ -695,6 +696,10 @@ var leaseWaitServiceCalls = map[string]string{
 	updatePrefixFile + ":(*updateCommandScope).settleCommandOpening":             "publishUpdateMaintenance readUpdateStoreFile settleUpdateLog settleUpdateProgress",
 	updateDiscardFile + ":(*updateCommandScope).readCommandSwitch":               "observeUpdateProgressPrefix readCommandSwitchPreparation readUpdateOpening withCommandRead",
 	updateDiscardFile + ":(updateStore).readCommandSwitchPreparation":            "readUpdatePreparationSet readUpdateStoreBytes",
+	updateStatusSourceFile + ":(*Cell).ReadUpdateStatus":                         "readUpdateStatusOnce",
+	updateStatusSourceFile + ":(*Cell).readUpdateStatusOnce":                     "cleanupInterruption readMaintenanceFence readUpdateLog readUpdateLog readUpdateMark readUpdateStatusRecords",
+	updateStatusSourceFile + ":(*Cell).readUpdateStatusRecords":                  "observeUpdateEvidence observeUpdateProgressPrefix readCommandSwitchPreparation readUpdateEvidenceScope readUpdateTerminal updateStatusServer",
+	updateStatusSourceFile + ":(*Cell).updateStatusServer":                       "readUpdatePermits",
 	updateDiscardFile + ":(*updateCommandScope).decideCommandAbort":              "withCommandAbortStep",
 	updateDiscardFile + ":(*updateCommandScope).backOutCommandAbort":             "withCommandAbortStep",
 	updateDiscardFile + ":(*updateCommandScope).releaseCommandAbort":             "withCommandAbortStep",
@@ -2790,6 +2795,9 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		"update_witness_linux.go:withCopyMember":                                  "read(io.LimitReader(checkpointContextReader{c.ctx, f}, before.Size+1))",
 		"update_target_linux.go:withUpdateTargetPostgres:reader":                  "checkpointContextReader{ctx: ctx, reader: f}",
 		updateDiscardFile + ":withCommandAbortStep:step":                          leaseWaitCommandAbortStepCall,
+		updateStatusSourceFile + ":readUpdateStatusRecords:judge":                 "judge(ctx, shown)",
+		updateStatusSourceFile + ":readUpdateStatusRecords:ask":                   "ask(ctx, prep.Initial.Counter, input, progress)",
+		updateStatusSourceFile + ":readUpdateStatusRecords:revision":              "revision(ctx)",
 		"update_recovery_source_linux.go:readUpdateRecoverySource:held":           "d := updateDisposalSession{ctx: ctx, store: *s.store, parent: parent, prep: prep}",
 		leaseWaitPhysicalFile + ":observeCommandPhysical:held":                    leaseWaitPhysicalSession,
 		"update_ticket_linux.go:readPhysicalUpdateMoveTicket:reader":              leaseWaitPhysicalTicketReader,
@@ -3831,6 +3839,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	t.Run("update_abort", func(t *testing.T) { checkDetached(t, "update_abort_linux.go") })
 	t.Run("update_opening", func(t *testing.T) { checkDetached(t, updatePrefixFile) })
 	t.Run("update_command_switch", func(t *testing.T) { checkDetached(t, updateDiscardFile) })
+	t.Run("update_status", func(t *testing.T) { checkDetached(t, updateStatusSourceFile) })
 	t.Run("update_command_preparation", func(t *testing.T) { checkDetached(t, updatePreparationSourceFile) })
 	t.Run("update_command_quiesce", func(t *testing.T) { checkDetached(t, updateQuiesceSourceFile) })
 	t.Run("update_command_copy", func(t *testing.T) { checkDetached(t, "update_copy_port_linux.go") })
@@ -4021,6 +4030,9 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_remainder_socket_detached", leaseWaitRemainderFile, "reapUpdatePGStopEntries(d.ctx,", "reapUpdatePGStopEntries(nil,", "lease_wait_live:" + leaseWaitRemainderSite},
 		{"update_backout_session_detached", leaseWaitRemainderFile, "return s.withUpdateDisposal(ctx, key, func(d *updateDisposalSession) error {\n\t\tinput, err := d.readUpdateAbortDeparture(read)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tresult, err := s.departUpdatePostgres", "return s.withUpdateDisposal(nil, key, func(d *updateDisposalSession) error {\n\t\tinput, err := d.readUpdateAbortDeparture(read)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tresult, err := s.departUpdatePostgres", "lease_wait_live:" + leaseWaitBackOutSite},
 		{"update_command_abort_step_detached", updateDiscardFile, leaseWaitCommandAbortStepCall, strings.Replace(leaseWaitCommandAbortStepCall, ", ctx,", ", context.Background(),", 1), "lease_wait_scope:" + updateDiscardFile + ":withCommandAbortStep:step"},
+		{"update_status_judge_detached", updateStatusSourceFile, "judge(ctx, shown)", "judge(context.Background(), shown)", "lease_wait_scope:" + updateStatusSourceFile + ":readUpdateStatusRecords:judge"},
+		{"update_status_ask_detached", updateStatusSourceFile, "ask(ctx, prep.Initial.Counter, input, progress)", "ask(context.Background(), prep.Initial.Counter, input, progress)", "lease_wait_scope:" + updateStatusSourceFile + ":readUpdateStatusRecords:ask"},
+		{"update_status_revision_detached", updateStatusSourceFile, "revision(ctx)", "revision(context.Background())", "lease_wait_scope:" + updateStatusSourceFile + ":readUpdateStatusRecords:revision"},
 		{"update_backout_departure_detached", leaseWaitRemainderFile, "s.departUpdatePostgres(d.ctx,", "s.departUpdatePostgres(nil,", "lease_wait_live:" + leaseWaitBackOutSite},
 		{"update_abort_reserve_session_detached", leaseWaitRemainderFile, "return s.withUpdateDisposal(ctx, key, func(d *updateDisposalSession) error {\n\t\tinput, err := d.readUpdateAbortDeparture(read)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tif _, err := s.checkUpdatePGDeparture", "return s.withUpdateDisposal(nil, key, func(d *updateDisposalSession) error {\n\t\tinput, err := d.readUpdateAbortDeparture(read)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tif _, err := s.checkUpdatePGDeparture", "lease_wait_live:" + leaseWaitAbortReserveSite},
 		{"update_abort_reserve_direction_detached", leaseWaitRemainderFile, "s.checkUpdatePGDeparture(d.ctx,", "s.checkUpdatePGDeparture(nil,", "lease_wait_live:" + leaseWaitAbortReserveSite},
@@ -4289,6 +4301,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 				if row.name == "pg_departure_reassigned_again" || row.name == "command_prefix_detached" || row.name == "command_copy_measure_detached" || row.name == "update_switch_plan_detached" ||
 					row.name == "command_swept_measure_detached" || row.name == "command_finish_copy_detached" || row.name == "command_cold_source_detached" || row.name == "command_migration_copy_detached" || row.name == "command_candidate_start_detached" ||
 					strings.HasPrefix(row.name, "update_source_admission_") || strings.HasPrefix(row.name, "update_command_cold_") || row.name == "update_admission_reap_detached" || row.name == "update_command_abort_step_detached" ||
+					strings.HasPrefix(row.name, "update_status_") ||
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
 					strings.HasPrefix(row.name, "update_attempt_") || strings.HasPrefix(row.name, "update_ticket_") ||
