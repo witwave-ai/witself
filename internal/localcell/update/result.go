@@ -70,6 +70,38 @@ const (
 	ResultUnfinished         ResultToken = "unfinished"
 )
 
+// ResultReason is a word from the closed result table. ADMITUPDATE2 adds the
+// remaining admission words. Order 35b adds the rest of the table, sentences
+// and advice.
+type ResultReason string
+
+// These are the result reasons used by local source admission.
+const (
+	ReasonCellNeverStarted    ResultReason = "cell_never_started"
+	ReasonCellDiffers         ResultReason = "cell_differs"
+	ReasonHistoryMissing      ResultReason = "history_missing"
+	ReasonLeftoverUnexplained ResultReason = "leftover_unexplained"
+	ReasonProcessesNotVisible ResultReason = "processes_not_visible"
+	ReasonBusy                ResultReason = "busy"
+	ReasonStopped             ResultReason = "stopped"
+	ReasonLockLost            ResultReason = "lock_lost"
+	ReasonRecordsNotReadable  ResultReason = "records_not_readable"
+	ReasonStateUnclear        ResultReason = "state_unclear"
+)
+
+// Refusal carries the closed answer and its private cause. Object, when set,
+// is a name relative to the installation.
+type Refusal struct {
+	Token  ResultToken
+	Reason ResultReason
+	Object string
+	Cause  error
+}
+
+func (r *Refusal) Error() string { return string(r.Token) + ": " + string(r.Reason) }
+
+func (r *Refusal) Unwrap() error { return r.Cause }
+
 // FinalUpdateResult returns the token and whether it earns a success exit.
 // Both observations must be fresh and follow the command's last effect.
 func FinalUpdateResult(command ResultCommand, journal JournalResultObservation, settlement SettlementObservation, completedOwnDiscard bool) (ResultToken, bool) {

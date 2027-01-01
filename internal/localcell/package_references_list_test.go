@@ -138,6 +138,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 WithUpdateOperation updateOperation
 (*updateCommandScope).readCommandPrefix (*updateCommandScope).readCommandClaims (*updateCommandScope).readCommandVolume
+(*updateCommandScope).readUpdateSource
 (*updateCommandScope).admitCommandCold (*updateCommandScope).recheckCommandCold
 (*updateCommandScope).readUpdateRecoverySource (*updateCommandScope).measureUpdateBudget
 updateAdmissionIdentities (updateColdWitness).readUpdateAdmissionPG (updateStore).readUpdateAdmissionService readUpdateAdmissionDescriptor
@@ -886,6 +887,9 @@ update_admit_cold_linux.go
 	(updateColdWitness).readUpdateAdmissionPG (*updateCopySession).readCopyMember (updateColdWitness).measureUpdatePGSource renderUpdatePGConfig updateAdmissionIdentities updatePGClientConfig updatePGStartRoles
 	(updateStore).readUpdateAdmissionService readUpdateAdmissionDescriptor
 	readUpdateAdmissionDescriptor (*updateCopySession).readCopyMember
+update_admit_linux.go
+	import context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os
+	(*updateCommandScope).readUpdateSource (*updateCommandScope).withCommandRead (*Cell).readUpdateLog (updateStore).canInitializeUpdateJournalNames (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory os.ReadDir readManifestBy
 update_attempts_linux.go
 	import bytes cmp context golang.org/x/sys/unix maps os reflect slices
 	(updateStore).checkUpdateAttemptPreparation (updateStore).readUpdatePreparationSet readUpdateStoreBytes
@@ -1093,7 +1097,7 @@ update_plan.go
 	(updateStore).updatePreparationRecordBytes (updateStore).updatePreparationRecords
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
-	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandVolume x2
+	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2
 	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
 	(*updateCommandScope).checkCommandScope (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2

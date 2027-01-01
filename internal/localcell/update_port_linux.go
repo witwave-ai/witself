@@ -16,10 +16,12 @@ type updateCommandScope struct {
 	store *updateStore
 	ctx   context.Context
 
-	mu     sync.Mutex
-	closed bool
-	failed bool
-	reader chan struct{}
+	mu              sync.Mutex
+	closed          bool
+	failed          bool
+	reader          chan struct{}
+	sourceRead      uint64
+	sourceAdmission *updateSourceAdmission
 }
 
 // WithCommandUpdate borrows the caller's installation, operation and writer
@@ -40,6 +42,7 @@ func (c *Cell) WithCommandUpdate(
 			Recovery:   port.Recovery{ReadPrefix: scope.readCommandPrefix},
 			ReadClaims: scope.readCommandClaims,
 			ReadVolume: scope.readCommandVolume,
+			ReadSource: scope.readUpdateSource,
 		})
 	})
 }

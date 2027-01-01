@@ -45,6 +45,7 @@ type updateDeclarationKey struct {
 }
 
 const updateStartingHoldFile = "update_start_hold_linux.go"
+const updateAdmissionSourceFile = "update_admit_linux.go"
 
 func init() {
 	// The cold observer is allowed one read of the transition name.
@@ -195,7 +196,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
-			"update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
+			"update_admit_cold_linux.go", updateAdmissionSourceFile, "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go",
 			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
@@ -2167,23 +2168,31 @@ func TestUpdateColdAdmissionFoundationGuard(t *testing.T) {
 		{"saved_method", "_ = scope.recheckCommandCold", "recheckCommandCold"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			const file = "update_admit_cold_linux.go"
-			source, err := os.ReadFile(file)
-			if err != nil {
-				t.Fatal("cannot read the cold admission source")
-			}
-			sources := map[string]string{
-				"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
-				file:              string(source),
-				"shipped.go":      "package localcell\nfunc Start(scope *updateCommandScope) { " + row.expression + " }\n",
-			}
-			want := []string{"shipped.go: Start references update helper " + row.helper, "shipped.go: Start selects update helper " + row.helper}
-			for _, ending := range []string{"\n", "\r\n"} {
-				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
-					t.Fatalf("want the shipped cold admission reference refused, got %v", got)
-				}
-			}
+			checkUpdateAdmissionFoundationReference(t, "update_admit_cold_linux.go", row.expression, row.helper)
 		})
+	}
+}
+
+func TestUpdateSourceAdmissionFoundationGuard(t *testing.T) {
+	checkUpdateAdmissionFoundationReference(t, updateAdmissionSourceFile, "_ = scope.readUpdateSource", "readUpdateSource")
+}
+
+func checkUpdateAdmissionFoundationReference(t *testing.T, file, expression, helper string) {
+	t.Helper()
+	source, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatalf("cannot read admission source: %v", err)
+	}
+	sources := map[string]string{
+		"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+		file:              string(source),
+		"shipped.go":      "package localcell\nfunc Start(scope *updateCommandScope) { " + expression + " }\n",
+	}
+	want := []string{"shipped.go: Start references update helper " + helper, "shipped.go: Start selects update helper " + helper}
+	for _, ending := range []string{"\n", "\r\n"} {
+		if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+			t.Fatalf("line ending %q: want the shipped admission reference refused, got %v", ending, got)
+		}
 	}
 }
 
@@ -2323,7 +2332,7 @@ var updateProgressWriteEffects = []string{
 func updateProgressObservationReferences(t *testing.T, sources map[string]string, root string) (map[string]bool, []string) {
 	t.Helper()
 	bodies := map[string][]ast.Node{}
-	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go"} {
+	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile} {
 		if _, ok := sources[name]; !ok {
 			continue
 		}
@@ -2812,24 +2821,25 @@ func TestUpdateEvidenceObservationReachability(t *testing.T) {
 }
 
 func TestUpdateCommandObservationReachability(t *testing.T) {
-	const file = "update_port_linux.go"
+	const portFile = "update_port_linux.go"
 	sources := admissionReadSources(t)
-	source := strings.ReplaceAll(sources[file], "\r\n", "\n")
-	fset := token.NewFileSet()
-	parsed, err := parser.ParseFile(fset, file, source, parser.SkipObjectResolution)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, row := range []struct{ root, reader, receiver, writer string }{
-		{"readCommandPrefix", "readUpdateLog", "*Cell", "settleUpdateLog"},
-		{"readCommandClaims", "readUpdateStageClaims", "updateStore", "writeUpdateStageClaim"},
-		{"readCommandClaims", "readUpdateStageClaims", "updateStore", "sweepUpdateStageTemporary"},
-		{"readCommandClaims", "readUpdateStageClaims", "UpdateSession", "PublishStage"},
-		{"readCommandClaims", "readUpdateStageClaims", "UpdateSession", "FaultBound"},
-		{"readCommandClaims", "readUpdateStageClaims", "*updateSession", "faultBound"},
-		{"readCommandVolume", "observeUpdateCapacityVolume", "*updateStore", "spendUpdateGeneration"},
+	for _, row := range []struct{ file, root, reader, receiver, writer string }{
+		{portFile, "readCommandPrefix", "readUpdateLog", "*Cell", "settleUpdateLog"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "updateStore", "writeUpdateStageClaim"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "updateStore", "sweepUpdateStageTemporary"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "UpdateSession", "PublishStage"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "UpdateSession", "FaultBound"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateSession", "faultBound"},
+		{portFile, "readCommandVolume", "observeUpdateCapacityVolume", "*updateStore", "spendUpdateGeneration"},
+		{updateAdmissionSourceFile, "readUpdateSource", "currentUpdateReference", "updateStore", "reapUpdatePreparations"},
 	} {
 		t.Run(row.root+"/"+row.writer, func(t *testing.T) {
+			source := strings.ReplaceAll(sources[row.file], "\r\n", "\n")
+			fset := token.NewFileSet()
+			parsed, err := parser.ParseFile(fset, row.file, source, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatal(err)
+			}
 			var boundary int
 			for _, declaration := range parsed.Decls {
 				if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Name.Name == row.root {
@@ -2848,7 +2858,7 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 				}
 				mutated := source[:boundary] + "\n\tcommandWriteProbe()\n" + source[boundary:] +
 					"\nfunc commandWriteProbe() { _ = (" + row.receiver + ")." + row.writer + " }\n"
-				ended[file] = strings.ReplaceAll(mutated, "\n", ending)
+				ended[row.file] = strings.ReplaceAll(mutated, "\n", ending)
 				_, effects = updateProgressObservationReferences(t, ended, row.root)
 				if !slices.Equal(effects, []string{row.writer}) {
 					t.Fatalf("line ending %q: reader reached effects %v, want only %s", ending, effects, row.writer)

@@ -1,6 +1,82 @@
 package update
 
-import "testing"
+import (
+	"errors"
+	"go/ast"
+	"go/constant"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"testing"
+)
+
+func TestResultReasons(t *testing.T) {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "result.go", nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config types.Config
+	pkg, err := config.Check("update", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := pkg.Scope()
+	reasonType := scope.Lookup("ResultReason")
+	if reasonType == nil || reasonType.Type().Underlying() != types.Typ[types.String] {
+		t.Fatal("ResultReason must be a string type")
+	}
+	declared := map[string]string{}
+	for _, name := range scope.Names() {
+		if c, ok := scope.Lookup(name).(*types.Const); ok && types.Identical(c.Type(), reasonType.Type()) {
+			declared[name] = constant.StringVal(c.Val())
+		}
+	}
+	for name, want := range map[string]ResultReason{
+		"ReasonCellNeverStarted":    "cell_never_started",
+		"ReasonCellDiffers":         "cell_differs",
+		"ReasonHistoryMissing":      "history_missing",
+		"ReasonLeftoverUnexplained": "leftover_unexplained",
+		"ReasonProcessesNotVisible": "processes_not_visible",
+		"ReasonBusy":                "busy",
+		"ReasonStopped":             "stopped",
+		"ReasonLockLost":            "lock_lost",
+		"ReasonRecordsNotReadable":  "records_not_readable",
+		"ReasonStateUnclear":        "state_unclear",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := declared[name]; got != string(want) {
+				t.Errorf("reason = %q, want %q", got, want)
+			}
+		})
+		delete(declared, name)
+	}
+	for name := range declared {
+		t.Errorf("unexpected result reason %s", name)
+	}
+}
+
+func TestRefusal(t *testing.T) {
+	cause := errors.New("private cause")
+	t.Run("object", func(t *testing.T) {
+		err := &Refusal{Token: ResultRefused, Reason: "leftover_unexplained", Object: "private/object"}
+		if got := err.Error(); got != "refused: leftover_unexplained" {
+			t.Errorf("refusal = %q, want only the token and reason", got)
+		}
+	})
+	t.Run("cause", func(t *testing.T) {
+		err := &Refusal{Token: ResultUnfinished, Reason: "records_not_readable", Cause: cause}
+		if got := err.Error(); got != "unfinished: records_not_readable" {
+			t.Errorf("refusal = %q, want only the token and reason", got)
+		}
+	})
+	t.Run("unwrap", func(t *testing.T) {
+		err := &Refusal{Token: ResultUnfinished, Reason: "records_not_readable", Cause: cause}
+		if !errors.Is(err, cause) {
+			t.Error("refusal does not unwrap its cause")
+		}
+	})
+}
 
 func TestFinalUpdateResultProduct(t *testing.T) {
 	type tableCell struct{ open, settled string }

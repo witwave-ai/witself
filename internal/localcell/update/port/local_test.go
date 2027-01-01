@@ -32,8 +32,10 @@ func TestPortLocalDeclarations(t *testing.T) {
 		"Installation": {"interface", "RevalidateInstallation func(context.Context, string) error"},
 		"HostSession":  {"interface", "RevalidateHostSession func(context.Context, string) error"},
 		"Volume":       {"struct", "BlockSize uint64", "AvailableBlocks uint64", "FreeInodes uint64"},
+		"Source":       {"struct", "Generation string", "Receipt string", "Commitment string", "PostgreSQL string", "Core uint64"},
+		"Layouts":      {"struct", "Cell int", "Principals int"},
 		"Local": {"struct", "Recovery", "ReadClaims func(context.Context) (map[string]update.StageMember, error)",
-			"ReadVolume func(context.Context) (Volume, error)"},
+			"ReadVolume func(context.Context) (Volume, error)", "ReadSource func(context.Context, Source) (Layouts, error)"},
 	})
 }
 

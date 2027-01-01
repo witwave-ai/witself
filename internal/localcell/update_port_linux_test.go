@@ -53,6 +53,25 @@ func startingUpdateTestCommand(ctx context.Context, c *Cell, pair *UpdateHold, i
 	return c.WithCommandUpdate(ctx, pair, installation, host, use)
 }
 
+func TestCommandUpdateReadSource(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, coldAdmissionInstallation)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		return c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			if local.ReadSource == nil {
+				t.Fatal("command port has no source reader")
+			}
+			before := updateHoldTree(t, c)
+			got, err := local.ReadSource(ctx, updateAdmissionTestSource())
+			updateHoldUnchanged(t, c, before)
+			checkUpdateAdmissionRefusal(t, got, err, update.ResultRefused, "cell_never_started")
+			return nil
+		})
+	}))
+}
+
 func TestCommandUpdatePrefix(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	const installation = "lc_abcdefghijklmnop"

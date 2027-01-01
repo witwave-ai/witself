@@ -22,9 +22,22 @@ type Volume struct {
 	BlockSize, AvailableBlocks, FreeInodes uint64
 }
 
+// Source identifies the selected row and the signed versions of its release.
+type Source struct {
+	Generation, Receipt, Commitment string
+	PostgreSQL                      string
+	Core                            uint64
+}
+
+// Layouts holds the cell and principal layouts needed to admit a release pair.
+type Layouts struct {
+	Cell, Principals int
+}
+
 // Local provides the local observations scoped to one command callback.
 type Local struct {
 	Recovery
 	ReadClaims func(context.Context) (map[string]update.StageMember, error)
 	ReadVolume func(context.Context) (Volume, error)
+	ReadSource func(context.Context, Source) (Layouts, error)
 }

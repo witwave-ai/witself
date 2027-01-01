@@ -2670,6 +2670,8 @@ const (
 	updateCommandEntryName  = "WithCommandUpdate"
 	updateCommandFile       = "internal/localcell/update_port_linux.go"
 	updateCommandTest       = "internal/localcell/update_port_linux_test.go"
+	updateAdmissionFile     = "internal/localcell/" + updateAdmissionSourceFile
+	updateAdmissionTest     = "internal/localcell/update_admit_linux_test.go"
 	updateStartingEntryName = "WithStartingUpdate"
 	updateStartingFile      = "internal/localcell/update_start_hold_linux.go"
 	updateStartingTest      = "internal/localcell/update_start_hold_linux_test.go"
@@ -2723,6 +2725,7 @@ func updateCommandPortDeclaration(path, owner string, node ast.Node) map[*ast.Id
 
 func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
 	allowedImport := path == updateCommandFile || path == updateCommandTest || path == updateStartingFile || path == updateStartingTest ||
+		path == updateAdmissionFile || path == updateAdmissionTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go"
 	for _, spec := range file.Imports {
 		imported, _ := strconv.Unquote(spec.Path.Value)
@@ -2835,6 +2838,8 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"foreign_test_import", "internal/localcell/trust/port_plan9_test.go", "import \"" + updateCommandPort + "\"", "command update port import"},
 		{"foreign_testdata_import", "internal/localcell/testdata/foreign/port_plan9_test.go", "import \"" + updateCommandPort + "\"", "command update port import"},
 		{"renamed_import", updateCommandTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"admission_import", updateAdmissionFile, "import \"" + updateCommandPort + "\"", ""},
+		{"admission_test_import", updateAdmissionTest, "import \"" + updateCommandPort + "\"", ""},
 		{"starting_entry", updateStartingFile, "func (*Cell) WithStartingUpdate() {}", ""},
 		{"starting_test_call", updateStartingTest, "func use(c *Cell) { c.WithStartingUpdate() }", ""},
 		{"starting_wrong_file", updateCommandTest, "func use(c *Cell) { c.WithStartingUpdate() }", "starting update entry reference"},

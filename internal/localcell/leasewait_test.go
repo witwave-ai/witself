@@ -33,6 +33,7 @@ const leaseWaitExcluded, leaseWaitPlain = "drill_root.go:drillRootHeld", "files_
 const leaseWaitDrillCopySite = "drill_copy_linux.go:drillCopyOpen"
 const leaseWaitLandStepSite = updateLandStepFile + ":" + updateLandStepOwner
 const leaseWaitLandStepReader = "&updateCopySession{ctx: ctx, dir: copyDir}"
+const leaseWaitUpdateAdmissionSource = updateAdmissionSourceFile + ":(*updateCommandScope).readUpdateSource"
 
 func TestLeaseWaitUpdateCapacity(t *testing.T) {
 	source := strings.ReplaceAll(admissionReadSources(t)["update_capacity.go"], "\r\n", "\n")
@@ -200,6 +201,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).WithCommandUpdate", "(*Cell).WithStartingUpdate", "(*Cell).withUpdateStore", "(*updateCommandScope).checkCommandScope", "(*updateCommandScope).withCommandRead",
 	"(*startingUpdateHold).RevalidateInstallation", "(*startingUpdateHold).RevalidateHostSession",
 	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume",
+	"(*updateCommandScope).readUpdateSource",
 	"(*updateCommandScope).admitCommandCold", "(*updateCommandScope).recheckCommandCold",
 	"(*updateCommandScope).readUpdateRecoverySource",
 	"(*updateCommandScope).measureUpdateBudget", "measureUpdateBudgetVolume", "measureUpdateCapacityTree", "walkUpdateCapacityTree", "measureUpdateCopy",
@@ -543,6 +545,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_admit_cold_linux.go:(*updateCommandScope).recheckCommandCold":  "readUpdateAdmissionPG recheckUpdateCold withCommandRead",
 	"update_admit_cold_linux.go:(updateColdWitness).readUpdateAdmissionPG": "measureUpdatePGSource password validatePrincipalPasswords",
 	"update_admit_cold_linux.go:(updateStore).readUpdateAdmissionService":  "readUpdateAdmissionDescriptor",
+	leaseWaitUpdateAdmissionSource:                                         "currentUpdateReference readManifestBy readUpdateLog readUpdateReapInventory withCommandRead",
 
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicket":           "prepareUpdateMoveTicketAt updateProcessHolds updateProcessHolds withUpdateOperation",
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicketAt":         "checkExistingUpdateMoveTicket digestUpdateLandTree digestUpdateLandTree proveUpdateTicket readUpdateLandOldControl readUpdateStoreBytes saveUpdatePrivateRecord updateProcessHolds updateProgressFenceAllows",
@@ -1005,7 +1008,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 			return errUpdateStoreScope
 		}`,
 		`return c.withUpdateStore(ctx, hold, installation, host, "", func(scope *updateCommandScope) error {
-			return use(port.Local{ Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix}, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, })
+			return use(port.Local{ Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix}, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, ReadSource: scope.readUpdateSource, })
 		})`,
 	},
 	updateStartingHoldFile + ":(*Cell).WithStartingUpdate": {
@@ -1478,8 +1481,9 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
 
-	"update_port_linux.go:(*Cell).WithCommandUpdate":            3,
+	"update_port_linux.go:(*Cell).WithCommandUpdate":            4,
 	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":      1,
+	leaseWaitUpdateAdmissionSource:                              1,
 	"update_owner.go:openUpdateOwnerRecord":                     1,
 	"update_store.go:readUpdateStoreFileLimited":                1,
 	"update_cold_linux.go:readUpdateColdRecord":                 1,
@@ -2927,6 +2931,11 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"capacity_second_walk_detached", "update_capacity.go", "walkUpdateCapacityTree(ctx, root, name, name, blockSize, policy, 0, after,", "walkUpdateCapacityTree(context.Background(), root, name, name, blockSize, policy, 0, after,", "lease_wait_live:update_capacity.go:measureUpdateCapacityTree"},
 		{"capacity_descendant_walk_detached", "update_capacity.go", "walkUpdateCapacityTree(ctx, dir, child,", "walkUpdateCapacityTree(context.Background(), dir, child,", "lease_wait_live:update_capacity.go:walkUpdateCapacityTree"},
 		{"command_prefix_detached", "update_port_linux.go", "readUpdateLog(ctx)", "readUpdateLog(context.Background())", "lease_wait_live:update_port_linux.go:(*updateCommandScope).readCommandPrefix"},
+		{"update_source_admission_scope_detached", updateAdmissionSourceFile, "withCommandRead(ctx,", "withCommandRead(context.Background(),", "lease_wait_live:" + leaseWaitUpdateAdmissionSource},
+		{"update_source_admission_manifest_detached", updateAdmissionSourceFile, "readManifestBy(ctx,", "readManifestBy(context.Background(),", "lease_wait_live:" + leaseWaitUpdateAdmissionSource},
+		{"update_source_admission_log_detached", updateAdmissionSourceFile, "readUpdateLog(ctx)", "readUpdateLog(context.Background())", "lease_wait_live:" + leaseWaitUpdateAdmissionSource},
+		{"update_source_admission_reference_detached", updateAdmissionSourceFile, "currentUpdateReference(ctx,", "currentUpdateReference(context.Background(),", "lease_wait_live:" + leaseWaitUpdateAdmissionSource},
+		{"update_source_admission_inventory_detached", updateAdmissionSourceFile, "readUpdateReapInventory(ctx)", "readUpdateReapInventory(context.Background())", "lease_wait_live:" + leaseWaitUpdateAdmissionSource},
 		{"pg_departure_reassigned_again", "update_pgdepart_linux.go", "\tctx = d.operation\n", "\tctx = d.operation\n\tctx = context.WithoutCancel(ctx)\n",
 			"lease_wait_reassigned:update_pgdepart_linux.go:(updatePGDeparture).recheckUpdatePGDeparture"},
 		{"update_open_log_settlement_detached", "update_log.go", "settled, err := c.observeUpdateLog(ctx, f)", "settled, err := c.observeUpdateLog(context.WithoutCancel(ctx), f)", "lease_wait_live:update_log.go:(*updateStore).openUpdateLog"},
@@ -3253,6 +3262,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 					t.Fatalf("SQL history selector reported keys %v, want only %s", failures, row.want)
 				}
 				if row.name == "pg_departure_reassigned_again" || row.name == "command_prefix_detached" || row.name == "update_switch_plan_detached" ||
+					strings.HasPrefix(row.name, "update_source_admission_") ||
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
 					strings.HasPrefix(row.name, "update_attempt_") || strings.HasPrefix(row.name, "update_ticket_") ||
