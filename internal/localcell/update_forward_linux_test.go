@@ -37,6 +37,15 @@ type forwardTestFixture struct {
 
 func newForwardTestFixture(t *testing.T, options updateLandingStepOptions) *forwardTestFixture {
 	t.Helper()
+	f := newForwardTestFixtureWithWorkingReserve(t, options)
+	reserve, err := f.store.readUpdateReserve(t.Context(), f.key)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, f.store.shrinkUpdateReserve(t.Context(), f.key, reserve.record.WorkingBytes))
+	return f
+}
+
+func newForwardTestFixtureWithWorkingReserve(t *testing.T, options updateLandingStepOptions) *forwardTestFixture {
+	t.Helper()
 	requireStartingUpdateReserveVolume(t, t.TempDir())
 	l := newPhysicalLandingFixture(t, options)
 	physicalTestAtHealth(t, l)
@@ -120,19 +129,41 @@ func (f *forwardTestFixture) forward(t *testing.T) (port.Forwarded, error) {
 }
 
 // step calls the step itself and keeps its own error.
-func (f *forwardTestFixture) step(ctx context.Context, shortage port.Shortage) (got port.Forwarded, err error) {
-	census := f.census
-	if census == nil {
-		census = processCensusProc{}
+func (f *forwardTestFixture) step(ctx context.Context, shortage port.Shortage) (port.Forwarded, error) {
+	return f.stepWithReadings(ctx, shortage, updateForwardReadings{})
+}
+
+func (f *forwardTestFixture) stepWithReadings(ctx context.Context, shortage port.Shortage, readings updateForwardReadings) (got port.Forwarded, err error) {
+	readings.census = f.census
+	if readings.census == nil {
+		readings.census = processCensusProc{}
+	}
+	if readings.ticket == nil {
+		readings.ticket = forwardTestEnoughRoom
+	}
+	if readings.shortage == nil {
+		readings.shortage = forwardTestEnoughRoom
 	}
 	scopeErr := f.s.withCommandRead(f.s.ctx, func() error {
-		got, err = f.s.finishCommandForward(ctx, f.subject, f.given, shortage, f.judge, census)
+		got, err = f.s.finishCommandForward(ctx, f.subject, f.given, shortage, f.judge, readings)
 		return nil
 	})
 	if err == nil {
 		err = scopeErr
 	}
 	return got, err
+}
+
+func forwardTestEnoughRoom(context.Context, updateTxnKey, updateForwardRoomWork) (updateBudgetShortage, error) {
+	return updateBudgetShortage{}, nil
+}
+
+func (f *forwardTestFixture) expectRoom(t *testing.T, readings updateForwardReadings, shortage port.Shortage, want port.Forwarded) {
+	t.Helper()
+	got, err := f.stepWithReadings(f.s.ctx, shortage, readings)
+	if err != nil || got != want {
+		t.Fatalf("forward room step = %+v (%v), want %+v without an error", got, err, want)
+	}
 }
 
 func (f *forwardTestFixture) expect(t *testing.T, want port.Forwarded) {
@@ -147,7 +178,7 @@ func (f *forwardTestFixture) expect(t *testing.T, want port.Forwarded) {
 var forwardTestReasons = map[update.NextStep]update.NextReason{
 	update.NextAppendCommit: "progress events", update.NextRestoreSettings: "private settings", update.NextPublishTicket: "move ticket",
 	update.NextMoveSource: "data placement", update.NextSyncSource: "data placement", update.NextSyncCandidate: "data placement",
-	update.NextAppendLanding: "progress events",
+	update.NextAppendLanding: "progress events", update.NextReleaseReserve: "settlement reserve",
 }
 
 // walk requires exactly these steps, each of them taken.
@@ -331,7 +362,7 @@ var forwardTestArms = []struct {
 	{"NextTrimSuffix", update.NextTrimSuffix, update.NextUnfinished},
 	{"NextReplayFence", update.NextReplayFence, update.NextUnfinished},
 	{"NextSyncFence", update.NextSyncFence, update.NextUnfinished},
-	{"NextReleaseReserve", update.NextReleaseReserve, update.NextUnfinished}, // Until LC-L2-FORWARDROOM1.
+	{"NextReleaseReserve", update.NextReleaseReserve, update.NextReleaseReserve},
 	{"NextDisposeReserve", update.NextDisposeReserve, update.NextUnfinished},
 	{"NextRecordAbort", update.NextRecordAbort, update.NextUnfinished},
 	{"NextEndRestricted", update.NextEndRestricted, update.NextEndRestricted},
@@ -619,40 +650,315 @@ func TestForwardUpdateWorkContextEnds(t *testing.T) {
 // comes back, and nothing is released.
 func TestForwardUpdateShortage(t *testing.T) {
 	for _, row := range []struct {
-		name     string
-		shortage port.Shortage
-		reserve  bool
-		want     port.Forwarded
+		name    string
+		reserve bool
 	}{
-		{"more_than_the_reserve", port.Shortage{Bytes: 1 << 60, Inodes: 3}, true, port.Forwarded{Held: true}},
-		{"no_reserve", port.Shortage{Inodes: 1}, false, port.Forwarded{Held: true}},
-		{"covered", port.Shortage{Bytes: 1}, true, port.Forwarded{Step: update.NextReleaseReserve, Reason: "settlement reserve"}},
+		{"more_than_the_reserve", true},
+		{"no_reserve", false},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newForwardTestFixture(t, updateLandingStepOptions{})
 			f.take(t, update.NextCommand)
-			if !row.reserve {
+			f.walk(t, update.NextAppendCommit)
+			shortage := port.Shortage{Inodes: 1}
+			if row.reserve {
+				reserve, err := f.store.readUpdateReserve(t.Context(), f.key)
+				updateHoldCheck(t, err)
+				shortage.Bytes = reserve.record.SettlementBytes + f.block
+			} else {
 				updateHoldCheck(t, os.RemoveAll(f.operation("reserve")))
 			}
 			f.subject = physicalTestQuiet(t, f.s)
 			before := updateHoldTree(t, f.store.cell)
-			updateReserveTestHook(t, func(stage string) error {
-				t.Fatalf("a held step reached the reserve effect %s", stage)
+			var roomCalls, reserveEffects int
+			updateReserveTestHook(t, func(string) error {
+				reserveEffects++
 				return nil
 			})
-			want := row.want
-			if want.Held {
-				want.Step, want.Reason, want.Shortage = update.NextAppendCommit, "progress events", row.shortage
+			room := func(context.Context, updateTxnKey, updateForwardRoomWork) (updateBudgetShortage, error) {
+				roomCalls++
+				return updateBudgetShortage{}, nil
 			}
-			got, err := f.step(f.s.ctx, row.shortage)
-			updateHoldCheck(t, err)
-			if got != want || len(f.images) != 0 {
-				t.Fatalf("forward step = %+v after %d judgments, want %+v without one", got, len(f.images), want)
+			f.expectRoom(t, updateForwardReadings{ticket: room, shortage: room}, shortage, port.Forwarded{
+				Step: update.NextPublishTicket, Reason: "move ticket", Shortage: shortage, Held: true,
+			})
+			if roomCalls != 0 || reserveEffects != 0 {
+				t.Fatalf("uncovered shortage made %d room questions and %d reserve effects", roomCalls, reserveEffects)
 			}
 			updateHoldUnchanged(t, f.store.cell, before)
+			f.missing(t)
+			f.events(t, 17)
+		})
+	}
+}
+
+func (f *forwardTestFixture) checkRoomReserve(t *testing.T, released int, working uint64) {
+	t.Helper()
+	seen, err := f.store.readUpdateReserve(t.Context(), f.key)
+	updateHoldCheck(t, err)
+	if len(seen.files) != update.ReservePieces+1-released || seen.files[updateReserveWorkingName] != working {
+		t.Fatalf("reserve holds %d files with a working size of %d, want %d files and working size %d",
+			len(seen.files), seen.files[updateReserveWorkingName], update.ReservePieces+1-released, working)
+	}
+	piece := seen.record.SettlementBytes / update.ReservePieces
+	for i := 1; i <= update.ReservePieces; i++ {
+		n, exists := seen.files[fmt.Sprintf("settlement-%d", i)]
+		if exists != (i > released) || exists && n != piece {
+			t.Fatalf("settlement piece %d = %d (exists %t), want size %d if it remains after release of %d pieces", i, n, exists, piece, released)
+		}
+	}
+}
+
+func TestForwardUpdateTicketRoom(t *testing.T) {
+	f := newForwardTestFixture(t, updateLandingStepOptions{})
+	f.take(t, update.NextCommand)
+	f.walk(t, update.NextAppendCommit)
+	f.subject = physicalTestQuiet(t, f.s)
+	before := updateHoldTree(t, f.store.cell)
+	var ticketEffects int
+	restore := afterUpdateTicketTestEffect(t, func(string) error {
+		ticketEffects++
+		return nil
+	})
+	var ticketReads int
+	var shortageSteps []update.NextStep
+	readings := updateForwardReadings{
+		ticket: func(_ context.Context, key updateTxnKey, work updateForwardRoomWork) (updateBudgetShortage, error) {
+			ticketReads++
+			if key != f.key || work.step != update.NextPublishTicket {
+				t.Fatal("the ticket room reading did not get the held ticket step")
+			}
+			return updateBudgetShortage{}, errUpdateTicketRoom
+		},
+		shortage: func(_ context.Context, key updateTxnKey, work updateForwardRoomWork) (updateBudgetShortage, error) {
+			shortageSteps = append(shortageSteps, work.step)
+			if key != f.key {
+				t.Fatal("the shortage reading did not get the held operation")
+			}
+			return updateBudgetShortage{Inodes: 2}, nil
+		},
+	}
+	need := port.Shortage{Inodes: 2}
+	f.expectRoom(t, readings, port.Shortage{}, port.Forwarded{
+		Step: update.NextPublishTicket, Reason: "move ticket", Cause: errUpdateTicketRoom, Shortage: need,
+	})
+	if ticketEffects != 0 || ticketReads != 1 || !slices.Equal(shortageSteps, []update.NextStep{update.NextPublishTicket}) {
+		t.Fatalf("short ticket attempt made %d effects, %d ticket readings, and shortage questions for %v", ticketEffects, ticketReads, shortageSteps)
+	}
+	f.missing(t)
+	updateHoldUnchanged(t, f.store.cell, before)
+	f.checkRoomReserve(t, 0, 0)
+	f.subject = physicalTestQuiet(t, f.s)
+	f.expectRoom(t, readings, need, port.Forwarded{Step: update.NextReleaseReserve, Reason: "settlement reserve", Changed: true})
+	if ticketReads != 1 || !slices.Equal(shortageSteps, []update.NextStep{update.NextPublishTicket, update.NextPublishTicket}) || ticketEffects != 0 {
+		t.Fatalf("reserve step made %d ticket readings, shortage questions for %v, and %d ticket effects across both calls", ticketReads, shortageSteps, ticketEffects)
+	}
+	f.missing(t)
+	f.checkRoomReserve(t, 2, 0)
+	restore()
+	f.walk(t, update.NextPublishTicket)
+	f.ticket(t)
+}
+
+func TestForwardUpdateWorkingRoomFirst(t *testing.T) {
+	for _, row := range []struct {
+		name          string
+		returnWorking bool
+		need          port.Shortage
+		released      int
+		held          bool
+	}{
+		{"enough_after_return", true, port.Shortage{}, 0, false},
+		{"one_name_still_missing", true, port.Shortage{Inodes: 1}, 1, false},
+		{"pieces_cannot_cover_need", true, port.Shortage{Inodes: update.ReservePieces + 1}, 0, true},
+		{"space_already_available", false, port.Shortage{}, 0, false},
+		{"new_need_exceeds_pieces", false, port.Shortage{Inodes: update.ReservePieces + 1}, 0, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newForwardTestFixtureWithWorkingReserve(t, updateLandingStepOptions{})
+			reserve, err := f.store.readUpdateReserve(t.Context(), f.key)
+			updateHoldCheck(t, err)
+			var remaining uint64
+			if row.returnWorking {
+				remaining = f.block
+			}
+			updateHoldCheck(t, f.store.shrinkUpdateReserve(t.Context(), f.key, reserve.record.WorkingBytes-remaining))
+			f.take(t, update.NextCommand)
+			f.subject = physicalTestQuiet(t, f.s)
+			f.checkRoomReserve(t, 0, remaining)
+			roomReads := 0
+			readings := updateForwardReadings{shortage: func(_ context.Context, key updateTxnKey, _ updateForwardRoomWork) (updateBudgetShortage, error) {
+				roomReads++
+				if key != f.key {
+					t.Fatal("the shortage reading did not get the held operation")
+				}
+				if info := updateLandingStepStat(t, f.operation("reserve", updateReserveWorkingName)); info.Size() != 0 {
+					t.Fatal("the shortage was remeasured before returning all working space")
+				}
+				return updateBudgetShortage(row.need), nil
+			}}
+			want := port.Forwarded{Step: update.NextReleaseReserve, Reason: "settlement reserve", Changed: row.returnWorking, Held: row.held}
+			if row.held {
+				want.Shortage = row.need
+			}
+			f.expectRoom(t, readings, port.Shortage{Bytes: f.block}, want)
+			if roomReads != 1 {
+				t.Fatalf("reserve step remeasured room %d times, want once", roomReads)
+			}
+			f.checkRoomReserve(t, row.released, 0)
 			f.events(t, 16)
 		})
 	}
+}
+
+func TestForwardUpdateRoomBeforeSteps(t *testing.T) {
+	for _, row := range []struct {
+		name                         string
+		after                        []update.NextStep
+		step                         update.NextStep
+		events, arrangement, queries int
+	}{
+		{"event_17", nil, update.NextAppendCommit, 16, 0, 1},
+		{"settings", []update.NextStep{update.NextAppendCommit}, update.NextRestoreSettings, 17, 0, 0},
+		{"landing", []update.NextStep{update.NextAppendCommit, update.NextPublishTicket}, update.NextMoveSource, 17, 0, 1},
+		{"event_18", []update.NextStep{update.NextAppendCommit, update.NextPublishTicket, update.NextMoveSource}, update.NextAppendLanding, 17, 2, 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newForwardTestFixture(t, updateLandingStepOptions{})
+			if row.queries == 0 {
+				f.custody(t)
+			}
+			f.take(t, update.NextCommand)
+			f.walk(t, row.after...)
+			f.subject = physicalTestQuiet(t, f.s)
+			before := updateHoldTree(t, f.store.cell)
+			need := port.Shortage{Bytes: f.block, Inodes: 3}
+			var calls []update.NextStep
+			readings := updateForwardReadings{shortage: func(_ context.Context, key updateTxnKey, work updateForwardRoomWork) (updateBudgetShortage, error) {
+				calls = append(calls, work.step)
+				if key != f.key || work.step != row.step {
+					t.Fatal("the shortage reading did not get the held step")
+				}
+				return updateBudgetShortage(need), nil
+			}}
+			want := port.Forwarded{Step: row.step, Reason: forwardTestReasons[row.step]}
+			if row.queries == 0 {
+				want.Changed = true
+			} else {
+				want.Shortage = need
+			}
+			f.expectRoom(t, readings, port.Shortage{}, want)
+			if len(calls) != row.queries {
+				t.Fatalf("forward step made %d room questions, want %d", len(calls), row.queries)
+			}
+			if row.queries != 0 {
+				updateHoldUnchanged(t, f.store.cell, before)
+			} else {
+				updateReapAbsent(t, f.operation(updatePGConfigDir))
+			}
+			f.events(t, row.events)
+			f.assertArrangement(t, row.arrangement)
+		})
+	}
+	t.Run("working_size_before_event_17", func(t *testing.T) {
+		f := newForwardTestFixtureWithWorkingReserve(t, updateLandingStepOptions{})
+		seen, err := f.store.readUpdateReserve(t.Context(), f.key)
+		updateHoldCheck(t, err)
+		working := seen.files[updateReserveWorkingName]
+		if working == 0 {
+			t.Fatal("the fixture already returned the working reserve")
+		}
+		f.take(t, update.NextCommand)
+		f.subject = physicalTestQuiet(t, f.s)
+		before := updateHoldTree(t, f.store.cell)
+		readings := updateForwardReadings{shortage: func(context.Context, updateTxnKey, updateForwardRoomWork) (updateBudgetShortage, error) {
+			t.Fatal("the room reading ran before the working space was returned")
+			return updateBudgetShortage{}, nil
+		}}
+		f.expectRoom(t, readings, port.Shortage{}, port.Forwarded{
+			Step: update.NextAppendCommit, Reason: "progress events", Shortage: port.Shortage{Bytes: working},
+		})
+		updateHoldUnchanged(t, f.store.cell, before)
+		f.events(t, 16)
+	})
+}
+
+func TestForwardUpdatePostgresRoomQuestion(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		step update.NextStep
+	}{
+		{"last_SQL", update.NextPersistSQL},
+		{"recovery_start", update.NextRecoverCandidate},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newForwardTestFixture(t, updateLandingStepOptions{})
+			f.take(t, update.NextCommand)
+			work, _, held, endWork, _ := updateCancellationContexts(t)
+			endWork()
+			before := updateHoldTree(t, f.store.cell)
+			want := port.Shortage{Bytes: f.block, Inodes: 1}
+			var got port.Shortage
+			reads := 0
+			err := f.s.withCommandRead(f.s.ctx, func() error {
+				var err error
+				got, err = f.s.readCommandForwardRoom(work, f.key, updateForwardRoomWork{step: row.step}, func(ctx context.Context, key updateTxnKey, work updateForwardRoomWork) (updateBudgetShortage, error) {
+					reads++
+					if ctx != held || key != f.key || work.step != row.step {
+						t.Fatal("the PostgreSQL room question lost the operation context, key, or step")
+					}
+					return updateBudgetShortage(want), nil
+				})
+				return err
+			})
+			if err != nil || got != want || reads != 1 {
+				t.Fatalf("the PostgreSQL room question returned %+v (%v) after %d reads, want %+v after one read", got, err, reads, want)
+			}
+			updateHoldUnchanged(t, f.store.cell, before)
+		})
+	}
+}
+
+func TestForwardUpdateLandingReplayRoom(t *testing.T) {
+	const block, recordBlocks = 4096, (1 << 20) / 4096
+	for _, row := range []struct {
+		name                string
+		manifest, reference update.NextVersion
+		records             uint64
+	}{
+		{"both_standing", update.NextResult, update.NextResult, 0},
+		{"manifest_equal", update.NextEqual, update.NextResult, 0},
+		{"reference_due", update.NextResult, update.NextOriginal, 1},
+		{"both_due", update.NextOriginal, update.NextOriginal, 2},
+	} {
+		work := updateForwardRoomWork{
+			step: update.NextSyncCandidate, layout: update.NextSecondMove, manifest: row.manifest, reference: row.reference,
+		}
+		want := updateRecordBudgetUse{blocks: row.records * recordBlocks, names: row.records}
+		if got := updateForwardRoomDemand(work, block, 0); got != want {
+			t.Fatalf("landing demand for %s = %+v, want %+v", row.name, got, want)
+		}
+	}
+}
+
+func TestForwardUpdateLandingReplayRoomFacts(t *testing.T) {
+	f := newForwardTestFixture(t, updateLandingStepOptions{})
+	f.take(t, update.NextCommand)
+	f.walk(t, update.NextAppendCommit, update.NextPublishTicket, update.NextMoveSource)
+	f.next(t, update.NextCommand)
+	f.subject = physicalTestQuiet(t, f.s)
+	var questions []updateForwardRoomWork
+	readings := updateForwardReadings{shortage: func(_ context.Context, _ updateTxnKey, work updateForwardRoomWork) (updateBudgetShortage, error) {
+		questions = append(questions, work)
+		return updateBudgetShortage{}, nil
+	}}
+	f.expectRoom(t, readings, port.Shortage{}, port.Forwarded{Step: update.NextSyncCandidate, Reason: "data placement", Changed: true})
+	want := updateForwardRoomWork{step: update.NextSyncCandidate, layout: update.NextSecondMove, manifest: update.NextResult, reference: update.NextResult}
+	if !slices.Equal(questions, []updateForwardRoomWork{want}) {
+		t.Fatalf("landing replay room read %+v, want the observed durable layout and publications %+v", questions, want)
+	}
+	f.walk(t, update.NextAppendLanding)
+	f.landed(t)
 }
 
 // survivor is a living server of an earlier acquisition, with its final record

@@ -140,6 +140,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical (updateStore).readUpdatePhysicalReserve
 (*updateCommandScope).settleCommandUpdate (*updateCommandScope).finishCommandUpdate
 (*updateCommandScope).forwardCommandUpdate (*updateCommandScope).finishCommandForward (*updateCommandScope).departCommandPostgres (*updateCommandScope).readCommandSelection updateForwardArm commandEvidence
+(*updateCommandScope).readCommandForwardRoom (*updateCommandScope).releaseCommandForwardRoom (updateStore).readUpdateForwardBudgetRoom (updateStore).inspectUpdateReserve updateForwardRoomDemand
 (*updateCommandScope).readCommandSwitch (updateStore).readCommandSwitchPreparation (updateStore).selectCommandSwitch commandSwitch judgeCommandSwitch updateSwitchLater
 (*Cell).ReadUpdateStatus (*Cell).readUpdateStatusOnce (*Cell).readUpdateStatusRecords (*Cell).updateStatusServer updateStatusPhase
 (*updateCommandScope).readCommandFinal (*updateCommandScope).readClosedUpdateDirection updateReadingRefusal
@@ -159,7 +160,7 @@ WithUpdateOperation updateOperation
 (*updateCommandScope).keptCommandCold (*updateCommandScope).measureCommandTarget (*updateCommandScope).startCommandCandidate (*updateCommandScope).closeCommandCandidate (*updateCommandScope).migrateCommandCandidate (*updateCommandScope).readCommandMigrationCopy
 (*updateCommandScope).admitCommandCold (*updateCommandScope).recheckCommandCold
 (*updateCommandScope).readUpdateRecoverySource (*updateCommandScope).measureUpdateBudget
-(*updateCommandScope).approveUpdateBudget (*updateCommandScope).measureUpdateBudgetWith makeUpdateBudgetObservation (*updateRecordBudgetUse).add calculateUpdateBudgetShortage
+(*updateCommandScope).approveUpdateBudget (*updateCommandScope).measureUpdateBudgetWith makeUpdateBudgetObservation (*updateRecordBudgetUse).add calculateUpdateBudgetShortage readUpdateBudgetVolumeRoom
 (*updateCommandScope).checkUpdateWorkRoom (updateStore).readUpdateBudgetRoom (updateStore).readUpdateSettlementRoom
 updateAdmissionIdentities (updateColdWitness).readUpdateAdmissionPG (updateStore).readUpdateAdmissionService readUpdateAdmissionDescriptor
 renderUpdatePGConfig updatePGClientConfig updatePGStartRoles
@@ -953,11 +954,14 @@ update_budget_linux.go
 	(*updateCommandScope).measureUpdateBudget (*updateCommandScope).measureUpdateBudgetWith
 	(*updateCommandScope).measureUpdateBudgetWith (*updateCommandScope).withCommandRead (updateColdWitness).measureUpdatePGSource measureUpdateBudgetVolume measureUpdateCopy
 	(updateStore).estimateUpdatePreparationRecordBytes (updatePlan).updatePlanBytes (updateStore).updatePreparationRecordBytes github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation updateBudgetFenceTime updateCopyEstimateOperation x2 updatePlanOperationDigest
-	(updateStore).readUpdateBudgetRoom (*UpdateHold).PublicationUnproved (*updateRecordBudgetUse).add x2 (*updateReserveSession).reserveNamed (updateStore).checkUpdateStore (updateStore).withUpdateReserve calculateUpdateBudgetShortage github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation observeUpdateCapacityVolume
+	(updateStore).readUpdateBudgetRoom (*UpdateHold).PublicationUnproved (*updateRecordBudgetUse).add x2 (*updateReserveSession).reserveNamed (updateStore).checkUpdateStore (updateStore).withUpdateReserve github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation readUpdateBudgetVolumeRoom
+	(updateStore).readUpdateForwardBudgetRoom (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore (updateStore).withUpdateReserve readUpdateBudgetVolumeRoom updateForwardRoomDemand
 	(updateStore).readUpdateSettlementRoom (updateStore).readUpdateBudgetRoom updateOperation
 	makeUpdateBudgetObservation (*updateRecordBudgetUse).add x2
 	measureUpdateBudgetVolume measureUpdateCapacityTree observeUpdateCapacityVolume updateReserveVolume
 	measureUpdateRecordBudget github.com/witwave-ai/witself/internal/localcell/servicebinding.Encode github.com/witwave-ai/witself/internal/localcell/update.FundedRecoveryStarts renderUpdatePGConfig updateDisposalRecordBytes x3 updateMaintenanceBytes updateTerminalLine
+	readUpdateBudgetVolumeRoom calculateUpdateBudgetShortage observeUpdateCapacityVolume
+	updateForwardRoomDemand github.com/witwave-ai/witself/internal/localcell/update.FundedRecoveryStarts
 update_candidate_linux.go
 	import context encoding/json github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os strings time
 	(*updateCommandScope).measureCommandTarget (*updateCommandScope).withCommandRead (updateStore).measureTargetVersions
@@ -1060,8 +1064,10 @@ update_forward_pg_linux.go
 	(updateStore).readUpdateForwardPassword (*updateCopySession).readCopyMember (*updateCopySession).readUpdateTicketInventory
 update_forward_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os
-	(*updateCommandScope).forwardCommandUpdate (*updateCommandScope).finishCommandForward (*updateCommandScope).withCommandRead
-	(*updateCommandScope).finishCommandForward (*Cell).readUpdateOpening (*updateCommandScope).departCommandPostgres x3 (*updateCommandScope).keptTargetVersions (*updateCommandScope).observeCommandPhysical (*updateCommandScope).readCommandSelection (updateStore).continueUpdateProgress x2 (updateStore).landUpdateOperation (updateStore).prepareUpdateMoveTicket (updateStore).settleUpdateCustody commandEvidence x2 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep updateForwardArm updateOperation
+	(*updateCommandScope).forwardCommandUpdate (*updateCommandScope).finishCommandForward (*updateCommandScope).withCommandRead (updateStore).readUpdateForwardBudgetRoom x4
+	(*updateCommandScope).finishCommandForward (*Cell).readUpdateOpening (*updateCommandScope).departCommandPostgres x3 (*updateCommandScope).keptTargetVersions (*updateCommandScope).observeCommandPhysical (*updateCommandScope).readCommandForwardRoom x3 (*updateCommandScope).readCommandSelection (*updateCommandScope).releaseCommandForwardRoom (updateStore).continueUpdateProgress x2 (updateStore).landUpdateOperation (updateStore).prepareUpdateMoveTicket (updateStore).readUpdateForwardBudgetRoom x4 (updateStore).settleUpdateCustody commandEvidence x2 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep x2 updateForwardArm updateOperation
+	(*updateCommandScope).readCommandForwardRoom (updateStore).inspectUpdateReserve updateOperation
+	(*updateCommandScope).releaseCommandForwardRoom (*updateCommandScope).readCommandForwardRoom (updateStore).readUpdateReserve (updateStore).releaseUpdateReserve (updateStore).shrinkUpdateReserve
 	(*updateCommandScope).departCommandPostgres (updatePGDeparture).checkUpdatePGDepartureFinal (updateStore).departUpdatePostgres
 	(*updateCommandScope).readCommandSelection (updateStore).readUpdateTicketProgress (updateStore).selectCommandSwitch
 	commandEvidence commandSwitch judgeCommandSwitch x2 updateSwitchLater
@@ -1403,6 +1409,7 @@ update_reserve_linux.go
 	(updateStore).clearUpdateReserve (*updateReserveSession).removeReserveFile x3 (*updateReserveSession).reserveEffect x3 (*updateReserveSession).syncReserveWorking (updateStore).withUpdateReserve golang.org/x/sys/unix.Unlinkat
 	(updateStore).createUpdateReserve (*updateReserveSession).allocateReserveFile (*updateReserveSession).reserveEffect (updateStore).withUpdateReserve github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation golang.org/x/sys/unix.Mkdirat openUpdateCapacityEntry publishUpdateReserveRecord readUpdateStoreBytes updateOperation
 	(updateStore).disposeUpdateReserve (updateStore).clearUpdateReserve
+	(updateStore).inspectUpdateReserve (updateStore).withUpdateReserve
 	(updateStore).readUpdateReserve (updateStore).withUpdateReserve
 	(updateStore).releaseUpdateReserve (updateStore).clearUpdateReserve
 	(updateStore).shrinkUpdateReserve (*updateReserveSession).syncReserveWorking (updateStore).withUpdateReserve updateOperation x2

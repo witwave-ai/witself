@@ -447,6 +447,64 @@ func (s updateStore) readUpdateSettlementRoom(ctx context.Context, key updateTxn
 	return s.readUpdateBudgetRoom(updateOperation(ctx), key, due, false, release, nil)
 }
 
+// Forward uses the outstanding step's record budget. Only a recovery start
+// can grow WAL. Its admitted plan bounds that growth even in a fresh holder.
+func (s updateStore) readUpdateForwardBudgetRoom(ctx context.Context, key updateTxnKey, work updateForwardRoomWork) (updateBudgetShortage, error) {
+	var short updateBudgetShortage
+	err := s.withUpdateReserve(ctx, key, false, func(r *updateReserveSession, seen updateReserveState) error {
+		if n, ok := seen.files[updateReserveWorkingName]; seen.phase != updateReserveAbsent && (!ok || n != 0 || seen.ledger != updateReserveRecordName) {
+			return errUpdateReserveInvalid
+		}
+		due := updateForwardRoomDemand(work, r.block, r.approved.SettlementBytes)
+		var err error
+		short, err = readUpdateBudgetVolumeRoom(r, due, seen, false)
+		return err
+	})
+	if err != nil {
+		return updateBudgetShortage{}, err
+	}
+	if !s.checkUpdateStore(ctx) || s.hold.PublicationUnproved() {
+		return updateBudgetShortage{}, errUpdateStoreScope
+	}
+	return short, nil
+}
+
+func updateForwardRoomDemand(work updateForwardRoomWork, block, settlement uint64) updateRecordBudgetUse {
+	blocks := func(bytes uint64) uint64 { return bytes/block + min(bytes%block, 1) }
+	record := blocks(updateStoreMaxBytes)
+	switch work.step {
+	case update.NextAppendCommit, update.NextAppendLanding:
+		return updateRecordBudgetUse{2*record + blocks(65536), 2} // Proof, event, and journal append.
+	case update.NextPublishTicket:
+		return updateRecordBudgetUse{record, 1}
+	case update.NextMoveSource, update.NextSyncSource, update.NextMoveCandidate, update.NextSyncCandidate,
+		update.NextPublishManifest, update.NextAdvanceReference, update.NextSyncReference:
+		var due updateRecordBudgetUse
+		if work.layout == update.NextSourceLayout {
+			due = updateRecordBudgetUse{1, 1} // Retained source directory.
+		}
+		if work.manifest == update.NextOriginal || work.reference == update.NextOriginal {
+			// Visible publications only need syncs on replay.
+			due.blocks += record
+			due.names++
+		}
+		if work.manifest == update.NextOriginal && work.reference == update.NextOriginal {
+			// A first reference can require its own allocation after the
+			// manifest replacement has consumed space.
+			due.blocks += record
+			due.names++
+		}
+		return due
+	case update.NextPersistSQL:
+		return updateRecordBudgetUse{blocks(16 << 10), 1}
+	case update.NextRecoverCandidate:
+		// The plan includes a WAL segment for each funded start. Its
+		// per-start share bounds one segment plus the permit records.
+		return updateRecordBudgetUse{blocks(settlement / update.FundedRecoveryStarts), 4}
+	}
+	return updateRecordBudgetUse{}
+}
+
 func (s updateStore) readUpdateBudgetRoom(ctx context.Context, key updateTxnKey, due updateRecordBudgetUse, beforeAllocation, release bool, measure func(uint64) (updateRecordBudgetUse, error)) (updateBudgetShortage, error) {
 	var short updateBudgetShortage
 	err := s.withUpdateReserve(ctx, key, false, func(r *updateReserveSession, seen updateReserveState) error {
@@ -470,11 +528,8 @@ func (s updateStore) readUpdateBudgetRoom(ctx context.Context, key updateTxnKey,
 				return errUpdateCapacityUnknown
 			}
 		}
-		volume, err := observeUpdateCapacityVolume(r.parent)
-		if err != nil || volume.blockSize != r.block {
-			return errUpdateCapacityUnknown
-		}
-		short, err = calculateUpdateBudgetShortage(volume, due, seen, release)
+		var err error
+		short, err = readUpdateBudgetVolumeRoom(r, due, seen, release)
 		return err
 	})
 	if err != nil {
@@ -484,6 +539,14 @@ func (s updateStore) readUpdateBudgetRoom(ctx context.Context, key updateTxnKey,
 		return updateBudgetShortage{}, errUpdateStoreScope
 	}
 	return short, nil
+}
+
+func readUpdateBudgetVolumeRoom(r *updateReserveSession, due updateRecordBudgetUse, seen updateReserveState, release bool) (updateBudgetShortage, error) {
+	volume, err := observeUpdateCapacityVolume(r.parent)
+	if err != nil || volume.blockSize != r.block {
+		return updateBudgetShortage{}, errUpdateCapacityUnknown
+	}
+	return calculateUpdateBudgetShortage(volume, due, seen, release)
 }
 
 func calculateUpdateBudgetShortage(volume updateCapacityVolume, due updateRecordBudgetUse, seen updateReserveState, release bool) (updateBudgetShortage, error) {

@@ -131,6 +131,8 @@ var hostEffectOpenByFile = map[string]string{
 		checkUpdateWorkRoom
 		readUpdateSettlementRoom
 		readUpdateBudgetRoom
+		readUpdateForwardBudgetRoom
+		readUpdateBudgetVolumeRoom
 	`,
 	updateCandidateSourceFile: "keptCommandCold measureCommandTarget closeCommandCandidate readCommandMigrationCopy",
 	"update_claim.go":         "updateStageClaimPath",
@@ -267,7 +269,7 @@ var hostEffectOpenByFile = map[string]string{
 	`,
 	"update_prefix_linux.go":     "readUpdateOpening normalizeCommandOpening settleCommandOpening",
 	updateDiscardFile:            "readCommandSwitchPreparation withCommandAbortStep selectCommandSwitch",
-	updateForwardSourceFile:      "forwardCommandUpdate departCommandPostgres readCommandSelection",
+	updateForwardSourceFile:      "forwardCommandUpdate departCommandPostgres readCommandSelection readCommandForwardRoom releaseCommandForwardRoom",
 	updateStatusSourceFile:       "readUpdateStatusRecords",
 	"update_private_pg_linux.go": "updatePrivatePGOrigin updatePrivatePGLaunchedHere",
 	"update_process_linux.go":    "updateProcessHolds",
@@ -300,6 +302,7 @@ var hostEffectOpenByFile = map[string]string{
 		pinReserveFile
 		reserveFileBytes
 		readUpdateReserve
+		inspectUpdateReserve
 		syncReserveWorking
 		removeReserveFile
 		releaseUpdateReserve
@@ -379,6 +382,7 @@ var hostEffectOpenEdges = []hostEffectEdge{
 	{hostEffectName{"update_reference.go", "currentUpdateReference"}, "readUpdateReapInventory"},
 	{hostEffectName{updateSettlementSourceFile, "settleCommandUpdate"}, "finishCommandUpdate"},
 	{hostEffectName{updateForwardSourceFile, "forwardCommandUpdate"}, "finishCommandForward"},
+	{hostEffectName{updateForwardSourceFile, "releaseCommandForwardRoom"}, "shrinkUpdateReserve"},
 	{hostEffectName{"update_evidence.go", "readUpdateIdleEvidence"}, "readUpdateReapInventory"},
 }
 

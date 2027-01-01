@@ -82,13 +82,13 @@ type Settlement struct {
 }
 
 // Forwarded answers one call of Forward. Step and Reason are the judge's answer
-// to the reading of this call. Cause is the one of Physical, for reporting only.
+// to this reading. Cause reports a physical finding or the ticket room refusal.
 type Forwarded struct {
 	Step     update.NextStep
 	Reason   update.NextReason
 	Cause    error
 	Changed  bool     // This call made an effect.
-	Shortage Shortage // The room that the step lacked. It then made no effect.
+	Shortage Shortage // Room still missing, including after a working-space return.
 	Held     bool     // Not even the whole remaining reserve makes room for the step.
 }
 

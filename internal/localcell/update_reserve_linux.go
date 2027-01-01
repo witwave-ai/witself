@@ -278,6 +278,12 @@ func (s updateStore) readUpdateReserve(ctx context.Context, key updateTxnKey) (u
 	return seen, err
 }
 
+func (s updateStore) inspectUpdateReserve(ctx context.Context, key updateTxnKey) (updateReserveState, error) {
+	seen := updateReserveState{phase: updateReserveInvalid}
+	err := s.withUpdateReserve(ctx, key, false, func(_ *updateReserveSession, observed updateReserveState) error { seen = observed; return nil })
+	return seen, err
+}
+
 func (s updateStore) createUpdateReserve(ctx context.Context, key updateTxnKey, blockSize, workingBytes, settlementBytes uint64) error {
 	if s.heldByStartingHost() {
 		return errUpdateStartingHost

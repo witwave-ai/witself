@@ -815,13 +815,19 @@ func updateNextForwardReference(path, owner, name string) bool {
 		return name == "NextStep" || name == "NextReason"
 	case path == updateForwardFile && owner == "(*updateCommandScope).forwardCommandUpdate":
 		return name == "NextFacts"
+	case path == updateForwardFile && owner == "updateForwardRoomWork":
+		return name == "NextStep" || name == "NextLayout" || name == "NextVersion"
 	case path == updateForwardFile && owner == updateForwardOwner:
 		return slices.Contains([]string{"NextFacts", "NextUpdateStep", "NextCommand", "NextUnfinished", "NextAppendCommit", "NextEndRestricted",
-			"NextEndPrivatePG", "NextRestoreSettings", "NextPublishTicket", "NextMoveSource", "NextAppendLanding"}, name)
+			"NextEndPrivatePG", "NextRestoreSettings", "NextPublishTicket", "NextMoveSource", "NextAppendLanding", "NextReleaseReserve", "NextExact"}, name)
 	case path == updateForwardFile && owner == "updateForwardArm":
 		return slices.Contains([]string{"NextStep", "NextSelection", "NextCommit", "NextUnfinished", "NextAppendCommit", "NextEndRestricted",
 			"NextEndPrivatePG", "NextRestoreSettings", "NextPublishTicket", "NextMoveSource", "NextSyncSource", "NextMoveCandidate", "NextSyncCandidate",
-			"NextPublishManifest", "NextAdvanceReference", "NextSyncReference", "NextAppendLanding"}, name)
+			"NextPublishManifest", "NextAdvanceReference", "NextSyncReference", "NextAppendLanding", "NextReleaseReserve"}, name)
+	case path == updateForwardBudgetFile && owner == "updateForwardRoomDemand":
+		return slices.Contains([]string{"NextAppendCommit", "NextAppendLanding", "NextPublishTicket", "NextMoveSource", "NextSyncSource",
+			"NextMoveCandidate", "NextSyncCandidate", "NextPublishManifest", "NextAdvanceReference", "NextSyncReference", "NextSourceLayout",
+			"NextOriginal", "NextPersistSQL", "NextRecoverCandidate"}, name)
 	default:
 		return false
 	}
@@ -1131,18 +1137,26 @@ func TestUpdateForwardNextReferenceFixtures(t *testing.T) {
 		{updateCommandPortLocal, "Forwarded", "NextFacts", false},
 		{updateForwardFile, entrance, "NextFacts", true},
 		{updateForwardFile, entrance, "NextUpdateStep", false},
+		{updateForwardFile, "updateForwardRoomWork", "NextStep", true},
+		{updateForwardFile, "updateForwardRoomWork", "NextLayout", true},
+		{updateForwardFile, "updateForwardRoomWork", "NextVersion", true},
+		{updateForwardFile, "updateForwardRoomWork", "NextCommit", false},
 		{updateForwardFile, updateForwardOwner, "NextUpdateStep", true},
 		{updateForwardFile, updateForwardOwner, "NextAppendLanding", true},
+		{updateForwardFile, updateForwardOwner, "NextReleaseReserve", true},
+		{updateForwardFile, updateForwardOwner, "NextExact", true},
 		{updateForwardFile, updateForwardOwner, "NextRecordAbort", false},
 		{updateForwardFile, updateForwardOwner, "NextWriteEntry", false},
 		{updateForwardFile, updateForwardOwner, "NextHost", false},
 		{updateForwardFile, arm, "NextCommit", true},
 		{updateForwardFile, arm, "NextSyncReference", true},
 		{updateForwardFile, arm, "NextUpdateStep", false},
-		{updateForwardFile, arm, "NextReleaseReserve", false},
+		{updateForwardFile, arm, "NextReleaseReserve", true},
 		{updateForwardFile, arm, "NextPersistSQL", false},
 		{updateForwardFile, "(*updateCommandScope).departCommandPostgres", "NextEndRestricted", false},
 		{updateSettlementFile, updateForwardOwner, "NextUpdateStep", false},
+		{updateForwardBudgetFile, "updateForwardRoomDemand", "NextRecoverCandidate", true},
+		{updateForwardBudgetFile, "updateForwardRoomDemand", "NextReleaseReserve", false},
 	} {
 		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextForwardReference(row.path, row.owner, row.name); got != row.allowed {
@@ -1786,7 +1800,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != pairBudget && path != reserve
 					case "FundedRecoveryStarts":
 						referenced = (path != pairBudget || owner != "FundedRecoveryStarts") &&
-							(path != localBudget || owner != "measureUpdateRecordBudget")
+							(path != localBudget || owner != "measureUpdateRecordBudget" && owner != "updateForwardRoomDemand")
 					case "MoveSourceExact", "MoveSourceDiffers":
 						ticketState := path == "internal/localcell/update_ticket_linux.go" && owner == "(updateStore).proveUpdateTicketData"
 						landingState := path == "internal/localcell/update_land_linux.go" && owner == "(updateLanding).observeUpdateLand" && id.Name == "MoveSourceDiffers"
@@ -1843,7 +1857,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != host || owner != "withUpdateHost") &&
 							(path != progressEvent || owner != "(updateStore).updateEventHeld") &&
-							(path != localBudget || owner != "(updateStore).readUpdateBudgetRoom") &&
+							(path != localBudget || owner != "(updateStore).readUpdateBudgetRoom" && owner != "(updateStore).readUpdateForwardBudgetRoom") &&
 							(path != "internal/localcell/update_progress.go" || owner != "(*Cell).settleUpdateProgress") &&
 							(path != log || owner != "(*updateStore).openUpdateLog") &&
 							(path != updateCommandFile || owner != "(*updateCommandScope).checkCommandScope") &&
@@ -3513,6 +3527,7 @@ const (
 	updateSettlementFile    = "internal/localcell/" + updateSettlementSourceFile
 	updateSettlementTest    = "internal/localcell/update_settle_linux_test.go"
 	updateForwardFile       = "internal/localcell/" + updateForwardSourceFile
+	updateForwardBudgetFile = "internal/localcell/update_budget_linux.go"
 	updateForwardTest       = "internal/localcell/update_forward_linux_test.go"
 	updateCommandSwitchFile = "internal/localcell/" + updateDiscardFile
 	updateCommandSwitchTest = "internal/localcell/update_discard_linux_test.go"

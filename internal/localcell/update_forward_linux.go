@@ -8,6 +8,20 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
 
+type updateForwardRoomReader func(context.Context, updateTxnKey, updateForwardRoomWork) (updateBudgetShortage, error)
+
+type updateForwardRoomWork struct {
+	step                update.NextStep
+	layout              update.NextLayout
+	manifest, reference update.NextVersion
+}
+
+type updateForwardReadings struct {
+	census   processCensusReader
+	ticket   updateForwardRoomReader
+	shortage updateForwardRoomReader
+}
+
 func (s *updateCommandScope) forwardCommandUpdate(ctx context.Context, subject port.Subject, given update.NextFacts, shortage port.Shortage,
 	judge func(port.Switch) (update.HandoffSelection, error)) (port.Forwarded, error) {
 	if judge == nil {
@@ -16,7 +30,8 @@ func (s *updateCommandScope) forwardCommandUpdate(ctx context.Context, subject p
 	var forwarded port.Forwarded
 	err := s.withCommandRead(ctx, func() error {
 		var err error
-		forwarded, err = s.finishCommandForward(ctx, subject, given, shortage, judge, processCensusProc{})
+		read := updateForwardReadings{census: processCensusProc{}, ticket: s.store.readUpdateForwardBudgetRoom, shortage: s.store.readUpdateForwardBudgetRoom}
+		forwarded, err = s.finishCommandForward(ctx, subject, given, shortage, judge, read)
 		return err
 	})
 	if err != nil {
@@ -39,11 +54,11 @@ func (s *updateCommandScope) forwardCommandUpdate(ctx context.Context, subject p
 //   - A lost selected database and a fourth arrangement hold, and a departure
 //     without its proof is unfinished. Both come back without an effect.
 func (s *updateCommandScope) finishCommandForward(ctx context.Context, named port.Subject, given update.NextFacts, shortage port.Shortage,
-	judge func(port.Switch) (update.HandoffSelection, error), census processCensusReader) (port.Forwarded, error) {
+	judge func(port.Switch) (update.HandoffSelection, error), readings updateForwardReadings) (port.Forwarded, error) {
 	if given.Asker == update.NextCommand && s.store.heldByStartingHost() {
 		return port.Forwarded{}, errUpdateStartingHost
 	}
-	physical, err := s.observeCommandPhysical(ctx, named, given.Selection, shortage, census)
+	physical, err := s.observeCommandPhysical(ctx, named, given.Selection, shortage, readings.census)
 	if err != nil {
 		return port.Forwarded{}, err
 	}
@@ -60,9 +75,18 @@ func (s *updateCommandScope) finishCommandForward(ctx context.Context, named por
 		forwarded.Shortage, forwarded.Held = shortage, true
 		return forwarded, nil
 	}
-	// The one place that asks for room. LC-L2-FORWARDROOM1 fills it, for the
-	// ticket too. Until then each arm takes its step without the question.
-	room := func(context.Context) error { return nil }
+	work := updateForwardRoomWork{forwarded.Step, facts.Layout, facts.Manifest, facts.Reference}
+	switch arm {
+	case update.NextAppendCommit, update.NextMoveSource, update.NextAppendLanding:
+		key := updateTxnKey{s.store.scope.InstallationID, named.ID, named.Generation}
+		forwarded.Shortage, err = s.readCommandForwardRoom(ctx, key, work, readings.shortage)
+		if err != nil {
+			return port.Forwarded{}, err
+		}
+		if forwarded.Shortage != (port.Shortage{}) {
+			return forwarded, nil
+		}
+	}
 
 	opening, err := s.store.cell.readUpdateOpening(ctx, s.store, s.opening)
 	if err != nil {
@@ -90,7 +114,22 @@ func (s *updateCommandScope) finishCommandForward(ctx context.Context, named por
 		var stopped updatePGStopResult
 		if stopped, err = s.departCommandPostgres(ctx, key, read, false); err == nil {
 			postgresql, server, worker := s.keptTargetVersions()
+			room := func(ctx context.Context) error {
+				missing, err := s.readCommandForwardRoom(ctx, key, work, readings.ticket)
+				if err == nil && missing != (port.Shortage{}) {
+					return errUpdateTicketRoom
+				}
+				return err
+			}
 			_, err = s.store.prepareUpdateMoveTicket(ctx, key, stopped.allGone, [3]string{postgresql, server, worker}, room)
+		}
+		if err == errUpdateTicketRoom {
+			forwarded.Cause = err
+			forwarded.Shortage, err = s.readCommandForwardRoom(ctx, key, work, readings.shortage)
+			if err != nil {
+				return port.Forwarded{}, err
+			}
+			return forwarded, nil
 		}
 	case update.NextMoveSource:
 		receipt, landErr := s.store.landUpdateOperation(ctx, key, func() (updateTxnSelection, error) { return read(ctx) }, updateLandHooks{})
@@ -104,8 +143,59 @@ func (s *updateCommandScope) finishCommandForward(ctx context.Context, named por
 		receipt := s.landing
 		s.mu.Unlock()
 		err = s.store.continueUpdateProgress(ctx, key, 18, nil, commandEvidence(named, judge), receipt)
+	case update.NextReleaseReserve:
+		// The reserve rule masks the pending step. Use the same facts to
+		// recover its demand without using that answer to perform an effect.
+		facts.Reserve = update.NextExact
+		work.step, _ = update.NextUpdateStep(facts)
+		return s.releaseCommandForwardRoom(ctx, key, work, readings.shortage, forwarded)
 	}
 	if err != nil {
+		return port.Forwarded{}, err
+	}
+	forwarded.Changed = true
+	return forwarded, nil
+}
+
+// readCommandForwardRoom runs inside the existing held reading. A nonempty
+// working file calls for a full return before measuring the remaining demand.
+func (s *updateCommandScope) readCommandForwardRoom(ctx context.Context, key updateTxnKey, work updateForwardRoomWork, read updateForwardRoomReader) (port.Shortage, error) {
+	ctx = updateOperation(ctx)
+	seen, err := s.store.inspectUpdateReserve(ctx, key)
+	if err != nil {
+		return port.Shortage{}, err
+	}
+	if size := seen.files[updateReserveWorkingName]; size != 0 {
+		return port.Shortage{Bytes: size}, nil
+	}
+	missing, err := read(ctx, key, work)
+	return port.Shortage(missing), err
+}
+
+func (s *updateCommandScope) releaseCommandForwardRoom(ctx context.Context, key updateTxnKey, work updateForwardRoomWork,
+	read updateForwardRoomReader, forwarded port.Forwarded) (port.Forwarded, error) {
+	seen, err := s.store.readUpdateReserve(ctx, key)
+	if err != nil {
+		return port.Forwarded{}, err
+	}
+	if seen.files[updateReserveWorkingName] != 0 {
+		if err := s.store.shrinkUpdateReserve(ctx, key, seen.record.WorkingBytes); err != nil {
+			return port.Forwarded{}, err
+		}
+		forwarded.Changed = true
+	}
+	missing, err := s.readCommandForwardRoom(ctx, key, work, read)
+	if err != nil {
+		return port.Forwarded{}, err
+	}
+	if missing == (port.Shortage{}) {
+		return forwarded, nil
+	}
+	if err := s.store.releaseUpdateReserve(ctx, key, updateReserveForward, missing.Bytes, missing.Inodes); err != nil {
+		if err == errUpdateReserveInsufficient {
+			forwarded.Shortage, forwarded.Held = missing, true
+			return forwarded, nil
+		}
 		return port.Forwarded{}, err
 	}
 	forwarded.Changed = true
@@ -121,7 +211,7 @@ func updateForwardArm(step update.NextStep, selection update.NextSelection) upda
 	}
 	switch step {
 	case update.NextAppendCommit, update.NextEndRestricted, update.NextEndPrivatePG,
-		update.NextRestoreSettings, update.NextPublishTicket, update.NextAppendLanding:
+		update.NextRestoreSettings, update.NextPublishTicket, update.NextAppendLanding, update.NextReleaseReserve:
 		return step
 	case update.NextMoveSource, update.NextSyncSource, update.NextMoveCandidate, update.NextSyncCandidate,
 		update.NextPublishManifest, update.NextAdvanceReference, update.NextSyncReference:

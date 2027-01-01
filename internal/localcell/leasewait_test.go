@@ -230,6 +230,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*updateCommandScope).readCommandPhysical", "(*updateCommandScope).observeCommandPhysical", "(*updateCommandScope).readClosedUpdateDirection", "(*updateDisposalSession).readUpdatePhysicalTerminal",
 	"(*updateCommandScope).settleCommandUpdate", "(*updateCommandScope).finishCommandUpdate",
 	"(*updateCommandScope).forwardCommandUpdate", "(*updateCommandScope).finishCommandForward", "(*updateCommandScope).departCommandPostgres", "(*updateCommandScope).readCommandSelection",
+	"(*updateCommandScope).readCommandForwardRoom", "(*updateCommandScope).releaseCommandForwardRoom", "(updateStore).readUpdateForwardBudgetRoom", "(updateStore).inspectUpdateReserve",
 	"(*updateCommandScope).readCommandSwitch", "(updateStore).readCommandSwitchPreparation", "(updateStore).selectCommandSwitch",
 	"(*Cell).ReadUpdateStatus", "(*Cell).readUpdateStatusOnce", "(*Cell).readUpdateStatusRecords", "(*Cell).updateStatusServer", "(*updateCommandScope).readCommandFinal",
 	"(*updateDisposalSession).readUpdatePhysicalData", "(*updateDisposalSession).readUpdatePhysicalLayout", "(*updateDisposalSession).readUpdatePhysicalCandidate",
@@ -588,6 +589,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_reserve_linux.go:(*updateReserveSession).pinReserveFile":  "reserveEffect",
 	"update_reserve_linux.go:(updateStore).useUpdateReserve":          "checkUpdateStore observeReserve readUpdatePreparationSet reserveEffect reserveEffect",
 	"update_reserve_linux.go:(updateStore).withUpdateReserve":         "useUpdateReserve withUpdateOperation",
+	"update_reserve_linux.go:(updateStore).inspectUpdateReserve":      "withUpdateReserve",
 	"update_store.go:(updateStore).withUpdateOperation":               "checkUpdateStore",
 	"update_cold_linux.go:(*Cell).readUpdateColdPGTree":               "readUpdatePGControl walkUpdateColdPG",
 	"update_cold_linux.go:(updateColdWitness).measureUpdatePGSource":  "checkUpdateColdHolds checkUpdateColdHolds readUpdateColdPGTree",
@@ -617,6 +619,7 @@ var leaseWaitServiceCalls = map[string]string{
 	leaseWaitBudgetWork:                                                    "readUpdateBudgetRoom withCommandRead",
 	leaseWaitBudgetSettlement:                                              "readUpdateBudgetRoom",
 	leaseWaitBudgetRoom:                                                    "checkUpdateStore withUpdateReserve",
+	leaseWaitBudgetForward:                                                 "checkUpdateStore withUpdateReserve",
 	"update_budget_linux.go:measureUpdateBudgetVolume":                     "measureUpdateCapacityTree",
 	"update_capacity.go:measureUpdateCapacityTree":                         "walkUpdateCapacityTree walkUpdateCapacityTree",
 	"update_capacity.go:walkUpdateCapacityTree":                            "walkUpdateCapacityTree",
@@ -744,10 +747,12 @@ var leaseWaitServiceCalls = map[string]string{
 	updateSettlementSourceFile + ":(*updateCommandScope).settleCommandUpdate": "finishCommandUpdate withCommandRead",
 	leaseWaitSettlementSite: "advanceUpdateTerminal disposeUpdateReserve observeCommandPhysical readUpdateOpening",
 
-	leaseWaitForwardSite + "forwardCommandUpdate":  "finishCommandForward withCommandRead",
-	leaseWaitForwardSite + "finishCommandForward":  "continueUpdateProgress continueUpdateProgress departCommandPostgres departCommandPostgres departCommandPostgres landUpdateOperation observeCommandPhysical prepareUpdateMoveTicket readCommandSelection readUpdateOpening settleUpdateCustody",
-	leaseWaitForwardSite + "departCommandPostgres": "departUpdatePostgres withUpdateForwardPG",
-	leaseWaitForwardSite + "readCommandSelection":  "readUpdateTicketProgress selectCommandSwitch",
+	leaseWaitForwardSite + "forwardCommandUpdate":      "finishCommandForward withCommandRead",
+	leaseWaitForwardSite + "finishCommandForward":      "continueUpdateProgress continueUpdateProgress departCommandPostgres departCommandPostgres departCommandPostgres landUpdateOperation observeCommandPhysical prepareUpdateMoveTicket readCommandForwardRoom readCommandForwardRoom readCommandForwardRoom readCommandSelection readUpdateOpening releaseCommandForwardRoom settleUpdateCustody",
+	leaseWaitForwardSite + "readCommandForwardRoom":    "inspectUpdateReserve",
+	leaseWaitForwardSite + "releaseCommandForwardRoom": "readCommandForwardRoom readUpdateReserve releaseUpdateReserve shrinkUpdateReserve",
+	leaseWaitForwardSite + "departCommandPostgres":     "departUpdatePostgres withUpdateForwardPG",
+	leaseWaitForwardSite + "readCommandSelection":      "readUpdateTicketProgress selectCommandSwitch",
 
 	"update_recovery_source_linux.go:(*updateCommandScope).readUpdateRecoverySource":          "withCommandRead withUpdateOperation",
 	"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource":    "observeUpdateStoppedProcesses readMaintenanceFence readUpdatePreparationSet readUpdateTerminal",
@@ -989,6 +994,9 @@ const (
 	leaseWaitBudgetWork        = leaseWaitBudgetFile + ":(*updateCommandScope).checkUpdateWorkRoom"
 	leaseWaitBudgetSettlement  = leaseWaitBudgetFile + ":(updateStore).readUpdateSettlementRoom"
 	leaseWaitBudgetRoom        = leaseWaitBudgetFile + ":(updateStore).readUpdateBudgetRoom"
+	leaseWaitBudgetForward     = leaseWaitBudgetFile + ":(updateStore).readUpdateForwardBudgetRoom"
+	leaseWaitBudgetOpen        = "s.withUpdateReserve(ctx, key, false, func(r *updateReserveSession, seen updateReserveState) error {\n\t\tif beforeAllocation {"
+	leaseWaitBudgetCheck       = "\n\t\treturn err\n\t})\n\tif err != nil {\n\t\treturn updateBudgetShortage{}, err\n\t}\n\tif !s.checkUpdateStore(ctx)"
 )
 
 // List the immediate destination of every OPERATION read in source order.
@@ -1044,6 +1052,7 @@ var leaseWaitUpdateContextReaders = map[string]string{
 	"update_terminal.go:(updateStore).advanceUpdateTerminal":         "ctx = updateOperation(ctx)",
 	leaseWaitSettlementSite:                                          "ctx = updateOperation(ctx)",
 	leaseWaitForwardSite + "finishCommandForward":                    "ctx = updateOperation(ctx)",
+	leaseWaitForwardSite + "readCommandForwardRoom":                  "ctx = updateOperation(ctx)",
 	"update_witness_linux.go:(updateStore).publishUpdateCopyWitness": "c.ctx = updateOperation(c.ctx)",
 }
 
@@ -1070,6 +1079,9 @@ var leaseWaitUpdateContextPins = map[string][]string{
 	leaseWaitBudgetRoom: {
 		`s.withUpdateReserve(ctx, key, false,`,
 		`tree, err := measure(r.block)`,
+	},
+	leaseWaitBudgetForward: {
+		`, key, false, func(r *updateReserveSession, seen updateReserveState)`,
 	},
 	"update_custody_linux.go:(updateStore).settleUpdateCustody": {
 		`c := updateCopySession{ctx: ctx,`,
@@ -1672,6 +1684,9 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		`if err := ctx.Err(); err != nil { return err }
 		return r.syncReserveWorking(updateOperation(ctx), size, want)`,
 	},
+	"update_reserve_linux.go:(updateStore).inspectUpdateReserve": {
+		`, key, false, func(_ *updateReserveSession, observed updateReserveState)`,
+	},
 	"update_store.go:(updateStore).checkReadUpdateStore": {
 		`if s.cell == nil || s.hold == nil || !s.checkStartingHold() { return false }`,
 		`if !missingUpdateColdHold(s.installation) && s.installation.RevalidateInstallation(operation, s.scope.Root) != nil {
@@ -1745,6 +1760,9 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		if settlement.Step == update.NextDisposeReserve {`,
 	},
 	leaseWaitForwardSite + "finishCommandForward": {
+		`if forwarded.Shortage != (port.Shortage{}) { return forwarded, nil }
+		}
+		opening, err := s.store.cell.readUpdateOpening(`,
 		`if err := ctx.Err(); err != nil { return port.Forwarded{}, err }
 		ctx = updateOperation(ctx)
 		key := opening.subject.key`,
@@ -1903,6 +1921,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
 	"update_port_linux.go:(*Cell).WithCommandUpdate":                 38,
+	leaseWaitForwardSite + "forwardCommandUpdate":                    2,
 	updateDiscardFile + ":(*updateCommandScope).decideCommandAbort":  1,
 	updateDiscardFile + ":(*updateCommandScope).backOutCommandAbort": 1,
 	updateDiscardFile + ":(*updateCommandScope).releaseCommandAbort": 1,
@@ -2295,6 +2314,12 @@ func leaseWaitTyped(index int, sources map[string]string, row *sourceParses) (ca
 						own = leaseWaitUpdateSelectedContext(info, holder, call, "operation := updateOperation(ctx)", "operation = updateOperation(s.ctx)")
 					case "update_port_linux.go:(*Cell).WithCommandUpdate/admitUpdateCold", leaseWaitForwardSite + "finishCommandForward/readCommandSelection":
 						own = false
+						for node := range ast.Preorder(holder.Body) {
+							if literal, ok := node.(*ast.FuncLit); ok && literal.Pos() < call.Pos() && call.End() < literal.End() {
+								own = leaseWaitOwnTyped(info, &ast.FuncDecl{Type: literal.Type}, args) && !leaseWaitExposed(info, literal, args)
+							}
+						}
+					case leaseWaitForwardSite + "finishCommandForward/readCommandForwardRoom":
 						for node := range ast.Preorder(holder.Body) {
 							if literal, ok := node.(*ast.FuncLit); ok && literal.Pos() < call.Pos() && call.End() < literal.End() {
 								own = leaseWaitOwnTyped(info, &ast.FuncDecl{Type: literal.Type}, args) && !leaseWaitExposed(info, literal, args)
@@ -2822,6 +2847,7 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		"update_target_linux.go:withUpdateTargetPostgres:reader":                  "checkpointContextReader{ctx: ctx, reader: f}",
 		updateDiscardFile + ":withCommandAbortStep:step":                          leaseWaitCommandAbortStepCall,
 		updateForwardSourceFile + ":finishCommandForward:read":                    "return read(ctx)",
+		updateForwardSourceFile + ":readCommandForwardRoom:measure":               "missing, err := read(ctx, key, work)",
 		updateStatusSourceFile + ":readUpdateStatusRecords:judge":                 "judge(ctx, shown)",
 		updateStatusSourceFile + ":readUpdateStatusRecords:ask":                   "ask(ctx, prep.Initial.Counter, input, progress)",
 		updateStatusSourceFile + ":readUpdateStatusRecords:revision":              "revision(ctx)",
@@ -3620,8 +3646,10 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			[]string{"lease_wait_update_context:" + leaseWaitBudgetApproval}},
 		{"budget_settlement_uses_work", leaseWaitBudgetFile, "s.readUpdateBudgetRoom(updateOperation(ctx),", "s.readUpdateBudgetRoom(ctx,",
 			[]string{"lease_wait_update_context:" + leaseWaitBudgetSettlement}},
-		{"budget_reserve_reader_syncs", leaseWaitBudgetFile, "s.withUpdateReserve(ctx, key, false,", "s.withUpdateReserve(ctx, key, true,",
+		{"budget_reserve_reader_syncs", leaseWaitBudgetFile, leaseWaitBudgetOpen, strings.Replace(leaseWaitBudgetOpen, "false", "true", 1),
 			[]string{"lease_wait_update_context:" + leaseWaitBudgetRoom}},
+		{"forward_reserve_observer_syncs", "update_reserve_linux.go", "s.withUpdateReserve(ctx, key, false, func(_ *updateReserveSession, observed updateReserveState)", "s.withUpdateReserve(ctx, key, true, func(_ *updateReserveSession, observed updateReserveState)",
+			[]string{"lease_wait_update_context:update_reserve_linux.go:(updateStore).inspectUpdateReserve"}},
 		{"budget_stage_uses_unproved_unit", leaseWaitBudgetFile, "tree, err := measure(r.block)", "tree, err := measure(1)",
 			[]string{"lease_wait_update_context:" + leaseWaitBudgetRoom}},
 		{"budget_reserve_working_opens_writable", "update_reserve_linux.go", "openUpdateCapacityEntry(r.dir, name, unix.O_RDONLY|", "openUpdateCapacityEntry(r.dir, name, unix.O_RDWR|",
@@ -3928,8 +3956,8 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"budget_approval_detached", leaseWaitBudgetFile, "s.measureUpdateBudgetWith(ctx, installation, admission, func(", "s.measureUpdateBudgetWith(context.Background(), installation, admission, func(", "lease_wait_live:" + leaseWaitBudgetApproval},
 		{"budget_work_scope_detached", leaseWaitBudgetFile, "return s.withCommandRead(ctx,", "return s.withCommandRead(context.Background(),", "lease_wait_live:" + leaseWaitBudgetWork},
 		{"budget_work_reader_detached", leaseWaitBudgetFile, "s.store.readUpdateBudgetRoom(ctx,", "s.store.readUpdateBudgetRoom(context.Background(),", "lease_wait_live:" + leaseWaitBudgetWork},
-		{"budget_reserve_read_detached", leaseWaitBudgetFile, "s.withUpdateReserve(ctx, key, false,", "s.withUpdateReserve(context.Background(), key, false,", "lease_wait_live:" + leaseWaitBudgetRoom},
-		{"budget_reserve_hold_detached", leaseWaitBudgetFile, "s.checkUpdateStore(ctx)", "s.checkUpdateStore(context.Background())", "lease_wait_live:" + leaseWaitBudgetRoom},
+		{"budget_reserve_read_detached", leaseWaitBudgetFile, leaseWaitBudgetOpen, strings.Replace(leaseWaitBudgetOpen, "(ctx,", "(context.Background(),", 1), "lease_wait_live:" + leaseWaitBudgetRoom},
+		{"budget_reserve_hold_detached", leaseWaitBudgetFile, "readUpdateBudgetVolumeRoom(r, due, seen, release)" + leaseWaitBudgetCheck, "readUpdateBudgetVolumeRoom(r, due, seen, release)" + strings.Replace(leaseWaitBudgetCheck, "(ctx)", "(context.Background())", 1), "lease_wait_live:" + leaseWaitBudgetRoom},
 		{"budget_installation_tree_detached", "update_budget_linux.go", "measureUpdateCapacityTree(ctx, root,", "measureUpdateCapacityTree(context.Background(), root,", "lease_wait_live:update_budget_linux.go:measureUpdateBudgetVolume"},
 		{"budget_private_tree_detached", "update_copy_linux.go", "measureUpdateCapacityTree(ctx, root,", "measureUpdateCapacityTree(context.Background(), root,", "lease_wait_live:update_copy_linux.go:measureUpdateCopy"},
 		{"capacity_first_walk_detached", "update_capacity.go", "walkUpdateCapacityTree(ctx, root, name, name, blockSize, policy, 0, before,", "walkUpdateCapacityTree(context.Background(), root, name, name, blockSize, policy, 0, before,", "lease_wait_live:update_capacity.go:measureUpdateCapacityTree"},
@@ -4083,6 +4111,23 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_forward_step_departure_detached", updateForwardSourceFile, "s.store.departUpdatePostgres(ctx,", "s.store.departUpdatePostgres(context.Background(),", "lease_wait_live:" + leaseWaitForwardSite + "departCommandPostgres"},
 		{"update_forward_step_selection_progress_detached", updateForwardSourceFile, "s.store.readUpdateTicketProgress(ctx,", "s.store.readUpdateTicketProgress(context.Background(),", "lease_wait_live:" + leaseWaitForwardSite + "readCommandSelection"},
 		{"update_forward_step_selection_detached", updateForwardSourceFile, "s.store.selectCommandSwitch(ctx,", "s.store.selectCommandSwitch(context.Background(),", "lease_wait_live:" + leaseWaitForwardSite + "readCommandSelection"},
+		{"update_forward_room_preflight_detached", updateForwardSourceFile, "\n\t\tforwarded.Shortage, err = s.readCommandForwardRoom(ctx, key, work, readings.shortage)", "\n\t\tforwarded.Shortage, err = s.readCommandForwardRoom(context.Background(), key, work, readings.shortage)", "lease_wait_live:" + leaseWaitForwardSite + "finishCommandForward"},
+		{"update_forward_room_ticket_detached", updateForwardSourceFile, "s.readCommandForwardRoom(ctx, key, work, readings.ticket)", "s.readCommandForwardRoom(context.Background(), key, work, readings.ticket)", "lease_wait_live:" + leaseWaitForwardSite + "finishCommandForward"},
+		{"update_forward_room_ticket_shortage_detached", updateForwardSourceFile, "\n\t\t\tforwarded.Shortage, err = s.readCommandForwardRoom(ctx, key, work, readings.shortage)", "\n\t\t\tforwarded.Shortage, err = s.readCommandForwardRoom(context.Background(), key, work, readings.shortage)", "lease_wait_live:" + leaseWaitForwardSite + "finishCommandForward"},
+		{"update_forward_room_release_detached", updateForwardSourceFile, "s.releaseCommandForwardRoom(ctx,", "s.releaseCommandForwardRoom(context.Background(),", "lease_wait_live:" + leaseWaitForwardSite + "finishCommandForward"},
+		{"update_forward_room_inspect_detached", updateForwardSourceFile, "s.store.inspectUpdateReserve(ctx,", "s.store.inspectUpdateReserve(context.Background(),", "lease_wait_live:" + leaseWaitForwardSite + "readCommandForwardRoom"},
+		{"update_forward_room_measure_detached", updateForwardSourceFile, "missing, err := read(ctx, key, work)", "missing, err := read(context.Background(), key, work)", "lease_wait_scope:" + updateForwardSourceFile + ":readCommandForwardRoom:measure"},
+		{"update_forward_room_reserve_detached", updateForwardSourceFile, "s.store.readUpdateReserve(ctx,", "s.store.readUpdateReserve(context.Background(),", "lease_wait_live:" + leaseWaitForwardSite + "releaseCommandForwardRoom"},
+		{"update_forward_room_shrink_detached", updateForwardSourceFile, "s.store.shrinkUpdateReserve(ctx,", "s.store.shrinkUpdateReserve(context.Background(),", "lease_wait_live:" + leaseWaitForwardSite + "releaseCommandForwardRoom"},
+		{"update_forward_room_remeasure_detached", updateForwardSourceFile, "s.readCommandForwardRoom(ctx, key, work, read)", "s.readCommandForwardRoom(context.Background(), key, work, read)", "lease_wait_live:" + leaseWaitForwardSite + "releaseCommandForwardRoom"},
+		{"update_forward_room_pieces_detached", updateForwardSourceFile, "s.store.releaseUpdateReserve(ctx,", "s.store.releaseUpdateReserve(context.Background(),", "lease_wait_live:" + leaseWaitForwardSite + "releaseCommandForwardRoom"},
+		{"update_forward_room_observe_detached", "update_reserve_linux.go", "s.withUpdateReserve(ctx, key, false, func(_ *updateReserveSession, observed updateReserveState)", "s.withUpdateReserve(context.Background(), key, false, func(_ *updateReserveSession, observed updateReserveState)", "lease_wait_live:update_reserve_linux.go:(updateStore).inspectUpdateReserve"},
+		{"update_forward_room_budget_reserve_detached", leaseWaitBudgetFile,
+			"work updateForwardRoomWork) (updateBudgetShortage, error) {\n\tvar short updateBudgetShortage\n\terr := s.withUpdateReserve(ctx,",
+			"work updateForwardRoomWork) (updateBudgetShortage, error) {\n\tvar short updateBudgetShortage\n\terr := s.withUpdateReserve(context.Background(),", "lease_wait_live:" + leaseWaitBudgetForward},
+		{"update_forward_room_budget_store_detached", leaseWaitBudgetFile,
+			"readUpdateBudgetVolumeRoom(r, due, seen, false)" + leaseWaitBudgetCheck,
+			"readUpdateBudgetVolumeRoom(r, due, seen, false)" + strings.Replace(leaseWaitBudgetCheck, "(ctx)", "(context.Background())", 1), "lease_wait_live:" + leaseWaitBudgetForward},
 		{"update_command_selection_detached", updateDiscardFile, "store.selectCommandSwitch(ctx,", "store.selectCommandSwitch(context.Background(),", "lease_wait_live:" + leaseWaitCommandAbortStep},
 		{"update_command_selection_preparation_detached", updateDiscardFile, "s.readCommandSwitchPreparation(ctx, s.cell", "s.readCommandSwitchPreparation(context.Background(), s.cell", "lease_wait_live:" + updateDiscardFile + ":(updateStore).selectCommandSwitch"},
 		{"update_disposal_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).proveDisposalSource"},
@@ -4362,7 +4407,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 					row.name == "command_swept_measure_detached" || row.name == "command_finish_copy_detached" || row.name == "command_cold_source_detached" || row.name == "command_migration_copy_detached" || row.name == "command_candidate_start_detached" ||
 					strings.HasPrefix(row.name, "update_source_admission_") || strings.HasPrefix(row.name, "update_command_cold_") || row.name == "update_admission_reap_detached" || row.name == "update_command_abort_step_detached" ||
 					strings.HasPrefix(row.name, "update_status_") ||
-					strings.HasPrefix(row.name, "update_settle_") || strings.HasPrefix(row.name, "update_forward_step_") || strings.HasPrefix(row.name, "update_command_selection_") || strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
+					strings.HasPrefix(row.name, "update_settle_") || strings.HasPrefix(row.name, "update_forward_step_") || strings.HasPrefix(row.name, "update_forward_room_") || strings.HasPrefix(row.name, "update_command_selection_") || strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
 					strings.HasPrefix(row.name, "update_attempt_") || strings.HasPrefix(row.name, "update_ticket_") ||
 					strings.HasPrefix(row.name, "update_forward_pg_") || row.name == "update_remainder_socket_detached" || strings.HasPrefix(row.name, "update_forward_sql_") ||
