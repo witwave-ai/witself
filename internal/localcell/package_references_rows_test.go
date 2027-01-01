@@ -1616,6 +1616,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "UpdateSession":
 						referenced = (path != session || owner != "WithUpdateSession" && owner != "UpdateSession") &&
 							!updateStageRunReference(path, owner, id.Name) && (path != updateStageCandidateFile || owner != "StageCandidate") &&
+							(path != updateRunCandidateFile || owner != "MigrateTarget") &&
 							(path != updateRunAdmissionFile || owner != "admitUpdate" && owner != "judgeAdmissionError") &&
 							!updateDiscardRunReference(path, owner, id.Name)
 					case "readUpdateTrust":
@@ -3250,6 +3251,8 @@ const (
 	updateRunPrepareTest    = updateRunPath + "prepare_linux_amd64_test.go"
 	updateRunQuiesceFile    = updateRunPath + "quiesce_linux.go"
 	updateRunQuiesceTest    = updateRunPath + "quiesce_linux_test.go"
+	updateRunCandidateFile  = updateRunPath + "candidate_linux.go"
+	updateRunCandidateTest  = updateRunPath + "candidate_linux_test.go"
 	updateRunFactsFile      = updateRunPath + "facts.go"
 	updateRunFactsTest      = updateRunPath + "facts_test.go"
 	updateStageRecordsFile  = updateRunPath + "stage_records.go"
@@ -3345,6 +3348,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
 		path == updateRunQuiesceFile || path == updateRunQuiesceTest ||
+		path == updateRunCandidateFile || path == updateRunCandidateTest ||
 		path == updatePhysicalFile || path == updatePhysicalTest || path == updateReserveTest || path == updateRunFactsFile || path == updateRunFactsTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
@@ -3501,6 +3505,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"run_prepare_test_port_import", updateRunPrepareTest, "import \"" + updateCommandPort + "\"", ""},
 		{"run_quiesce_port_import", updateRunQuiesceFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_quiesce_test_port_import", updateRunQuiesceTest, "import \"" + updateCommandPort + "\"", ""},
+		{"run_candidate_port_import", updateRunCandidateFile, "import \"" + updateCommandPort + "\"", ""},
+		{"run_candidate_test_port_import", updateRunCandidateTest, "import \"" + updateCommandPort + "\"", ""},
+		{"run_candidate_renamed_port_import", updateRunCandidateFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"stage_record_import", updateStageRecordsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_record_test_import", updateStageRecordsTest, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_run_port_import", updateStageRunFile, "import \"" + updateCommandPort + "\"", ""},

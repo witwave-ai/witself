@@ -909,6 +909,127 @@ func TestCopyAndStageCandidate(t *testing.T) {
 	}
 }
 
+// The programs of the target may run only behind a staging without an error,
+// even when the error stands beside a proved S.
+func TestMigrateTargetBehindStaging(t *testing.T) {
+	marked := errors.New("composed stage refusal")
+	for _, row := range []struct {
+		name     string
+		stageErr error
+		lines    int
+		calls    []string
+	}{
+		{"proved-with-error", marked, 9, nil},
+		{"clean", nil, 10, []string{"MeasureTarget", "UseTarget", "StartCandidate", "MigrateCandidate"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := realStageTargetWithRow(t, false)
+			prepareCopyStageColdSource(t, f.cell)
+			work, operation, _, _, _ := updateCancellationContexts(t)
+			withCopiedStageTarget(work, operation, t, f, func(session trust.UpdateSession, local port.Local, req run.StageTargetRequest, copied commandCopyFixture) {
+				anchor := req.Anchor
+				req.Anchor = trust.HandoffAnchor{}
+				digest := func(name string) string { return update.Digest([]byte(name)) }
+				// The signed fixture has one entry for each role and none of these names.
+				stage := session.StageUpdate
+				session.StageUpdate = func(r trust.UpdateStageRequest) (trust.Generation, error) {
+					generation, err := stage(r)
+					generation.Components = slices.Clone(generation.Components)
+					for i := range generation.Components {
+						component := &generation.Components[i].Component
+						component.Inventory = slices.Clone(component.Inventory)
+						for _, name := range map[string][]string{
+							"postgresql": {"postgresql/bin/postgres", "postgresql/bin/pg_controldata"},
+							"server":     {"server/witself-server"},
+							"worker":     {"worker/witself-worker"},
+						}[component.Role] {
+							component.Inventory = append(component.Inventory, trust.InventoryEntry{Path: name, SHA256: digest(name), Executable: true})
+						}
+					}
+					return generation, err
+				}
+				publish := session.PublishStage
+				session.PublishStage = func(observed trust.UpdateObservation, anchor trust.HandoffAnchor, read func() (map[string]update.StageMember, error)) (trust.UpdateSwitchResult, error) {
+					result, err := publish(observed, anchor, read)
+					updateHoldCheck(t, err)
+					return result, row.stageErr
+				}
+
+				program := func(role, name string) port.Program {
+					return port.Program{Path: "payload/" + f.generation + "/" + role + "/" + name, Digest: digest(name)}
+				}
+				programs := port.Programs{
+					PostgreSQL: program("postgresql", "postgresql/bin/postgres"),
+					Server:     program("server", "server/witself-server"),
+					Worker:     program("worker", "worker/witself-worker"),
+				}
+				target := commandTargetTestValues()
+				target.Control = digest("postgresql/bin/pg_controldata")
+				versions := port.Versions{PostgreSQL: target.PostgreSQL, Server: target.Server, Worker: target.Worker}
+				pair := update.Pair{MigrationDigest: digest("migration")}
+				var calls []string
+				record := func(ctx context.Context, name string, got, want any) {
+					calls = append(calls, name)
+					if ctx != work || !reflect.DeepEqual(got, want) {
+						t.Errorf("%s did not receive WORK and its values", name)
+					}
+				}
+				local.MeasureTarget = func(ctx context.Context, got port.Programs) (port.Versions, error) {
+					record(ctx, "MeasureTarget", got, programs)
+					return versions, nil
+				}
+				useTarget := local.UseTarget
+				local.UseTarget = func(ctx context.Context, got port.Target) error {
+					record(ctx, "UseTarget", got, target)
+					return useTarget(ctx, got)
+				}
+				local.StartCandidate = func(ctx context.Context, got port.Program) error {
+					record(ctx, "StartCandidate", got, programs.PostgreSQL)
+					return nil
+				}
+				local.MigrateCandidate = func(ctx context.Context, gotPair update.Pair, got port.Program) error {
+					record(ctx, "MigrateCandidate", []any{gotPair, got}, []any{pair, programs.Server})
+					return nil
+				}
+
+				result, err := run.MigrateTarget(work, session, local, run.MigrateTargetRequest{Stage: req, Pair: pair})
+				if err != row.stageErr || !slices.Equal(calls, row.calls) {
+					t.Fatalf("error %v after the members %v, want %v after %v", err, calls, row.stageErr, row.calls)
+				}
+				staged := result.Stage
+				if staged.Publication.Outcome != trust.UpdateSwitchReplaced || staged.AlreadyStaged || staged.Generation.Name != f.generation {
+					t.Fatal("the answer lost the proved replacement")
+				}
+				observed, err := session.Observe()
+				updateHoldCheck(t, err)
+				if standing := observed.Journal.Generations[f.generation]; standing.State != "staged" || standing.StagingAnchor != anchor {
+					t.Fatal("the handoff journal does not hold the target's row with the accepted anchor")
+				}
+				if log := updateLogObserve(t, f.cell); len(log.lines) != row.lines || log.tornTail {
+					t.Fatalf("the operation has %d progress lines, torn %t; want %d complete lines", len(log.lines), log.tornTail, row.lines)
+				}
+				assertCommandCopyAbsent(t, filepath.Join(copied.dir, "permits"))
+				if row.stageErr != nil {
+					if result.Programs != (port.Programs{}) || result.Versions != (port.Versions{}) {
+						t.Fatal("a refused staging gave programs or version lines")
+					}
+					return
+				}
+				if result.Programs != programs || result.Versions != versions {
+					t.Fatal("the answer lost the programs or the version lines")
+				}
+				// The real setter keeps the first values of this scope and refuses others.
+				other := target
+				other.Worker = "witself-worker v0.0.401"
+				if err := useTarget(work, other); err != errUpdateStoreScope {
+					t.Fatalf("the scope did not keep the target of the driver: %v", err)
+				}
+				updateHoldCheck(t, useTarget(work, target))
+			})
+		})
+	}
+}
+
 func prepareCopyStageColdSource(t *testing.T, c *Cell) {
 	t.Helper()
 	t.Setenv("DSH_HOME", t.TempDir())
@@ -960,6 +1081,7 @@ func withCopiedStageTarget(work, operation context.Context, t *testing.T, f real
 				FinishCopy:         scope.finishCommandCopy,
 				CheckMigrationRoom: scope.checkCommandMigrationRoom,
 				CheckColdSource:    scope.recheckCommandSource,
+				Recovery:           port.Recovery{UseTarget: scope.useCommandTarget},
 			}
 			// The copy fixture binds the working reserve. StageCandidate measures the real tree after the sweep.
 			updateHoldCheck(t, run.CopySource(work, local, func(context.Context, uint64, bool) (uint64, uint64, error) {
