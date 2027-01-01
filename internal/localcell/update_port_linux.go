@@ -85,6 +85,7 @@ func (c *Cell) WithCommandUpdate(
 			MeasureTarget:       scope.measureCommandTarget,
 			StartCandidate:      scope.startCommandCandidate,
 			MigrateCandidate:    scope.migrateCommandCandidate,
+			ProveCandidate:      scope.proveCommandCandidate,
 			Reap:                scope.reapCommandPreparations,
 			Prepare:             scope.prepareCommandUpdate,
 			Open:                scope.openCommandUpdate,

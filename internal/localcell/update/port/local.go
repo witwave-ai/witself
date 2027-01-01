@@ -159,6 +159,26 @@ type Program struct{ Path, Digest string }
 // Programs are the target's three programs that the command starts.
 type Programs struct{ PostgreSQL, Server, Worker Program }
 
+// Published is the classified outcome of one handoff publication.
+// Neither or both marks mean that it is not proved.
+type Published struct{ Replaced, NotReplaced bool }
+
+// Direction is what the switch gate allows after a publication. Zero means stop.
+type Direction struct{ Commit, Forward, GiveUp, Hold bool }
+
+// Round holds one proved candidate for the duration of its callback. The
+// callback may use the trust session. The port allows one reading at a time,
+// so the callback must leave its other members alone.
+type Round struct {
+	Binding      string
+	CheckSource  func(context.Context) error
+	Proof        func(update.SwitchMoment) update.SwitchProof
+	Resolve      func(update.SwitchMoment, Published) Direction
+	Abandon      func() Direction
+	AppendCommit func(context.Context, func(Switch) (update.HandoffSelection, error)) (Shortage, error)
+	Release      func(context.Context) error
+}
+
 // Local provides the local observations and effects scoped to one command callback.
 type Local struct {
 	Recovery
@@ -213,4 +233,8 @@ type Local struct {
 	// MigrateCandidate carries out the one migration with the target's server
 	// program, up to the durable event 12.
 	MigrateCandidate func(context.Context, update.Pair, Program) error
+	// ProveCandidate runs the restricted programs and lends the switch round.
+	// A final scope error replaces the callback's error, even if WORK ended
+	// after the intent and the commit stands. The caller keeps its own results.
+	ProveCandidate func(context.Context, Programs, func(Round) error) error
 }

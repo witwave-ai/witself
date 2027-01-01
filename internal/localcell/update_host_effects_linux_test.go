@@ -18,6 +18,7 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/port"
 	"golang.org/x/sys/unix"
 )
 
@@ -244,6 +245,9 @@ func TestStartingUpdateFirstEffectChecks(t *testing.T) {
 			got, err := scope.readCommandSwitch(t.Context(), updateOpeningObservation{}.Subject)
 			assertStartingUpdateZero(t, got)
 			return err
+		}},
+		{"proveCommandCandidate", func(t *testing.T) error {
+			return scope.proveCommandCandidate(t.Context(), port.Programs{}, nil)
 		}},
 		{"decideCommandAbort", func(t *testing.T) error {
 			return scope.decideCommandAbort(t.Context(), updateOpeningObservation{}.Subject, nil)

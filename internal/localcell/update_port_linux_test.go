@@ -868,6 +868,12 @@ func TestCommandUpdateCandidateMembers(t *testing.T) {
 			{"migrateCommandCandidate", func(l port.Local) any { return l.MigrateCandidate }, func(l port.Local) error {
 				return l.MigrateCandidate(ctx, update.Pair{}, port.Program{})
 			}, errUpdateStoreScope},
+			{"proveCommandCandidate", func(l port.Local) any { return l.ProveCandidate }, func(l port.Local) error {
+				return l.ProveCandidate(ctx, port.Programs{}, func(port.Round) error {
+					t.Fatal("unavailable candidate admitted a switch round")
+					return nil
+				})
+			}, errUpdateStoreScope},
 		}
 		var saved port.Local
 		before := updateHoldTree(t, c)

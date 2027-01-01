@@ -10,6 +10,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/id"
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/port"
 	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 	"golang.org/x/sys/unix"
 )
@@ -334,24 +335,89 @@ func updateHealthProgress(sql update.SQLEvidence, live []byte) (string, []byte, 
 
 func (s updateStore) readUpdateHealthBinding(ctx context.Context, prep updatePreparation, plan updatePlan,
 	subject updateTxnSubject) (binding update.Binding, err error) {
-	log, err := s.cell.readUpdateLog(ctx)
+	scan, err := s.readUpdateHealthProgress(ctx, subject, 16)
 	if err != nil {
 		return binding, err
+	}
+	return updateTxnSwitchBinding(plan.updatePlanIntent(prep), scan), nil
+}
+
+func (s updateStore) readUpdateHealthProgress(ctx context.Context, subject updateTxnSubject, number uint64) (updateTxnScanResult, error) {
+	log, err := s.cell.readUpdateLog(ctx)
+	if err != nil {
+		return updateTxnScanResult{}, err
 	}
 	seen, _, err := s.cell.settleUpdateProgress(ctx, s.hold, log, subject, &s)
 	if err != nil {
-		return binding, err
+		return updateTxnScanResult{}, err
 	}
 	scan, ok := updateTxnScan(subject, seen.progress)
-	if !ok || scan.head.revision != 16 || seen.proposed != (updateTxnEvent{}) || seen.replay != (updateProgressReplay{}) {
-		return binding, errUpdateProgress
+	if !ok || scan.head.revision != number || seen.proposed != (updateTxnEvent{}) || seen.replay != (updateProgressReplay{}) {
+		return updateTxnScanResult{}, errUpdateProgress
 	}
-	return updateTxnSwitchBinding(plan.updatePlanIntent(prep), scan), nil
+	return scan, nil
 }
 
 func bindUpdateHealthProcesses(server, worker, postmaster updateLaunchedProcess, inc updatePGIncarnation,
 	socket *os.File, endpoint, data string) func(context.Context) error {
 	return func(ctx context.Context) error {
 		return checkUpdateHealthProcesses(ctx, server, worker, postmaster, inc, socket, endpoint, data)
+	}
+}
+
+func newUpdateSwitchRound(gate *probe.SwitchGate, permitted func(context.Context) error) port.Round {
+	momentFor := func(moment update.SwitchMoment) probe.LiveMoment {
+		switch moment {
+		case update.SwitchIntent:
+			return probe.BeforeIntent
+		case update.SwitchCommit:
+			return probe.BeforeCommit
+		}
+		return 0
+	}
+	directionFor := func(next probe.SwitchNext) port.Direction {
+		switch next {
+		case probe.SwitchCommit:
+			return port.Direction{Commit: true}
+		case probe.SwitchForward:
+			return port.Direction{Forward: true}
+		case probe.SwitchGiveUp:
+			return port.Direction{GiveUp: true}
+		case probe.SwitchHold:
+			return port.Direction{Hold: true}
+		case probe.SwitchStopHere:
+			return port.Direction{}
+		}
+		return port.Direction{}
+	}
+	return port.Round{
+		Proof: func(moment update.SwitchMoment) update.SwitchProof {
+			if mapped := momentFor(moment); mapped != 0 {
+				return gate.SwitchProof(mapped)
+			}
+			return update.SwitchProof{}
+		},
+		Resolve: func(moment update.SwitchMoment, published port.Published) port.Direction {
+			mapped := momentFor(moment)
+			if mapped == 0 {
+				return port.Direction{}
+			}
+			publication := probe.SwitchUnproved
+			switch published {
+			case port.Published{Replaced: true}:
+				publication = probe.SwitchReplaced
+			case port.Published{NotReplaced: true}:
+				publication = probe.SwitchNotReplaced
+			}
+			return directionFor(gate.Resolve(mapped, publication))
+		},
+		Abandon: func() port.Direction { return directionFor(gate.Abandon()) },
+		Release: func(ctx context.Context) error { return gate.Release(ctx, permitted) },
+	}
+}
+
+func useUpdateSwitchRound(permitted func(context.Context) error, use func(port.Round, update.Binding) error) func(*probe.SwitchGate, update.Binding, updateLaunchedProcess, updateLaunchedProcess) error {
+	return func(gate *probe.SwitchGate, binding update.Binding, _, _ updateLaunchedProcess) error {
+		return use(newUpdateSwitchRound(gate, permitted), binding)
 	}
 }

@@ -76,8 +76,16 @@ func (s *updateCommandScope) finishCommandForward(ctx context.Context, named por
 		return forwarded, nil
 	}
 	work := updateForwardRoomWork{forwarded.Step, facts.Layout, facts.Manifest, facts.Reference}
+	if arm == update.NextAppendCommit {
+		forwarded.Shortage, err = s.appendCommandSwitchCommit(ctx, named, judge, readings.shortage)
+		if err != nil {
+			return port.Forwarded{}, err
+		}
+		forwarded.Changed = forwarded.Shortage == (port.Shortage{})
+		return forwarded, nil
+	}
 	switch arm {
-	case update.NextAppendCommit, update.NextPersistSQL, update.NextRecoverCandidate, update.NextMoveSource, update.NextAppendLanding:
+	case update.NextPersistSQL, update.NextRecoverCandidate, update.NextMoveSource, update.NextAppendLanding:
 		key := updateTxnKey{s.store.scope.InstallationID, named.ID, named.Generation}
 		forwarded.Shortage, err = s.readCommandForwardRoom(ctx, key, work, readings.shortage)
 		if err != nil {
@@ -101,8 +109,6 @@ func (s *updateCommandScope) finishCommandForward(ctx context.Context, named por
 		return s.readCommandSelection(ctx, named, opening.prep, judge)
 	}
 	switch arm {
-	case update.NextAppendCommit:
-		err = s.store.continueUpdateProgress(ctx, key, 17, nil, commandEvidence(named, judge), nil)
 	case update.NextEndRestricted, update.NextEndPrivatePG:
 		_, err = s.departCommandPostgres(ctx, key, read, arm == update.NextEndRestricted)
 	case update.NextPersistSQL:
@@ -171,6 +177,25 @@ func (s *updateCommandScope) finishCommandForward(ctx context.Context, named por
 	}
 	forwarded.Changed = true
 	return forwarded, nil
+}
+
+// appendCommandSwitchCommit shares the event 17 path between the original
+// switch callback and a later holder. Both callers hold the command reading.
+func (s *updateCommandScope) appendCommandSwitchCommit(ctx context.Context, named port.Subject,
+	judge func(port.Switch) (update.HandoffSelection, error), read updateForwardRoomReader) (port.Shortage, error) {
+	key := updateTxnKey{s.store.scope.InstallationID, named.ID, named.Generation}
+	shortage, err := s.readCommandForwardRoom(ctx, key, updateForwardRoomWork{step: update.NextAppendCommit}, read)
+	if err != nil || shortage != (port.Shortage{}) {
+		return shortage, err
+	}
+	opening, err := s.store.cell.readUpdateOpening(ctx, s.store, s.opening)
+	if err != nil {
+		return port.Shortage{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return port.Shortage{}, err
+	}
+	return port.Shortage{}, s.store.continueUpdateProgress(updateOperation(ctx), opening.subject.key, 17, nil, commandEvidence(named, judge), nil)
 }
 
 // readCommandForwardRoom runs inside the existing held reading. A nonempty

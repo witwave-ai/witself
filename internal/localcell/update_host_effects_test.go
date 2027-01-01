@@ -78,6 +78,7 @@ var hostEffectRefusals = []hostEffectCheck{
 	{hostEffectName{"update_stage_port_linux.go", "settleCommandStageTicket"}, "s.store.heldByStartingHost()", "update.StageMember{}, errUpdateStartingHost"},
 	{hostEffectName{"update_stage_port_linux.go", "sweepCommandStageRecord"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_stage_port_linux.go", "writeCommandStageClaim"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
+	{hostEffectName{updateSwitchPortSourceFile, "proveCommandCandidate"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_store.go", "observeUpdatePreparation"}, "s.heldByStartingHost()", "updateTxnUnknown, updatePreparation{}, errUpdateStartingHost"},
 	{hostEffectName{"update_store.go", "publishUpdatePreparation"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_store.go", "spendUpdateGeneration"}, "s.heldByStartingHost()", "0, errUpdateStartingHost"},
@@ -202,7 +203,7 @@ var hostEffectOpenByFile = map[string]string{
 	`,
 	updateFinalFile:              "readCommandFinal",
 	"update_forward_pg_linux.go": "withUpdateForwardPG persistUpdateForwardSQL recoverUpdateForwardPG readUpdateForwardPassword",
-	"update_health_linux.go":     "readUpdateHealthBinding",
+	"update_health_linux.go":     "readUpdateHealthBinding readUpdateHealthProgress",
 	"update_land_step_linux.go":  "landUpdateOperation",
 	"update_log.go": `
 		checkUpdateMaintenancePreparation
@@ -269,7 +270,7 @@ var hostEffectOpenByFile = map[string]string{
 	`,
 	"update_prefix_linux.go":     "readUpdateOpening normalizeCommandOpening settleCommandOpening",
 	updateDiscardFile:            "readCommandSwitchPreparation withCommandAbortStep selectCommandSwitch",
-	updateForwardSourceFile:      "forwardCommandUpdate departCommandPostgres readCommandSelection readCommandForwardRoom releaseCommandForwardRoom",
+	updateForwardSourceFile:      "forwardCommandUpdate appendCommandSwitchCommit departCommandPostgres readCommandSelection readCommandForwardRoom releaseCommandForwardRoom",
 	updateStatusSourceFile:       "readUpdateStatusRecords",
 	"update_private_pg_linux.go": "updatePrivatePGOrigin updatePrivatePGLaunchedHere",
 	"update_process_linux.go":    "updateProcessHolds",
@@ -339,6 +340,7 @@ var hostEffectOpenByFile = map[string]string{
 		landUpdateData
 	`,
 	updateSettlementSourceFile: "settleCommandUpdate",
+	updateSwitchPortSourceFile: "completeCommandSwitchRound checkCommandSwitchSource permitCommandSwitchRelease",
 	"update_target_linux.go":   "withUpdateTargetPostgres useCommandTarget keptTargetVersions",
 	"update_terminal.go":       "advanceUpdateTerminal",
 	"update_ticket_linux.go": `
@@ -410,7 +412,7 @@ var hostEffectCommandMembers = map[string]bool{
 	"decideCommandAbort": true, "backOutCommandAbort": true, "releaseCommandAbort": true,
 	"prepareCommandUpdate": true, "openCommandUpdate": true, "beginCommandUpdate": true, "quiesceCommandUpdate": true,
 	"startCommandCopy": true, "copyCommandCold": true, "finishCommandCopy": true,
-	"startCommandCandidate": true, "migrateCommandCandidate": true,
+	"startCommandCandidate": true, "migrateCommandCandidate": true, "proveCommandCandidate": true,
 	"writeCommandStageClaim": true, "issueCommandStageTicket": true, "settleCommandStageTicket": true,
 	"sweepCommandStageRecord": true, "consumeCommandStageClaim": true, "advanceCommandStageTicket": true,
 }
@@ -855,6 +857,9 @@ func (s updateStore) hostEffectProofCaller(ctx context.Context, start updatePGSt
 		{name: "command_switch_check", file: updateDiscardFile,
 			before:  "\tif s.store.heldByStartingHost() {\n\t\treturn port.Switch{}, errUpdateStartingHost\n\t}\n",
 			failure: updateDiscardFile + ":readCommandSwitch: first statement must be"},
+		{name: "candidate_switch_check", file: updateSwitchPortSourceFile,
+			before:  "\tif s.store.heldByStartingHost() {\n\t\treturn errUpdateStartingHost\n\t}\n",
+			failure: updateSwitchPortSourceFile + ":proveCommandCandidate: first statement must be"},
 		{name: "progress_any_17_or_18", file: "update_progress.go",
 			before:  "event.link.revision != 17 && event.link.revision != 18 && s.heldByStartingHost()",
 			after:   "(event.link.revision != 17 || event.link.revision != 18) && s.heldByStartingHost()",

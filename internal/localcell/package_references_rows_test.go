@@ -152,8 +152,20 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_health_linux.go:" + updateHealthOwner + ":" + updateNextImport + ".ProgramsProgress"}},
 	{"update_health_evidence_builder_bypass", [][4]string{{updateHealthFile, "replace", "return update.HealthProgress(update.Digest(raw), live)", "_ = raw\n\treturn \"\", nil, nil"}},
 		[]string{"ref:update_health_linux.go:updateHealthProgress:" + updateNextImport + ".HealthProgress"}},
-	{"update_health_binding_builder_bypass", [][4]string{{updateHealthFile, "replace", "return updateTxnSwitchBinding(plan.updatePlanIntent(prep), scan), nil", "return binding, nil"}},
+	{"update_health_binding_builder_bypass", [][4]string{{updateHealthFile, "replace", "return updateTxnSwitchBinding(plan.updatePlanIntent(prep), scan), nil", "_ = scan\n\treturn update.Binding{}, nil"}},
 		[]string{"ref:update_health_linux.go:(updateStore).readUpdateHealthBinding:updateTxnSwitchBinding"}},
+	{"update_switch_port_binding_bypass", [][4]string{{updateSwitchPortSourceFile, "replace", "round.Binding = update.BindingCommitment(binding)", "round.Binding = \"\""}},
+		[]string{"ref:" + updateSwitchPortSourceFile + ":(*updateCommandScope).completeCommandSwitchRound:" + updateNextImport + ".BindingCommitment"}},
+	{"update_switch_port_cold_wrong_owner", [][4]string{{updateSwitchPortSourceFile, "append", "", "\nvar misplacedColdCheck = (updateStore).checkUpdateColdBeforeSwitch\n"}},
+		[]string{"ref:" + updateSwitchPortSourceFile + ":misplacedColdCheck:(updateStore).checkUpdateColdBeforeSwitch"}},
+	{"update_switch_port_publication_reread_wrong_owner", [][4]string{{updateHealthFile, "append", "", "\nvar misplacedHealthReading = (updateStore).readUpdateHealthProgress\n"}},
+		[]string{"ref:" + updateHealthFile + ":misplacedHealthReading:(updateStore).readUpdateHealthProgress"}},
+	{"update_switch_port_prove_wrong_owner", [][4]string{{updateSwitchPortSourceFile, "append", "", "\nvar misplacedProof = (*updateCommandScope).proveCommandCandidate\n"}},
+		[]string{"ref:" + updateSwitchPortSourceFile + ":misplacedProof:(*updateCommandScope).proveCommandCandidate"}},
+	{"update_switch_port_gate_value_wrong_owner", [][4]string{{updateHealthFile, "append", "", "\nvar misplacedRound = newUpdateSwitchRound\n"}},
+		[]string{"ref:" + updateHealthFile + ":misplacedRound:newUpdateSwitchRound"}},
+	{"update_switch_port_shared_append_wrong_owner", [][4]string{{updateSwitchPortSourceFile, "append", "", "\nvar misplacedSwitchAppend = (*updateCommandScope).appendCommandSwitchCommit\n"}},
+		[]string{"ref:" + updateSwitchPortSourceFile + ":misplacedSwitchAppend:(*updateCommandScope).appendCommandSwitchCommit"}},
 	{"update_health_saved_grant_method", [][4]string{{updateHealthFile, "append", "", "\nvar savedProofGrant = (updateLaunchedProcess).sendUpdateProofGrant\n"}},
 		[]string{"ref:update_health_linux.go:savedProofGrant:(updateLaunchedProcess).sendUpdateProofGrant"}},
 	{"update_progress_writer_validator_bypass", [][4]string{{"update_progress.go", "replace", "validateUpdateProgressProof(envelope, event, int(revision), seen.preparation.StopEpoch)", "(updateProgressEvidence{}), true"}},
@@ -823,6 +835,8 @@ func updateNextForwardReference(path, owner, name string) bool {
 	case path == updateForwardFile && owner == updateForwardOwner:
 		return slices.Contains([]string{"NextFacts", "NextUpdateStep", "NextCommand", "NextUnfinished", "NextAppendCommit", "NextEndRestricted",
 			"NextEndPrivatePG", "NextPersistSQL", "NextRecoverCandidate", "NextRestoreSettings", "NextPublishTicket", "NextMoveSource", "NextAppendLanding", "NextReleaseReserve", "NextExact"}, name)
+	case path == updateForwardFile && owner == "(*updateCommandScope).appendCommandSwitchCommit":
+		return name == "NextAppendCommit"
 	case path == updateForwardFile && owner == "updateForwardArm":
 		return slices.Contains([]string{"NextStep", "NextSelection", "NextCommit", "NextUnfinished", "NextAppendCommit", "NextEndRestricted",
 			"NextEndPrivatePG", "NextPersistSQL", "NextRecoverCandidate", "NextRestoreSettings", "NextPublishTicket", "NextMoveSource", "NextSyncSource", "NextMoveCandidate", "NextSyncCandidate",
@@ -1168,6 +1182,8 @@ func TestUpdateForwardNextReferenceFixtures(t *testing.T) {
 		{updateForwardFile, updateForwardOwner, "NextRecordAbort", false},
 		{updateForwardFile, updateForwardOwner, "NextWriteEntry", false},
 		{updateForwardFile, updateForwardOwner, "NextHost", false},
+		{updateForwardFile, "(*updateCommandScope).appendCommandSwitchCommit", "NextAppendCommit", true},
+		{updateForwardFile, "(*updateCommandScope).appendCommandSwitchCommit", "NextUpdateStep", false},
 		{updateForwardFile, arm, "NextCommit", true},
 		{updateForwardFile, arm, "NextSyncReference", true},
 		{updateForwardFile, arm, "NextUpdateStep", false},
@@ -1767,12 +1783,14 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != updateProbeSwitchLinux || owner != "(*switchGate).SwitchProof") &&
 							(path != session || owner != "UpdateSession") && (path != switchStep ||
 							!slices.Contains([]string{"(*updateSession).publishActivationIntent", "(*updateSession).publishActivationCommit",
-								"(*updateSession).switchActivation", "(*updateSession).activationSwitchImage"}, owner))
+								"(*updateSession).switchActivation", "(*updateSession).activationSwitchImage"}, owner)) &&
+							!updateCommandSwitchProofReference(path, owner, id.Name)
 					case "SwitchCommit":
 						referenced = (path != switchProof || owner != id.Name && owner != "(SwitchProof).SwitchChecks") &&
 							(path != updateProbeSwitch || owner != id.Name && owner != "nextSwitch") &&
 							(path != updateProbeSwitchLinux || owner != "(*switchGate).SwitchProof" && owner != "(*switchGate).Resolve") &&
-							(path != switchStep || owner != "(*updateSession).publishActivationCommit" && owner != "(*updateSession).activationSwitchImage")
+							(path != switchStep || owner != "(*updateSession).publishActivationCommit" && owner != "(*updateSession).activationSwitchImage") &&
+							!updateCommandSwitchProofReference(path, owner, id.Name)
 					case "SwitchChecks":
 						referenced = (path != switchProof || owner != "(SwitchProof).SwitchChecks") &&
 							(path != switchStep || owner != "(*updateSession).switchActivation")
@@ -2813,12 +2831,51 @@ const (
 	updateHealthFile              = "update_health_linux.go"
 	updateHealthOwner             = "(updateStore).withUpdateHealth"
 	updateHealthExchangeOwner     = "(updateStore).exchangeUpdateHealth"
+	updateHealthRoundOwner        = "newUpdateSwitchRound"
+	updateHealthRoundUse          = "useUpdateSwitchRound"
 	updateMigrationAttemptFile    = "update_migrate_linux.go"
 	updateMigrationAttemptPath    = "internal/localcell/" + updateMigrationAttemptFile
 	updateMigrationAttemptOwner   = "(updateStore).runUpdateMigrationAttempt"
 	updateMigrationJoinOwner      = "(updateStore).runUpdateMigration"
 	updateMigrationDepartureOwner = "(updateStore).proveUpdateMigrationDeparture"
 )
+
+func updateCommandSwitchProofReference(path, owner, name string) bool {
+	return path == updateCommandPortLocal && owner == "Round" && (name == "SwitchProof" || name == "SwitchMoment") ||
+		path == updateProbeHealth && owner == updateHealthRoundOwner && slices.Contains([]string{"SwitchProof", "SwitchMoment", "SwitchIntent", "SwitchCommit"}, name)
+}
+
+func TestUpdateSwitchProofReferenceFixtures(t *testing.T) {
+	for _, row := range []struct{ path, owner, member string }{
+		{updateCommandPortLocal, "Round", "SwitchProof"},
+		{updateCommandPortLocal, "Round", "SwitchMoment"},
+		{updateProbeHealth, updateHealthRoundOwner, "SwitchProof"},
+		{updateProbeHealth, updateHealthRoundOwner, "SwitchMoment"},
+		{updateProbeHealth, updateHealthRoundOwner, "SwitchIntent"},
+		{updateProbeHealth, updateHealthRoundOwner, "SwitchCommit"},
+	} {
+		t.Run(row.owner+"/"+row.member, func(t *testing.T) {
+			for _, owner := range []string{row.owner, "other"} {
+				for _, ending := range []string{"\n", "\r\n"} {
+					source := "package fixture\nfunc " + owner + "() { _ = update." + row.member + " }\n"
+					file, err := parser.ParseFile(token.NewFileSet(), row.path, strings.ReplaceAll(source, "\n", ending), parser.SkipObjectResolution)
+					if err != nil {
+						t.Fatal(err)
+					}
+					referencesDeclarations(file.Decls[0], func(owner string, node ast.Node) {
+						ast.Inspect(node, func(node ast.Node) bool {
+							selector, ok := node.(*ast.SelectorExpr)
+							if ok && updateCommandSwitchProofReference(row.path, owner, selector.Sel.Name) != (owner == row.owner) {
+								t.Errorf("line ending %q: switch proof owner %s has wrong permission for %s", ending, owner, row.member)
+							}
+							return true
+						})
+					})
+				}
+			}
+		})
+	}
+}
 
 func checkUpdateProbeBoundary(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
 	if path == updateProbeServerRole && !updateProbeServerRoleBound(file) {
@@ -3194,6 +3251,12 @@ func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token
 				}
 			case updateHealthExchangeOwner:
 				allowed = member == "LiveOK"
+			case updateHealthRoundOwner:
+				allowed = slices.Contains([]string{"SwitchGate", "LiveMoment", "BeforeIntent", "BeforeCommit",
+					"SwitchUnproved", "SwitchNotReplaced", "SwitchReplaced", "SwitchNext", "SwitchStopHere",
+					"SwitchGiveUp", "SwitchCommit", "SwitchForward", "SwitchHold"}, member)
+			case updateHealthRoundUse:
+				allowed = member == "SwitchGate"
 			case "updateHealthProgress":
 				allowed = member == "LiveOK"
 				if member == "ReadLiveEvidence" && direct[expression] {
@@ -3383,6 +3446,9 @@ func TestUpdateHoldProbeReferenceFixtures(t *testing.T) {
 		{"health_gate_value", updateProbeHealth, "func (updateStore) withUpdateHealth() { _ = probe.NewSwitchGate }\n", "private proof member NewSwitchGate outside its health proof builder"},
 		{"health_gate_other_owner", updateProbeHealth, "func gateElsewhere() { probe.NewSwitchGate() }\n", "private proof member NewSwitchGate outside its health proof builder"},
 		{"health_gate_type_other_owner", updateProbeHealth, "func saveElsewhere(*probe.SwitchGate) {}\n", "private proof member SwitchGate outside its health proof builder"},
+		{"health_round_gate_type", updateProbeHealth, "func " + updateHealthRoundOwner + "(*probe.SwitchGate) {}\n", ""},
+		{"health_round_use_gate_type", updateProbeHealth, "func " + updateHealthRoundUse + "(*probe.SwitchGate) {}\n", ""},
+		{"health_round_use_wrong_owner", updateProbeHealth, "func " + updateHealthRoundUse + "() { _ = probe.BeforeIntent }\n", "private proof member BeforeIntent outside its health proof builder"},
 		{"health_evidence", updateProbeHealth, "func updateHealthProgress() { probe.ReadLiveEvidence(raw) }\n", ""},
 		{"health_evidence_other_owner", updateProbeHealth, "func readElsewhere() { probe.ReadLiveEvidence(raw) }\n", "private proof member ReadLiveEvidence outside its health proof builder"},
 		{"health_role_other_owner", updateProbeHealth, "const otherRole = probe.ServerRole\n", "private proof member ServerRole outside its health proof builder"},
@@ -3468,6 +3534,14 @@ return ordinary()
 			fixture{"entry_" + member, updateProbeWorkerEntry, forward + declaration + "probe." + member + "\n", "private proof member " + member + " outside its role's restricted entry"},
 			fixture{"probe_" + member, updateProbePath + "/entry.go", declaration + member + "\n", "private probe supplier " + member + " outside its defining file"},
 			fixture{"supplier_" + member, updateProbeSupplier, declaration + member + "\n", ""},
+		)
+	}
+	for _, member := range []string{"LiveMoment", "BeforeIntent", "BeforeCommit", "SwitchUnproved", "SwitchNotReplaced",
+		"SwitchReplaced", "SwitchNext", "SwitchStopHere", "SwitchGiveUp", "SwitchCommit", "SwitchForward", "SwitchHold"} {
+		rows = append(rows,
+			fixture{"health_round_" + member, updateProbeHealth, "func " + updateHealthRoundOwner + "() { _ = probe." + member + " }\n", ""},
+			fixture{"health_round_other_owner_" + member, updateProbeHealth, "func saveElsewhere() { _ = probe." + member + " }\n",
+				"private proof member " + member + " outside its health proof builder"},
 		)
 	}
 	for _, member := range []string{"dialProbe", "probeSocket", "probeNode", "probeProcess"} {
@@ -3572,6 +3646,9 @@ const (
 	updateForwardTest       = "internal/localcell/update_forward_linux_test.go"
 	updateCommandSwitchFile = "internal/localcell/" + updateDiscardFile
 	updateCommandSwitchTest = "internal/localcell/update_discard_linux_test.go"
+	updateSwitchPortFile    = "internal/localcell/" + updateSwitchPortSourceFile
+	updateHealthTest        = "internal/localcell/update_health_linux_test.go"
+	updateHostEffectsTest   = "internal/localcell/update_host_effects_linux_test.go"
 	updateCandidateFile     = "internal/localcell/" + updateCandidateSourceFile
 	updateCandidateTest     = "internal/localcell/update_candidate_linux_test.go"
 	updateCommandFinalFile  = "internal/localcell/" + updateFinalFile
@@ -3707,6 +3784,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateAdmissionFile || path == updateAdmissionTest || path == updatePreparationFile || path == updatePreparationTest ||
 		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" || path == updateOpeningFile || path == updateOpeningTest ||
 		path == updateCommandSwitchFile || path == updateCommandSwitchTest || path == updateCandidateFile || path == updateCandidateTest || path == updateStatusFile || path == updateStatusTest ||
+		path == updateSwitchPortFile || path == updateProbeHealth || path == updateHealthTest || path == updateHostEffectsTest ||
 		path == updateCommandFinalFile || path == updateCommandFinalTest ||
 		path == updateDiscardRunFile || path == updateDiscardRunTest ||
 		path == updateRunResultFile || path == updateRunResultTest || path == updateRunFinishFile ||
@@ -3861,6 +3939,12 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"switch_import", updateCommandSwitchFile, "import \"" + updateCommandPort + "\"", ""},
 		{"switch_test_import", updateCommandSwitchTest, "import \"" + updateCommandPort + "\"", ""},
 		{"switch_renamed_import", updateCommandSwitchFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"switch_round_port_import", updateSwitchPortFile, "import \"" + updateCommandPort + "\"", ""},
+		{"switch_round_renamed_port_import", updateSwitchPortFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"health_port_import", updateProbeHealth, "import \"" + updateCommandPort + "\"", ""},
+		{"health_test_port_import", updateHealthTest, "import \"" + updateCommandPort + "\"", ""},
+		{"health_renamed_port_import", updateProbeHealth, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"starting_effects_test_port_import", updateHostEffectsTest, "import \"" + updateCommandPort + "\"", ""},
 		{"candidate_import", updateCandidateFile, "import \"" + updateCommandPort + "\"", ""},
 		{"candidate_test_import", updateCandidateTest, "import \"" + updateCommandPort + "\"", ""},
 		{"candidate_renamed_import", updateCandidateFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},

@@ -55,9 +55,14 @@ func TestPortLocalDeclarations(t *testing.T) {
 			"Staged bool", "Fits bool", "Object string"},
 		"Room": {"struct", "WorkingBytes uint64", "SettlementBytes uint64", "BlockSize uint64",
 			"DueBlocks uint64", "DueNames uint64", "CopyNames uint64"},
-		"Prepared": {"struct", "UpdateID string", "Generation uint64"},
-		"Program":  {"struct", "Path string", "Digest string"},
-		"Programs": {"struct", "PostgreSQL Program", "Server Program", "Worker Program"},
+		"Prepared":  {"struct", "UpdateID string", "Generation uint64"},
+		"Program":   {"struct", "Path string", "Digest string"},
+		"Programs":  {"struct", "PostgreSQL Program", "Server Program", "Worker Program"},
+		"Published": {"struct", "Replaced bool", "NotReplaced bool"},
+		"Direction": {"struct", "Commit bool", "Forward bool", "GiveUp bool", "Hold bool"},
+		"Round": {"struct", "Binding string", "CheckSource func(context.Context) error", "Proof func(update.SwitchMoment) update.SwitchProof",
+			"Resolve func(update.SwitchMoment, Published) Direction", "Abandon func() Direction",
+			"AppendCommit func(context.Context, func(Switch) (update.HandoffSelection, error)) (Shortage, error)", "Release func(context.Context) error"},
 		"Local": {"struct", "Recovery",
 			"ReadSwitch func(context.Context, Subject) (Switch, error)", "ReadFinal func(context.Context) (Final, error)",
 			"DecideAbort func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error",
@@ -88,7 +93,8 @@ func TestPortLocalDeclarations(t *testing.T) {
 			"CheckColdSource func(context.Context) error",
 			"MeasureTarget func(context.Context, Programs) (Versions, error)",
 			"StartCandidate func(context.Context, Program) error",
-			"MigrateCandidate func(context.Context, update.Pair, Program) error"},
+			"MigrateCandidate func(context.Context, update.Pair, Program) error",
+			"ProveCandidate func(context.Context, Programs, func(Round) error) error"},
 	})
 }
 

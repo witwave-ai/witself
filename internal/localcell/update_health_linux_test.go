@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/port"
 	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 	"github.com/witwave-ai/witself/internal/store"
 	"golang.org/x/sys/unix"
@@ -499,6 +500,148 @@ func TestBuildUpdateHealthCloseAfterTransfer(t *testing.T) {
 	}
 }
 
+func TestUpdateSwitchRoundMapping(t *testing.T) {
+	fd, err := unix.PidfdOpen(os.Getpid(), 0)
+	updateHoldCheck(t, err)
+	handle := os.NewFile(uintptr(fd), "switch test process")
+	t.Cleanup(func() { updateHoldCheck(t, handle.Close()) })
+	processes := [3]*os.File{handle, handle, handle}
+	binding := update.Binding{
+		Installation: "installation", Operation: "op_switch", Generation: 18, CandidateData: "copied-data",
+		Intent: "intent", HealthLink: "event-16", HealthRevision: 16, HealthProof: "health-proof",
+	}
+	commitment := update.BindingCommitment(binding)
+	for _, moment := range []struct {
+		name string
+		kind update.SwitchMoment
+	}{
+		{"intent", update.SwitchIntent}, {"commit", update.SwitchCommit}, {"zero", 0}, {"unknown", 255},
+	} {
+		t.Run(moment.name, func(t *testing.T) {
+			for _, row := range []struct {
+				name           string
+				published      port.Published
+				intent, commit port.Direction
+			}{
+				{"replaced", port.Published{Replaced: true}, port.Direction{Commit: true}, port.Direction{Forward: true}},
+				{"not_replaced", port.Published{NotReplaced: true}, port.Direction{GiveUp: true}, port.Direction{Hold: true}},
+				{"both", port.Published{Replaced: true, NotReplaced: true}, port.Direction{}, port.Direction{}},
+				{"neither", port.Published{}, port.Direction{}, port.Direction{}},
+			} {
+				t.Run(row.name, func(t *testing.T) {
+					gate, _ := newCommandSwitchTestGate(t.Context(), t, binding, processes, func(context.Context) error { return nil })
+					round := newUpdateSwitchRound(gate, nil)
+					var want port.Direction
+					switch moment.kind {
+					case update.SwitchIntent:
+						want = row.intent
+						requireCommandSwitchRoundProof(t, round.Proof(moment.kind), commitment, moment.kind)
+					case update.SwitchCommit:
+						want = row.commit
+						updateHealthNativeRound(t, gate, binding, probe.BeforeIntent, update.SwitchIntent, probe.SwitchCommit)
+						requireCommandSwitchRoundProof(t, round.Proof(moment.kind), commitment, moment.kind)
+					default:
+						proof := round.Proof(moment.kind)
+						for _, valid := range []update.SwitchMoment{update.SwitchIntent, update.SwitchCommit} {
+							if full, final := proof.SwitchChecks(commitment, valid); full != nil || final != nil {
+								t.Fatal("unknown moment produced a usable switch proof")
+							}
+						}
+					}
+					if got := round.Resolve(moment.kind, row.published); got != want {
+						t.Fatalf("resolved switch direction = %+v, want %+v", got, want)
+					}
+					if moment.kind != update.SwitchIntent && moment.kind != update.SwitchCommit &&
+						round.Abandon() != (port.Direction{GiveUp: true}) {
+						t.Fatal("unknown moment consumed the live gate")
+					}
+				})
+			}
+		})
+	}
+}
+
+func requireCommandSwitchRoundProof(t *testing.T, proof update.SwitchProof, binding string, moment update.SwitchMoment) {
+	t.Helper()
+	full, final := proof.SwitchChecks(binding, moment)
+	if full == nil || final == nil || full() != nil || final() != nil {
+		t.Fatal("mapped switch proof did not complete its round and final check")
+	}
+}
+
+// newCommandSwitchTestGate gives each program a real line and lends the caller's process handles.
+func newCommandSwitchTestGate(ctx context.Context, t *testing.T, binding update.Binding, processes [3]*os.File,
+	checkProcesses func(context.Context) error,
+) (*probe.SwitchGate, [2]<-chan bool) {
+	t.Helper()
+	now := time.Now()
+	peer := probe.Peer{Network: "unix", Address: "/candidate/socket"}
+	role := probe.LiveRole{Image: "program", Instance: "server-instance", Attempt: "attempt_abcdefghijklmnop",
+		Peer: probe.Peer{Network: peer.Network, Address: probe.AddressFingerprint(peer.Address)}}
+	plan := probe.LivePlan{
+		Installation: binding.Installation, Operation: binding.Operation, Generation: binding.Generation,
+		Candidate: probe.Candidate{Identity: binding.CandidateData, Database: "private_db", Role: "proof_reader",
+			DefaultAccount: "default-fixture", Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
+		Core: 18, Sync: 9, PostmasterStart: 1730000000000000, Server: role, Worker: role,
+		DeliveryDeadline: now.Add(4 * time.Second), HoldDeadline: now.Add(10 * time.Second), SampleLimit: time.Second,
+	}
+	plan.Worker.Instance, plan.Worker.Attempt = "worker-instance", "attempt_bcdefghijklmnopq"
+	ctx, cancel := context.WithDeadline(ctx, plan.HoldDeadline)
+	t.Cleanup(cancel)
+	judge, reason := probe.NewLiveJudge(plan, updateHealthTestEntropy())
+	if reason != probe.LiveOK {
+		t.Fatalf("switch fixture launch plan refused: %v", reason)
+	}
+	var lines [2]*probe.UpdateLink
+	var released [2]<-chan bool
+	for i, name := range [...]string{probe.ServerRole, probe.WorkerRole} {
+		grant, _ := judge.Grant(name)
+		line, file, err := probe.NewLink()
+		updateHoldCheck(t, err)
+		t.Cleanup(func() { updateHoldCheck(t, line.Close()) })
+		program, err := probe.OpenProgramLink(file, grant.Binding)
+		updateHoldCheck(t, err)
+		t.Cleanup(func() { updateHoldCheck(t, program.Close()) })
+		channel := program.Channel()
+		updateHoldCheck(t, line.SendGrant(ctx, grant, func(_, _ uint64) bool { return true }))
+		_, err = channel.TakeGrant(ctx)
+		updateHoldCheck(t, err)
+		proof := probe.Proof{Candidate: plan.Candidate.Identity, Marker: plan.Candidate.Marker, Peer: peer,
+			Database: plan.Candidate.Database, Role: plan.Candidate.Role, SessionRole: plan.Candidate.Role, ReadOnly: true,
+			BackendPID: 123 + int64(i), PostmasterStart: plan.PostmasterStart, Core: plan.Core, Sync: plan.Sync,
+			DefaultAccount: plan.Candidate.DefaultAccount}
+		answer := probe.Answer{Version: probe.Version, Binding: grant.Binding, Process: grant.Binding.Process, Proof: proof}
+		updateHoldCheck(t, channel.SendAnswer(ctx, answer))
+		accepted, err := line.ReceiveAnswer(ctx)
+		updateHoldCheck(t, err)
+		if reason := judge.AcceptAnswer(name, accepted, time.Now()); reason != probe.LiveOK {
+			t.Fatalf("switch fixture answer refused: %v", reason)
+		}
+		finished := make(chan bool, 1)
+		go func() { finished <- answerCommandSwitchRequests(ctx, channel, answer) }()
+		lines[i], released[i] = line, finished
+	}
+	gate, err := probe.NewSwitchGate(ctx, judge, binding, lines[0], lines[1], processes, checkProcesses)
+	updateHoldCheck(t, err)
+	return gate, released
+}
+
+func answerCommandSwitchRequests(ctx context.Context, channel probe.Channel, answer probe.Answer) bool {
+	proof := answer.Proof
+	for sequence := uint64(1); ; sequence++ {
+		request, err := channel.NextRequest(ctx)
+		if err != nil || request.Kind != probe.RequestSample {
+			return err == nil && request.Kind == probe.RequestRelease
+		}
+		sample := probe.Sample{Version: answer.Version, Binding: answer.Binding, Round: request.Round, Sequence: sequence,
+			BackendPID: proof.BackendPID, PostmasterStart: proof.PostmasterStart, Marker: proof.Marker, Database: proof.Database,
+			Role: proof.Role, SessionRole: proof.SessionRole, ReadOnly: proof.ReadOnly}
+		if channel.SendSample(ctx, sample) != nil {
+			return false
+		}
+	}
+}
+
 type updateHealthNativePrograms struct {
 	programs [2]updateHealthProgram
 	images   [2][]byte
@@ -779,10 +922,74 @@ func (f updateHealthNativeFixture) assertPrivate(t *testing.T, err error, challe
 func TestUpdateHealthNative(t *testing.T) {
 	programs := buildUpdateHealthNativePrograms(t)
 	t.Run("callback", func(t *testing.T) { testUpdateHealthNativeCallback(t, programs) })
+	t.Run("command_round", func(t *testing.T) { testUpdateHealthCommandRound(t, programs) })
 	t.Run("admission", func(t *testing.T) { testUpdateHealthNativeAdmission(t, programs) })
 	t.Run("exchange", func(t *testing.T) { testUpdateHealthNativeExchange(t, programs) })
 	t.Run("deadlines", func(t *testing.T) { testUpdateHealthNativeDeadlines(t, programs) })
 	t.Run("cancel", func(t *testing.T) { testUpdateHealthNativeCancel(t, programs) })
+}
+
+func testUpdateHealthCommandRound(t *testing.T, programs updateHealthNativePrograms) {
+	t.Helper()
+	f := newUpdateHealthNativeFixture(t, programs, 12, true)
+	input := f.input
+	scope := updateCommandScope{ctx: f.ctx, store: &f.store, candidate: updateCommandCandidate{
+		start: input.start, process: input.postmaster, incarnation: input.incarnation, login: input.login,
+	}}
+	local := port.Local{Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix}, ProveCandidate: scope.proveCommandCandidate}
+	images := port.Programs{Server: port.Program{Path: input.server.path, Digest: input.server.digest},
+		Worker: port.Program{Path: input.worker.path, Digest: input.worker.digest}}
+	called := 0
+	updateHoldCheck(t, local.ProveCandidate(f.ctx, images, func(round port.Round) error {
+		called++
+		if _, err := local.ReadPrefix(f.ctx); err != errUpdateCommandUnavailable {
+			t.Fatal("the live round admitted another member of the same port")
+		}
+		log, err := f.store.cell.readUpdateLog(f.ctx)
+		updateHoldCheck(t, err)
+		seen, _, err := f.store.cell.settleUpdateProgress(f.ctx, f.store.hold, log, input.subject, &f.store)
+		updateHoldCheck(t, err)
+		health := seen.progress.entries[15]
+		if seen.progress.head != health.link || health.link.revision != 16 {
+			t.Fatal("the callback did not receive a settled event 16")
+		}
+		binding := update.Binding{Intent: input.plan.IntentID, Installation: input.subject.key.installation,
+			Operation: input.prep.OperationID, Generation: uint64(input.prep.Initial.Counter), CandidateData: input.prep.Data,
+			HealthLink: health.link.id, HealthRevision: health.link.revision, HealthProof: health.proof}
+		if round.Binding != update.BindingCommitment(binding) {
+			t.Fatal("command round binding does not commit to the settled record")
+		}
+		requireCommandSwitchRoundProof(t, round.Proof(update.SwitchIntent), round.Binding, update.SwitchIntent)
+		if round.Resolve(update.SwitchIntent, port.Published{Replaced: true}) != (port.Direction{Commit: true}) {
+			t.Fatal("the command round did not authorize commit after intent")
+		}
+		requireCommandSwitchRoundProof(t, round.Proof(update.SwitchCommit), round.Binding, update.SwitchCommit)
+		if round.Resolve(update.SwitchCommit, port.Published{Replaced: true}) != (port.Direction{Forward: true}) {
+			t.Fatal("the command round did not authorize forward after commit")
+		}
+		if err := round.Release(f.ctx); err != errUpdateProgress {
+			t.Fatalf("release without complete event 17 = %v, want the progress refusal", err)
+		}
+		if seen.evidence[15].Health == nil {
+			t.Fatal("settled event 16 did not name the proving sessions")
+		}
+		var live struct {
+			Roles [2]struct {
+				BackendPID int `json:"backend_pid"`
+			} `json:"roles"`
+		}
+		updateHoldCheck(t, json.Unmarshal(seen.evidence[15].Health.Live, &live))
+		for _, role := range live.Roles {
+			if !checkUpdatePGBackend(role.BackendPID, f.process.PID) {
+				t.Fatal("refused release did not leave the proving session live")
+			}
+		}
+		return nil
+	}))
+	if called != 1 {
+		t.Fatalf("command round callback called %d times, want once", called)
+	}
+	f.assertHead(t, 16)
 }
 
 func testUpdateHealthNativeCallback(t *testing.T, programs updateHealthNativePrograms) {
