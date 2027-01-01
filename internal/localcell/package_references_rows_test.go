@@ -96,6 +96,10 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_progress.go:validateUpdateProgressProof:github.com/witwave-ai/witself/internal/localcell/update.DecodeProgressEvidence"}},
 	{"update_continuation_shipped_reference", [][4]string{{"process_linux.go", "append", "", "\nvar ordinaryContinuation = (updateStore).continueUpdateProgress\n"}},
 		[]string{"ref:process_linux.go:ordinaryContinuation:(updateStore).continueUpdateProgress"}},
+	{"update_landing_shipped_reference", [][4]string{{"process_linux.go", "append", "", "\nvar ordinaryLanding = (updateStore).landUpdateOperation\n"}},
+		[]string{"ref:process_linux.go:ordinaryLanding:" + updateLandStepOwner}},
+	{"update_landing_constructed_target", [][4]string{{updateLandStepFile, "replace", "selection.journal.rows.target.binding", "update.BindingCommitment(binding)"}},
+		[]string{"ref:" + updateLandStepFile + ":" + updateLandStepOwner + ":github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment"}},
 	{"update_continuation_second_writer", [][4]string{{"update_event_linux.go", "append", "", "\nfunc (s updateStore) secondContinuation(ctx context.Context) error {\n\treturn s.appendUpdateProgress(ctx, updateTxnEvent{}, \"\", \"\", nil, updateFenceAcknowledgment{})\n}\n"}},
 		[]string{"ref:update_event_linux.go:(updateStore).secondContinuation:(updateStore).appendUpdateProgress"}},
 	{"update_continuation_direct_proof_write", [][4]string{{"update_event_linux.go", "append", "", "\nfunc (s updateStore) writeProgressProof(ctx context.Context, path string, proof []byte) error {\n\treturn s.writeUpdateStoreRecord(ctx, path, nil, proof)\n}\n"}},
@@ -468,6 +472,7 @@ const (
 	updateFactImport           = updateNextImport + "/bridge"
 	updatePrivatePGOriginFile  = "update_private_pg_linux.go"
 	updatePrivatePGOriginOwner = "(updateStore).updatePrivatePGOrigin"
+	updateLandStepPath         = "internal/localcell/" + updateLandStepFile
 )
 
 // Reserve the classifier's declarations in both source guards.
@@ -569,6 +574,8 @@ func updateNextMarkReference(path, owner, name string) bool {
 		return slices.Contains([]string{"NextProof", "NextAbsent", "NextOther", "NextExact"}, name)
 	case path == "internal/localcell/update_writer.go" && owner == "(*Cell).RemovalBegun":
 		return name == "NextExact"
+	case path == updateLandStepPath && owner == updateLandStepOwner:
+		return name == "NextAbsent"
 	default:
 		return false
 	}
@@ -596,6 +603,9 @@ func TestUpdateMarkNextReferenceFixtures(t *testing.T) {
 		{writer, begun, "NextExact", true},
 		{writer, begun, "NextAbsent", false},
 		{writer, "(*Cell).RemovalAllows", "NextExact", false},
+		{updateLandStepPath, updateLandStepOwner, "NextAbsent", true},
+		{updateLandStepPath, updateLandStepOwner, "NextExact", false},
+		{updateLandStepPath, "(updateStore).landUpdateData", "NextAbsent", false},
 	} {
 		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
 			if got := updateNextMarkReference(row.path, row.owner, row.name); got != row.allowed {
@@ -909,7 +919,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != remove || owner != "Remove" && owner != "removeInspectService")
 					case "readUpdateMark":
 						referenced = (path != markReader || owner != "(*Cell).readUpdateMark" || !isFunction || id != function.Name) &&
-							(path != startGuard || owner != "(*Cell).RemovalBegun")
+							(path != startGuard || owner != "(*Cell).RemovalBegun") &&
+							(path != updateLandStepPath || owner != updateLandStepOwner)
 					case "ReadMoveTicket":
 						referenced = (path != land || owner != "ReadMoveTicket" || !isFunction || id != function.Name) &&
 							(path != progressEvent || owner != "(updateStore).readUpdateEventLanding") &&

@@ -31,6 +31,8 @@ var leaseWaitSites = []string{"files_other.go:openPrivateReader", "files_other.g
 const leaseWaitExcluded, leaseWaitPlain = "drill_root.go:drillRootHeld", "files_other.go:openPrivateFile"
 
 const leaseWaitDrillCopySite = "drill_copy_linux.go:drillCopyOpen"
+const leaseWaitLandStepSite = updateLandStepFile + ":" + updateLandStepOwner
+const leaseWaitLandStepReader = "&updateCopySession{ctx: ctx, dir: copyDir}"
 
 func TestLeaseWaitUpdateCapacity(t *testing.T) {
 	source := strings.ReplaceAll(admissionReadSources(t)["update_capacity.go"], "\r\n", "\n")
@@ -203,6 +205,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).readUpdateStableOwner", "(*Cell).loadUpdateStableOwner", "openUpdateOwnerRecord", "(*Cell).matchesUpdatePreparation",
 	"newUpdateStore", "(updateStore).checkUpdateStore", "(updateStore).checkReadUpdateStore", "readUpdateStoreBytes", "readUpdateStoreFile", "readUpdateStoreFileLimited", "(updateStore).canInitializeUpdateCounter", "(*updateStore).spendUpdateGeneration",
 	"(updateStore).withUpdateLandingNames", "(updateStore).publishUpdateLandingRecord", "(updateStore).updateLandingReference", "clearUpdateReferenceTemps",
+	updateLandStepOwner, "(updateStore).landUpdateData",
 	"digestUpdateLandTree", "walkUpdateTree", "readUpdateLandOldControl", "(updateLanding).recheckUpdateLandTrees",
 	"(updateStore).publishUpdateManifest", "(updateStore).publishUpdateReference", "(updateStore).readUpdateLandingNames",
 	"(updateStore).writeUpdateStoreRecord", "(updateStore).ensureUpdateStoreRecord", "(updateStore).readUpdatePreparationSet", "(updateStore).observeUpdatePreparation", "(*updateStore).publishUpdatePreparation",
@@ -462,6 +465,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_land_linux.go:(updateLanding).finishUpdateLanding":          "recheckUpdateLandTrees recheckUpdateLandTrees",
 	"update_reference.go:(updateStore).readUpdateLandingNames":          "updateLandingReference withUpdateLandingNames",
 	"update_reference.go:(updateStore).publishUpdateReference":          "clearUpdateReferenceTemps publishUpdateLandingRecord readUpdateStoreBytes updateLandingReference updateLandingReference updateLandingReference withUpdateLandingNames",
+
+	leaseWaitLandStepSite: "digestUpdateLandTree landUpdateData prepareUpdateMoveTicketAt publishUpdateManifest publishUpdateReference readUpdateMark readUpdateStoreBytes readUpdateTicketProgress updateLandingReference withUpdateOperation",
 
 	"update_cold_linux.go:(*Cell).observeUpdateStopped":              "observeUpdateService observeUpdateStoppedProcesses",
 	"update_cold_linux.go:(*Cell).observeUpdateStoppedProcesses":     "readUpdateColdRecord readUpdateColdRecord",
@@ -2058,6 +2063,7 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		"update_recovery_source_linux.go:compareUpdateRecoveryWitness:comparison": "c.compareCopyTree(inventory, true)",
 		"update_recovery_source_linux.go:observeUpdateRecoveryTicket:layout":      "l.observeUpdateLand(ctx, 0)",
 		"update_recovery_source_linux.go:observeUpdateRecoveryTicket:hold":        "check: s.updateLandingScope(ticket, true)",
+		updateLandStepFile + ":landUpdateOperation:reader":                        leaseWaitLandStepReader,
 	} {
 		file, _, _ := strings.Cut(site, ":")
 		failures["lease_wait_scope:"+site] = strings.Count(lf[file], text) != 1
@@ -2786,6 +2792,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	const recoveryCompared = "lease_wait_live:" + recoveryFile + ":(*updateDisposalSession).compareUpdateRecoveryWitness"
 	const recoveryTicket = "lease_wait_live:" + recoveryFile + ":(*updateDisposalSession).observeUpdateRecoveryTicket"
 	const recoveryScope = "lease_wait_scope:" + recoveryFile + ":"
+	const landStepLive = "lease_wait_live:" + leaseWaitLandStepSite
 	// WU (LC-LEASE-2E7, n4): a step loop runs its step on an alias of the step context taken before the carry.
 	alias := func(file, from, run string) (string, string) {
 		_, rest, _ := strings.Cut(sources[file], from)
@@ -2936,6 +2943,17 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_publication_control_detached", "update_manifest_linux.go", "readUpdateLandOldControl(ctx, trees[landSource],", "readUpdateLandOldControl(context.Background(), trees[landSource],",
 			"lease_wait_live:update_manifest_linux.go:(updateStore).withUpdateLandingNames"},
 		{"update_landing_digest_detached", "update_land_linux.go", "walkUpdateTree(ctx, dir,", "walkUpdateTree(context.Background(), dir,", "lease_wait_live:update_land_linux.go:digestUpdateLandTree"},
+		{"update_land_step_operation_detached", updateLandStepFile, "s.withUpdateOperation(ctx,", "s.withUpdateOperation(context.Background(),", landStepLive},
+		{"update_land_step_mark_detached", updateLandStepFile, updateLandStepMark, "s.cell.readUpdateMark(context.Background())", landStepLive},
+		{"update_land_step_progress_detached", updateLandStepFile, "s.readUpdateTicketProgress(ctx,", "s.readUpdateTicketProgress(context.Background(),", landStepLive},
+		{"update_land_step_ticket_detached", updateLandStepFile, "s.prepareUpdateMoveTicketAt(ctx,", "s.prepareUpdateMoveTicketAt(context.Background(),", landStepLive},
+		{"update_land_step_original_detached", updateLandStepFile, leaseWaitLandStepReader, "&updateCopySession{ctx: context.Background(), dir: copyDir}", "lease_wait_scope:" + updateLandStepFile + ":landUpdateOperation:reader"},
+		{"update_land_step_installed_detached", updateLandStepFile, "readUpdateStoreBytes(ctx,", "readUpdateStoreBytes(context.Background(),", landStepLive},
+		{"update_land_step_binding_detached", updateLandStepFile, "s.updateLandingReference(ctx,", "s.updateLandingReference(context.Background(),", landStepLive},
+		{"update_land_step_move_detached", updateLandStepFile, "s.landUpdateData(ctx,", "s.landUpdateData(context.Background(),", landStepLive},
+		{"update_land_step_digest_detached", updateLandStepFile, "digestUpdateLandTree(ctx,", "digestUpdateLandTree(context.Background(),", landStepLive},
+		{"update_land_step_manifest_detached", updateLandStepFile, "s.publishUpdateManifest(ctx,", "s.publishUpdateManifest(context.Background(),", landStepLive},
+		{"update_land_step_reference_detached", updateLandStepFile, "s.publishUpdateReference(ctx,", "s.publishUpdateReference(context.Background(),", landStepLive},
 		{"update_ticket_evidence_detached", "update_ticket_linux.go", "s.readUpdateFinalSQL(ctx, key, gone.lastPG.Intent.Attempt)", "s.readUpdateFinalSQL(context.Background(), key, gone.lastPG.Intent.Attempt)", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicket"},
 		{"update_ticket_target_detached", "update_ticket_linux.go", "s.readUpdateSQL(ctx, key, update.SQLStart{}, false)", "s.readUpdateSQL(context.Background(), key, update.SQLStart{}, false)", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicket"},
 		{"update_ticket_progress_detached", "update_ticket_linux.go", "plan, seen, err := s.readUpdateTicketProgress(ctx, prep)", "plan, seen, err := s.readUpdateTicketProgress(context.Background(), prep)", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicket"},
@@ -3126,6 +3144,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
 					strings.HasPrefix(row.name, "update_attempt_") || strings.HasPrefix(row.name, "update_ticket_") ||
 					strings.HasPrefix(row.name, "update_migration_") || row.name == "update_process_observe_detached" ||
+					strings.HasPrefix(row.name, "update_land_step_") ||
 					row.name == "update_sql_history_read_detached" {
 					want := []string{row.want}
 					if site, live := strings.CutPrefix(row.want, "lease_wait_live:"); live {

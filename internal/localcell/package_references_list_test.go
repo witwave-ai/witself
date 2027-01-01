@@ -207,6 +207,7 @@ installerOwnerCatalogSQL installerMigratorCatalogSQL installerStartupGrantsSQL i
 (updateStore).checkExistingUpdateMoveTicket (updateStore).readUpdateTicketProgress checkUpdateTicketProgress updateTicketSQLTargetMatches updateTicketWitnessMatches
 (*Cell).verifyUpdateTicketCold
 openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData (updateStore).updateLandingScope (updateLanding).recheckUpdateLandTrees (updateLanding).observeUpdateLand
+(updateStore).landUpdateOperation
 (updateLanding).recheckUpdateLandParents
 digestUpdateLandTree walkUpdateTree
 publishUpdateRecordTemp
@@ -1027,6 +1028,9 @@ update_land_linux.go
 	openUpdateLandParents openUpdateLandDir
 	runUpdateLanding openUpdateLandParents
 	walkUpdateTree golang.org/x/sys/unix.Openat2 openUpdateCapacityEntry os.NewFile walkUpdateTree
+update_land_step_linux.go
+	import bytes context github.com/witwave-ai/witself/internal/localcell/update os
+	(updateStore).landUpdateOperation (*Cell).readUpdateMark (*updateCopySession).readCopyMember (updateStore).landUpdateData (updateStore).prepareUpdateMoveTicketAt (updateStore).publishUpdateManifest (updateStore).publishUpdateReference (updateStore).readUpdateTicketProgress (updateStore).updateLandingReference (updateStore).withUpdateOperation digestUpdateLandTree openUpdateLandDir readUpdateStoreBytes updateLandingPublicationReceipt x3 updateTxnScan updateTxnSelect updateTxnSwitchBinding
 update_log.go
 	import bytes context crypto/sha256 encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io os path/filepath strings sync time
 	(*Cell).changeUpdateLog (*Cell).observeUpdateLog x2 (*Cell).sameUpdateLogDirectory (*Cell).updateFenceAbsent (*UpdateHold).RevalidatePair (*os.File).Truncate (*os.File).Write (updateStore).checkUpdateStore openRegularWriter syncDirectory updateOperation x2 writeUpdateJournalBytes

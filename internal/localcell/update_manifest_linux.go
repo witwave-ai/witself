@@ -133,9 +133,12 @@ func (s updateStore) publishUpdateManifest(ctx context.Context, ticket update.Mo
 		m, err := readManifest(ctx, s.scope.Root)
 		encoded, encodeErr := json.MarshalIndent(m, "", "  ")
 		if err != nil || encodeErr != nil || !bytes.Equal(append(encoded, '\n'), next) || !match(next) {
-			return errUpdateStoreRecord
+			err = errUpdateStoreRecord
+		} else {
+			err = l.check(ctx)
 		}
-		return l.check(ctx)
+		s.hold.failUpdatePublication(err)
+		return err
 	})
 }
 

@@ -722,6 +722,12 @@ func TestUpdateManifestPublicationRechecks(t *testing.T) {
 				if err == nil {
 					t.Fatal("publication acknowledged a lost hold or changed readback")
 				}
+				if phase == "manifest" && fault == "changed_readback" {
+					updateHoldCheck(t, os.WriteFile(f.store.cell.path("manifest.json"), f.target, 0o600))
+					if publish(t, updateManifestRejectEffects(t)) == nil {
+						t.Fatal("same hold accepted the restored manifest after changed readback")
+					}
+				}
 			})
 		}
 	}
