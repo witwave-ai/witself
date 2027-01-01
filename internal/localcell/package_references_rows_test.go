@@ -79,6 +79,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_process_linux.go:(updateLaunchedProcess).verifyUpdateProofPeer:os.ReadFile"}},
 	{"update_process_log_outside_launch", [][4]string{{"update_process_linux.go", "append", "", "\nvar logOutsideLaunch = openUpdateProcessLog\n"}},
 		[]string{"ref:update_process_linux.go:logOutsideLaunch:openUpdateProcessLog"}},
+	{"update_process_helper_outside_dispatch", [][4]string{{"update_process_linux.go", "append", "", "\nvar runOutsideDispatch = runUpdateProcessHelper\n"}},
+		[]string{"ref:update_process_linux.go:runOutsideDispatch:runUpdateProcessHelper"}},
 	{"update_postgres_peer_outside_dial", [][4]string{{"update_postgres_linux.go", "append", "", "\nvar peerOutsideDial = unix.GetsockoptUcred\n"}},
 		[]string{"ref:update_postgres_linux.go:peerOutsideDial:golang.org/x/sys/unix.GetsockoptUcred"}},
 	{"update_land_rename_elsewhere", [][4]string{{"update_land_linux.go", "append", "", "\nvar renameOutsideLanding = unix.Renameat2\n"}},
@@ -690,6 +692,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		for _, id := range laboratoryReferences(file) {
 			t.Errorf("%s: production reference to installer laboratory member %s", fset.PositionFor(id.Pos(), false), id.Name)
 		}
+		checkUpdateHelperEntryReferences(t.Errorf, fset, path, file)
 		checkUpdateProbeBoundary(t.Errorf, fset, path, file)
 		nextRefs := updateNextReferences(path, file, nextNames)
 		factRefs := updateBridgeFactReferences(file)
@@ -1052,6 +1055,81 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+const (
+	updateHelperEntryName      = "DispatchUpdateProcessHelper"
+	updateHelperEntryLinuxFile = "update_helper_entry_linux.go"
+	updateHelperEntryOtherFile = "update_helper_entry_other.go"
+)
+
+func checkUpdateHelperEntryReferences(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
+	allowed := make(map[*ast.Ident]bool)
+	mainFile := path == "cmd/witself/main.go" || path == "cmd/witself-service-host/main.go"
+	entryFile := path == "internal/localcell/"+updateHelperEntryLinuxFile || path == "internal/localcell/"+updateHelperEntryOtherFile
+	for _, declaration := range file.Decls {
+		fn, ok := declaration.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil {
+			continue
+		}
+		if entryFile && fn.Name.Name == updateHelperEntryName {
+			allowed[fn.Name] = true
+		}
+		if mainFile && fn.Name.Name == "main" && fn.Body != nil && len(fn.Body.List) != 0 {
+			if stmt, ok := fn.Body.List[0].(*ast.ExprStmt); ok {
+				if selector := updateProbeEntryForwarding(stmt.X, "localcell."+updateHelperEntryName, "context.Background()"); selector != nil {
+					allowed[selector.Sel] = true
+				}
+			}
+		}
+	}
+	ast.Inspect(file, func(node ast.Node) bool {
+		if id, ok := node.(*ast.Ident); ok && id.Name == updateHelperEntryName && !allowed[id] {
+			report("%s: private update process dispatch outside its entry", fset.PositionFor(id.Pos(), false))
+		}
+		return true
+	})
+}
+
+func TestUpdateHelperEntryReferenceFixtures(t *testing.T) {
+	const cli = "cmd/witself/main.go"
+	const host = "cmd/witself-service-host/main.go"
+	const dispatch = "localcell.DispatchUpdateProcessHelper(context.Background())"
+	const mainBody = "func main() { " + dispatch + "; ordinary() }\n"
+	for _, row := range []struct {
+		name, path, body string
+		refusals         int
+	}{
+		{"cli_entry", cli, mainBody, 0},
+		{"host_entry", host, mainBody, 0},
+		{"late_cli_entry", cli, "func main() { ordinary(); " + dispatch + " }\n", 1},
+		{"late_host_entry", host, "func main() { ordinary(); " + dispatch + " }\n", 1},
+		{"command_calls_entry", "cmd/witself/local.go", "func start() { " + dispatch + " }\n", 1},
+		{"entry_init_alias", cli, mainBody + "var dispatch = localcell.DispatchUpdateProcessHelper\n", 1},
+		{"duplicate_entry", host, mainBody + "func run() { " + dispatch + " }\n", 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				fset := token.NewFileSet()
+				source := strings.ReplaceAll("package main\n"+row.body, "\n", ending)
+				file, err := parser.ParseFile(fset, row.path, source, parser.SkipObjectResolution)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var refusals int
+				checkUpdateHelperEntryReferences(func(message string, args ...any) {
+					refusal := fmt.Sprintf(message, args...)
+					if !strings.HasSuffix(refusal, "private update process dispatch outside its entry") {
+						t.Errorf("unexpected entry refusal: %s", refusal)
+					}
+					refusals++
+				}, fset, row.path, file)
+				if refusals != row.refusals {
+					t.Errorf("helper entry with %q reported %d refusals, want %d", ending, refusals, row.refusals)
+				}
+			}
+		})
 	}
 }
 

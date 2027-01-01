@@ -155,7 +155,7 @@ newUpdateStore (updateStore).checkUpdateStore (updateStore).checkReadUpdateStore
 (updateStore).publishUpdateMaintenance (updateStore).acknowledgeUpdateMaintenance (updateStore).checkUpdateMaintenancePreparation (updateStore).settleUpdateStoreRecord
 (*Cell).checkUpdateDerived (*Cell).readUpdateDerivedIntent (updateStore).writeUpdateDerived (updateStore).advanceUpdateTerminal
 observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdatePermit (updateStore).reapUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).writeUpdatePermit
-openUpdateProcessLog openUpdatePGDir updatePGStopEntry (*Cell).readUpdatePGControl
+openUpdateProcessLog runUpdateProcessHelper openUpdatePGDir updatePGStopEntry (*Cell).readUpdatePGControl
 (*UpdateHold).check (*UpdateHold).RevalidatePair (*Cell).updateFenceAbsent writeUpdateJournalLine writeUpdateJournalBytes
 (updateStore).readUpdateReference (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory readUpdateHistoryNames
 (*Cell).readUpdateEvidence (*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence
@@ -1031,8 +1031,13 @@ update_reference.go
 	(updateStore).readUpdateLandingNames (updateStore).updateLandingReference (updateStore).withUpdateLandingNames openUpdateLandDir readUpdateStoreBytes
 	(updateStore).publishUpdateReference clearUpdateReferenceTemps (updateStore).publishUpdateLandingRecord (updateStore).updateLandingReference x3 (updateStore).withUpdateLandingNames openUpdateLandDir x4 readUpdateStoreBytes x4
 	clearUpdateReferenceTemps golang.org/x/sys/unix.Unlinkat
+update_helper_entry_linux.go
+	import context os
+	DispatchUpdateProcessHelper runUpdateProcessHelper
+update_helper_entry_other.go
+	import context
 update_process_linux.go
-	import context crypto/sha256 encoding/hex encoding/json github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os os/exec runtime strconv strings syscall unicode/utf8
+	import context crypto/sha256 encoding/hex encoding/json github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os os/exec path/filepath runtime strconv strings syscall unicode/utf8
 	(updateLaunchedProcess).sendUpdateProofGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant
 	(updateLaunchedProcess).verifyUpdateProofPeer os.ReadFile
 	(*updateProcessLog).Write (*os.File).Write

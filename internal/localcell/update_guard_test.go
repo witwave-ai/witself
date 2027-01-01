@@ -170,7 +170,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
-			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go":
+			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go",
+			updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
 			return false
@@ -216,7 +217,9 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 					continue
 				}
 				helpers[declaration.Name.Name] = true
-				if declaration.Name.IsExported() {
+				helperEntry := key.receiver == "" && key.name == updateHelperEntryName &&
+					(key.file == updateHelperEntryLinuxFile || key.file == updateHelperEntryOtherFile)
+				if declaration.Name.IsExported() && !helperEntry {
 					violations = append(violations, name+": update helper became public")
 				}
 				if declaration.Name.Name == "init" {
@@ -702,6 +705,37 @@ func TestUpdateFoundationsRemainUnwired(t *testing.T) {
 			}
 			if violations := updateFoundationViolations(sources); len(violations) != 0 {
 				t.Fatalf("update foundations are wired: %s", strings.Join(violations, "; "))
+			}
+		})
+	}
+}
+
+func TestUpdateHelperFoundationFixtures(t *testing.T) {
+	const dispatch = "package localcell\nfunc DispatchUpdateProcessHelper() {}\n"
+	const process = "package localcell\nfunc buildUpdateProcessArgv() {}\nfunc validUpdateProcessPath() {}\n"
+	for _, row := range []struct {
+		name, file, addition, want string
+	}{
+		{"ordinary_dispatch", "shipped.go", "func shipped() { DispatchUpdateProcessHelper() }", "shipped references update helper DispatchUpdateProcessHelper"},
+		{"ordinary_vector", "shipped.go", "func shipped() { buildUpdateProcessArgv() }", "shipped references update helper buildUpdateProcessArgv"},
+		{"ordinary_path", "shipped.go", "func shipped() { validUpdateProcessPath() }", "shipped references update helper validUpdateProcessPath"},
+		{"linux_other_export", updateHelperEntryLinuxFile, "func OtherHelper() {}", "update helper became public"},
+		{"other_os_other_export", updateHelperEntryOtherFile, "func OtherHelper() {}", "update helper became public"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go":          "package localcell\ntype maintenanceFence struct{}\n",
+				"update_process_linux.go":  process,
+				updateHelperEntryLinuxFile: dispatch,
+				updateHelperEntryOtherFile: dispatch,
+				"shipped.go":               "package localcell\n",
+			}
+			sources[row.file] += row.addition + "\n"
+			want := []string{row.file + ": " + row.want}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+					t.Fatalf("helper foundation mutation with %q reported %v, want %v", ending, got, want)
+				}
 			}
 		})
 	}

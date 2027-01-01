@@ -486,6 +486,34 @@ func TestFileIdentitySourceContract(t *testing.T) {
 			t.Fatal("update process observation must compare the creation identity and both executable identity fields")
 		}
 	})
+	t.Run("update_process_exec", func(t *testing.T) {
+		const image = `"/proc/self/fd/"+strconv.FormatUint(uint64(image.Fd()), 10)`
+		const vector = "grant.Args"
+		const handoff = "syscall.Exec(" + image + ", " + vector + ", grant.Env)"
+		check := func(source string) bool {
+			source = strings.ReplaceAll(source, "\r\n", "\n")
+			_, body, _ := strings.Cut(source, "func execUpdateProcess(")
+			body, _, _ = strings.Cut(body, "\n}\n")
+			return strings.Count(body, handoff) == 1
+		}
+		source := strings.ReplaceAll(string(sources["update_process_linux.go"]), "\r\n", "\n")
+		for _, ending := range []string{"\n", "\r\n"} {
+			if !check(strings.ReplaceAll(source, "\n", ending)) {
+				t.Fatalf("update exec with %q must use the held image and the whole granted argument vector", ending)
+			}
+			for _, row := range []struct{ name, replacement string }{
+				{"reopen_by_vector_path", "syscall.Exec(grant.Args[0], grant.Args, grant.Env)"},
+				{"drop_vector_zero", "syscall.Exec(" + image + ", grant.Args[1:], grant.Env)"},
+			} {
+				t.Run(row.name, func(t *testing.T) {
+					mutant := strings.Replace(source, handoff, row.replacement, 1)
+					if mutant == source || check(strings.ReplaceAll(mutant, "\n", ending)) {
+						t.Fatalf("update exec with %q accepted changed image or vector forwarding", ending)
+					}
+				})
+			}
+		}
+	})
 	t.Run("update_exit_pidfd_order", func(t *testing.T) {
 		const handle = "fd, err := unix.PidfdOpen(pid, 0)"
 		const identity = "seen, alive, err := inspect(pid)"

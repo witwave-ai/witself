@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,7 +23,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func init() { dispatchUpdateProcessHelper(context.Background()) }
+func init() { DispatchUpdateProcessHelper(context.Background()) }
 
 const (
 	updateProcessTestMark    = "LOCALCELL_UPDATE_TEST_MARKER"
@@ -84,7 +85,7 @@ func copyUpdateProcessTestImage(t *testing.T, path string) string {
 func (f updateProcessFixture) program() string { return f.store.cell.path(f.intent.Program) }
 func (f updateProcessFixture) marker() string  { return f.store.cell.path("candidate-effect") }
 func (f updateProcessFixture) args() []string {
-	return []string{f.intent.Program, "-test.run=^TestUpdateProcessCandidate$", "--", updateProcessTestArg}
+	return []string{f.program(), "-test.run=^TestUpdateProcessCandidate$", "--", updateProcessTestArg}
 }
 func (f updateProcessFixture) environment() []string {
 	return []string{updateProcessTestMark + "=" + f.marker(), updateProcessTestSecret}
@@ -102,6 +103,7 @@ type updateProcessEffect struct {
 	PID                   int
 	Arguments, Env, Clean bool
 	Proof                 bool
+	Program               bool
 }
 
 // This is the image that receives the grant. The test waits until it records
@@ -128,8 +130,9 @@ func TestUpdateProcessCandidate(t *testing.T) {
 		}
 	}
 	observation := updateProcessEffect{
-		PID: os.Getpid(), Arguments: len(os.Args) == 4 && os.Args[3] == updateProcessTestArg,
+		PID: os.Getpid(), Arguments: slices.Equal(os.Args[1:], []string{"-test.run=^TestUpdateProcessCandidate$", "--", updateProcessTestArg}),
 		Env: len(os.Environ()) == 2 && os.Getenv("LOCALCELL_UPDATE_TEST_VALUE") == "program-environment", Clean: clean,
+		Program: os.Args[0] == filepath.Join(filepath.Dir(marker), "candidate"),
 	}
 	if len(os.Args) == 5 && os.Args[4] == "read-proof" {
 		var packet [32]byte
@@ -339,7 +342,7 @@ func TestUpdateProcessProofFile(t *testing.T) {
 			line, file, err := probe.NewLink()
 			updateHoldCheck(t, err)
 			t.Cleanup(func() { _ = line.Close(); _ = file.Close() })
-			args := []string{f.intent.Program, "-test.run=^TestUpdateProcessLinkCandidate$"}
+			args := []string{f.program(), "-test.run=^TestUpdateProcessLinkCandidate$"}
 			proof := f.proof(file)
 			binding := f.intent.updateProofBinding(proof.candidate, proof.challenge)
 			raw, err := json.Marshal(binding)
@@ -853,11 +856,11 @@ func TestUpdateProcessLostHolds(t *testing.T) {
 	}
 }
 
-func startRawUpdateProcess(t *testing.T, f updateProcessFixture) (int, io.WriteCloser, <-chan error) {
+func startRawUpdateProcess(t *testing.T, binary string, f updateProcessFixture) (updateProcessReady, io.WriteCloser, <-chan error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), updateProcessTestLimit)
 	t.Cleanup(cancel)
-	cmd := exec.CommandContext(ctx, os.Args[0], updateProcessHelperArgument, f.store.cell.cfg.Root, f.intent.Scope.Operation, f.intent.Attempt)
+	cmd := exec.CommandContext(ctx, binary, updateProcessHelperArgument, f.store.cell.cfg.Root, f.intent.Scope.Operation, f.intent.Attempt)
 	cmd.Env = []string{}
 	input, err := cmd.StdinPipe()
 	updateHoldCheck(t, err)
@@ -876,11 +879,11 @@ func startRawUpdateProcess(t *testing.T, f updateProcessFixture) (int, io.WriteC
 	t.Cleanup(func() { _ = cmd.Process.Kill(); <-done })
 	updateHoldCheck(t, writer.Close())
 	updateHoldCheck(t, ready.SetReadDeadline(time.Now().Add(updateProcessTestLimit)))
-	data, err := io.ReadAll(io.LimitReader(ready, updateProcessMaxBytes))
-	if err != nil || len(data) == 0 {
+	var child updateProcessReady
+	if !readUpdateProcessMessage(ready, &child, 512) || child.PID != cmd.Process.Pid {
 		t.Fatal("inert helper did not open its program")
 	}
-	return cmd.Process.Pid, input, done
+	return child, input, done
 }
 
 func TestUpdateProcessRefusesGrant(t *testing.T) {
@@ -888,7 +891,8 @@ func TestUpdateProcessRefusesGrant(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			f := newUpdateProcessFixture(t)
 			updateHoldCheck(t, f.store.beginUpdatePermit(t.Context(), f.intent))
-			pid, input, done := startRawUpdateProcess(t, f)
+			child, input, done := startRawUpdateProcess(t, os.Args[0], f)
+			pid := child.PID
 			if kind == "foreign_process" {
 				pid = os.Getpid()
 			}

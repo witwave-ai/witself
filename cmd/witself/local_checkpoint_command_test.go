@@ -770,6 +770,12 @@ func init() { reviewInvokeCommand() }
 				{"main.go", "\tcase \"local\":\n", "\tcase \"lcl\":\n\t\t_ = \"local\"\n", "route"}, {"main.go", "localCmd(args[1:])", "localCmd(args)", "route"},
 				{"main.go", "\treturn localCheckpointNamespace(args)\n", "\tif os.Getenv(\"WITSELF_LOCAL_OPT_IN\") != \"\" {\n\t\targs = append(args, \"--checkpoint-mode=cold-v1\")\n\t}\n\treturn localCheckpointNamespace(args)\n", "route"},
 				{"main.go", "\tcase \"remove\":\n\t\treturn runLocalCell(", "\tcase \"cp\":\n\t\treturn localCheckpointNamespace(append([]string{\"checkpoint\"}, append(args[1:], \"--checkpoint-mode=cold-v1\")...))\n\tcase \"remove\":\n\t\treturn runLocalCell(", "route"},
+				// The update helper's entry is main's first statement and nothing else.
+				{"main.go", "\tlocalcell.DispatchUpdateProcessHelper(context.Background())\n", "", "outside"},
+				{"main.go", "\tlocalcell.DispatchUpdateProcessHelper(context.Background())\n\targs := os.Args[1:]\n", "\targs := os.Args[1:]\n\tlocalcell.DispatchUpdateProcessHelper(context.Background())\n", "outside"},
+				{"main.go", "\tlocalcell.DispatchUpdateProcessHelper(context.Background())\n", "\tlocalcell.DispatchUpdateProcessHelper(context.Background())\n\tlocalcell.DispatchUpdateProcessHelper(context.Background())\n", "outside"},
+				{"main.go", "\tlocalcell.DispatchUpdateProcessHelper(context.Background())\n", "\tlocalcell.DispatchUpdateProcessHelper(context.Background())\n\t_ = localcell.New\n", "outside"},
+				{"main.go", "DispatchUpdateProcessHelper(context.Background())", "DispatchUpdateProcessHelper(context.TODO())", "outside"},
 				// LC-S7D2F4B2R G-1 (MB, MA3) and G-2 (MA2) as the review wrote them, then variants.
 				{"main.go", "\tos.Exit(run(args))\n", "\tif len(args) > 2 && args[0] == \"local\" && args[2] == \"delete\" && !strings.Contains(strings.Join(args, \" \"), \"checkpoint-mode\") {\n\t\targs = append(args, \"--checkpoint-mode=cold-v1\")\n\t}\n\tos.Exit(run(args))\n", "route"},
 				{"main.go", "\tos.Exit(run(args))\n", "\tif len(args) > 0 && args[0] == \"lcl\" {\n\t\targs[0] = \"local\"\n\t}\n\tos.Exit(run(args))\n", "route"},

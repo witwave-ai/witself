@@ -352,6 +352,23 @@ func lcCheck(files []*ast.File, admit func(string) bool) (*types.Scope, map[*ast
 	return pkg.Scope(), uses, errs
 }
 
+// lcHelperEntry returns the position of main's first statement when that is the
+// exact call that hands a private update helper over, and no position otherwise.
+func lcHelperEntry(source string, file *ast.File) token.Pos {
+	for _, decl := range file.Decls {
+		function, ok := decl.(*ast.FuncDecl)
+		if !ok || function.Recv != nil || function.Name.Name != "main" || function.Body == nil || len(function.Body.List) == 0 {
+			continue
+		}
+		first := function.Body.List[0]
+		start, end := lcFset.Position(first.Pos()).Offset, lcFset.Position(first.End()).Offset
+		if source[start:end] == "localcell.DispatchUpdateProcessHelper(context.Background())" {
+			return first.Pos()
+		}
+	}
+	return token.NoPos
+}
+
 // lcFence returns the fence checks that non-test module sources, keyed by
 // slash path, fail: resolved objects for the handler and adapter, explicit
 // route and import assertions elsewhere, and the module linkname refusal.
@@ -401,11 +418,14 @@ func lcFence(module map[string]string) map[string]bool {
 	}
 	// (c) Outside the two files only (g)'s route names a reserved identifier,
 	// and no other command source imports the local cell package.
+	// The one other use is main's first statement, the update helper's entry.
 	reserved, cellImports, cellRefs := 0, 0, 0
+	helper := lcHelperEntry(module["cmd/witself/main.go"], files["cmd/witself/main.go"])
+	fail("outside", helper == token.NoPos)
 	for name, file := range files {
 		if name != handler && name != adapter {
 			ast.Inspect(file, func(node ast.Node) bool {
-				if ident, ok := node.(*ast.Ident); ok && name == "cmd/witself/main.go" && ident.Name == "localcell" {
+				if ident, ok := node.(*ast.Ident); ok && name == "cmd/witself/main.go" && ident.Name == "localcell" && ident.Pos() != helper {
 					cellRefs++
 				}
 				if ident, ok := node.(*ast.Ident); ok && strings.HasPrefix(ident.Name, "localCheckpoint") {

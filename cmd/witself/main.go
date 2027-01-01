@@ -36,6 +36,7 @@ var (
 )
 
 func main() {
+	localcell.DispatchUpdateProcessHelper(context.Background())
 	args := os.Args[1:]
 	if len(args) == 1 && args[0] == tuiConsoleChildArgument {
 		os.Exit(runTUIConsoleChild(os.Stdin, os.Stdout))

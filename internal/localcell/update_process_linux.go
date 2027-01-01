@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -109,6 +110,17 @@ func updateProcessHolds(ctx context.Context, s updateStore) bool {
 	return s.checkUpdateStore(ctx) && s.hold.RevalidatePair(ctx, s.cell.cfg.Root) == nil
 }
 
+func validUpdateProcessPath(program string) bool {
+	return filepath.IsAbs(program) && filepath.Clean(program) == program
+}
+
+func buildUpdateProcessArgv(program string, args []string) ([]string, error) {
+	if !validUpdateProcessPath(program) {
+		return nil, errUpdateProcess
+	}
+	return append([]string{program}, args...), nil
+}
+
 // Launch consumes proof. The caller owns any pidfd returned, even on error.
 func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermitIntent, args, environment []string, proof *updateProcessProof, cut func(string, updateLaunchedProcess)) (updateLaunchedProcess, error) {
 	p := updateLaunchedProcess{Attempt: intent.Attempt}
@@ -121,6 +133,9 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 			return p, errUpdateProcess
 		}
 		proofBinding = intent.updateProofBinding(proof.candidate, proof.challenge)
+	}
+	if len(args) == 0 || !validUpdateProcessPath(args[0]) {
+		return p, errUpdateProcess
 	}
 	step := func(name string) {
 		if cut != nil {
@@ -138,7 +153,7 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 		}
 	}
 	packet, err := json.Marshal(grant)
-	if err != nil || len(packet) > updateProcessMaxBytes || len(args) == 0 {
+	if err != nil || len(packet) > updateProcessMaxBytes {
 		return p, errUpdateProcess
 	}
 	intent.ParentPID = os.Getpid()
@@ -309,16 +324,13 @@ func (p updateLaunchedProcess) verifyUpdateProofPeer(binding probe.Binding, dev,
 	}) == nil && verified
 }
 
-func dispatchUpdateProcessHelper(ctx context.Context) {
-	if len(os.Args) >= 2 && os.Args[1] == updateProcessHelperArgument {
-		if len(os.Args) == 5 {
-			runUpdateProcessHelper(ctx, os.Args[2], os.Args[3], os.Args[4])
-		}
-		os.Exit(125)
-	}
-}
-
 func runUpdateProcessHelper(ctx context.Context, root, operation, attempt string) {
+	for _, fd := range []int{int(os.Stdin.Fd()), 4} {
+		var pipe unix.Stat_t
+		if unix.Fstat(fd, &pipe) != nil || pipe.Mode&unix.S_IFMT != unix.S_IFIFO {
+			return
+		}
+	}
 	seen := readUpdatePermit(ctx, root, updatePermitScope{Operation: operation}, attempt)
 	if seen.State != updatePermitIntentOnly {
 		return
