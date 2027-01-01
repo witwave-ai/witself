@@ -26,6 +26,10 @@ func updateSQLMarker(scope updatePermitScope) string {
 	return "update-" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(digest[:16])
 }
 
+func updateSQLPrincipals() [8]int {
+	return [8]int{127, 0, 1, 1, 1, 1, 1, 1}
+}
+
 const updateSQLRead = `WITH principals AS (
  SELECT array_agg(COALESCE(rolcanlogin::int + 2*rolsuper::int + 4*rolinherit::int + 8*rolcreaterole::int
   + 16*rolcreatedb::int + 32*rolreplication::int + 64*rolbypassrls::int,-1) ORDER BY n) AS attributes
@@ -83,7 +87,7 @@ func observeUpdateSQL(ctx context.Context, session *pgconn.PgConn, oldProof uint
 	row := session.ExecParams(ctx, query, [][]byte{strconv.AppendUint(nil, uint64(oldProof), 10)}, nil, nil, nil).Read()
 	if row.Err != nil || len(row.Rows) != 1 || len(row.Rows[0]) != 1 || json.Unmarshal(row.Rows[0][0], &result) != nil ||
 		result.Backend != int(session.PID()) || result.Account == "" || result.Schemas.Core <= 0 || result.Schemas.Sync <= 0 ||
-		result.Principals != ([8]int{127, 0, 1, 1, 1, 1, 1, 1}) {
+		result.Principals != updateSQLPrincipals() {
 		return update.SQLReading{}, 0, errUpdateSQL
 	}
 	if oldProof == 0 && !verifyUpdateSQLCatalog(ctx, session) {

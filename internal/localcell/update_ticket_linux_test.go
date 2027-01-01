@@ -63,7 +63,7 @@ func (f *updateTicketFixture) seedSQL(t *testing.T, start update.SQLStart, backe
 			Principals: [8]int{127, 0, 1, 1, 1, 1, 1, 1}, Settings: [5]int{100, 8, 10, 0, 64},
 		},
 	}
-	f.permit(t, start, false)
+	f.permit(t, start, 1)
 	updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, f.target, func() bool { return true }))
 	final := updateSQLStoreFinal(t, f.target)
 	updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, final, func() bool { return true }))
@@ -83,16 +83,19 @@ func (f *updateTicketFixture) fresh(t *testing.T) {
 	f.depart(t)
 }
 
-func (f *updateTicketFixture) permit(t *testing.T, start update.SQLStart, recovery bool) {
+func (f *updateTicketFixture) permit(t *testing.T, start update.SQLStart, number int) {
+	t.Helper()
+	permitUpdateExitChild(t, f.store, f.permitIntent(t, start, number), updateExitChild{pid: start.PID, birth: start.Birth})
+}
+
+func (f *updateTicketFixture) permitIntent(t *testing.T, start update.SQLStart, number int) updatePermitIntent {
 	t.Helper()
 	boot := linuxRecordBoot(start.Birth)
-	namespace := updateTicketTestNamespace(t)
-	intent := updatePermitIntent{
-		Scope: f.permitScope(), Role: updatePGPermitRole(recovery), Program: "private/postgres",
+	return updatePermitIntent{
+		Scope: f.permitScope(), Role: updatePGPermitRole(number > 1), Number: number, Program: "private/postgres",
 		ProgramDigest: strings.Repeat("a", 64), Endpoint: "private/socket", Boot: boot,
-		Namespace: namespace, Attempt: start.Attempt, ParentPID: 46, ParentIdentity: boot + ":10",
+		Namespace: updateTicketTestNamespace(t), Attempt: start.Attempt, ParentPID: 46, ParentIdentity: boot + ":10",
 	}
-	permitUpdateExitChild(t, f.store, intent, updateExitChild{pid: start.PID, birth: start.Birth})
 }
 
 func (f *updateTicketFixture) permitScope() updatePermitScope {
@@ -227,7 +230,7 @@ func TestUpdateMoveTicketProofs(t *testing.T) {
 			start := update.SQLStart{
 				Attempt: "attempt_bbbbbbbbbbbbbbbb", Birth: updateExitOldBoot + ":18", PID: 58, Started: f.target.Start.Started + 100,
 			}
-			f.permit(t, start, true)
+			f.permit(t, start, 2)
 		}},
 		{"missing_evidence", errUpdateTicketEvidence, func(t *testing.T, f *updateTicketFixture) {
 			updateHoldCheck(t, os.Remove(f.finalPath()))
@@ -296,41 +299,50 @@ func writeUpdateTicketEvidence(t *testing.T, path string, evidence update.SQLEvi
 }
 
 func TestUpdateMoveTicketLatestAttempt(t *testing.T) {
-	for _, row := range []string{"after_postmaster", "newer_ticks", "different_earlier_boots"} {
+	for _, row := range []string{"after_postmaster", "equal_ticks", "reversed_ticks", "different_earlier_boots"} {
 		t.Run(row, func(t *testing.T) {
 			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 			f.progress(t, 17)
+			earlier := updateSQLStoreFinal(t, f.target)
+			next := 2
 			if row != "after_postmaster" {
-				earlier := updateSQLStoreFinal(t, f.target)
 				earlier.Start = update.SQLStart{
-					Attempt: "attempt_2222222222222222", Birth: updateExitOldBoot + ":17", PID: 57, Started: f.target.Start.Started + 100,
+					Attempt: "attempt_yyyyyyyyyyyyyyyy", Birth: updateExitOldBoot + ":17", PID: 57, Started: f.target.Start.Started + 100,
 				}
-				f.permit(t, earlier.Start, true)
+				f.permit(t, earlier.Start, 2)
 				updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, earlier, func() bool { return true }))
+				next = 3
+			}
+			got, err := f.store.readUpdateSQL(t.Context(), f.key, earlier.Start, true)
+			if err != nil || got != earlier {
+				t.Fatalf("ordinary reader lost exact earlier final evidence: %v", err)
 			}
 			late := updateSQLStoreFinal(t, f.target)
-			boot := updateExitOldBoot
-			if row != "newer_ticks" {
+			boot, tick := updateExitOldBoot, ":17"
+			switch row {
+			case "after_postmaster", "different_earlier_boots":
 				boot = "linux:1eb5cd35-512c-4b69-8699-29829ab7b8be"
+			case "reversed_ticks":
+				tick = ":15"
 			}
 			late.Start = update.SQLStart{
-				Attempt: "attempt_2345672345672345", Birth: boot + ":19", PID: 59, Started: f.target.Start.Started + 200,
+				Attempt: "attempt_aaaaaaaaaaaaaaa2", Birth: boot + tick, PID: 59, Started: f.target.Start.Started + 200,
 			}
-			f.permit(t, late.Start, true)
+			f.permit(t, late.Start, next)
+			intent := f.permitIntent(t, late.Start, next+1)
+			intent.Attempt = "attempt_wwwwwwwwwwwwwwww"
+			updateHoldCheck(t, f.store.beginUpdatePermit(t.Context(), intent))
+			intent.Attempt, intent.Number = "attempt_vvvvvvvvvvvvvvvv", next+2
+			updateHoldCheck(t, f.store.beginUpdatePermit(t.Context(), intent))
+			_, err = f.store.writeUpdatePermit(t.Context(), intent, updatePermitBinding{updateProgressDigest(updatePermitTestJSON(t, intent)), 60, boot + ":22"})
+			updateHoldCheck(t, err)
 			f.depart(t)
-			if row == "different_earlier_boots" {
-				updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, late, func() bool { return true }))
-				if ticket, err := f.prepare(t); !errors.Is(err, errUpdateTicketCandidate) || ticket != (update.MoveTicket{}) {
-					t.Fatalf("permitted recoveries on different earlier boots established an order: %v", err)
-				}
-				f.missing(t)
-				return
-			}
 			if ticket, err := f.prepare(t); !errors.Is(err, errUpdateTicketEvidence) || ticket != (update.MoveTicket{}) {
 				t.Fatalf("earlier final evidence substituted for the last launch: %v", err)
 			}
 			f.missing(t)
 			updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, late, func() bool { return true }))
+			updateHoldCheck(t, os.WriteFile(filepath.Join(filepath.Dir(f.copyDir), "sql-final-"+earlier.Start.Attempt+".json"), []byte("{}"), 0o600))
 			f.ready(t)
 		})
 	}

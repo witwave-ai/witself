@@ -104,7 +104,8 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 	}
 	defer func() { _ = copyDir.Close() }()
 	dir := filepath.Join(op, "copy", "pg")
-	if _, err := s.checkUpdatePGCopy(startCtx, start, departed, dir); err != nil {
+	first, err := s.checkUpdatePGCopy(startCtx, start, departed, dir)
+	if err != nil {
 		return p, ready, err
 	}
 	profile, err := renderUpdatePGConfig(start.inventory.settings, start.roles)
@@ -130,15 +131,19 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 	if err != nil {
 		return p, ready, err
 	}
+	if first.number != left.number {
+		return p, ready, errUpdatePGForeign
+	}
 	if !sameUpdatePGDir(opDir, op) || !sameUpdatePGDir(copyDir, dir) || !sameUpdatePGDir(socketDir, endpoint) {
 		return p, ready, errUpdatePGLayout
 	}
+	intent.Number = left.number
 	args := s.updatePGCommand(intent, dir, config)
 	p, err = launchUpdateProcess(startCtx, s, intent, args, []string{"LC_ALL=C", "LANG=C"}, nil, nil)
 	if err != nil {
 		return p, ready, err
 	}
-	ready, err = s.waitUpdatePG(startCtx, p, dir, left, socketDir, cfg, start.inventory.system, recovering)
+	ready, err = s.waitUpdatePG(startCtx, p, dir, left.pidFile, socketDir, cfg, start.inventory.system, recovering)
 	if err == nil {
 		working, workErr := processWorksIn(p.PID, dir)
 		if workErr != nil || !working || !sameUpdatePGDir(copyDir, dir) || !sameUpdatePGDir(socketDir, endpoint) {
@@ -364,44 +369,50 @@ func openUpdatePGDir(base int, name string) (*os.File, error) {
 	return os.NewFile(uintptr(fd), "update PostgreSQL directory"), nil
 }
 
-func (s updateStore) checkUpdatePGCopy(ctx context.Context, start updatePGStart, departed []string, dir string) ([]byte, error) {
+type updatePGCopyCheck struct {
+	pidFile []byte
+	number  int
+}
+
+func (s updateStore) checkUpdatePGCopy(ctx context.Context, start updatePGStart, departed []string, dir string) (check updatePGCopyCheck, err error) {
 	for _, leaf := range []string{"standby.signal", "recovery.signal", "recovery.conf", "backup_label", "tablespace_map"} {
 		if _, err := os.Lstat(filepath.Join(dir, leaf)); !errors.Is(err, os.ErrNotExist) {
-			return nil, errUpdatePGLayout
+			return check, errUpdatePGLayout
 		}
 	}
 	version, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "PG_VERSION"))
 	if err != nil || strings.TrimSuffix(string(version), "\n") != "16" {
-		return nil, errUpdatePGVersion
+		return check, errUpdatePGVersion
 	}
 	auto, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "postgresql.auto.conf"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) || !updatePGAutomaticAllowed(auto) {
-		return nil, errUpdatePGConfig
+		return check, errUpdatePGConfig
 	}
 	pidFile, err := readUpdateStoreBytes(ctx, filepath.Join(dir, "postmaster.pid"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, errUpdatePGForeign
+		return check, errUpdatePGForeign
 	}
 	attempts, err := readUpdatePermits(ctx, s.cell.cfg.Root, start.intent.Scope)
 	if err != nil {
-		return nil, errUpdatePGForeign
+		return check, errUpdatePGForeign
 	}
 	if err := checkUpdatePGPrevious(start.intent, departed, dir, pidFile, attempts); err != nil {
-		return nil, err
+		return check, err
 	}
 	if err := walkUpdateColdPG(ctx, filepath.Dir(dir), syscall.Fstat, func(*os.File, *syscall.Stat_t) error {
 		return nil
 	}, nil); err != nil {
 		if start.intent.Role == updatePGPermitRole(true) {
-			return nil, errUpdatePGRecoveryLayout
+			return check, errUpdatePGRecoveryLayout
 		}
-		return nil, errUpdatePGLayout
+		return check, errUpdatePGLayout
 	}
 	control, settings, err := s.cell.readUpdatePGControl(ctx, dir)
 	if err != nil {
-		return nil, err
+		return check, err
 	}
-	return pidFile, checkUpdatePGControl(control, settings, start.inventory, start.intent.Role, attempts)
+	number, _ := updatePermitNextNumber(attempts) // readUpdatePermits already proved the sequence.
+	return updatePGCopyCheck{pidFile, number}, checkUpdatePGControl(control, settings, start.inventory, start.intent.Role, attempts)
 }
 
 func checkUpdatePGControl(control pgControlData, settings updatePGSettings, inventory updatePGInventory, role string, attempts map[string]updatePermitObservation) error {

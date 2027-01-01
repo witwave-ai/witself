@@ -1104,25 +1104,26 @@ func updateSQLStoreFixture(t *testing.T) (updateStore, updatePreparationInput, u
 	bindUpdatePlanFixture(t, &p.updatePreparation, p.plan, p.journal)
 	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
 	key := updateTxnKey{s.scope.InstallationID, p.OperationID, p.Initial.Counter}
+	scope := updatePermitScope{key.installation, key.operation, key.generation, p.Data}
 	start := update.SQLStart{Attempt: "attempt_aaaaaaaaaaaaaaaa", Birth: p.Barrier.BootID + ":12", PID: 51, Started: 1700000001000000}
 	e := update.SQLEvidence{
 		Version: 1, Operation: key.operation, Generation: uint64(key.generation), Candidate: p.Data,
 		Start: start, From: p.plan.SchemaFrom, Previous: p.BindingPlan, Migration: p.plan.Migration.Digest,
 		Reading: update.SQLReading{
-			Version: 160010, System: "1234", Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ", Directory: s.cell.path("journal", "updates", key.operation, "copy", "pg"),
+			Version: 160010, System: "1234", Marker: updateSQLMarker(scope), Directory: s.cell.path("journal", "updates", key.operation, "copy", "pg"),
 			Backend: 52, Account: p.plan.Account, Schemas: p.plan.SchemaTo, ProofOID: 1234,
 			Principals: [8]int{127, 0, 1, 1, 1, 1, 1, 1}, Settings: [5]int{100, 8, 10, 0, 64},
 		},
 	}
-	addUpdateSQLStorePermit(t, s, p, e.Start, false)
+	addUpdateSQLStorePermit(t, s, p, e.Start, updatePGPermitRole(false), 1)
 	return s, p, key, e
 }
 
-func addUpdateSQLStorePermit(t *testing.T, s updateStore, p updatePreparationInput, start update.SQLStart, recovery bool) {
+func addUpdateSQLStorePermit(t *testing.T, s updateStore, p updatePreparationInput, start update.SQLStart, role string, number int) {
 	t.Helper()
 	i := updatePermitIntent{
 		Scope: updatePermitScope{s.scope.InstallationID, p.OperationID, p.Initial.Counter, p.Data},
-		Role:  updatePGPermitRole(recovery), Program: "private/postgres", ProgramDigest: strings.Repeat("a", 64),
+		Role:  role, Number: number, Program: "private/" + role, ProgramDigest: strings.Repeat("a", 64),
 		Endpoint: "private/socket", Boot: p.Barrier.BootID, Namespace: "pid:[4026531836]", Attempt: start.Attempt,
 		ParentPID: 46, ParentIdentity: p.Barrier.BootID + ":10",
 	}
@@ -1228,11 +1229,11 @@ func TestUpdateStoreSQLRecoveryRecords(t *testing.T) {
 	}
 	wrongRole := next
 	wrongRole.Start.Attempt = "attempt_cccccccccccccccc"
-	addUpdateSQLStorePermit(t, s, p, wrongRole.Start, false)
+	addUpdateSQLStorePermit(t, s, p, wrongRole.Start, "migrator", 0)
 	if err := s.publishUpdateSQL(t.Context(), key, wrongRole, live); err != errUpdateStoreRecord {
-		t.Fatal("postmaster permit was accepted for a recovery start")
+		t.Fatal("migrator permit was accepted for a recovery start")
 	}
-	addUpdateSQLStorePermit(t, s, p, next.Start, true)
+	addUpdateSQLStorePermit(t, s, p, next.Start, updatePGPermitRole(true), 2)
 	updateHoldCheck(t, s.publishUpdateSQL(t.Context(), key, next, live))
 	for _, want := range []update.SQLEvidence{target, first, next} {
 		got, err := s.readUpdateSQL(t.Context(), key, want.Start, want.Final)

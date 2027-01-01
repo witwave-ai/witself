@@ -49,6 +49,7 @@ type updatePermitScope struct {
 type updatePermitIntent struct {
 	Scope                                                            updatePermitScope
 	Role, Program, ProgramDigest, Endpoint, Boot, Namespace, Attempt string
+	Number                                                           int    `json:",omitempty"`
 	ParentPID                                                        int    `json:",omitempty"`
 	ParentIdentity                                                   string `json:",omitempty"`
 }
@@ -118,6 +119,20 @@ func classifyUpdatePermit(scope updatePermitScope, attempt string, raw [3][]byte
 		!slices.Contains(strings.Fields("helper migrator server worker "+updatePGPermitRoles), i.Role) ||
 		len(i.ProgramDigest) != 64 || strings.Trim(i.ProgramDigest, "0123456789abcdef") != "" {
 		return updatePermitObservation{}
+	}
+	switch i.Role {
+	case updatePGPermitRole(false):
+		if i.Number != 1 {
+			return updatePermitObservation{}
+		}
+	case updatePGPermitRole(true):
+		if i.Number < 2 {
+			return updatePermitObservation{}
+		}
+	default:
+		if i.Number != 0 {
+			return updatePermitObservation{}
+		}
 	}
 	if i.ParentPID != 0 || i.ParentIdentity != "" {
 		if _, ok := update.PreparationWitnessFromLinuxLease(i.Boot, i.ParentIdentity, i.ParentPID); !ok {
@@ -238,10 +253,28 @@ func readUpdatePermits(ctx context.Context, root string, scope updatePermitScope
 	for _, attempt := range names {
 		seen[attempt] = observeUpdatePermit(ctx, dir, scope, attempt, false)
 	}
-	if !updatePermitBudgetAllows(seen, "") {
+	if _, exact := updatePermitNextNumber(seen); !exact || !updatePermitBudgetAllows(seen, "") {
 		return nil, errUpdateStoreRecord
 	}
 	return seen, nil
+}
+
+func updatePermitNextNumber(permits map[string]updatePermitObservation) (int, bool) {
+	var numbered [updatePermitLimit + updateRecoveryPermitLimit + 1]bool
+	var count, highest int
+	for _, permit := range permits {
+		number := permit.Intent.Number
+		if number == 0 {
+			continue
+		}
+		if number < 1 || number >= len(numbered) || numbered[number] {
+			return 0, false
+		}
+		numbered[number] = true
+		count++
+		highest = max(highest, number)
+	}
+	return count + 1, count == highest
 }
 
 func updatePermitBudgetAllows(permits map[string]updatePermitObservation, next string) bool {
@@ -297,7 +330,23 @@ func (s updateStore) beginUpdatePermit(ctx context.Context, intent updatePermitI
 		return errUpdateStoreRecord
 	}
 	operation := filepath.Dir(dir)
-	if !s.checkUpdatePermitScope(ctx, operation, scope) || !updateProcessHolds(ctx, s) {
+	if !s.checkUpdatePermitScope(ctx, operation, scope) {
+		return errUpdateStoreRecord
+	}
+	permits, err := readUpdatePermits(ctx, s.cell.cfg.Root, scope)
+	if err != nil || !updatePermitBudgetAllows(permits, intent.Role) {
+		return errUpdateStoreRecord
+	}
+	number, _ := updatePermitNextNumber(permits) // readUpdatePermits already proved the sequence.
+	if isUpdatePGPermitRole(intent.Role) && intent.Number != number {
+		return errUpdateStoreRecord
+	}
+	for _, seen := range permits {
+		if seen.State == updatePermitInvalid {
+			return errUpdateStoreRecord
+		}
+	}
+	if !updateProcessHolds(ctx, s) {
 		return errUpdateStoreRecord
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -306,18 +355,13 @@ func (s updateStore) beginUpdatePermit(ctx context.Context, intent updatePermitI
 	if privateDir(dir, false) != nil || !updateProcessHolds(ctx, s) || syncUpdateJournalDirectory(operation) != nil {
 		return errUpdateStoreRecord
 	}
-	permits, err := readUpdatePermits(ctx, s.cell.cfg.Root, scope)
-	if err != nil {
-		return errUpdateStoreRecord
-	}
 	for attempt, seen := range permits {
-		if seen.State == updatePermitInvalid ||
-			seen.State == updatePermitNone && !s.reapUpdatePermit(ctx, dir, attempt, seen.temporary) {
+		if seen.State == updatePermitNone && !s.reapUpdatePermit(ctx, dir, attempt, seen.temporary) {
 			return errUpdateStoreRecord
 		}
 	}
 	attemptDir := filepath.Join(dir, intent.Attempt)
-	if !updatePermitBudgetAllows(permits, intent.Role) || privateDir(dir, false) != nil ||
+	if privateDir(dir, false) != nil ||
 		!updateProcessHolds(ctx, s) || os.Mkdir(attemptDir, 0o700) != nil ||
 		!updateProcessHolds(ctx, s) || syncUpdateJournalDirectory(dir) != nil {
 		return errUpdateStoreRecord

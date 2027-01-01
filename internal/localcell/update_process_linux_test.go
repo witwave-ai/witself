@@ -498,9 +498,13 @@ func TestUpdateProcessPostgresLog(t *testing.T) {
 	for _, role := range []string{"postmaster", "recovery"} {
 		t.Run(role, func(t *testing.T) {
 			f := newUpdateProcessFixture(t)
-			f.intent.Role = role
+			f.intent.Role, f.intent.Number = role, 1
 			path := f.store.cell.path("journal", "updates", f.intent.Scope.Operation, updateProcessLogName)
 			if role == "recovery" {
+				original := f.intent
+				original.Role, original.Attempt = "postmaster", "attempt_bbbbbbbbbbbbbbbb"
+				updateHoldCheck(t, f.store.beginUpdatePermit(t.Context(), original))
+				f.intent.Number = 2
 				updateHoldCheck(t, os.WriteFile(path, []byte("prior attempt\n"), 0o600))
 			}
 			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), append(f.environment(), updateProcessTestLog), nil, nil)
@@ -547,7 +551,7 @@ func TestUpdateProcessUnsafePostgresLog(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newUpdateProcessFixture(t)
-			f.intent.Role = "postmaster"
+			f.intent.Role, f.intent.Number = "postmaster", 1
 			path := f.store.cell.path("journal", "updates", f.intent.Scope.Operation, updateProcessLogName)
 			other := f.store.cell.path("other-log")
 			updateHoldCheck(t, os.WriteFile(other, nil, 0o600))
@@ -556,6 +560,56 @@ func TestUpdateProcessUnsafePostgresLog(t *testing.T) {
 			stopUpdateProcess(t, p)
 			if err != errUpdateProcessLog || p.PID != 0 {
 				t.Fatal("unsafe log crossed the child start boundary")
+			}
+		})
+	}
+}
+
+func TestUpdatePGNumberAcrossPreflight(t *testing.T) {
+	for _, row := range []string{"stable", "changed"} {
+		t.Run(row, func(t *testing.T) {
+			store, start, operation, _ := newUpdatePGPreflightFixture(t)
+			ctx := t.Context()
+			config := filepath.Join(operation, updatePGConfigDir)
+			profile, err := renderUpdatePGConfig(start.inventory.settings, start.roles)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, store.prepareUpdatePGProfile(ctx, config, filepath.Join(config, updatePGSocketDir), profile, false))
+			permits := filepath.Join(operation, "permits")
+			original := start.intent
+			original.Role, original.Number, original.Attempt = "postmaster", 1, "attempt_yyyyyyyyyyyyyyyy"
+			writeUpdatePermitTestIntent(t, permits, original)
+			prior := start.intent
+			prior.Role, prior.Number, prior.Attempt = "recovery", 2, "attempt_zzzzzzzzzzzzzzzz"
+			if row == "changed" {
+				initial := prior
+				initial.Role, initial.Number = "helper", 0
+				writeUpdatePermitTestIntent(t, permits, initial)
+				sync := syncUpdateJournalDirectory
+				t.Cleanup(func() { syncUpdateJournalDirectory = sync })
+				changed := false
+				syncUpdateJournalDirectory = func(dir string) error {
+					if dir == operation && !changed {
+						writeUpdatePermitTestIntent(t, permits, prior)
+						changed = true
+					}
+					return sync(dir)
+				}
+			} else {
+				writeUpdatePermitTestIntent(t, permits, prior)
+			}
+			// The unsafe log stops launch after the durable intent, before starting a child.
+			updateHoldCheck(t, os.Symlink("missing", filepath.Join(operation, updateProcessLogName)))
+			gone := &updateAllGone{scope: start.intent.Scope, hold: store.hold, reason: updateExitCommit, attempts: []string{original.Attempt, prior.Attempt}}
+			p, _, err := store.recoverUpdatePostgres(ctx, start, gone)
+			seen := readUpdatePermit(ctx, store.cell.cfg.Root, start.intent.Scope, start.intent.Attempt)
+			if row == "changed" {
+				if err != errUpdatePGForeign || p.PID != 0 || seen.State != updatePermitNone {
+					t.Fatal("startup overlooked the disagreement between its independent readings")
+				}
+				return
+			}
+			if err != errUpdateProcessLog || p.PID != 0 || seen.State != updatePermitIntentOnly || seen.Intent.Number != 3 {
+				t.Fatal("startup did not pass the independently measured number to the launch intent")
 			}
 		})
 	}
@@ -812,7 +866,7 @@ func TestUpdateProcessLostHolds(t *testing.T) {
 	} {
 		t.Run(row.stage, func(t *testing.T) {
 			f := newUpdateProcessFixture(t)
-			f.intent.Role = "postmaster"
+			f.intent.Role, f.intent.Number = "postmaster", 1
 			p, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, func(stage string, _ updateLaunchedProcess) {
 				if stage == row.stage {
 					path := f.store.cell.path(row.path)

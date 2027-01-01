@@ -207,6 +207,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).verifyUpdateTicketCold",
 	"(updateStore).recordUpdateAbort", "(updateStore).readUpdateDisposalProgress", "(updateStore).readUpdateDisposalRecords", "(updateStore).writeUpdateDisposalRecord", "(updateStore).syncUpdateDisposalRecord", "(updateStore).saveUpdatePrivateRecord", "readUpdateDisposalRecord",
 	"(updateStore).checkUpdateSQLRecord", "(updateStore).readUpdateSQL", "(updateStore).publishUpdateSQL", "(updateStore).useUpdateSQL",
+	"(updateStore).readUpdateFinalSQL",
 	"observeUpdateSQL", "verifyUpdateSQLCatalog", "(updateStore).recordUpdateSQL", "(updateStore).updateSQLVersions", "(updateStore).checkUpdateSQLShutdown",
 	"(*Cell).readUpdateLog", "(*Cell).observeUpdateLog", "(*Cell).observeUpdateLogCleanup", "(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog",
 	"openUpdateColdReader", "readUpdateColdRecord", "walkUpdateColdPG", "(*Cell).observeUpdateStopped", "(*Cell).observeUpdateStoppedProcesses", "(*Cell).observeUpdateService",
@@ -341,7 +342,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_store.go:(updateStore).checkUpdateSQLRecord":          "readUpdatePermit readUpdateStoreBytes readUpdateStoreBytes",
 	"update_store.go:(updateStore).readUpdateSQL":                 "useUpdateSQL",
 	"update_store.go:(updateStore).publishUpdateSQL":              "useUpdateSQL",
-	"update_store.go:(updateStore).useUpdateSQL":                  "checkUpdateSQLRecord readUpdateSQL readUpdateStoreBytes readUpdateStoreBytes updateProcessHolds withUpdateOperation",
+	"update_store.go:(updateStore).useUpdateSQL":                  "checkUpdateSQLRecord readUpdatePermit readUpdateSQL readUpdateStoreBytes readUpdateStoreBytes updateProcessHolds withUpdateOperation",
 	"update_store.go:readUpdateStoreBytes":                        "readUpdateStoreFile",
 	"update_store.go:readUpdateStoreFile":                         "readUpdateStoreFileLimited",
 	"update_store.go:readUpdateStoreFileLimited":                  "openRegularBy",
@@ -481,6 +482,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_prole_linux.go:(updateStore).removeUpdateProofRole":       "readUpdateSQL removeUpdateProofSQL updateProcessHolds withUpdateProofAdmin",
 	"update_prole_linux.go:removeUpdateProofSQL":                      "updateProofBool updateProofBool updateProofBool updateProofBool updateProofBool updateProofBool",
 	"update_prole_linux.go:validateUpdateProofRights":                 "updateProofBool",
+	"update_sql_history_linux.go:(updateStore).readUpdateFinalSQL":    "useUpdateSQL",
 	"update_sql_linux.go:observeUpdateSQL":                            "verifyUpdateSQLCatalog",
 	"update_sql_linux.go:verifyUpdateSQLCatalog":                      "updateProofBool",
 	"update_sql_linux.go:(updateStore).recordUpdateSQL":               "observeUpdateSQL publishUpdateSQL readUpdatePreparationSet readUpdateSQL readUpdateSQL updateProcessHolds withUpdatePGSession",
@@ -494,7 +496,7 @@ var leaseWaitServiceCalls = map[string]string{
 
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicket":           "prepareUpdateMoveTicketAt updateProcessHolds updateProcessHolds withUpdateOperation",
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicketAt":         "digestUpdateLandTree digestUpdateLandTree proveUpdateTicket readUpdateLandOldControl readUpdateStoreBytes saveUpdatePrivateRecord updateProcessHolds updateProgressFenceAllows",
-	"update_ticket_linux.go:(updateStore).proveUpdateTicket":                 "proveUpdateTicketData readUpdateLog readUpdatePermits readUpdatePreparationSet readUpdateSQL settleUpdateProgress updateProcessHolds walkUpdateTree",
+	"update_ticket_linux.go:(updateStore).proveUpdateTicket":                 "proveUpdateTicketData readUpdateFinalSQL readUpdateLog readUpdatePermits readUpdatePreparationSet settleUpdateProgress updateProcessHolds walkUpdateTree",
 	"update_ticket_linux.go:(updateStore).proveUpdateTicketData":             "digestUpdateLandTree readUpdateLandOldControl verifyUpdateTicketCold",
 	"update_cold_linux.go:(*Cell).verifyUpdateTicketCold":                    "readUpdateColdPG",
 	"update_store.go:(updateStore).recordUpdateAbort":                        "readUpdateDisposalProgress withUpdateOperation writeUpdateDisposalRecord",
@@ -784,8 +786,9 @@ type leaseWaitCall struct {
 // package-level seam literal's own included), "placeholder" with a call of
 // package context's Background (by object), else "other"; each other use of an
 // opener ("value"); each call into leaseWaitReleased ("released" with its own
-// context, else "released_other"); the openers it resolves; and whether the
-// world or the check failed.
+// context, else "released_other"); and any banned SQL history selector
+// ("sql_selector"). It also returns the openers it resolves and whether the
+// world or check failed.
 func leaseWaitTyped(world *referencesWorld, system string, sources map[string]string) (calls map[leaseWaitCall]string, resolved map[string]bool, failed bool) {
 	world.Lock()
 	defer world.Unlock()
@@ -877,6 +880,9 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						if !processRead && !targets[callee.Origin()] && !released[callee.Origin()] && (receiver == nil || !types.IsInterface(receiver.Type()) || !types.Identical(callee.Type(), methods[callee.Name()])) {
 							return true
 						}
+					}
+					if use.target == "useUpdateSQL" && !leaseWaitSQLHistorySelector(info, holder, use.site, args) {
+						calls[leaseWaitCall{use.site, use.offset, "sql_selector"}] = "sql_selector"
 					}
 					if use.site == "service_health.go:(*Cell).ServiceHealth" {
 						own = leaseWaitBoundContext(info, holder, call, "ctx, cancel := c.deadline(parent)")
@@ -1005,6 +1011,21 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 		}
 	}
 	return calls, resolved, failed
+}
+
+// Only the history reader supplies its attempt parameter in the historical
+// selector position. Reading or writing with a measured start leaves it empty.
+func leaseWaitSQLHistorySelector(info *types.Info, holder *ast.FuncDecl, site string, args []ast.Expr) bool {
+	if len(args) != 7 {
+		return false
+	}
+	selector := args[6]
+	if site != "update_sql_history_linux.go:(updateStore).readUpdateFinalSQL" {
+		return types.ExprString(selector) == `""`
+	}
+	params := holder.Type.Params.List
+	return len(params) == 3 && len(params[2].Names) == 1 &&
+		info.Defs[params[2].Names[0]] != nil && referencesNamed(info, selector) == info.Defs[params[2].Names[0]]
 }
 
 // The reviewed helper receives its caller's context directly. Its final
@@ -1262,6 +1283,8 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		case "released", "released_other":
 			released[call.site]++
 			failures["lease_wait_released:"+call.site] = failures["lease_wait_released:"+call.site] || kind != "released"
+		case "sql_selector":
+			failures["lease_wait_sql_selector:"+call.site] = true
 		default:
 			placeholders[call.site]++
 			failures["lease_wait_placeholder:"+call.site] = failures["lease_wait_placeholder:"+call.site] || kind != "placeholder"
@@ -1742,6 +1765,8 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_proof_session_detached", "update_prole_linux.go", "withUpdatePGSession(ctx, socket, config, p,", "withUpdatePGSession(context.Background(), socket, config, p,", "lease_wait_live:update_prole_linux.go:(updateStore).withUpdateProofAdmin"},
 		{"update_sql_plan_detached", "update_store.go", "readUpdateStoreBytes(ctx, filepath.Join(dir, updatePlanName))", "readUpdateStoreBytes(context.Background(), filepath.Join(dir, updatePlanName))", "lease_wait_live:update_store.go:(updateStore).checkUpdateSQLRecord"},
 		{"update_sql_store_read_detached", "update_store.go", "s.useUpdateSQL(ctx, key, start, final, nil, nil,", "s.useUpdateSQL(context.Background(), key, start, final, nil, nil,", "lease_wait_live:update_store.go:(updateStore).readUpdateSQL"},
+		{"update_sql_history_read_detached", "update_sql_history_linux.go", "s.useUpdateSQL(ctx, key, update.SQLStart{},", "s.useUpdateSQL(context.Background(), key, update.SQLStart{},", "lease_wait_live:update_sql_history_linux.go:(updateStore).readUpdateFinalSQL"},
+		{"update_sql_ordinary_uses_history_selector", "update_store.go", `s.useUpdateSQL(ctx, key, start, final, nil, nil, "")`, "s.useUpdateSQL(ctx, key, start, final, nil, nil, start.Attempt)", "lease_wait_sql_selector:update_store.go:(updateStore).readUpdateSQL"},
 		{"update_sql_store_publish_detached", "update_store.go", "s.useUpdateSQL(ctx, key, evidence.Start, evidence.Final,", "s.useUpdateSQL(context.Background(), key, evidence.Start, evidence.Final,", "lease_wait_live:update_store.go:(updateStore).publishUpdateSQL"},
 		{"update_sql_store_hold_detached", "update_store.go", "!s.checkUpdateSQLRecord(ctx, dir, prep, e)", "!s.checkUpdateSQLRecord(context.Background(), dir, prep, e)", "lease_wait_live:update_store.go:(updateStore).useUpdateSQL"},
 		{"update_sql_observation_detached", "update_sql_linux.go", "observeUpdateSQL(ctx, session, oldProof)", "observeUpdateSQL(context.Background(), session, oldProof)", "lease_wait_live:update_sql_linux.go:(updateStore).recordUpdateSQL"},
@@ -1795,7 +1820,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_publication_control_detached", "update_manifest_linux.go", "readUpdateLandOldControl(ctx, trees[landSource],", "readUpdateLandOldControl(context.Background(), trees[landSource],",
 			"lease_wait_live:update_manifest_linux.go:(updateStore).withUpdateLandingNames"},
 		{"update_landing_digest_detached", "update_land_linux.go", "walkUpdateTree(ctx, dir,", "walkUpdateTree(context.Background(), dir,", "lease_wait_live:update_land_linux.go:digestUpdateLandTree"},
-		{"update_ticket_evidence_detached", "update_ticket_linux.go", "s.readUpdateSQL(ctx, key, start, true, true)", "s.readUpdateSQL(context.Background(), key, start, true, true)", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicket"},
+		{"update_ticket_evidence_detached", "update_ticket_linux.go", "s.readUpdateFinalSQL(ctx, key, gone.lastPG.Intent.Attempt)", "s.readUpdateFinalSQL(context.Background(), key, gone.lastPG.Intent.Attempt)", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicket"},
 		{"update_manifest_readback_detached", "update_manifest_linux.go", "readManifest(ctx, s.scope.Root)",
 			"readManifest(context.Background(), s.scope.Root)", "lease_wait_live:update_manifest_linux.go:(updateStore).publishUpdateManifest"},
 		{"update_reference_readback_detached", "update_reference.go", "got, err := s.updateLandingReference(ctx,",
@@ -1972,9 +1997,13 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 				if !slices.Contains(failures, row.want) {
 					t.Fatalf("lease wait source contract reported keys %v without the row key %s", failures, row.want)
 				}
+				if row.name == "update_sql_ordinary_uses_history_selector" && !slices.Equal(failures, []string{row.want}) {
+					t.Fatalf("SQL history selector reported keys %v, want only %s", failures, row.want)
+				}
 				if row.name == "command_prefix_detached" || row.name == "update_switch_plan_detached" ||
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
-					strings.HasPrefix(row.name, "update_temporary_") {
+					strings.HasPrefix(row.name, "update_temporary_") ||
+					row.name == "update_sql_history_read_detached" || row.name == "update_ticket_evidence_detached" {
 					want := []string{row.want}
 					if site, live := strings.CutPrefix(row.want, "lease_wait_live:"); live {
 						want = append(want, "lease_wait_placeholder:"+site)

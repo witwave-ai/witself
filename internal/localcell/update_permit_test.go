@@ -4,14 +4,18 @@ package localcell
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func updatePermitFixtureIntent() updatePermitIntent {
@@ -106,6 +110,12 @@ func TestUpdatePermitClassification(t *testing.T) {
 		for _, role := range []string{"helper", "migrator", "postmaster", "server", "worker", "recovery"} {
 			i := intent
 			i.Role = role
+			switch role {
+			case "postmaster":
+				i.Number = 1
+			case "recovery":
+				i.Number = 2
+			}
 			if got := classifyUpdatePermit(i.Scope, i.Attempt, updatePermitFixtureRecords(t, i)); got.State != updatePermitPermitted {
 				t.Fatalf("admitted role %s rejected", role)
 			}
@@ -119,6 +129,32 @@ func TestUpdatePermitClassification(t *testing.T) {
 			t.Fatal("legacy permission did not retain its valid binding")
 		}
 	})
+}
+
+func TestUpdatePermitRoleNumber(t *testing.T) {
+	for _, row := range []struct {
+		name, role string
+		number     int
+	}{
+		{"postmaster_wrong_number", "postmaster", 2},
+		{"recovery_wrong_number", "recovery", 1},
+		{"migrator_numbered", "migrator", 1},
+		{"helper_explicit_zero", "helper", 0},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			intent := updatePermitFixtureIntent()
+			intent.Role, intent.Number = row.role, row.number
+			raw := updatePermitFixtureRecords(t, intent)
+			if row.name == "helper_explicit_zero" {
+				raw[0] = []byte(strings.Replace(string(raw[0]), `,"ParentPID"`, `,"Number":0,"ParentPID"`, 1))
+				raw[1] = updatePermitTestJSON(t, updatePermitBinding{updateProgressDigest(raw[0]), 701, intent.Boot + ":64"})
+				raw[2] = updatePermitTestJSON(t, updatePermitPermission{updateProgressDigest(raw[1])})
+			}
+			if got := classifyUpdatePermit(intent.Scope, intent.Attempt, raw); got.State != updatePermitInvalid {
+				t.Fatal("permit classifier accepted the role's forbidden number")
+			}
+		})
+	}
 }
 
 func TestUpdatePermitAttemptIdentifier(t *testing.T) {
@@ -222,6 +258,49 @@ func TestUpdatePermitReader(t *testing.T) {
 	})
 }
 
+func TestUpdatePermitNumberSequence(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		numbers []int
+		want    int
+	}{
+		{"counts_intent_and_binding", []int{1, 2, 3}, 4},
+		{"missing_middle", []int{1, 3}, 0},
+		{"missing_original", []int{2, 3}, 0},
+		{"duplicate", []int{1, 2, 2}, 0},
+		{"duplicate_hides_gap", []int{1, 2, 2, 4}, 0},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			intent := updatePermitFixtureIntent()
+			root, empty := updatePermitDiskFixture(t, intent)
+			dir := filepath.Dir(empty)
+			updateHoldCheck(t, os.WriteFile(filepath.Join(empty, ".pending-123"), []byte("unfinished"), 0o600))
+			for i, number := range row.numbers {
+				intent.Attempt = fmt.Sprintf("attempt_%caaaaaaaaaaaaaaa", 'z'-i)
+				intent.Role, intent.Number = "recovery", number
+				if number == 1 {
+					intent.Role = "postmaster"
+				}
+				writeUpdatePermitTestIntent(t, dir, intent)
+				records := updatePermitFixtureRecords(t, intent)
+				for slot := 1; slot <= min(i, 2); slot++ {
+					updateHoldCheck(t, os.WriteFile(filepath.Join(dir, intent.Attempt, updatePermitFiles[slot]), records[slot], 0o600))
+				}
+			}
+			seen, err := readUpdatePermits(t.Context(), root, intent.Scope)
+			if row.want == 0 {
+				if err != errUpdateStoreRecord {
+					t.Fatal("permit reader admitted a missing or duplicate launch number")
+				}
+				return
+			}
+			if next, exact := updatePermitNextNumber(seen); err != nil || !exact || next != row.want || len(seen) != len(row.numbers)+1 {
+				t.Fatal("permit reader did not count the intent and binding independently of permission")
+			}
+		})
+	}
+}
+
 func writeUpdatePermitBudgetFixture(t *testing.T, dir string, intent updatePermitIntent, role string, count int) {
 	t.Helper()
 	marker := 'r'
@@ -230,14 +309,42 @@ func writeUpdatePermitBudgetFixture(t *testing.T, dir string, intent updatePermi
 	}
 	for n := range count {
 		intent.Role, intent.Attempt = role, fmt.Sprintf("attempt_%caaaaaaaaaaaaa%c%c", marker, 'a'+n/26, 'a'+n%26)
-		if role != "recovery" {
-			roles := [...]string{"server", "worker", "migrator", "helper", "postmaster"}
-			intent.Role = roles[n%len(roles)]
+		switch {
+		case role == "recovery":
+			intent.Number = n + 2
+		case n == 0:
+			intent.Role, intent.Number = "postmaster", 1
+		default:
+			roles := [...]string{"server", "worker", "migrator", "helper"}
+			intent.Role, intent.Number = roles[(n-1)%len(roles)], 0
 		}
-		attempt := filepath.Join(dir, intent.Attempt)
-		updateHoldCheck(t, os.MkdirAll(attempt, 0o700))
-		updateHoldCheck(t, os.WriteFile(filepath.Join(attempt, updatePermitFiles[0]), updatePermitTestJSON(t, intent), 0o600))
+		writeUpdatePermitTestIntent(t, dir, intent)
 	}
+}
+
+func writeUpdatePermitTestIntent(t *testing.T, dir string, intent updatePermitIntent) {
+	t.Helper()
+	attempt := filepath.Join(dir, intent.Attempt)
+	updateHoldCheck(t, os.MkdirAll(attempt, 0o700))
+	updateHoldCheck(t, os.WriteFile(filepath.Join(attempt, updatePermitFiles[0]), updatePermitTestJSON(t, intent), 0o600))
+}
+
+func updatePermitTree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	files := make(map[string]string)
+	updateHoldCheck(t, filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			files[path+"/"] = ""
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		files[path] = string(data)
+		return err
+	}))
+	return files
 }
 
 func newUpdatePermitStoreFixture(t *testing.T) (updateStore, updatePermitIntent) {
@@ -265,6 +372,100 @@ func updatePermitLoseHost(t *testing.T, s updateStore, loseAt int) updateStore {
 	return bound
 }
 
+func TestUpdatePermitWrongNextNumber(t *testing.T) {
+	for _, row := range []struct {
+		name, role string
+		number     int
+		original   bool
+	}{
+		{"recovery_without_original", "recovery", 2, false},
+		{"recovery_before_empty_cleanup", "recovery", 3, true},
+		{"second_postmaster", "postmaster", 1, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, intent := newUpdatePermitStoreFixture(t)
+			dir := updatePermitDir(s.cell.cfg.Root, intent.Scope.Operation)
+			watched := []string{filepath.Dir(dir)}
+			if row.original {
+				writeUpdatePermitBudgetFixture(t, dir, intent, "server", 1)
+				empty := filepath.Join(dir, "attempt_yyyyyyyyyyyyyyyy")
+				updateHoldCheck(t, os.Mkdir(empty, 0o700))
+				updateHoldCheck(t, os.WriteFile(filepath.Join(empty, ".pending-123"), []byte("unfinished"), 0o600))
+				watched = append(watched, dir, empty)
+			}
+			intent.Role, intent.Number = row.role, row.number
+			if got := classifyUpdatePermit(intent.Scope, intent.Attempt, [3][]byte{updatePermitTestJSON(t, intent)}); got.State != updatePermitIntentOnly {
+				t.Fatal("wrong-next-number fixture is not a valid intent in isolation")
+			}
+			before := updatePermitTree(t, filepath.Dir(dir))
+			var syncs int
+			journalSync, fileSync := syncUpdateJournalDirectory, syncFile
+			t.Cleanup(func() { syncUpdateJournalDirectory, syncFile = journalSync, fileSync })
+			syncUpdateJournalDirectory = func(dir string) error {
+				syncs++
+				return journalSync(dir)
+			}
+			syncFile = func(file *os.File) error {
+				syncs++
+				return fileSync(file)
+			}
+			watch, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { _ = unix.Close(watch) })
+			const effects = unix.IN_CREATE | unix.IN_DELETE | unix.IN_MOVED_FROM | unix.IN_MOVED_TO | unix.IN_MODIFY | unix.IN_CLOSE_WRITE | unix.IN_ATTRIB | unix.IN_DELETE_SELF | unix.IN_MOVE_SELF
+			for _, path := range watched {
+				_, err := unix.InotifyAddWatch(watch, path, effects)
+				updateHoldCheck(t, err)
+			}
+			err = s.beginUpdatePermit(t.Context(), intent)
+			var events [4096]byte
+			n, readErr := unix.Read(watch, events[:])
+			if readErr != nil && !errors.Is(readErr, unix.EAGAIN) {
+				updateHoldCheck(t, readErr)
+			}
+			var mutations int
+			for offset := 0; offset < n; {
+				header := events[offset : offset+unix.SizeofInotifyEvent]
+				offset += unix.SizeofInotifyEvent + int(binary.NativeEndian.Uint32(header[len(header)-4:]))
+				mutations++
+			}
+			if mutations != 0 || !maps.Equal(before, updatePermitTree(t, filepath.Dir(dir))) || syncs != 0 {
+				t.Fatalf("wrong next number changed the filesystem or synced (%d mutation events, %d syncs)", mutations, syncs)
+			}
+			if err != errUpdateStoreRecord {
+				t.Fatal("permit writer accepted a wrong next number")
+			}
+		})
+	}
+}
+
+func TestUpdatePermitDamagedRecordsRefuseNewLaunch(t *testing.T) {
+	for slot, name := range updatePermitFiles {
+		t.Run(name, func(t *testing.T) {
+			s, intent := newUpdatePermitStoreFixture(t)
+			dir := updatePermitDir(s.cell.cfg.Root, intent.Scope.Operation)
+			prior := intent
+			prior.Role, prior.Number, prior.Attempt = "postmaster", 1, "attempt_yyyyyyyyyyyyyyyy"
+			records := updatePermitFixtureRecords(t, prior)
+			records[slot] = append(records[slot], '\n')
+			attempt := filepath.Join(dir, prior.Attempt)
+			updateHoldCheck(t, os.MkdirAll(attempt, 0o700))
+			for i, raw := range records {
+				updateHoldCheck(t, os.WriteFile(filepath.Join(attempt, updatePermitFiles[i]), raw, 0o600))
+			}
+			seen, err := readUpdatePermits(t.Context(), s.cell.cfg.Root, intent.Scope)
+			if got, ok := seen[prior.Attempt]; err != nil || !ok || got.State != updatePermitInvalid || got.Intent.Number != 0 {
+				t.Fatal("damaged launch record supplied a number or lost its invalid observation")
+			}
+			before := updatePermitTree(t, dir)
+			intent.Role, intent.Number = "postmaster", 1
+			if err := s.beginUpdatePermit(t.Context(), intent); err != errUpdateStoreRecord || !maps.Equal(before, updatePermitTree(t, dir)) {
+				t.Fatal("permit writer spent a slot with a damaged launch record")
+			}
+		})
+	}
+}
+
 func TestUpdatePermitSeparateBudgets(t *testing.T) {
 	for _, row := range []struct {
 		role, other       string
@@ -282,6 +483,11 @@ func TestUpdatePermitSeparateBudgets(t *testing.T) {
 				empty := filepath.Join(dir, "attempt_yyyyyyyyyyyyyyyy")
 				updateHoldCheck(t, os.Mkdir(empty, 0o700))
 				intent.Role = row.role
+				if row.role == "recovery" {
+					intent.Number = row.limit + 1
+				}
+				before := updatePermitTree(t, dir)
+				delete(before, empty+"/")
 				updateHoldCheck(t, s.beginUpdatePermit(t.Context(), intent))
 				if _, err := os.Lstat(empty); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("no-record attempt consumed the last available slot")
@@ -291,12 +497,21 @@ func TestUpdatePermitSeparateBudgets(t *testing.T) {
 				if len(seen) != row.limit+row.otherLimit {
 					t.Fatal("full run and recovery inventories did not coexist")
 				}
+				attempt := filepath.Join(dir, intent.Attempt)
+				before[attempt+"/"] = ""
+				before[filepath.Join(attempt, updatePermitFiles[0])] = string(updatePermitTestJSON(t, intent))
+				if !maps.Equal(before, updatePermitTree(t, dir)) {
+					t.Fatal("last permitted entry changed earlier launch records")
+				}
 				intent.Attempt = "attempt_zzzzzzzzzzzzzzzz"
+				if row.role == "recovery" {
+					intent.Number++
+				}
 				if err := s.beginUpdatePermit(t.Context(), intent); err == nil {
 					t.Fatal("permit writer spent a slot after reaching its role budget")
 				}
-				if _, err := os.Lstat(filepath.Join(dir, intent.Attempt)); !errors.Is(err, os.ErrNotExist) {
-					t.Fatal("permit writer created an attempt after reaching its role budget")
+				if !maps.Equal(before, updatePermitTree(t, dir)) {
+					t.Fatal("permit writer changed an attempt after reaching its role budget")
 				}
 			})
 			t.Run("read", func(t *testing.T) {
@@ -304,12 +519,20 @@ func TestUpdatePermitSeparateBudgets(t *testing.T) {
 				root, attempt := updatePermitDiskFixture(t, intent)
 				dir := filepath.Dir(attempt)
 				writeUpdatePermitBudgetFixture(t, dir, intent, row.role, row.limit)
+				count := row.limit + 1 // The extra attempt has no record yet.
+				if row.role == "recovery" {
+					writeUpdatePermitBudgetFixture(t, dir, intent, "server", 1)
+					count++
+				}
 				seen, err := readUpdatePermits(t.Context(), root, intent.Scope)
 				updateHoldCheck(t, err)
-				if len(seen) != row.limit+1 {
+				if len(seen) != count {
 					t.Fatal("inventory at the role budget omitted records")
 				}
 				intent.Role = row.role
+				if row.role == "recovery" {
+					intent.Number = row.limit + 2
+				}
 				updateHoldCheck(t, os.WriteFile(filepath.Join(attempt, updatePermitFiles[0]), updatePermitTestJSON(t, intent), 0o600))
 				if _, err := readUpdatePermits(t.Context(), root, intent.Scope); err == nil {
 					t.Fatal("permit reader accepted too many records of one role class")

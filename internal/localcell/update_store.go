@@ -546,10 +546,12 @@ var afterUpdateSQLEffect func(string) error
 func (s updateStore) checkUpdateSQLRecord(ctx context.Context, dir string, prep updatePreparation, e update.SQLEvidence) bool {
 	raw, err := readUpdateStoreBytes(ctx, filepath.Join(dir, updatePlanName))
 	var plan updatePlan
+	scope := updatePermitScope{s.scope.InstallationID, prep.OperationID, prep.Fence.Generation, prep.Data}
 	if err != nil || update.Digest(raw) != prep.BindingPlan || json.Unmarshal(raw, &plan) != nil ||
 		e.Operation != prep.OperationID || e.Generation != uint64(prep.Fence.Generation) || e.Candidate != prep.Data ||
 		e.Reading.Directory != filepath.Join(dir, "copy", "pg") ||
 		plan.TargetPostgreSQL != "16."+strconv.Itoa(e.Reading.Version%10000) || e.Reading.Account != plan.Account ||
+		e.Reading.Marker != updateSQLMarker(scope) || e.Reading.Principals != updateSQLPrincipals() ||
 		e.From != plan.SchemaFrom || e.Reading.Schemas != plan.SchemaTo || e.Migration != plan.Migration.Digest {
 		return false
 	}
@@ -564,30 +566,34 @@ func (s updateStore) checkUpdateSQLRecord(ctx context.Context, dir string, prep 
 	} else if e.Previous != prep.BindingPlan {
 		return false
 	}
-	permit := readUpdatePermit(ctx, s.scope.Root, updatePermitScope{s.scope.InstallationID, prep.OperationID, prep.Fence.Generation, prep.Data}, e.Start.Attempt)
+	permit := readUpdatePermit(ctx, s.scope.Root, scope, e.Start.Attempt)
 	return permit.State == updatePermitPermitted && permit.Intent.Role == updatePGPermitRole(recovery) &&
 		permit.Binding.PID == e.Start.PID && permit.Binding.Identity == e.Start.Birth
 }
 
-func (s updateStore) readUpdateSQL(ctx context.Context, key updateTxnKey, start update.SQLStart, final bool, permitOnly ...bool) (update.SQLEvidence, error) {
-	return s.useUpdateSQL(ctx, key, start, final, nil, nil, len(permitOnly) == 1 && permitOnly[0])
+func (s updateStore) readUpdateSQL(ctx context.Context, key updateTxnKey, start update.SQLStart, final bool) (update.SQLEvidence, error) {
+	return s.useUpdateSQL(ctx, key, start, final, nil, nil, "")
 }
 
 func (s updateStore) publishUpdateSQL(ctx context.Context, key updateTxnKey, evidence update.SQLEvidence, live func() bool) error {
 	if s.cold == nil || live == nil {
 		return errUpdateStoreRecord
 	}
-	_, err := s.useUpdateSQL(ctx, key, evidence.Start, evidence.Final, &evidence, live, false)
+	_, err := s.useUpdateSQL(ctx, key, evidence.Start, evidence.Final, &evidence, live, "")
 	return err
 }
 
-func (s updateStore) useUpdateSQL(ctx context.Context, key updateTxnKey, start update.SQLStart, final bool, next *update.SQLEvidence, live func() bool, permitOnly bool) (evidence update.SQLEvidence, err error) {
+func (s updateStore) useUpdateSQL(ctx context.Context, key updateTxnKey, start update.SQLStart, final bool, next *update.SQLEvidence, live func() bool, historicalAttempt string) (evidence update.SQLEvidence, err error) {
 	name := updateSQLTargetName
 	if final {
-		if !update.ValidAttemptIdentifier(start.Attempt) {
+		attempt := start.Attempt
+		if historicalAttempt != "" {
+			attempt = historicalAttempt
+		}
+		if !update.ValidAttemptIdentifier(attempt) {
 			return evidence, errUpdateStoreRecord
 		}
-		name = "sql-final-" + start.Attempt + ".json"
+		name = "sql-final-" + attempt + ".json"
 	}
 	err = s.withUpdateOperation(ctx, key, func(parent *os.File, prep updatePreparation) (err error) {
 		dir := s.cell.path("journal", "updates", key.operation)
@@ -603,12 +609,22 @@ func (s updateStore) useUpdateSQL(ctx context.Context, key updateTxnKey, start u
 			e = *next
 			raw, err = e.Bytes()
 		} else if readErr != nil {
+			if historicalAttempt != "" && errors.Is(readErr, os.ErrNotExist) {
+				scope := updatePermitScope{s.scope.InstallationID, prep.OperationID, prep.Fence.Generation, prep.Data}
+				permit := readUpdatePermit(ctx, s.scope.Root, scope, historicalAttempt)
+				var stat unix.Stat_t
+				if permit.State != updatePermitPermitted || !isUpdatePGPermitRole(permit.Intent.Role) || !check() ||
+					parent.Sync() != nil || !errors.Is(unix.Fstatat(int(parent.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW), os.ErrNotExist) || !check() {
+					return errUpdateStoreRecord
+				}
+			}
 			return readErr
 		}
-		if permitOnly && next == nil && final && start.Started == 0 {
-			start.Started = e.Start.Started // Departure permits identify the kernel incarnation.
+		sameStart := e.Start == start || !final && start == (update.SQLStart{})
+		if historicalAttempt != "" {
+			sameStart = e.Start.Attempt == historicalAttempt
 		}
-		if err != nil || e.Final != final || (final || start != (update.SQLStart{})) && e.Start != start ||
+		if err != nil || e.Final != final || !sameStart ||
 			!s.checkUpdateSQLRecord(ctx, dir, prep, e) || !check() {
 			return errUpdateStoreRecord
 		}

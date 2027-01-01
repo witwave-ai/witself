@@ -313,6 +313,9 @@ func newUpdateExitFixture(t *testing.T) (updateStore, updatePermitIntent, *proce
 
 func permitUpdateExitChild(t *testing.T, s updateStore, intent updatePermitIntent, child updateExitChild) string {
 	t.Helper()
+	if intent.Role == updatePGPermitRole(false) && intent.Number == 0 {
+		intent.Number = 1
+	}
 	ctx := t.Context()
 	updateHoldCheck(t, s.beginUpdatePermit(ctx, intent))
 	intentBytes := updatePermitTestJSON(t, intent)
@@ -321,6 +324,13 @@ func permitUpdateExitChild(t *testing.T, s updateStore, intent updatePermitInten
 	_, err = s.writeUpdatePermit(ctx, intent, updatePermitPermission{binding})
 	updateHoldCheck(t, err)
 	return s.cell.path("journal", "updates", intent.Scope.Operation, "permits", intent.Attempt)
+}
+
+func seedUpdateExitOriginal(t *testing.T, s updateStore, intent updatePermitIntent) {
+	t.Helper()
+	intent.Attempt, intent.Role, intent.Number = "attempt_zzzzzzzzzzzzzzzz", "postmaster", 1
+	intent.Boot, intent.ParentPID, intent.ParentIdentity = updateExitOldBoot, 46, updateExitOldBoot+":10"
+	permitUpdateExitChild(t, s, intent, updateExitChild{pid: 47, birth: updateExitOldBoot + ":12"})
 }
 
 func (s updateStore) proveUpdateExitWith(ctx context.Context, scope updatePermitScope, reason updateExitReason,
@@ -374,6 +384,13 @@ func TestUpdateExitSweep(t *testing.T) {
 			s, intent, survey, fake := newUpdateExitFixture(t)
 			p := startUpdateExitChild(t, row.mode)
 			intent.Role = row.role
+			switch row.role {
+			case "recovery":
+				seedUpdateExitOriginal(t, s, intent)
+				intent.Number = 2
+			case "postmaster":
+				intent.Number = 1
+			}
 			dir := permitUpdateExitChild(t, s, intent, p)
 			switch row.damage {
 			case "permission":
@@ -454,6 +471,10 @@ func TestUpdateExitSweep(t *testing.T) {
 			*row.p = startUpdateExitChild(t, "ordinary")
 			intent.Attempt = "attempt_" + strings.Repeat(string(rune('a'+i)), 16)
 			intent.Role = row.role
+			intent.Number = 0
+			if row.role == "postmaster" {
+				intent.Number = 1
+			}
 			permitUpdateExitChild(t, s, intent, *row.p)
 			attempts = append(attempts, intent.Attempt)
 		}
@@ -489,6 +510,7 @@ func TestUpdateExitSweep(t *testing.T) {
 		s, intent, survey, fake := newUpdateExitFixture(t)
 		pg := startUpdateExitChild(t, "ordinary")
 		intent.Role = "postmaster"
+		intent.Number = 1
 		permitUpdateExitChild(t, s, intent, pg)
 		noSignal := func(int, unix.Signal, *unix.Siginfo, int) error {
 			t.Fatal("PostgreSQL was signaled before a fresh restricted departure proof")
@@ -506,7 +528,9 @@ func TestUpdateExitSweep(t *testing.T) {
 	})
 	t.Run("bound_postgres_helper", func(t *testing.T) {
 		f := newUpdateProcessFixture(t)
+		seedUpdateExitOriginal(t, f.store, f.intent)
 		f.intent.Role = "recovery"
+		f.intent.Number = 2
 		survey := f.store.cell.processSurvey(processCensusProc{})
 		survey.root = f.store.cell.path("journal", "updates", f.intent.Scope.Operation)
 		expected := []updateExitExpectation{{f.intent.Attempt, f.intent.Role, updatePermitBound}}
@@ -534,6 +558,7 @@ func TestUpdateExitSweep(t *testing.T) {
 		s, intent, survey, _ := newUpdateExitFixture(t)
 		pg := startUpdateExitChild(t, "ordinary")
 		intent.Role = "postmaster"
+		intent.Number = 1
 		dir := permitUpdateExitChild(t, s, intent, pg)
 		updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePermitFiles[2])))
 		noSignal := func(int, unix.Signal, *unix.Siginfo, int) error {
@@ -549,6 +574,7 @@ func TestUpdateExitSweep(t *testing.T) {
 		s, intent, survey, fake := newUpdateExitFixture(t)
 		pg := startUpdateExitChild(t, "ordinary")
 		intent.Role = "postmaster"
+		intent.Number = 1
 		permitUpdateExitChild(t, s, intent, pg)
 		parent := censusFakeOwn(survey.root, "/usr/bin/postgres", "postgres")
 		parent.start = pg.birth
@@ -584,6 +610,7 @@ func TestUpdateExitHardAbortSweep(t *testing.T) {
 			s, intent, survey, fake := newUpdateExitFixture(t)
 			p := startUpdateExitChild(t, "ignore")
 			intent.Role = "postmaster"
+			intent.Number = 1
 			permitUpdateExitChild(t, s, intent, p)
 			if row.interruption == "foreign" {
 				fake.processesByID[300] = censusFakeOwn(survey.root, "/usr/bin/helper", "helper")
@@ -635,6 +662,7 @@ func TestUpdateExitHardAbortSweep(t *testing.T) {
 func TestUpdateExitProofCarriesOnlyPermittedPostgres(t *testing.T) {
 	s, intent, survey, _ := newUpdateExitFixture(t)
 	intent.Role = "postmaster"
+	intent.Number = 1
 	pg := startUpdateExitChild(t, "ordinary")
 	permitUpdateExitChild(t, s, intent, pg)
 	pg.end(t)
@@ -642,6 +670,10 @@ func TestUpdateExitProofCarriesOnlyPermittedPostgres(t *testing.T) {
 		other := intent
 		other.Attempt = "attempt_" + strings.Repeat(string(rune('p'+i)), 16)
 		other.Role = role
+		other.Number = 0
+		if role == "recovery" {
+			other.Number = 2
+		}
 		child := startUpdateExitChild(t, "ordinary")
 		dir := permitUpdateExitChild(t, s, other, child)
 		if role == "recovery" {
@@ -652,6 +684,97 @@ func TestUpdateExitProofCarriesOnlyPermittedPostgres(t *testing.T) {
 	got := s.proveUpdateExitWithMode(t.Context(), intent.Scope, updateExitAbort, nil, nil, survey, unix.PidfdSendSignal, time.Second, updateExitFast)
 	if got.allGone == nil || len(got.allGone.attempts) != 3 || len(got.allGone.postgres) != 1 || got.allGone.postgres[0].Intent != intent {
 		t.Fatal("departure proof must identify exactly the permitted PostgreSQL attempts")
+	}
+}
+
+func TestUpdateExitPostgresLaunchOrder(t *testing.T) {
+	const anotherBoot = "linux:1eb5cd35-512c-4b69-8699-29829ab7b8be"
+	for _, row := range []struct{ name, boot, tick string }{
+		{"equal_ticks", updateExitOldBoot, ":21"},
+		{"reversed_ticks", updateExitOldBoot, ":19"},
+		{"different_earlier_boots", anotherBoot, ":5"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s, intent, survey, _ := newUpdateExitFixture(t)
+			intent.Boot, intent.ParentPID, intent.ParentIdentity = updateExitOldBoot, 46, updateExitOldBoot+":2"
+			want := []string{"attempt_zzzzzzzzzzzzzzzz", "attempt_yyyyyyyyyyyyyyyy", "attempt_xxxxxxxxxxxxxxxx"}
+			for i, attempt := range want {
+				intent.Attempt, intent.Role, intent.Number = attempt, updatePGPermitRole(i > 0), i+1
+				birth := updateExitOldBoot + ":21"
+				if i == 2 {
+					intent.Boot, intent.ParentIdentity = row.boot, row.boot+":2"
+					birth = row.boot + row.tick
+				}
+				permitUpdateExitChild(t, s, intent, updateExitChild{pid: 51 + i, birth: birth})
+			}
+			intent.Attempt, intent.Number = "attempt_wwwwwwwwwwwwwwww", 4
+			updateHoldCheck(t, s.beginUpdatePermit(t.Context(), intent))
+			intent.Attempt, intent.Number = "attempt_vvvvvvvvvvvvvvvv", 5
+			updateHoldCheck(t, s.beginUpdatePermit(t.Context(), intent))
+			_, err := s.writeUpdatePermit(t.Context(), intent, updatePermitBinding{updateProgressDigest(updatePermitTestJSON(t, intent)), 55, row.boot + ":33"})
+			updateHoldCheck(t, err)
+			got := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitCommit, nil, nil, survey, nil, 0, true).allGone
+			if got == nil || len(got.attempts) != 5 || len(got.permits) != 5 {
+				t.Fatal("departure omitted launch records from the complete census")
+			}
+			for i, attempt := range append(want, "attempt_wwwwwwwwwwwwwwww", "attempt_vvvvvvvvvvvvvvvv") {
+				if got.permits[attempt].Intent.Number != i+1 {
+					t.Fatalf("launch %d lost its durable number", i+1)
+				}
+			}
+			if len(got.postgres) != len(want) {
+				t.Fatal("unpermitted launch entered the permitted PostgreSQL list")
+			}
+			for i, attempt := range want {
+				if got.postgres[i] != got.permits[attempt] {
+					t.Fatalf("permitted launch at position %d does not follow launch number", i+1)
+				}
+			}
+			if got.lastPG != got.permits[want[2]] {
+				t.Fatal("last permitted PostgreSQL was not launch number 3")
+			}
+		})
+	}
+}
+
+func TestUpdateExitRefusesBrokenLaunchHistory(t *testing.T) {
+	for _, row := range []string{"middle_removed", "original_removed", "duplicate", "intent", "binding", "permission", "expected_tail_removed"} {
+		t.Run(row, func(t *testing.T) {
+			s, intent, survey, _ := newUpdateExitFixture(t)
+			intent.Boot, intent.ParentPID, intent.ParentIdentity = updateExitOldBoot, 46, updateExitOldBoot+":2"
+			var dirs [3]string
+			for i := range dirs {
+				intent.Attempt = "attempt_" + strings.Repeat(string(rune('a'+i)), 16)
+				intent.Role, intent.Number = updatePGPermitRole(i > 0), i+1
+				dirs[i] = permitUpdateExitChild(t, s, intent, updateExitChild{pid: 51 + i, birth: updateExitOldBoot + ":21"})
+			}
+			var expected []updateExitExpectation
+			switch row {
+			case "middle_removed":
+				updateHoldCheck(t, os.RemoveAll(dirs[1]))
+			case "original_removed":
+				updateHoldCheck(t, os.RemoveAll(dirs[0]))
+			case "duplicate":
+				intent.Number = 2
+				for i, raw := range updatePermitFixtureRecords(t, intent) {
+					updateHoldCheck(t, os.WriteFile(filepath.Join(dirs[2], updatePermitFiles[i]), raw, 0o600))
+				}
+			case "expected_tail_removed":
+				expected = []updateExitExpectation{{intent.Attempt, intent.Role, updatePermitPermitted}}
+				updateHoldCheck(t, os.RemoveAll(dirs[2]))
+			case "binding":
+				updateHoldCheck(t, os.WriteFile(filepath.Join(dirs[2], updatePermitFiles[1]), []byte("{}"), 0o600))
+			default:
+				updateHoldCheck(t, os.WriteFile(filepath.Join(dirs[2], row+".json"), []byte("{}"), 0o600))
+			}
+			got := s.proveUpdateExitWith(t.Context(), intent.Scope, updateExitAbort, expected, nil, survey, nil, 0, true)
+			if got.allGone != nil || got.restrictedGone {
+				t.Fatal("departure accepted broken private PostgreSQL launch history")
+			}
+			if row == "expected_tail_removed" && (got.state != updateExitMissingPermit || got.attempt != intent.Attempt) {
+				t.Fatal("surviving prefix did not report the independently required permit missing")
+			}
+		})
 	}
 }
 
@@ -819,6 +942,7 @@ func TestUpdateExitExpectedPermits(t *testing.T) {
 				p := startUpdateExitChild(t, "ordinary")
 				intent.Attempt = "attempt_bbbbbbbbbbbbbbbb"
 				intent.Role = "postmaster"
+				intent.Number = 1
 				dir := permitUpdateExitChild(t, s, intent, p)
 				expected = []updateExitExpectation{{intent.Attempt, intent.Role, updatePermitPermitted}}
 				switch row {

@@ -179,9 +179,7 @@ func (s updateStore) proveUpdateTicket(ctx context.Context, parent *os.File, pre
 	if err != nil {
 		return 0, err
 	}
-	last := gone.lastPG
-	start := update.SQLStart{Attempt: last.Intent.Attempt, PID: last.Binding.PID, Birth: last.Binding.Identity}
-	evidence, err := s.readUpdateSQL(ctx, key, start, true, true)
+	evidence, err := s.readUpdateFinalSQL(ctx, key, gone.lastPG.Intent.Attempt)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0, errUpdateTicketEvidence
 	}

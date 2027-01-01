@@ -183,6 +183,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
+			"update_sql_history_linux.go",
 			updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
@@ -1141,6 +1142,20 @@ func TestUpdateStageFoundationEntriesStayUnwired(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUpdateSQLHistoryFoundationEntryStaysUnwired(t *testing.T) {
+	sources := map[string]string{
+		"update_fence.go":             "package localcell\nfunc maintenanceFixture() {}\n",
+		"update_sql_history_linux.go": "package localcell\nfunc (updateStore) readUpdateFinalSQL() {}\n",
+		"shipped.go":                  "package localcell\nfunc shipped(s updateStore) { _ = s.readUpdateFinalSQL }\n",
+	}
+	want := []string{"shipped.go: shipped references update helper readUpdateFinalSQL", "shipped.go: shipped selects update helper readUpdateFinalSQL"}
+	for _, ending := range []string{"\n", "\r\n"} {
+		if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+			t.Fatalf("shipped SQL history reference with %q yielded %v, want %v", ending, got, want)
+		}
 	}
 }
 
