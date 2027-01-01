@@ -690,7 +690,7 @@ func TestUpdateForwardPGNativeSQLAdmission(t *testing.T) {
 		ran = true
 		target := f.target
 		target.Reading.Backend++
-		writeUpdateTicketEvidence(t, filepath.Join(filepath.Dir(f.copyDir), updateSQLTargetName), target)
+		writeUpdateTicketEvidence(t, filepath.Join(f.progress.dir, updateSQLTargetName), target)
 		got, err := f.store.readUpdateSQL(f.ctx, f.key(), update.SQLStart{}, false)
 		if err != nil || got != target {
 			t.Fatal("the replacement target must pass the SQL record reader")
