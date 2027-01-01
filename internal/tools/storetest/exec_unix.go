@@ -32,9 +32,13 @@ func runExec(args []string) int {
 	if err != nil {
 		return execFailure(2, err)
 	}
-	if pkg != options.target {
+	inParts := options.parts != "" && pkg == partsPackage
+	if pkg != options.target && !inParts {
 		_ = syscall.Exec(binary[0], binary, os.Environ())
 		return execFailure(2, failf("cannot exec test binary"))
+	}
+	if inParts {
+		return runParts(options.parts, binary)
 	}
 	return runRouted(options, binary)
 }
@@ -64,8 +68,8 @@ func hasModfileFlag(flags string) bool {
 }
 
 type routeOptions struct {
-	target, converter, allocation string
-	workers                       int
+	target, converter, allocation, parts string
+	workers                              int
 }
 
 func routeArgs(args []string) (routeOptions, []string, error) {
@@ -100,6 +104,11 @@ func routeArgs(args []string) (routeOptions, []string, error) {
 				return routeOptions{}, nil, failf("allocation: path must be absolute")
 			}
 			options.allocation = args[1]
+		case "-parts":
+			if len(args) < 2 || !filepath.IsAbs(args[1]) {
+				return routeOptions{}, nil, failf("parts: path must be absolute")
+			}
+			options.parts = args[1]
 		default:
 			if options.workers == 0 {
 				options.workers = 1

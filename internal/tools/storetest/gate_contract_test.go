@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -21,9 +22,13 @@ func TestStoreRunnerGateContract(t *testing.T) {
 	var recipe string
 	var assignments int
 	var workerDefaults int
+	var partDefaults []string
 	for _, line := range strings.Split(strings.ReplaceAll(string(makefile), "\r\n", "\n"), "\n") {
 		if line == "STORE_TEST_WORKERS ?= $(if $(value WITSELF_TEST_DATABASE_URL),2,1)" {
 			workerDefaults++
+		}
+		if strings.HasPrefix(line, "LOCALCELL_TEST_PARTS") {
+			partDefaults = append(partDefaults, line)
 		}
 		if value, ok := strings.CutPrefix(line, assignment); ok {
 			recipe = value
@@ -35,6 +40,9 @@ func TestStoreRunnerGateContract(t *testing.T) {
 	}
 	if workerDefaults != 1 {
 		t.Fatal("STORE_TEST_WORKERS must default to 2 with a non-empty test database address and 1 otherwise")
+	}
+	if !slices.Equal(partDefaults, []string{"LOCALCELL_TEST_PARTS ?= 4"}) {
+		t.Fatal("LOCALCELL_TEST_PARTS must default to CI's 4 parts, in one line")
 	}
 	_, command, _ := strings.Cut(recipe, "exec go test ./...")
 	command, _, _ = strings.Cut(command, ";")
@@ -57,12 +65,19 @@ func TestStoreRunnerGateContract(t *testing.T) {
 	if create <= build || create >= strings.Index(recipe, "exec go test") {
 		t.Fatal("CHECK_GO_RACE must create the allocation before go test")
 	}
+	// The helper is asked before the number is compared, so it refuses a wrong number itself.
+	const loop = `parts_args=; if [[ "$(LOCALCELL_TEST_PARTS)" != 1 ]]; then part=1; ` +
+		`while bash scripts/ci-localcell-tests.sh "$$part" "$(LOCALCELL_TEST_PARTS)" >>"$$coverage_dir/localcell-parts" || exit $$?; ` +
+		`[[ $$part != "$(LOCALCELL_TEST_PARTS)" ]]; do part=$$((part + 1)); done; parts_args=" -parts \"$$coverage_dir/localcell-parts\""; fi;`
+	if strings.Count(recipe, loop) != 1 || strings.Index(recipe, loop) >= create {
+		t.Fatal("CHECK_GO_RACE must list the parts of internal/localcell once, before it creates the allocation")
+	}
 	if !strings.Contains(command, ` -workers \"$(STORE_TEST_WORKERS)\"`) {
 		t.Fatal("CHECK_GO_RACE must pass -workers to storetest")
 	}
 	if !strings.Contains(recipe, `if [[ -f $$coverage_dir/allocation ]]; then allocation_args=" -allocation \"$$coverage_dir/allocation\""; fi;`) ||
-		!strings.HasSuffix(command, `$$allocation_args"`) {
-		t.Fatal("CHECK_GO_RACE must pass -allocation when the file exists")
+		!strings.HasSuffix(command, `$$allocation_args$$parts_args"`) {
+		t.Fatal("CHECK_GO_RACE must pass -allocation when the file exists, and then the parts")
 	}
 	drop := strings.Index(recipe, `"$$coverage_dir/storealloc" drop -dir "$$coverage_dir"`)
 	if drop < 0 || drop >= strings.Index(recipe, `rm -rf -- "$$coverage_dir"`) ||
@@ -129,6 +144,8 @@ func TestStoreRunnerGateContractStatements(t *testing.T) {
 		{name: "sh instead of bash", old: after, new: "exec sh -c 'coverage_dir=; ", want: recipeInvocation},
 		{name: "a nested bash -m", new: `bash -m -c "go version"; `, want: recipeInvocation},
 		{name: "the ledger run by bash -m", old: "; bash scripts/check-store-ledger.sh ", new: "; bash -m scripts/check-store-ledger.sh ", want: recipeInvocation},
+		{name: "the parts listed by bash -m", old: " while bash scripts/ci-localcell-tests.sh ", new: " while bash -m scripts/ci-localcell-tests.sh ", want: recipeInvocation},
+		{name: "the parts listed by a second loop", new: " while bash scripts/ci-localcell-tests.sh 1 4; do exit 1; done; ", want: recipeInvocation},
 
 		{name: "kill to the job's group", new: `kill -INT -"$$!"; `, want: recipeKills},
 		{name: "kill -s to the job's group", new: `kill -s INT -- -"$$!"; `, want: recipeKills},
@@ -212,7 +229,7 @@ func TestStoreRunnerGateContractStatements(t *testing.T) {
 // no status is left to a bare return or exit, which in a function run by a trap takes the status of
 // the last command before the trap (STORE-TIME-2E-RC3).
 const (
-	recipeInvocation = "CHECK_GO_RACE must be run by exec bash -c with no other option, and run bash otherwise only as bash scripts/check-store-ledger.sh"
+	recipeInvocation = "CHECK_GO_RACE must be run by exec bash -c with no other option, and run bash otherwise only as bash scripts/check-store-ledger.sh and while bash scripts/ci-localcell-tests.sh, each once"
 	recipeKills      = `CHECK_GO_RACE must hold exactly two kill commands: the test of the job, kill -0 "$$!" 2>/dev/null, and the re-raise on the shell's own process, kill -s "$$1" "$$$$"`
 	recipeNone       = "CHECK_GO_RACE must hold none of set with an option, shopt, setsid, pkill, killall, killpg, jobs, fg, bg, disown, nohup or monitor"
 	recipeStatuses   = `CHECK_GO_RACE must give every return and exit an explicit status (return 0, return 1, return $$?, exit 1, exit $$? or exit "$$status") and end every function with one or with reraise`
@@ -237,16 +254,18 @@ var (
 // shell's process group however that is spelled, and its bytes by the line's two literal copies.
 func recipeBreaks(recipe string) (text, found string) {
 	const run, ledger = "exec bash -c '", "; bash scripts/check-store-ledger.sh "
+	const parts = " while bash scripts/ci-localcell-tests.sh "
 	if !strings.HasPrefix(recipe, run) {
 		return recipeInvocation, statement(recipe, 0)
 	}
 	bashes := recipeBash.FindAllStringIndex(recipe, -1)
 	for _, at := range bashes {
-		if at[0] != len("exec ") && !strings.HasPrefix(recipe[max(at[0]-2, 0):], ledger) {
+		if at[0] != len("exec ") && !strings.HasPrefix(recipe[max(at[0]-2, 0):], ledger) &&
+			!strings.HasPrefix(recipe[max(at[0]-len(" while "), 0):], parts) {
 			return recipeInvocation, statement(recipe, at[0])
 		}
 	}
-	if len(bashes) != 2 || strings.Count(recipe, ledger) != 1 {
+	if len(bashes) != 3 || strings.Count(recipe, ledger) != 1 || strings.Count(recipe, parts) != 1 {
 		return recipeInvocation, fmt.Sprintf("bash %d times", len(bashes))
 	}
 
