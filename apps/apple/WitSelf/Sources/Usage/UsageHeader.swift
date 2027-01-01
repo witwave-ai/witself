@@ -91,12 +91,3 @@ struct PeriodControl: View {
         .accessibilityLabel("Period")
     }
 }
-
-extension View {
-    /// The small spaced capitals that head a card or a section.
-    func cardLabel(unit: CGFloat, color: Color = Theme.mute) -> some View {
-        conceptFont(10.5, weight: .semibold, design: .monospaced, unit: unit, relativeTo: .caption2)
-            .tracking(1.47 * unit)
-            .foregroundStyle(color)
-    }
-}

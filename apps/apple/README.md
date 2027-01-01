@@ -12,9 +12,9 @@ screens under a floating tab bar:
   are never added together.
 - **Account**: where the data on screen lives, which in this build is the
   device itself, and the four agents with their tool and state; a tap on one
-  opens it on the Now screen. Below them are links to the privacy policy,
-  the terms and the documentation, which open in the browser, and the app
-  version and build number as a footer.
+  opens it on the Now screen. Below them are the app's version and build
+  number, and links to the privacy policy, the terms and the documentation,
+  which open in the browser.
 
 Everything it shows is built-in sample data, marked "SAMPLE" next to each
 screen's title. It works offline and has no package, account, server or
@@ -153,11 +153,10 @@ These launch arguments hold the screens steady for tests and screenshots:
 New Swift files go under `WitSelf/Sources/`. The project registers that folder
 once as a file-system-synchronized group, so a file added there joins the app
 target without a project edit: `Theme` (colours, type, the card surface),
-`Model` (the seven kinds, the periods, a calendar day), `Sample` (agents,
-their days and usage, the plan, launch arguments), `Shell` (the tab bar and
-the measures the screens share), `Components` (pieces any screen can use)
-and one folder per screen: `Now`, `Usage` and
-`Account`.
+`Model` (the seven kinds, the periods, a calendar day, the app's version),
+`Sample` (agents, their days and usage, the plan, launch arguments), `Shell`
+(the tab bar and the measures the screens share), `Components` (pieces any
+screen can use) and one folder per screen: `Now`, `Usage` and `Account`.
 
 ## Releases
 

@@ -36,7 +36,7 @@ struct CountsStrip: View {
         .padding(.top, 9 * unit)
         .padding(.bottom, 13.5 * unit)
         .frame(maxWidth: .infinity)
-        .glassCard(cornerRadius: 20 * unit)
+        .card(unit: unit)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 }

@@ -11,24 +11,15 @@ struct ToolShareCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 8 * unit) {
-                Text("BY TOOL")
-                    .cardLabel(unit: unit)
-                Spacer(minLength: 0)
-                Text("share of recorded entries")
-                    .conceptFont(11.5, unit: unit, relativeTo: .caption)
-                    .foregroundStyle(Theme.mute)
-            }
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
+            CardTitle(title: "By tool", detail: "share of recorded entries", unit: unit)
             bar
-                .padding(.top, 8 * unit)
+                .padding(.top, CardTitle.gap * unit)
             legend
                 .padding(.top, 9 * unit)
         }
-        .padding(.horizontal, 18 * unit)
-        .padding(.vertical, 13 * unit)
-        .glassCard(cornerRadius: 22 * unit)
+        .padding(.horizontal, Theme.cardInset * unit)
+        .padding(.vertical, Theme.cardTop * unit)
+        .card(unit: unit)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("By tool, share of recorded entries")
