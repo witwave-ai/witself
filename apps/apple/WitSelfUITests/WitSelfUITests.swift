@@ -18,6 +18,7 @@ final class WitSelfUITests: XCTestCase {
             let title = app.staticTexts["WitSelf"]
             let nowTab = element("tab.now", in: app)
             let usageTab = element("tab.usage", in: app)
+            let hubTab = element("tab.hub", in: app)
             let avatarTab = element("tab.avatar", in: app)
             let accountTab = element("tab.account", in: app)
             XCTAssertTrue(title.waitForExistence(timeout: 5))
@@ -30,6 +31,7 @@ final class WitSelfUITests: XCTestCase {
             assertOnScreen(title, in: window)
             assertOnScreen(nowTab, in: window)
             assertOnScreen(usageTab, in: window)
+            assertOnScreen(hubTab, in: window)
             assertOnScreen(avatarTab, in: window)
             assertOnScreen(accountTab, in: window)
             XCTAssertTrue(nowTab.isSelected)
@@ -44,12 +46,21 @@ final class WitSelfUITests: XCTestCase {
             assertOnScreen(usageTitle, in: window)
             reach(tools(in: app), in: app, window: window)
 
+            // The Hub screen, from its title down to its last card.
+            hubTab.tap()
+            let hubTitle = element("hub.title", in: app)
+            XCTAssertTrue(hubTitle.waitForExistence(timeout: 5))
+            XCTAssertTrue(hubTab.isSelected)
+            XCTAssertFalse(usageTab.isSelected)
+            assertOnScreen(hubTitle, in: window)
+            reach(labelled("Software", in: app), in: app, window: window)
+
             // The Avatar screen, from its title down to the film's button.
             avatarTab.tap()
             let avatarTitle = element("avatar.title", in: app)
             XCTAssertTrue(avatarTitle.waitForExistence(timeout: 5))
             XCTAssertTrue(avatarTab.isSelected)
-            XCTAssertFalse(usageTab.isSelected)
+            XCTAssertFalse(hubTab.isSelected)
             assertOnScreen(avatarTitle, in: window)
             reach(element("avatar.play", in: app), in: app, window: window)
 
@@ -113,6 +124,15 @@ final class WitSelfUITests: XCTestCase {
             tools(in: app).frame.maxY, bar.frame.minY, "the Usage screen runs under the tab bar"
         )
         assertStaysPut(usageTitle, in: app, "the Usage screen scrolls")
+
+        element("tab.hub", in: app).tap()
+        let hubTitle = element("hub.title", in: app)
+        let facts = element("hub.facts", in: app)
+        XCTAssertTrue(hubTitle.waitForExistence(timeout: 5))
+        XCTAssertTrue(facts.exists)
+        assertOnScreen(hubTitle, in: window)
+        XCTAssertLessThanOrEqual(facts.frame.maxY, bar.frame.minY, "the Hub screen runs under the tab bar")
+        assertStaysPut(hubTitle, in: app, "the Hub screen scrolls")
 
         element("tab.avatar", in: app).tap()
         let avatarTitle = element("avatar.title", in: app)
@@ -265,6 +285,67 @@ final class WitSelfUITests: XCTestCase {
         XCTAssertFalse(app.buttons["Atlas"].isSelected)
     }
 
+    /// The Hub screen opens on the local hub, which shows its parts and what
+    /// it holds. Of a managed hub, which is shared, it shows only how it is
+    /// and this account's part. An agent at the hub opens on the Now screen.
+    @MainActor
+    func testHubShowsBothKinds() {
+        continueAfterFailure = false
+        let app = launchApp(opening: ["-WSDemoTab", "hub"])
+
+        let menu = element("hub.menu", in: app)
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        assertValue("Studio Mac", of: menu)
+        let name = element("hub.name", in: app)
+        XCTAssertTrue(name.label.contains("Studio Mac"), name.label)
+        XCTAssertTrue(name.label.contains("Local hub"), name.label)
+        let health = element("hub.health", in: app)
+        for part in ["Server", "Worker", "Database"] {
+            XCTAssertTrue(health.label.contains(part), health.label)
+        }
+        XCTAssertTrue(app.staticTexts["4 agents"].exists)
+        // What the four agents hold together.
+        assertValue("17,761 memories · 4,544 facts", of: labelled("Holds", in: app))
+        assertValue("stays on Studio Mac", of: labelled("Your data", in: app))
+        assertValue("Dec 27, on the same disk", of: labelled("Last checkpoint", in: app))
+
+        menu.tap()
+        let managed = app.buttons["New York"]
+        XCTAssertTrue(managed.waitForExistence(timeout: 5))
+        managed.tap()
+        assertValue("New York", of: menu)
+        assertValue("in New York, US East", of: labelled("Your data", in: app))
+        assertValue("anywhere, signed in", of: labelled("Reached from", in: app))
+        assertValue("17,761 memories · 4,544 facts", of: labelled("Holds", in: app))
+        XCTAssertTrue(name.label.contains("Managed hub"), name.label)
+        XCTAssertTrue(health.label.contains("Reachable"), health.label)
+        XCTAssertFalse(health.label.contains("Database"), "a shared hub shows its parts: \(health.label)")
+        XCTAssertTrue(app.staticTexts["Professional plan"].exists)
+        XCTAssertFalse(labelled("Last checkpoint", in: app).exists)
+
+        for (agent, title, state) in [
+            ("atlas", "Atlas", "Working now, Claude Code"),
+            ("juno", "Juno", "Working now, Codex"),
+            ("pike", "Pike", "Idle, Grok Build"),
+            ("wren", "Wren", "Idle, Claude Code"),
+        ] {
+            let spoke = element("hub.agent.\(agent)", in: app)
+            XCTAssertEqual(spoke.elementType, .button)
+            XCTAssertEqual(spoke.label, title)
+            assertValue(state, of: spoke)
+            XCTAssertGreaterThanOrEqual(spoke.frame.width, 43.5, "\(title) is a small target")
+        }
+        element("hub.agent.wren", in: app).tap()
+        let shown = app.staticTexts["now.agentName"]
+        XCTAssertTrue(shown.waitForExistence(timeout: 5))
+        XCTAssertEqual(shown.label, "Wren")
+
+        // The hub chosen is still the one shown after another screen.
+        element("tab.hub", in: app).tap()
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        assertValue("New York", of: menu)
+    }
+
     /// The Avatar screen opens on today. A version's picture and a finger on
     /// the ring both lead back to what the avatar was.
     @MainActor
@@ -377,21 +458,23 @@ final class WitSelfUITests: XCTestCase {
         XCTAssertEqual(name.label, "Pike")
     }
 
-    /// The Avatar screen can be left out: the other tabs close up, and a
-    /// launch that asks for it opens on Now.
+    /// The Hub and the Avatar screen can each be left out: the other tabs
+    /// close up, and a launch that asks for the one left out opens on Now.
     @MainActor
-    func testWithoutTheAvatarScreen() {
+    func testWithoutAScreen() {
         continueAfterFailure = false
-        let app = launchApp(opening: ["-WSDemoTab", "avatar", "-WSDemoAvatar", "0"])
+        for (missing, option, other) in [("avatar", "-WSDemoAvatar", "hub"), ("hub", "-WSDemoHub", "avatar")] {
+            let app = launchApp(opening: ["-WSDemoTab", missing, option, "0"])
 
-        let now = element("tab.now", in: app)
-        XCTAssertTrue(now.waitForExistence(timeout: 5))
-        XCTAssertTrue(now.isSelected)
-        XCTAssertFalse(element("tab.avatar", in: app).exists)
-        element("tab.account", in: app).tap()
-        XCTAssertTrue(element("account.title", in: app).waitForExistence(timeout: 5))
-        element("tab.usage", in: app).tap()
-        XCTAssertTrue(element("usage.title", in: app).waitForExistence(timeout: 5))
+            let now = element("tab.now", in: app)
+            XCTAssertTrue(now.waitForExistence(timeout: 5), missing)
+            XCTAssertTrue(now.isSelected, missing)
+            XCTAssertFalse(element("tab.\(missing)", in: app).exists, missing)
+            for tab in ["account", other, "usage"] {
+                element("tab.\(tab)", in: app).tap()
+                XCTAssertTrue(element("\(tab).title", in: app).waitForExistence(timeout: 5), "\(tab) without \(missing)")
+            }
+        }
     }
 
     /// The Account screen says that the data is a sample on this device,

@@ -1,9 +1,11 @@
 /// The screens of the app, in the order of their tabs.
 enum AppTab: Int, CaseIterable, Identifiable, Sendable {
-    case now, usage, avatar, account
+    case now, usage, hub, avatar, account
 
-    /// Whether the app has an Avatar screen. This is the one place that
-    /// takes it out of the app; the UI tests that look for it go with it.
+    /// Whether the app has a Hub screen and an Avatar screen. This is the one
+    /// place that takes either out of the app; the UI tests that look for it
+    /// go with it.
+    static let hasHub = true
     static let hasAvatar = true
 
     var id: Int { rawValue }
@@ -13,6 +15,7 @@ enum AppTab: Int, CaseIterable, Identifiable, Sendable {
         switch self {
         case .now: "now"
         case .usage: "usage"
+        case .hub: "hub"
         case .avatar: "avatar"
         case .account: "account"
         }
@@ -22,6 +25,7 @@ enum AppTab: Int, CaseIterable, Identifiable, Sendable {
         switch self {
         case .now: "Now"
         case .usage: "Usage"
+        case .hub: "Hub"
         case .avatar: "Avatar"
         case .account: "Account"
         }
@@ -32,6 +36,7 @@ enum AppTab: Int, CaseIterable, Identifiable, Sendable {
         switch self {
         case .now: "waveform.path.ecg"
         case .usage: "chart.bar.fill"
+        case .hub: "point.3.filled.connected.trianglepath.dotted"
         case .avatar: "face.smiling.inverse"
         case .account: "person.fill"
         }
