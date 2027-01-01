@@ -5,7 +5,6 @@ package localcell
 import (
 	"bytes"
 	"encoding/json"
-	"math"
 	"strconv"
 	"strings"
 
@@ -51,6 +50,8 @@ type updatePlan struct {
 	PriorDescriptor  string                     `json:"prior_descriptor"`
 	SpaceReservation string                     `json:"space_reservation"`
 	ReservedBytes    uint64                     `json:"reserved_bytes"`
+	ReserveBlockSize uint64                     `json:"reserve_block_size"`
+	SettlementBytes  uint64                     `json:"settlement_bytes"`
 	Custody          string                     `json:"custody"`
 	SourceGeneration string                     `json:"source_generation"`
 	SourceEntry      string                     `json:"source_entry"`
@@ -87,6 +88,7 @@ func (p updatePlan) updatePlanBytes(journal []byte) ([]byte, error) {
 func (p updatePlan) validUpdatePlan() bool {
 	sourceMinor, sourceExact := updatePlanPostgreSQLMinor(p.SourcePostgreSQL)
 	targetMinor, targetExact := updatePlanPostgreSQLMinor(p.TargetPostgreSQL)
+	layout, reason := update.ReserveAllocation(p.ReservedBytes, p.SettlementBytes, p.ReserveBlockSize)
 	if !updateTxnIDs(p.IntentID, p.ChannelAction, p.Account, p.SpaceReservation, p.Custody) ||
 		(p.PriorDescriptor != updatePlanNoPriorDescriptor && !update.ValidDigest(p.PriorDescriptor)) ||
 		!update.ValidSet(update.Set(p.Source)) || !matchesUpdatePlanGeneration(p.SourceGeneration, p.Source) ||
@@ -95,7 +97,8 @@ func (p updatePlan) validUpdatePlan() bool {
 		!update.ValidDigest(p.TargetAnchor.Installed) || !update.ValidDigest(p.TargetAnchor.Document) ||
 		p.Platform != (update.Platform{OS: "linux", Arch: "amd64"}) ||
 		!sourceExact || !targetExact || targetMinor < sourceMinor ||
-		p.ReservedBytes == 0 || p.ReservedBytes > math.MaxInt64 || p.RevisionLimit < 4 ||
+		reason != update.BudgetFits || layout.WorkingBytes != p.ReservedBytes ||
+		layout.SettlementBytes != p.SettlementBytes || p.RevisionLimit < 4 ||
 		!updateTxnValidSchemas(p.SchemaFrom, p.SchemaTo, updateTxnMigration{p.Migration.None, p.Migration.Digest}) {
 		return false
 	}

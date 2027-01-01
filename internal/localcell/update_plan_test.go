@@ -22,7 +22,8 @@ func updatePlanFixture(prep updatePreparation) (updatePlan, []byte) {
 		SchemaFrom: update.Schemas{Core: 70, Sync: 30}, SchemaTo: update.Schemas{Core: 70, Sync: 30},
 		Migration:        updatePlanMigration{None: true},
 		SourcePostgreSQL: "16.9", TargetPostgreSQL: "16.10", Channel: "linux_package", ChannelAction: "managed", ServiceEnabled: true,
-		Account: "account", PriorDescriptor: update.Digest([]byte("descriptor")), SpaceReservation: "reserve", ReservedBytes: 4096,
+		Account: "account", PriorDescriptor: update.Digest([]byte("descriptor")), SpaceReservation: "reserve",
+		ReservedBytes: 4096, ReserveBlockSize: 4096, SettlementBytes: 32 * 4096,
 		Custody:      updatePlanFixtureCustody(prep),
 		SourceEntry:  strings.Repeat("c", 64),
 		TargetAnchor: updatePlanAnchor{Document: prep.Target.ManifestDigest, Installed: strings.Repeat("d", 64)}, RevisionLimit: prep.StopEpoch + 3,
@@ -106,7 +107,7 @@ func TestUpdatePlanCanonicalText(t *testing.T) {
 	plan, journal := updatePlanFixture(prep)
 	raw, err := plan.updatePlanBytes(journal)
 	updateHoldCheck(t, err)
-	golden := `{"version":1,"journal_digest":"@JOURNAL@","operation_digest":"@OPERATION@","intent_id":"intent","platform":{"OS":"linux","Arch":"amd64"},"source":{"manifest_digest":"@B@","channel":"stable","sequence":1,"tag":"v1"},"schema_from":{"Core":70,"Sync":30},"schema_to":{"Core":70,"Sync":30},"migration":{"none":true,"digest":""},"source_postgresql":"16.9","target_postgresql":"16.10","channel":"linux_package","channel_action":"managed","service_enabled":true,"account":"account","prior_descriptor":"@DESCRIPTOR@","space_reservation":"reserve","reserved_bytes":4096,"custody":"@CUSTODY@","source_generation":"stable-1-bbbbbbbbbbbbbbbb","source_entry":"@C@","target_anchor":{"document":"@A@","installed":"@D@"},"target_member":{"path":"bin/host","role":"service_host","size":3,"digest":"@E@"},"revision_limit":10,"source_binding":null,"source_receipt":"@RECEIPT@","other_rows":"@OTHER@","target_staged":false}`
+	golden := `{"version":1,"journal_digest":"@JOURNAL@","operation_digest":"@OPERATION@","intent_id":"intent","platform":{"OS":"linux","Arch":"amd64"},"source":{"manifest_digest":"@B@","channel":"stable","sequence":1,"tag":"v1"},"schema_from":{"Core":70,"Sync":30},"schema_to":{"Core":70,"Sync":30},"migration":{"none":true,"digest":""},"source_postgresql":"16.9","target_postgresql":"16.10","channel":"linux_package","channel_action":"managed","service_enabled":true,"account":"account","prior_descriptor":"@DESCRIPTOR@","space_reservation":"reserve","reserved_bytes":4096,"reserve_block_size":4096,"settlement_bytes":131072,"custody":"@CUSTODY@","source_generation":"stable-1-bbbbbbbbbbbbbbbb","source_entry":"@C@","target_anchor":{"document":"@A@","installed":"@D@"},"target_member":{"path":"bin/host","role":"service_host","size":3,"digest":"@E@"},"revision_limit":10,"source_binding":null,"source_receipt":"@RECEIPT@","other_rows":"@OTHER@","target_staged":false}`
 	golden = strings.NewReplacer("@JOURNAL@", update.Digest(journal), "@OPERATION@", plan.OperationDigest, "@RECEIPT@", plan.SourceReceipt,
 		"@OTHER@", update.Digest([]byte("{}")), "@A@", strings.Repeat("a", 64), "@B@", strings.Repeat("b", 64),
 		"@C@", strings.Repeat("c", 64), "@D@", strings.Repeat("d", 64), "@E@", strings.Repeat("e", 64),
@@ -147,6 +148,8 @@ func TestUpdatePlanStrictWire(t *testing.T) {
 		{"duplicate_nested", `"none":true`, `"none":true,"none":true`},
 		{"omitted_false", `,"target_staged":false`, ""},
 		{"explicit_null_boolean", `"target_staged":false`, `"target_staged":null`},
+		{"omitted_reserve_block_size", `"reserve_block_size":4096,`, ""},
+		{"omitted_settlement_bytes", `"settlement_bytes":131072,`, ""},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			changed := bytes.Replace(raw, []byte(row.old), []byte(row.replacement), 1)
@@ -194,6 +197,12 @@ func TestUpdatePlanBounds(t *testing.T) {
 		{"reservation", func(p *updatePlan) { p.SpaceReservation = "" }},
 		{"no_reservation_bytes", func(p *updatePlan) { p.ReservedBytes = 0 }},
 		{"oversize_reservation", func(p *updatePlan) { p.ReservedBytes = math.MaxInt64 + 1 }},
+		{"unrounded_reservation", func(p *updatePlan) { p.ReservedBytes++ }},
+		{"no_reserve_block_size", func(p *updatePlan) { p.ReserveBlockSize = 0 }},
+		{"oversize_reserve_block_size", func(p *updatePlan) { p.ReserveBlockSize = math.MaxInt64 + 1 }},
+		{"no_settlement_bytes", func(p *updatePlan) { p.SettlementBytes = 0 }},
+		{"oversize_settlement", func(p *updatePlan) { p.SettlementBytes = math.MaxUint64 }},
+		{"unrounded_settlement", func(p *updatePlan) { p.SettlementBytes++ }},
 		{"custody", func(p *updatePlan) { p.Custody = "" }},
 		{"source_generation", func(p *updatePlan) { p.SourceGeneration = "stable-3-bbbbbbbbbbbbbbbb" }},
 		{"source_entry", func(p *updatePlan) { p.SourceEntry = "" }},
@@ -366,7 +375,9 @@ func TestUpdatePlanRecordBudgetLimits(t *testing.T) {
 	plan.SchemaFrom, plan.SchemaTo = update.Schemas{Core: math.MaxInt, Sync: math.MaxInt}, update.Schemas{Core: math.MaxInt, Sync: math.MaxInt}
 	plan.SourcePostgreSQL, plan.TargetPostgreSQL = "16.18446744073709551615", "16.18446744073709551615"
 	plan.Migration = updatePlanMigration{Digest: strings.Repeat("e", 64)}
-	plan.ServiceEnabled, plan.ReservedBytes = false, math.MaxInt64
+	plan.ServiceEnabled = false
+	plan.ReservedBytes = math.MaxInt64 / plan.ReserveBlockSize * plan.ReserveBlockSize
+	plan.SettlementBytes = math.MaxUint64 / (32 * plan.ReserveBlockSize) * (32 * plan.ReserveBlockSize)
 	plan.RevisionLimit, input.StopEpoch = math.MaxUint64, math.MaxUint64-3
 	plan.SourceBinding = &update.Binding{
 		Intent: longID, Operation: longID, HealthLink: strings.Repeat("y", 128), HealthProof: update.Digest([]byte("max-proof")),

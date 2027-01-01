@@ -527,7 +527,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_witness_linux.go:(updateStore).verifyWitnessedBytes":      "withUpdateCopyReader",
 	"update_reserve_linux.go:(*updateReserveSession).observeReserve":  "pinReserveFile pinReserveFile",
 	"update_reserve_linux.go:(*updateReserveSession).pinReserveFile":  "reserveEffect",
-	"update_reserve_linux.go:(updateStore).useUpdateReserve":          "observeReserve reserveEffect reserveEffect",
+	"update_reserve_linux.go:(updateStore).useUpdateReserve":          "checkUpdateStore observeReserve readUpdatePreparationSet reserveEffect reserveEffect",
 	"update_reserve_linux.go:(updateStore).withUpdateReserve":         "useUpdateReserve withUpdateOperation",
 	"update_store.go:(updateStore).withUpdateOperation":               "checkUpdateStore",
 	"update_cold_linux.go:(*Cell).readUpdateColdPGTree":               "readUpdatePGControl walkUpdateColdPG",
@@ -1398,10 +1398,18 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		`removeUpdateReap(path) != nil || !s.syncUpdateReapDirectory(ctx, dir, info)`,
 	},
 	"update_reserve_linux.go:(updateStore).useUpdateReserve": {
+		`prep, plan, err := s.readUpdatePreparationSet(ctx, dir)
+		if err != nil || !reflect.DeepEqual(prep, pinned) || plan.ReserveBlockSize != r.block ||
+			!s.checkUpdateStore(ctx) || !r.reserveNamed(parent, dir) { return errUpdateReserveInvalid }`,
 		`if settle {
 			if err := ctx.Err(); err != nil { return err }
 			ctx = updateOperation(ctx)
 			r.reserveEffect(ctx, "observe-sync", parent.Sync)`,
+	},
+	"update_reserve_linux.go:(updateStore).withUpdateReserve": {
+		`s.withUpdateOperation(ctx, key, func(parent *os.File, pinned updatePreparation) error {
+			return s.useUpdateReserve(ctx, key, parent, pinned, settle, use)
+		})`,
 	},
 	"update_reserve_linux.go:(updateStore).createUpdateReserve": {
 		`if err := ctx.Err(); err != nil { return err }
@@ -3236,6 +3244,14 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			[]string{"lease_wait_update_context:update_store.go:(updateStore).readUpdateDisposalProgress"}},
 		{"productive_operation", "update_evidence.go", "log, err := c.readUpdateLog(ctx)", "log, err := c.readUpdateLog(updateOperation(ctx))",
 			[]string{"lease_wait_update_context:update_evidence.go:(*Cell).collectUpdateEvidence"}},
+		{"reserve_preparation_detached", "update_reserve_linux.go", "s.readUpdatePreparationSet(ctx, dir)", "s.readUpdatePreparationSet(context.WithoutCancel(ctx), dir)",
+			[]string{"lease_wait_update_context:update_reserve_linux.go:(updateStore).useUpdateReserve"}},
+		{"reserve_preparation_hold_detached", "update_reserve_linux.go", "!s.checkUpdateStore(ctx)", "!s.checkUpdateStore(context.WithoutCancel(ctx))",
+			[]string{"lease_wait_update_context:update_reserve_linux.go:(updateStore).useUpdateReserve"}},
+		{"reserve_operation_detached", "update_reserve_linux.go", "s.withUpdateOperation(ctx, key,", "s.withUpdateOperation(context.WithoutCancel(ctx), key,",
+			[]string{"lease_wait_update_context:update_reserve_linux.go:(updateStore).withUpdateReserve"}},
+		{"reserve_use_detached", "update_reserve_linux.go", "s.useUpdateReserve(ctx, key,", "s.useUpdateReserve(context.WithoutCancel(ctx), key,",
+			[]string{"lease_wait_update_context:update_reserve_linux.go:(updateStore).withUpdateReserve"}},
 		{"command_operation_too_early", "update_port_linux.go", "if err := scope.checkCommandScope(ctx); err != nil", "if err := scope.checkCommandScope(updateOperation(ctx)); err != nil",
 			[]string{"lease_wait_update_context:update_port_linux.go:(*Cell).withUpdateStore"}},
 		{"command_cold_uses_outer_context", "update_port_linux.go", "scope.admitUpdateCold(work,", "scope.admitUpdateCold(ctx,",

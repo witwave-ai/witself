@@ -157,16 +157,33 @@ var updateReserveTestNames = func() [updateReserveTestPieces + 1]string {
 
 func newUpdateReserveTestFixture(t *testing.T, s updateStore) updateReserveTestFixture {
 	t.Helper()
+	return newUpdateReserveTestFixtureWithLayout(t, s, 3, 2)
+}
+
+func newUpdateReserveTestFixtureWithLayout(t *testing.T, s updateStore, workingBlocks, pieceBlocks uint64) updateReserveTestFixture {
+	t.Helper()
 	p := updateStorePreparationFixture(t, &s)
-	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
 	key := updateTxnKey{installation: s.scope.InstallationID, operation: p.OperationID, generation: p.Initial.Counter}
 	dir := s.cell.path("journal", "updates", key.operation, "reserve")
 	var volume unix.Statfs_t
-	updateHoldCheck(t, unix.Statfs(filepath.Dir(dir), &volume))
+	updateHoldCheck(t, unix.Fstatfs(int(s.hold.directories[0].Fd()), &volume))
 	if volume.Frsize <= 0 {
 		t.Fatal("reserve fixture volume has no positive block size")
 	}
-	return updateReserveTestFixture{s, key, dir, uint64(volume.Frsize)}
+	block := uint64(volume.Frsize)
+	bindUpdateReserveTestLayout(t, &p, block, workingBlocks*block, pieceBlocks*updateReserveTestPieces*block)
+	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
+	return updateReserveTestFixture{s, key, dir, block}
+}
+
+func bindUpdateReserveTestLayout(t *testing.T, p *updatePreparationInput, block, working, settlement uint64) {
+	t.Helper()
+	layout, reason := update.ReserveAllocation(working, settlement, block)
+	if reason != update.BudgetFits {
+		t.Fatalf("reserve fixture layout does not fit: %s", reason)
+	}
+	p.plan.ReserveBlockSize, p.plan.ReservedBytes, p.plan.SettlementBytes = block, layout.WorkingBytes, layout.SettlementBytes
+	bindUpdatePlanFixture(t, &p.updatePreparation, p.plan, p.journal)
 }
 
 func (f *updateReserveTestFixture) fresh(t *testing.T) {
@@ -184,6 +201,143 @@ func (f updateReserveTestFixture) read(t *testing.T) updateReserveState {
 	state, err := f.store.readUpdateReserve(t.Context(), f.key)
 	updateHoldCheck(t, err)
 	return state
+}
+
+func replaceUpdateReserveTestPreparation(t *testing.T, f updateReserveTestFixture, dir string, change func(*updatePreparation, *updatePlan)) {
+	t.Helper()
+	ctx := t.Context()
+	named := filepath.Dir(f.dir)
+	prep, plan, err := f.store.readUpdatePreparationSet(ctx, named)
+	updateHoldCheck(t, err)
+	journal, err := os.ReadFile(filepath.Join(named, updateOldJournalName))
+	updateHoldCheck(t, err)
+	change(&prep, &plan)
+	bindUpdatePlanFixture(t, &prep, plan, journal)
+	records, err := f.store.updatePreparationRecords(prep, plan, journal)
+	updateHoldCheck(t, err)
+	for i, name := range updatePreparationNames {
+		updateHoldCheck(t, os.WriteFile(filepath.Join(dir, name), records[i], 0o600))
+	}
+}
+
+func TestUpdateReserveProtectedPlanLayout(t *testing.T) {
+	for _, phase := range []string{"allocation", "reread"} {
+		for _, row := range []struct {
+			name   string
+			change func(*updatePlan, uint64)
+		}{
+			{"working", func(p *updatePlan, block uint64) { p.ReservedBytes += block }},
+			{"settlement", func(p *updatePlan, block uint64) { p.SettlementBytes += updateReserveTestPieces * block }},
+			{"block_size", func(p *updatePlan, block uint64) { p.ReserveBlockSize = 2 * block }},
+		} {
+			t.Run(phase+"/"+row.name, func(t *testing.T) {
+				f := newUpdateReserveTestFixtureWithLayout(t, newUpdateStoreFixture(t), 4, 2)
+				ctx := t.Context()
+				working, settlement := 4*f.block, 2*updateReserveTestPieces*f.block
+				if phase == "reread" {
+					updateHoldCheck(t, f.store.createUpdateReserve(ctx, f.key, f.block, working, settlement))
+					got := f.read(t)
+					if got.phase != updateReserveComplete || got.record.BlockSize != f.block ||
+						got.record.WorkingBytes != working || got.record.SettlementBytes != settlement {
+						t.Fatal("control ledger did not match the volume and request")
+					}
+				}
+				dir := filepath.Dir(f.dir)
+				replaceUpdateReserveTestPreparation(t, f, dir, func(_ *updatePreparation, plan *updatePlan) {
+					row.change(plan, f.block)
+				})
+				_, _, err := f.store.readUpdatePreparationSet(ctx, dir)
+				updateHoldCheck(t, err)
+				effects := 0
+				updateReserveTestHook(t, func(string) error { effects++; return nil })
+				if phase == "reread" {
+					got, err := f.store.readUpdateReserve(ctx, f.key)
+					if got.phase != updateReserveInvalid || !errors.Is(err, errUpdateReserveInvalid) {
+						t.Fatalf("reread accepted the ledger for a different protected %s", row.name)
+					}
+					if row.name == "block_size" && effects != 0 {
+						t.Fatalf("reread synced %d times before comparing the protected block size", effects)
+					}
+					return
+				}
+				err = f.store.createUpdateReserve(ctx, f.key, f.block, working, settlement)
+				if effects != 0 || !errors.Is(err, errUpdateReserveInvalid) {
+					t.Fatalf("allocation reached %d reserve effects with a different protected %s: %v", effects, row.name, err)
+				}
+				if _, err := os.Lstat(f.dir); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("allocation left a reserve directory")
+				}
+			})
+		}
+	}
+}
+
+func TestUpdateReservePreparedKey(t *testing.T) {
+	for _, member := range []string{"operation", "generation"} {
+		t.Run(member, func(t *testing.T) {
+			f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+			key := f.key
+			dir := filepath.Dir(f.dir)
+			if member == "operation" {
+				key.operation = "update_foreignoperation"
+				changed := filepath.Join(filepath.Dir(dir), key.operation)
+				updateHoldCheck(t, os.Rename(dir, changed))
+				dir = changed
+			} else {
+				key.generation++
+			}
+			effects := 0
+			updateReserveTestHook(t, func(string) error { effects++; return nil })
+			err := f.store.createUpdateReserve(t.Context(), key, f.block, 3*f.block, 2*updateReserveTestPieces*f.block)
+			if effects != 0 || !errors.Is(err, errUpdateReserveInvalid) {
+				t.Fatalf("allocation reached %d effects with a different prepared %s: %v", effects, member, err)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, "reserve")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("allocation left a reserve directory")
+			}
+		})
+	}
+}
+
+func TestUpdateReservePinnedPreparationSet(t *testing.T) {
+	for _, row := range []string{"different_plan", "different_preparation", "exchanged_directory"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+			ctx := t.Context()
+			dir := filepath.Dir(f.dir)
+			effects := 0
+			updateReserveTestHook(t, func(string) error { effects++; return nil })
+			err := f.store.withUpdateOperation(ctx, f.key, func(parent *os.File, pinned updatePreparation) error {
+				if row == "exchanged_directory" {
+					replacement := filepath.Join(filepath.Dir(dir), "replacement")
+					updateHoldCheck(t, os.Mkdir(replacement, 0o700))
+					replaceUpdateReserveTestPreparation(t, f, replacement, func(*updatePreparation, *updatePlan) {})
+					updateHoldCheck(t, os.Rename(dir, filepath.Join(filepath.Dir(dir), "former")))
+					updateHoldCheck(t, os.Rename(replacement, dir))
+				} else {
+					replaceUpdateReserveTestPreparation(t, f, dir, func(p *updatePreparation, plan *updatePlan) {
+						if row == "different_plan" {
+							plan.ReservedBytes += f.block
+						} else {
+							p.SourceSystem = "2"
+						}
+					})
+				}
+				reopened, _, err := f.store.readUpdatePreparationSet(ctx, dir)
+				updateHoldCheck(t, err)
+				if reopened.OperationID != pinned.OperationID || reopened.Initial.Counter != pinned.Initial.Counter {
+					t.Fatal("replacement set must use the same operation key")
+				}
+				return f.store.useUpdateReserve(ctx, f.key, parent, pinned, true, func(*updateReserveSession, updateReserveState) error {
+					t.Fatal("reserve reader reached a preparation set other than the pinned one")
+					return nil
+				})
+			})
+			if effects != 0 || !errors.Is(err, errUpdateReserveInvalid) {
+				t.Fatalf("exchanged preparation reached %d reserve effects: %v", effects, err)
+			}
+		})
+	}
 }
 
 func (f updateReserveTestFixture) wantDiskState(t *testing.T) updateReserveState {
@@ -506,6 +660,7 @@ func TestUpdateReserveInvalidEntries(t *testing.T) {
 		name    string
 		corrupt func(*updateReserveRecord)
 	}{
+		{"foreign_operation", func(r *updateReserveRecord) { r.Operation = "update_foreignoperation" }},
 		{"foreign_generation", func(r *updateReserveRecord) { r.Generation++ }},
 		{"wrong_piece_count", func(r *updateReserveRecord) { r.Pieces-- }},
 		{"unrounded_working_extent", func(r *updateReserveRecord) { r.WorkingBytes++ }},
@@ -549,6 +704,7 @@ func TestUpdateReservePartialRecordAndAllocation(t *testing.T) {
 		updateHoldCheck(t, os.Mkdir(f.dir, 0o700))
 		pending := filepath.Join(f.dir, ".pending-1")
 		updateHoldCheck(t, os.WriteFile(pending, body[:len(body)/2], 0o600))
+		updateHoldCheck(t, os.Truncate(pending, int64(len(body))))
 		f.fresh(t)
 		if got := f.checkDiskState(t); got.phase != updateReserveStarted || len(got.files) != 0 {
 			t.Fatal("a partial store temporary was not observed as a zero-byte cut")
@@ -562,6 +718,21 @@ func TestUpdateReservePartialRecordAndAllocation(t *testing.T) {
 		updateHoldCheck(t, os.WriteFile(filepath.Join(f.dir, ".pending-1"), []byte(`{"Operation":"foreign-`), 0o600))
 		if got, err := f.store.readUpdateReserve(t.Context(), f.key); got.phase != updateReserveInvalid || err == nil {
 			t.Fatal("a temporary carrying another operation was attributed to this reserve")
+		}
+	})
+	t.Run("foreign_pending_amount", func(t *testing.T) {
+		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+		foreign := updateReserveRecord{f.key.operation, f.key.generation, f.block, 4 * f.block, 2 * updateReserveTestPieces * f.block, updateReserveTestPieces}
+		if !foreign.valid(f.key, f.block) {
+			t.Fatal("replacement pending record must contain a valid layout")
+		}
+		raw, err := json.Marshal(foreign)
+		updateHoldCheck(t, err)
+		updateHoldCheck(t, os.Mkdir(f.dir, 0o700))
+		updateHoldCheck(t, os.WriteFile(filepath.Join(f.dir, ".pending-1"), raw, 0o600))
+		got, err := f.store.readUpdateReserve(t.Context(), f.key)
+		if got.phase != updateReserveInvalid || !errors.Is(err, errUpdateReserveInvalid) {
+			t.Fatal("a pending ledger became attributable with a different protected working extent")
 		}
 	})
 	for _, row := range []struct {
@@ -1140,8 +1311,8 @@ func TestUpdateReserveNativeKinds(t *testing.T) {
 
 func updateReserveTestNativeShortage(t *testing.T, point, resource string) {
 	t.Helper()
-	f := newUpdateReserveTestFixture(t, updateReserveTestStoreOnVolume(t, point))
 	const working, piece = 3, 8
+	f := newUpdateReserveTestFixtureWithLayout(t, updateReserveTestStoreOnVolume(t, point), working, piece)
 	ctx := t.Context()
 	updateHoldCheck(t, f.store.createUpdateReserve(ctx, f.key, f.block, working*f.block, piece*updateReserveTestPieces*f.block))
 	updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, working*f.block))
@@ -1212,7 +1383,7 @@ func updateReserveTestFillResource(t *testing.T, point, resource string) {
 
 func TestUpdateReserveExhaustion(t *testing.T) {
 	t.Run("injected", func(t *testing.T) {
-		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+		f := newUpdateReserveTestFixtureWithLayout(t, newUpdateStoreFixture(t), 3, 1)
 		updateHoldCheck(t, f.store.createUpdateReserve(t.Context(), f.key, f.block, 3*f.block, f.block))
 		updateHoldCheck(t, f.store.shrinkUpdateReserve(t.Context(), f.key, 3*f.block))
 		previousSync := syncFile
@@ -1242,7 +1413,7 @@ func TestUpdateReserveExhaustion(t *testing.T) {
 			t.Skip("native reserve exhaustion requires a nonroot update store owner")
 		}
 		point := updateReserveTestVolume(t)
-		f := newUpdateReserveTestFixture(t, updateReserveTestStoreOnVolume(t, point))
+		f := newUpdateReserveTestFixtureWithLayout(t, updateReserveTestStoreOnVolume(t, point), 3, 1)
 		updateHoldCheck(t, f.store.createUpdateReserve(t.Context(), f.key, f.block, 3*f.block, f.block))
 		updateHoldCheck(t, f.store.shrinkUpdateReserve(t.Context(), f.key, 3*f.block))
 		updateReserveTestFill(t, point)
@@ -1289,7 +1460,7 @@ func updateReservePublishAfterRelease(t *testing.T, f updateReserveTestFixture, 
 
 func TestUpdateReserveExactFit(t *testing.T) {
 	t.Run("accounted", func(t *testing.T) {
-		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+		f := newUpdateReserveTestFixtureWithLayout(t, newUpdateStoreFixture(t), 3, 1)
 		updateReserveAssertExactFit(t, f, "")
 	})
 	t.Run("native", func(t *testing.T) {
@@ -1297,7 +1468,7 @@ func TestUpdateReserveExactFit(t *testing.T) {
 			t.Skip("native reserve exhaustion requires a nonroot update store owner")
 		}
 		point := updateReserveTestVolume(t)
-		f := newUpdateReserveTestFixture(t, updateReserveTestStoreOnVolume(t, point))
+		f := newUpdateReserveTestFixtureWithLayout(t, updateReserveTestStoreOnVolume(t, point), 3, 1)
 		updateReserveAssertExactFit(t, f, point)
 	})
 }

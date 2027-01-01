@@ -52,9 +52,12 @@ const (
 	CheckpointReserve = 1 << 30
 
 	// ReservePieces is the number of independently releasable files.
-	ReservePieces   = 32
-	reserveMetadata = 2 // record and directory, one block and inode each
-	reserveNames    = ReservePieces + 1 + reserveMetadata
+	ReservePieces = 32
+
+	// FundedRecoveryStarts is the number of post-commit starts the reserve funds.
+	FundedRecoveryStarts = 2
+	reserveMetadata      = 2 // record and directory, one block and inode each
+	reserveNames         = ReservePieces + 1 + reserveMetadata
 )
 
 // ReserveLayout holds block-aligned extents and the reserve's total volume use.

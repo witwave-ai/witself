@@ -245,7 +245,7 @@ func TestUpdatePreparationSubjectRequiresCommittedPlan(t *testing.T) {
 		updateHoldCheck(t, err)
 		t.Cleanup(func() { updateHoldCheck(t, os.WriteFile(name, old, 0o600)) })
 		changed := p.plan
-		changed.ReservedBytes++
+		changed.ReservedBytes += changed.ReserveBlockSize
 		raw, err := changed.updatePlanBytes(p.journal)
 		updateHoldCheck(t, err)
 		updateHoldCheck(t, os.WriteFile(name, raw, 0o600))

@@ -279,6 +279,13 @@ type updateCopyTestFixture struct {
 
 func newUpdateCopyTestFixture(t *testing.T, cell *Cell, working uint64, edit ...func(*updatePreparationInput)) updateCopyTestFixture {
 	t.Helper()
+	return newUpdateCopyTestFixtureWithLayout(t, cell, func(f updateCopyTestFixture) (uint64, uint64) {
+		return working, 8 * f.block
+	}, edit...)
+}
+
+func newUpdateCopyTestFixtureWithLayout(t *testing.T, cell *Cell, room func(updateCopyTestFixture) (working, settlement uint64), edit ...func(*updatePreparationInput)) updateCopyTestFixture {
+	t.Helper()
 	if os.Geteuid() == 0 {
 		t.Skip("a private update store requires a nonroot owner")
 	}
@@ -315,21 +322,21 @@ func newUpdateCopyTestFixture(t *testing.T, cell *Cell, working uint64, edit ...
 	for _, change := range edit {
 		change(&prep)
 	}
-	bindUpdatePlanFixture(t, &prep.updatePreparation, prep.plan, prep.journal)
-	updateHoldCheck(t, store.publishUpdatePreparation(t.Context(), prep))
-	repairSeed(t, cell, journalUpdateTestOpen(prep.OperationID))
-	updateHoldCheck(t, writeAtomic(cell.path("journal", "maintenance.json"), prep.Fence, nil))
 	key := updateTxnKey{installation: installation, operation: prep.OperationID, generation: prep.Initial.Counter}
 	copyDir := cell.path("journal", "updates", key.operation, "copy")
 	var volume unix.Statfs_t
-	updateHoldCheck(t, unix.Statfs(filepath.Dir(copyDir), &volume))
+	updateHoldCheck(t, unix.Fstatfs(int(store.hold.directories[0].Fd()), &volume))
 	if volume.Frsize <= 0 {
 		t.Fatal("copy fixture needs a positive filesystem block size")
 	}
 	f := updateCopyTestFixture{store: store, key: key, witness: witness, host: host, copyDir: copyDir, block: uint64(volume.Frsize)}
+	working, settlement := room(f)
+	bindUpdateReserveTestLayout(t, &prep, f.block, max(working, f.block), settlement)
+	updateHoldCheck(t, store.publishUpdatePreparation(t.Context(), prep))
+	repairSeed(t, cell, journalUpdateTestOpen(prep.OperationID))
+	updateHoldCheck(t, writeAtomic(cell.path("journal", "maintenance.json"), prep.Fence, nil))
 	if working != 0 {
-		working = (working + f.block - 1) / f.block * f.block
-		updateHoldCheck(t, f.store.createUpdateReserve(t.Context(), f.key, f.block, working, 8*f.block))
+		updateHoldCheck(t, f.store.createUpdateReserve(t.Context(), f.key, f.block, working, settlement))
 	}
 	return f
 }
@@ -1169,42 +1176,45 @@ func TestUpdateCopyDirectoryReserve(t *testing.T) {
 				dir := fmt.Sprintf("pg/base/empty-%02d-%s", i, strings.Repeat("x", 120))
 				updateHoldCheck(t, os.Mkdir(cell.path(dir), 0o700))
 			}
-			f := newUpdateCopyTestFixture(t, cell, 0)
-			round := func(n uint64) uint64 { return (n + f.block - 1) / f.block * f.block }
-			working := f.block
-			beforeMkdir := []uint64{working}
-			inventory := checkpointInventory{Format: 1, CheckpointID: f.key.operation}
-			for _, e := range f.witness.plan.entries {
-				item := checkpointInventoryEntry{Path: e.path, Type: "dir"}
-				if e.directory {
-					bytes := f.block
-					if e.path == "pg" || strings.HasPrefix(e.path, "pg/") {
-						var st unix.Stat_t
-						updateHoldCheck(t, unix.Stat(cell.path(e.path), &st))
-						bytes = max(bytes, uint64(max(st.Size, st.Blocks*512)))
-						if e.path == "pg/base" && bytes <= f.block {
-							t.Fatal("directory fixture did not span multiple blocks")
+			var working uint64
+			var beforeMkdir []uint64
+			f := newUpdateCopyTestFixtureWithLayout(t, cell, func(f updateCopyTestFixture) (uint64, uint64) {
+				round := func(n uint64) uint64 { return (n + f.block - 1) / f.block * f.block }
+				working = f.block
+				beforeMkdir = []uint64{working}
+				inventory := checkpointInventory{Format: 1, CheckpointID: f.key.operation}
+				for _, e := range f.witness.plan.entries {
+					item := checkpointInventoryEntry{Path: e.path, Type: "dir"}
+					if e.directory {
+						bytes := f.block
+						if e.path == "pg" || strings.HasPrefix(e.path, "pg/") {
+							var st unix.Stat_t
+							updateHoldCheck(t, unix.Stat(cell.path(e.path), &st))
+							bytes = max(bytes, uint64(max(st.Size, st.Blocks*512)))
+							if e.path == "pg/base" && bytes <= f.block {
+								t.Fatal("directory fixture did not span multiple blocks")
+							}
 						}
+						working += round(bytes)
+						beforeMkdir = append(beforeMkdir, working)
+					} else {
+						working += round(uint64(e.size))
+						item.Type, item.Size, item.SHA256 = "file", &e.size, strings.Repeat("f", 64)
 					}
-					working += round(bytes)
-					beforeMkdir = append(beforeMkdir, working)
-				} else {
-					working += round(uint64(e.size))
-					item.Type, item.Size, item.SHA256 = "file", &e.size, strings.Repeat("f", 64)
+					inventory.Entries = append(inventory.Entries, item)
 				}
-				inventory.Entries = append(inventory.Entries, item)
-			}
-			slices.SortFunc(inventory.Entries, func(a, b checkpointInventoryEntry) int { return strings.Compare(a.Path, b.Path) })
-			raw, err := json.Marshal(inventory)
-			updateHoldCheck(t, err)
-			working += round(uint64(len(raw) + 1))
-			if row == "one_block_short" {
-				working -= f.block
-			}
-			updateHoldCheck(t, f.store.createUpdateReserve(t.Context(), f.key, f.block, working, f.block))
+				slices.SortFunc(inventory.Entries, func(a, b checkpointInventoryEntry) int { return strings.Compare(a.Path, b.Path) })
+				raw, err := json.Marshal(inventory)
+				updateHoldCheck(t, err)
+				working += round(uint64(len(raw) + 1))
+				if row == "one_block_short" {
+					working -= f.block
+				}
+				return working, f.block
+			})
 			workingName := filepath.Join(filepath.Dir(f.copyDir), "reserve", "working")
 			mkdirs, truncates := 0, 0
-			err = updateCopyTestHooks(func(stage string) error {
+			err := updateCopyTestHooks(func(stage string) error {
 				if stage == "mkdir" {
 					if row == "exact_fit" {
 						info, err := os.Stat(workingName)

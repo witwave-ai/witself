@@ -174,6 +174,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["ReserveAllocation"] = true
 	helpers["ReserveLayout"] = true
 	helpers["ReservePieces"] = true
+	helpers["FundedRecoveryStarts"] = true
+	helpers["CheckBudget"] = true
 	helpers["ReadSQLEvidence"] = true
 	helpers["SQLEvidence"] = true
 	helpers["SQLReading"] = true
@@ -2180,20 +2182,21 @@ func TestUpdateOpenFoundationEntryStaysUnwired(t *testing.T) {
 }
 
 func TestUpdateBudgetFoundationGuard(t *testing.T) {
-	const method = "measureUpdateBudget"
-	for _, row := range []struct{ name, use, owner string }{
-		{"shipped_selector", "func Start(s *updateCommandScope) { s.measureUpdateBudget() }", "Start"},
-		{"saved_method", "var measure = (*updateCommandScope).measureUpdateBudget", "package initializer"},
+	for _, row := range []struct{ name, use, owner, method string }{
+		{"shipped_selector", "func Start(s *updateCommandScope) { s.measureUpdateBudget() }", "Start", "measureUpdateBudget"},
+		{"saved_method", "var measure = (*updateCommandScope).measureUpdateBudget", "package initializer", "measureUpdateBudget"},
+		{"estimate_shipped_selector", "func Start(s updateStore) { s.estimateUpdatePreparationRecordBytes() }", "Start", "estimateUpdatePreparationRecordBytes"},
+		{"estimate_saved_method", "var estimate = (updateStore).estimateUpdatePreparationRecordBytes", "package initializer", "estimateUpdatePreparationRecordBytes"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			sources := map[string]string{
 				"update_fence.go":        "package localcell\nfunc maintenanceFixture() {}\n",
-				"update_budget_linux.go": "package localcell\nfunc (*updateCommandScope) measureUpdateBudget() {}\n",
+				"update_budget_linux.go": "package localcell\nfunc (*updateCommandScope) measureUpdateBudget() {}\nfunc (updateStore) estimateUpdatePreparationRecordBytes() {}\n",
 				"shipped.go":             "package localcell\n" + row.use + "\n",
 			}
 			want := []string{
-				"shipped.go: " + row.owner + " references update helper " + method,
-				"shipped.go: " + row.owner + " selects update helper " + method,
+				"shipped.go: " + row.owner + " references update helper " + row.method,
+				"shipped.go: " + row.owner + " selects update helper " + row.method,
 			}
 			for _, ending := range []string{"\n", "\r\n"} {
 				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
@@ -2356,6 +2359,8 @@ func TestUpdateFoundationGuardReserveLayout(t *testing.T) {
 		{"ReserveAllocation", "update.ReserveAllocation"},
 		{"ReserveLayout", "update.ReserveLayout{}"},
 		{"ReservePieces", "update.ReservePieces"},
+		{"FundedRecoveryStarts", "update.FundedRecoveryStarts"},
+		{"CheckBudget", "update.CheckBudget"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {

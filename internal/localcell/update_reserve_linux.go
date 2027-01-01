@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 
@@ -82,17 +83,19 @@ type updateReserveSession struct {
 	pinned      map[string]*os.File
 	path        string
 	block       uint64
+	approved    updateReserveRecord
 	guard       func() error
 }
 
 func (s updateStore) withUpdateReserve(ctx context.Context, key updateTxnKey, settle bool, use func(*updateReserveSession, updateReserveState) error) error {
-	return s.withUpdateOperation(ctx, key, func(parent *os.File, _ updatePreparation) error {
-		return s.useUpdateReserve(ctx, key, parent, settle, use)
+	return s.withUpdateOperation(ctx, key, func(parent *os.File, pinned updatePreparation) error {
+		return s.useUpdateReserve(ctx, key, parent, pinned, settle, use)
 	})
 }
 
-func (s updateStore) useUpdateReserve(ctx context.Context, key updateTxnKey, parent *os.File, settle bool, use func(*updateReserveSession, updateReserveState) error) error {
-	r := updateReserveSession{store: s, parent: parent, path: s.cell.path("journal", "updates", key.operation, "reserve"), pinned: make(map[string]*os.File)}
+func (s updateStore) useUpdateReserve(ctx context.Context, key updateTxnKey, parent *os.File, pinned updatePreparation, settle bool, use func(*updateReserveSession, updateReserveState) error) error {
+	dir := s.cell.path("journal", "updates", key.operation)
+	r := updateReserveSession{store: s, parent: parent, path: filepath.Join(dir, "reserve"), pinned: make(map[string]*os.File)}
 	defer func() {
 		s.hold.failUpdatePublication(r.err)
 		for _, file := range r.pinned {
@@ -104,6 +107,13 @@ func (s updateStore) useUpdateReserve(ctx context.Context, key updateTxnKey, par
 	if err != nil {
 		return err
 	}
+	prep, plan, err := s.readUpdatePreparationSet(ctx, dir)
+	if err != nil || !reflect.DeepEqual(prep, pinned) || plan.ReserveBlockSize != r.block ||
+		!s.checkUpdateStore(ctx) || !r.reserveNamed(parent, dir) {
+		return errUpdateReserveInvalid
+	}
+	r.approved = updateReserveRecord{prep.OperationID, prep.Initial.Counter, plan.ReserveBlockSize,
+		plan.ReservedBytes, plan.SettlementBytes, update.ReservePieces}
 	if settle {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -189,14 +199,14 @@ func (r *updateReserveSession) observeReserve(ctx context.Context, key updateTxn
 		return seen, errUpdateReserveInvalid
 	}
 	if temporary {
-		prefix, _ := json.Marshal(updateReserveRecord{Operation: key.operation, Generation: key.generation, BlockSize: r.block})
-		prefix, _, _ = bytes.Cut(prefix, []byte(`"WorkingBytes"`))
-		if bytes.HasPrefix(prefix, raw) || bytes.HasPrefix(raw, prefix) {
+		expected, _ := json.Marshal(r.approved)
+		if bytes.HasPrefix(expected, bytes.TrimRight(raw, "\x00")) {
 			return seen, nil
 		}
 		return seen, errUpdateReserveInvalid
 	}
-	if !decodeUpdatePermit(raw, &seen.record) || !seen.record.valid(key, r.block) {
+	if !decodeUpdatePermit(raw, &seen.record) || !seen.record.valid(key, r.block) ||
+		seen.record.WorkingBytes != r.approved.WorkingBytes || seen.record.SettlementBytes != r.approved.SettlementBytes {
 		return seen, errUpdateReserveInvalid
 	}
 	planned := updateReserveNames()
@@ -277,7 +287,8 @@ func (s updateStore) createUpdateReserve(ctx context.Context, key updateTxnKey, 
 		layout, reason := update.ReserveAllocation(workingBytes, settlementBytes, blockSize)
 		record := updateReserveRecord{key.operation, key.generation, blockSize, layout.WorkingBytes, layout.SettlementBytes, update.ReservePieces}
 		// A later holder disposes of an interrupted allocation before starting anew.
-		if reason != update.BudgetFits || blockSize != r.block || seen.ledger != "" {
+		if reason != update.BudgetFits || blockSize != r.block || record.WorkingBytes != r.approved.WorkingBytes ||
+			record.SettlementBytes != r.approved.SettlementBytes || seen.ledger != "" {
 			return errUpdateReserveInvalid
 		}
 		if err := ctx.Err(); err != nil {

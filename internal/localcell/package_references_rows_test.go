@@ -90,10 +90,16 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:commandUnitProbe:(*systemdUserAdapter).ownedUnit"}},
 	{"budget_extra_owner", [][4]string{{"update_budget_linux.go", "append", "", "\nvar budgetExtraOwner = measureUpdateCopy\n"}},
 		[]string{"ref:update_budget_linux.go:budgetExtraOwner:measureUpdateCopy"}},
+	{"budget_preparation_extra_owner", [][4]string{{"update_budget_linux.go", "append", "", "\nvar budgetPrepOwner = (updateStore).updatePreparationRecordBytes\n"}},
+		[]string{"ref:update_budget_linux.go:budgetPrepOwner:(updateStore).updatePreparationRecordBytes"}},
+	{"budget_funded_starts_extra_owner", [][4]string{{"update_budget_linux.go", "append", "", "\nvar budgetStartsOwner = update.FundedRecoveryStarts\n"}},
+		[]string{"ref:update_budget_linux.go:budgetStartsOwner:github.com/witwave-ai/witself/internal/localcell/update.FundedRecoveryStarts"}},
 	{"budget_unlisted_file", [][4]string{{"zz_update_budget_linux.go", "+", "", "package localcell\nvar savedBudgetMeasure = (*updateCommandScope).measureUpdateBudget\n"}},
 		[]string{"file:zz_update_budget_linux.go", "ref:zz_update_budget_linux.go:savedBudgetMeasure:(*updateCommandScope).measureUpdateBudget"}},
-	{"budget_extra_import", [][4]string{{"update_budget_linux.go", "after", "import (\n", "\t_ \"strings\"\n"}},
-		[]string{"import:update_budget_linux.go:strings"}},
+	{"budget_estimate_unlisted_file", [][4]string{{"zz_update_budget_layout_linux.go", "+", "", "package localcell\nvar savedBudgetEstimate = (updateStore).estimateUpdatePreparationRecordBytes\n"}},
+		[]string{"file:zz_update_budget_layout_linux.go", "ref:zz_update_budget_layout_linux.go:savedBudgetEstimate:(updateStore).estimateUpdatePreparationRecordBytes"}},
+	{"budget_extra_import", [][4]string{{"update_budget_linux.go", "after", "import (\n", "\t_ \"container/list\"\n"}},
+		[]string{"import:update_budget_linux.go:container/list"}},
 	{"command_store_bind_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandBindProbe = (updateStore).underUpdateColdSource\n"}},
 		[]string{"ref:process_linux.go:commandBindProbe:(updateStore).underUpdateColdSource"}},
 	{"command_capacity_read_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandCapacityProbe = observeUpdateCapacityVolume\n"}},
@@ -264,6 +270,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:preparationProbe:readUpdateStoreFileLimited"}},
 	{"update_reserve_layout_alias", [][4]string{{"update_reserve_linux.go", "append", "", "\nvar reserveLayoutProbe = update.ReserveAllocation\n"}},
 		[]string{"ref:update_reserve_linux.go:reserveLayoutProbe:github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation"}},
+	{"update_plan_layout_extra_owner", [][4]string{{"update_plan.go", "append", "", "\nvar planLayoutProbe = update.ReserveAllocation\n"}},
+		[]string{"ref:update_plan.go:planLayoutProbe:github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation"}},
 	{"update_reserve_pin_alias", [][4]string{{"process_linux.go", "append", "", "\nvar reservePinProbe = (*updateReserveSession).pinReserveFile\n"}},
 		[]string{"ref:process_linux.go:reservePinProbe:(*updateReserveSession).pinReserveFile"}},
 	{"update_stage_ticket_writer_alias", [][4]string{{"process_linux.go", "append", "", "\nvar stageTicketProbe = (updateStore).advanceUpdateStageTicket\n"}},
@@ -857,6 +865,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const publicationEvidence = "internal/localcell/trust/update_publication.go"
 	const trustBudget = "internal/localcell/trust/update_budget.go"
 	const pairBudget = "internal/localcell/update/budget.go"
+	const localBudget = "internal/localcell/update_budget_linux.go"
 	const switchProof = "internal/localcell/update/switch_proof.go"
 	const migrationEvidence = "internal/localcell/update/migration.go"
 	const progressEvidence = "internal/localcell/update/progress_evidence.go"
@@ -1146,11 +1155,16 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "ReserveAllocation":
 						inBudget := path == pairBudget && (owner == "CheckBudget" || isFunction && function.Recv == nil && id == function.Name)
 						inReserve := path == reserve && (owner == "(updateReserveRecord).valid" || owner == "(updateStore).createUpdateReserve")
-						referenced = !inBudget && !inReserve
+						inPlan := path == plan && owner == "(updatePlan).validUpdatePlan"
+						inEstimate := path == localBudget && owner == "(updateStore).estimateUpdatePreparationRecordBytes"
+						referenced = !inBudget && !inReserve && !inPlan && !inEstimate
 					case "ReserveLayout":
 						referenced = path != pairBudget
 					case "ReservePieces":
 						referenced = path != pairBudget && path != reserve
+					case "FundedRecoveryStarts":
+						referenced = (path != pairBudget || owner != "FundedRecoveryStarts") &&
+							(path != localBudget || owner != "measureUpdateRecordBudget")
 					case "MoveSourceExact", "MoveSourceDiffers":
 						ticketState := path == "internal/localcell/update_ticket_linux.go" && owner == "(updateStore).proveUpdateTicketData"
 						landingState := path == "internal/localcell/update_land_linux.go" && owner == "(updateLanding).observeUpdateLand" && id.Name == "MoveSourceDiffers"
