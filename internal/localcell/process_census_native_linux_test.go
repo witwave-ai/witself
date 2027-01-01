@@ -660,7 +660,7 @@ func censusSmallCell(t *testing.T) *Cell {
 // none of the three facts, and each fact alone names a process of this one.
 func TestProcessCensusNeighbours(t *testing.T) {
 	for _, suffix := range []string{"2", "-old", " (copy)", " (deleted)"} {
-		t.Run("beside"+suffix, func(t *testing.T) {
+		t.Run(contractRowName("beside"+suffix), func(t *testing.T) {
 			c := censusSmallCell(t)
 			beside := c.cfg.Root + suffix
 			if err := os.Mkdir(beside, 0o700); err != nil {

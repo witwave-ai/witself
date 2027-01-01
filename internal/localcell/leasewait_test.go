@@ -3334,6 +3334,12 @@ func leaseWaitUpdateAdmissionQuestions(fn ast.Node) []*ast.CallExpr {
 	return questions
 }
 
+// contractRowName makes a subtest name of a declaration's name. CI's checker of
+// test streams refuses a name that holds a bracket or a star.
+func contractRowName(declaration string) string {
+	return strings.NewReplacer("(", "", ")", "", "*", "").Replace(declaration)
+}
+
 // Exercise the source checks on a fresh in-memory copy of each edited file.
 // Every transformation preserves Go syntax and the types of the changed expressions.
 func TestLeaseWaitUpdateContextRows(t *testing.T) {
@@ -3478,7 +3484,7 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 					return
 				}
 				for index, question := range leaseWaitUpdateAdmissionQuestions(node) {
-					t.Run(site+"/admission/"+strconv.Itoa(index+1), func(t *testing.T) {
+					t.Run(contractRowName(site)+"/admission/"+strconv.Itoa(index+1), func(t *testing.T) {
 						start, end := fset.Position(question.Pos()).Offset, fset.Position(question.End()).Offset
 						ctx := strings.TrimSuffix(types.ExprString(question.Fun), ".Err")
 						edited := source[:start] + "context.WithoutCancel(" + ctx + ").Err()" + source[end:]
@@ -3491,7 +3497,7 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 						continue
 					}
 					num++
-					t.Run(site+"/"+strconv.Itoa(num), func(t *testing.T) {
+					t.Run(contractRowName(site)+"/"+strconv.Itoa(num), func(t *testing.T) {
 						start, end := fset.Position(call.Pos()).Offset, fset.Position(call.End()).Offset
 						edited := source[:start] + types.ExprString(call.Args[0]) + source[end:]
 						check(t, name, edited, "lease_wait_update_context:"+site)
@@ -3521,7 +3527,7 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 					continue
 				}
 				index++
-				t.Run("pg_departure_detached/"+owner+"/"+types.ExprString(call.Fun)+"/"+strconv.Itoa(index), func(t *testing.T) {
+				t.Run("pg_departure_detached/"+contractRowName(owner)+"/"+types.ExprString(call.Fun)+"/"+strconv.Itoa(index), func(t *testing.T) {
 					start, end := fset.Position(call.Args[0].Pos()).Offset, fset.Position(call.Args[0].End()).Offset
 					edited := pgSource[:start] + "context.WithoutCancel(ctx)" + pgSource[end:]
 					check(t, pgDeparture, edited, "lease_wait_update_context:"+pgDeparture+":"+owner)
@@ -3816,7 +3822,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 					}
 					calls = append(calls, callee.Name)
 					counts[callee.Name]++
-					t.Run(owner+"/"+callee.Name+"/"+strconv.Itoa(counts[callee.Name]), func(t *testing.T) {
+					t.Run(contractRowName(owner)+"/"+callee.Name+"/"+strconv.Itoa(counts[callee.Name]), func(t *testing.T) {
 						mutated := maps.Clone(sources)
 						start, end := fset.Position(arg.Pos()).Offset, fset.Position(arg.End()).Offset
 						mutated[name] = source[:start] + "context.Background()" + source[end:]

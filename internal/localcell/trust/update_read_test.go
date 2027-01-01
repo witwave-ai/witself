@@ -4,6 +4,7 @@ package trust
 
 import (
 	"context"
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -392,4 +393,56 @@ func TestUpdateReadAfterPublicationCut(t *testing.T) {
 		t.Fatal("read failed to preserve the valid named target after the publication cut")
 	}
 	requireUnchangedInstallation(t, root, before)
+}
+
+// The settlement and the repeated read of the journal have product callers on
+// Linux only. Their rules hold on each system that can read an installation.
+func TestUpdateReadSettledHandoff(t *testing.T) {
+	root, want, _, _ := updateReadFixture(t)
+	view, check := updateReadHeld(t, root)
+	o, err := readUpdateTrust(t.Context(), view, check)
+	requireInstallationPublishFixture(t, err)
+	if o.observeNames != nil || o.switchSeal != nil {
+		t.Fatal("a plain read gave out a session's evidence")
+	}
+	o.switchSeal = &updateObservationSeal{issuer: new(byte), fields: sha256.Sum256(nil), handoff: o.handoffRecord, trust: o.trustRecord}
+	evidence := UpdatePublicationEvidence{Record: UpdatePublicationHandoff, PriorPresent: true, Holds: true,
+		Prior: sha256.Sum256([]byte(o.handoffRecord.bytes)), Stages: UpdatePublicationStages{
+			FileSynced: true, ParentOpened: true, ParentSynced: true, Reopened: true,
+		}}
+	held := error(nil)
+	settle := func(evidence UpdatePublicationEvidence) UpdateHandoffSettlement {
+		return sealUpdateHandoff(o, root, evidence, func(use func() error) error { return use() }, func() error { return held })
+	}
+	settlement := settle(evidence)
+	got, settled := o.SettledHandoff(settlement)
+	if !settled || !reflect.DeepEqual(got, want) {
+		t.Fatal("the settled journal was refused")
+	}
+	if err := revalidateUpdateJournal(t.Context(), root, want, check); err != nil {
+		t.Fatalf("the same journal was refused: %v", err)
+	}
+	if err := revalidateUpdateJournal(t.Context(), root, want, func(context.Context) error { return ReasonInstallationInvalid }); err != ReasonInstallationInvalid {
+		t.Fatalf("a lost hold was passed over: %v", err)
+	}
+	failed := evidence
+	failed.FirstError = ReasonStateIO
+	if _, settled := o.SettledHandoff(settle(failed)); settled {
+		t.Fatal("a failed settlement was accepted")
+	}
+	held = ReasonInstallationInvalid
+	if _, settled := o.SettledHandoff(settlement); settled {
+		t.Fatal("a settlement outlived its hold")
+	}
+	held = nil
+	path := filepath.Join(root, "payload", "handoff.json")
+	requireInstallationPublishFixture(t, os.WriteFile(path+".copy", []byte(o.handoffRecord.bytes), 0o600))
+	requireInstallationPublishFixture(t, os.Rename(path+".copy", path))
+	if _, settled := o.SettledHandoff(settlement); settled {
+		t.Fatal("the same bytes in another file were accepted")
+	}
+	want.Revision++
+	if err := revalidateUpdateJournal(t.Context(), root, want, check); err != ReasonStateInvalid {
+		t.Fatalf("another journal was accepted: %v", err)
+	}
 }

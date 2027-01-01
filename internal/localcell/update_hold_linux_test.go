@@ -664,7 +664,7 @@ var _ ServiceHostLock = (*trust.InstallationHold)(nil)
 		t.Fatal("compiler accepted both holds as host locks")
 	}
 	for _, candidate := range []string{"*UpdateHold", "*trust.InstallationHold"} {
-		t.Run(candidate, func(t *testing.T) {
+		t.Run(contractRowName(candidate), func(t *testing.T) {
 			for line := range strings.Lines(string(output)) {
 				if strings.Contains(line, "cannot use ("+candidate+")(nil)") && strings.Contains(line, "missing method Revalidate") {
 					return

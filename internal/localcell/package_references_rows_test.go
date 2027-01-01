@@ -842,7 +842,7 @@ func TestUpdateMarkNextReferenceFixtures(t *testing.T) {
 		{updateStatusFile, updateStatusLook, "NextOther", false},
 		{updateStatusFile, "(*Cell).readUpdateStatusRecords", "NextExact", false},
 	} {
-		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextMarkReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("mark classifier reference allowed = %v, want %v", got, row.allowed)
 			}
@@ -877,7 +877,7 @@ func TestUpdateDiscardRunReferenceRows(t *testing.T) {
 		{updateDiscardRunFile, "ReadDiscarded", "FaultBound", false},
 		{updateStageRunFile, "Discard", "FaultBound", false},
 	} {
-		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateDiscardRunReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("discard driver reference allowed = %v, want %v", got, row.allowed)
 			}
@@ -931,7 +931,7 @@ func TestUpdatePhysicalNextReferenceFixtures(t *testing.T) {
 		{updateRunFactsFile, "readPhysical", "NextCommit", false},
 		{updateRunFactsFile, "otherReader", "NextFacts", false},
 	} {
-		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextPhysicalReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("physical classifier reference allowed = %v, want %v", got, row.allowed)
 			}
@@ -964,7 +964,7 @@ func TestUpdateOpeningNextReferenceFixtures(t *testing.T) {
 		{updateNormalizeFile, "normalize", "NextOpen", false},
 		{updateStageRunFile, "checkDiscard", "NextOpen", false},
 	} {
-		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextOpeningReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("opening classifier reference allowed = %v, want %v", got, row.allowed)
 			}
@@ -1014,7 +1014,7 @@ func TestUpdatePrivatePGNextReferenceFixtures(t *testing.T) {
 		{file, "(updateStore).otherOrigin", "NextExact", false},
 		{"internal/localcell/update_permit.go", updatePrivatePGOriginOwner, "NextProof", false},
 	} {
-		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextPrivatePGReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("private PostgreSQL classifier reference allowed = %v, want %v", got, row.allowed)
 			}
@@ -1054,7 +1054,7 @@ func TestUpdateDisposalNextReferenceFixtures(t *testing.T) {
 		{updateRemainderPath, read, "NextDisposalComplete", false},
 		{file, updateAbortReserveOwner, "NextDisposalComplete", false},
 	} {
-		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextDisposalReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("disposal classifier reference allowed = %v, want %v", got, row.allowed)
 			}
