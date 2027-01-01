@@ -729,9 +729,13 @@ type updatePGNativeHolds struct {
 	store         updateStore
 	host          *lockfile.Guard
 	targetControl string
+	starting      bool // The next acquisition is a starting host's.
 }
 
 func (h *updatePGNativeHolds) acquire(ctx context.Context) error {
+	if h.starting {
+		return h.acquireStarting(ctx)
+	}
 	pair, err := h.cell.HoldUpdate(ctx)
 	if err != nil {
 		return err
@@ -758,6 +762,35 @@ func (h *updatePGNativeHolds) acquire(ctx context.Context) error {
 		return errors.Join(err, host.Close(), pair.Close())
 	}
 	h.store, h.host = bound, host
+	return nil
+}
+
+// A starting host holds H before it waits for OP, and proves the store with both.
+func (h *updatePGNativeHolds) acquireStarting(ctx context.Context) error {
+	root := h.cell.cfg.Root
+	host, err := lockfile.AcquireExisting(ctx, root, updateHoldHostFile)
+	if err != nil {
+		return err
+	}
+	pair, err := h.cell.HoldUpdateForStart(ctx)
+	if err != nil {
+		return errors.Join(err, host.Close())
+	}
+	store, err := newUpdateStore(ctx, h.cell, pair)
+	if err == nil {
+		authority := &startingUpdateHold{root: root, guard: host, pair: pair, starting: true}
+		store.installation = authority
+		store, err = store.underUpdateColdSource(updateColdSource{
+			cell: h.cell, hold: pair, installationID: store.scope.InstallationID, hostSession: authority,
+		})
+	}
+	if err == nil && h.targetControl != "" {
+		store, err = store.underUpdateTarget(h.targetControl)
+	}
+	if err != nil {
+		return errors.Join(err, host.Close(), pair.Close())
+	}
+	h.store, h.host = store, host
 	return nil
 }
 

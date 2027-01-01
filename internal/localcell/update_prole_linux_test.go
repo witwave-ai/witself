@@ -423,6 +423,35 @@ func TestUpdateProofRoleNative(t *testing.T) {
 	testUpdateProofNativeRecovery(t, f, password, target)
 }
 
+// The command starts the server and records the target. Only the host goes on.
+func TestUpdateProofRoleNativeStartingHost(t *testing.T) {
+	schemas := update.Schemas{Core: store.SchemaVersion(), Sync: store.SyncSchemaVersion()}
+	f := newUpdatePGNativeFixture(t, []updatePGRole{updatePGBootstrap, updatePGProof}, schemas)
+	ctx, scope := f.ctx, f.start.intent.Scope
+	setupUpdateProofNativeSchema(t, f)
+	deadline := time.Now().Add(3 * time.Minute).Truncate(time.Microsecond)
+	password, err := f.store.createUpdateProofRole(ctx, f.start, f.process, f.inc, deadline)
+	if err != nil || password == "" {
+		t.Fatal("the command could not create the proof login")
+	}
+	target, err := f.store.recordUpdateSQL(ctx, f.start, f.process, f.inc, false, nil)
+	if err != nil || target.Reading.ProofOID == 0 {
+		t.Fatal("the command could not publish the target evidence")
+	}
+	waitUpdateSQLNativeBackend(ctx, t, target.Reading.Backend)
+	seedStartingUpdateStage(t, f.store.cell, scope.Operation)
+
+	f.holds.starting = true
+	f.reacquire(t)
+	stage := startingUpdateNativeStage(t, f.store.cell, scope.Operation)
+	testUpdateProofNativeRecovery(t, f, password, target)
+	permit := readUpdatePermit(ctx, f.store.cell.cfg.Root, scope, "attempt_bbbbbbbbbbbbbbbb")
+	if permit.State != updatePermitPermitted || permit.Intent.Role != updatePGPermitRole(true) || permit.Intent.Number != 2 {
+		t.Error("the starting host did not record its server as the second start, in the recovery role")
+	}
+	endStartingUpdateNative(t, f.store, scope.Operation, stage)
+}
+
 const updateProofNativeRevokeCoreSelect = "REVOKE SELECT ON public.goose_db_version FROM witself_sync_server"
 
 func testUpdateProofNativeStartupCatalog(t *testing.T, f updatePGNativeFixture, bootstrap *pgconn.PgConn, oid uint32) {

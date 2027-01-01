@@ -629,6 +629,33 @@ func TestUpdateForwardPGNativeSQLCuts(t *testing.T) {
 	}
 }
 
+// The command's server still has its proof login and no final record when the
+// host takes over. The host ends it, starts its own and does both effects.
+func TestUpdateForwardPGNativeSQLStartingHost(t *testing.T) {
+	f := newUpdateForwardPGNativeFixture(t)
+	operation := f.key().operation
+	requireUpdateForwardPGNativeProofLogin(t, f, true)
+	requireUpdateForwardPGNativeNoFinal(t, f)
+	seedStartingUpdateStage(t, f.store.cell, operation)
+
+	f.holds.starting = true
+	f.reacquire(t)
+	stage := startingUpdateNativeStage(t, f.store.cell, operation)
+	result := f.depart(t, nil, updatePGStopClean, true)
+	last := f.recover(t, result.stopped)
+	if err := f.persistLaunch(f.ctx, t, last); err != nil {
+		t.Fatalf("the starting host could not remove the proof login and persist its final SQL: %v", err)
+	}
+	f.requireFinal(t, last)
+	recovered := *f
+	recovered.start, recovered.process, recovered.inc = last.start, last.process, last.inc
+	requireUpdateForwardPGNativeProofLogin(t, &recovered, false)
+	result = f.depart(t, &last, updatePGStopClean, false)
+	f.finish(t, result, last, 2, false)
+	requireUpdateForwardPGNativeNoFinal(t, f)
+	endStartingUpdateNative(t, f.store, operation, stage)
+}
+
 func (f *updateForwardPGNativeFixture) cutFinalWrite(t *testing.T, pending string) []byte {
 	t.Helper()
 	previous := afterUpdateSQLEffect
