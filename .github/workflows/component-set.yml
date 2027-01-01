@@ -177,7 +177,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 30
+    # Practice only: the first attempt of this branch runs into its time limit.
+    timeout-minutes: ${{ github.run_attempt == 1 && 1 || 30 }}
     outputs:
       sums: ${{ steps.pack.outputs.sums }}
     steps:
