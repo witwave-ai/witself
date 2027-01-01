@@ -189,7 +189,7 @@ func (s updateStore) proveUpdateTicket(ctx context.Context, parent *os.File, pre
 	if absent, err := readUpdateCustody(parent, copyDir); err != nil || !absent {
 		return 0, errUpdateTicketCustody
 	}
-	system, err := s.proveUpdateTicketData(ctx, prep, key, seen, source, candidate, copyDir, ticket)
+	system, err := s.proveUpdateTicketData(ctx, prep, key, seen, gone.lastPG.Intent, source, candidate, copyDir, ticket)
 	if err != nil {
 		return 0, err
 	}
@@ -289,7 +289,7 @@ func (c *updateCopySession) readUpdateTicketInventory(seen updateProgressObserva
 	return inventory, oldControl, witness, nil
 }
 
-func (s updateStore) proveUpdateTicketData(ctx context.Context, prep updatePreparation, key updateTxnKey, seen updateProgressObservation, source, candidate, copyDir *os.File, ticket *update.MoveTicket) (string, error) {
+func (s updateStore) proveUpdateTicketData(ctx context.Context, prep updatePreparation, key updateTxnKey, seen updateProgressObservation, intent updatePermitIntent, source, candidate, copyDir *os.File, ticket *update.MoveTicket) (string, error) {
 	c := updateCopySession{ctx: ctx, store: s, key: key, prep: prep, dir: copyDir}
 	inventory, oldControl, witness, err := c.readUpdateTicketInventory(seen)
 	if err != nil {
@@ -323,8 +323,10 @@ func (s updateStore) proveUpdateTicketData(ctx context.Context, prep updatePrepa
 	if err != nil || pg.State != "shut down" {
 		return "", errUpdateLandOldControlUnreadable
 	}
-	if err := s.cell.verifyUpdateTicketCold(ctx, copyDir, candidate, inventory, pg.SystemIdentifier); err != nil {
-		return "", err
+	if err := s.withUpdateTargetPostgres(ctx, intent, true, func(target *Cell) error {
+		return target.verifyUpdateTicketCold(ctx, copyDir, candidate, inventory, pg.SystemIdentifier)
+	}); err != nil {
+		return "", errUpdateTicketCandidate
 	}
 	ticket.OldState = update.MoveSourceDiffers
 	if digest, err := digestUpdateLandTree(ctx, source); err == nil && c.compareCopyTree(inventory, true) == nil {

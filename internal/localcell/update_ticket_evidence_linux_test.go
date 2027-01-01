@@ -488,7 +488,7 @@ func TestUpdateMoveTicketOldControlComparisons(t *testing.T) {
 			row.edit(t, path)
 			before := updateTicketDatabases(t, f)
 			var partial update.MoveTicket
-			system, err := f.store.proveUpdateTicketData(t.Context(), f.preparation, f.key, seen, source, candidate, copyDir, &partial)
+			system, err := f.store.proveUpdateTicketData(t.Context(), f.preparation, f.key, seen, f.gone.lastPG.Intent, source, candidate, copyDir, &partial)
 			if system != "" {
 				t.Fatal("the direct copy proof returned a system through a failed control check")
 			}

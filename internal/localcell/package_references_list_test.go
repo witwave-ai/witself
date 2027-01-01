@@ -145,7 +145,7 @@ WithUpdateOperation updateOperation
 (*updateCommandScope).readUpdateRecoverySource (*updateCommandScope).measureUpdateBudget
 updateAdmissionIdentities (updateColdWitness).readUpdateAdmissionPG (updateStore).readUpdateAdmissionService readUpdateAdmissionDescriptor
 renderUpdatePGConfig updatePGClientConfig updatePGStartRoles
-(updateStore).underUpdateColdSource observeUpdateCapacityVolume
+(updateStore).underUpdateColdSource (updateStore).underUpdateTarget (updateStore).withUpdateTargetPostgres observeUpdateCapacityVolume
 measureUpdateBudgetVolume measureUpdateCapacityTree walkUpdateCapacityTree measureUpdateCopy (*updateCopySession).setInventoryTemplate (*updateCopySession).makeDirectory (*updateCopySession).giveBack
 updateReserveVolume updateReserveVolumeKind updateReserveVolumeUnit parseUpdateWALSegmentBytes
 (*Cell).AdmitServiceRegistration (*Cell).updateLineAllows (*systemdUserAdapter).admitStartEffect
@@ -1113,7 +1113,7 @@ update_port_linux.go
 	(*updateCommandScope).readCommandVolume (*updateCommandScope).withCommandRead observeUpdateCapacityVolume
 update_postgres_linux.go
 	import bytes context errors github.com/jackc/pgx/v5/pgconn golang.org/x/sys/unix io net os path/filepath slices strconv strings sync/atomic syscall time
-	(updateStore).checkUpdatePGCopy (*Cell).readUpdatePGControl readUpdatePermits readUpdateStoreBytes x3 updatePGPermitRole updatePermitNextNumber
+	(updateStore).checkUpdatePGCopy (*Cell).readUpdatePGControl (updateStore).withUpdateTargetPostgres readUpdatePermits readUpdateStoreBytes x3 updatePGPermitRole updatePermitNextNumber
 	(updateStore).prepareUpdatePGProfile (updateStore).ensureUpdateStoreRecord os.Mkdir privateDir readUpdateStoreBytes x2 syncDirectory x2 updateOperation updateProcessHolds x3
 	(updateStore).removeUpdatePGSettings (updateStore).withUpdateOperation updateProcessHolds
 	(updateStore).runUpdatePostgres (updateStore).checkUpdatePermitScope openUpdatePGDir x3 renderUpdatePGConfig updatePGClientConfig updatePGPermitRole updatePGStartRoles updateProcessHolds
@@ -1143,7 +1143,7 @@ update_pgstop_linux.go
 	import context errors golang.org/x/sys/unix io os path/filepath slices strconv strings
 	(updateStore).finishUpdatePGStop (updatePGDeparture).checkUpdatePGDepartureFinal updateProcessHolds
 	(updateStore).stopUpdatePostgres updateExitFinalCheck
-	(updateStore).readStoppedUpdatePostgres (*Cell).readUpdatePGControl openUpdatePGDir x4 updatePGStopEntry x3 updateProcessHolds
+	(updateStore).readStoppedUpdatePostgres (*Cell).readUpdatePGControl (updateStore).withUpdateTargetPostgres openUpdatePGDir x4 updatePGStopEntry x3 updateProcessHolds
 	(updateStore).reapUpdatePGStopEntries golang.org/x/sys/unix.Unlinkat updateProcessHolds x2
 	updatePGStopEntry golang.org/x/sys/unix.Openat
 update_progress.go
@@ -1316,6 +1316,9 @@ update_store.go
 	readUpdateStoreFile readUpdateStoreFileLimited
 	readUpdateStoreFileLimited openPrivateReader openRegularBy
 	readUpdateDisposalRecord readUpdateStoreBytes
+update_target_linux.go
+	import context crypto/sha256 encoding/hex golang.org/x/sys/unix io path/filepath
+	(updateStore).withUpdateTargetPostgres openUpdateCapacityEntry updateProcessHolds x2
 update_ticket_linux.go
 	import context encoding/hex errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path/filepath reflect slices strconv
 	(updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).withUpdateOperation updateProcessHolds x2
@@ -1325,7 +1328,7 @@ update_ticket_linux.go
 	(updateStore).readUpdateTicketProgress (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).readUpdatePreparationSet checkUpdateTicketProgress
 	checkUpdateTicketProgress updateTxnScan
 	(*updateCopySession).readUpdateTicketInventory (*updateCopySession).readCopyInventory updateTicketWitnessMatches
-	(updateStore).proveUpdateTicketData (*Cell).verifyUpdateTicketCold (*updateCopySession).compareCopyTree (*updateCopySession).readUpdateTicketInventory digestUpdateLandTree os.MkdirAll os.MkdirTemp os.Remove os.WriteFile readUpdateLandOldControl
+	(updateStore).proveUpdateTicketData (*Cell).verifyUpdateTicketCold (*updateCopySession).compareCopyTree (*updateCopySession).readUpdateTicketInventory (updateStore).withUpdateTargetPostgres digestUpdateLandTree os.MkdirAll os.MkdirTemp os.Remove os.WriteFile readUpdateLandOldControl
 	readUpdateLandOldControl (*updateCopySession).readCopyMember
 update_terminal.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update os time

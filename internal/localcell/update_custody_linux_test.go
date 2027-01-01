@@ -699,14 +699,14 @@ func TestUpdateCustodyRetainedRecords(t *testing.T) {
 
 func TestUpdatePGStopAfterCustodySettingsRemoved(t *testing.T) {
 	f := newUpdateCustodyFixture(t, 17)
-	script := filepath.Join(f.store.cell.cfg.Binaries.PostgresDir, "pg_controldata")
-	control, err := os.ReadFile(script)
-	updateHoldCheck(t, err)
-	control = append(control, "printf '%s\\n' 'max_connections setting: 10' 'max_worker_processes setting: 1' 'max_wal_senders setting: 0' 'max_prepared_xacts setting: 0' 'max_locks_per_xact setting: 64'\n"...)
-	updateHoldCheck(t, os.WriteFile(script, control, 0o700))
 	updateHoldCheck(t, f.settle(t))
 	f.assertAbsent(t)
 	f.fresh(t)
+	script := f.store.cell.path("private", "pg_controldata")
+	control, err := os.ReadFile(script)
+	updateHoldCheck(t, err)
+	control = append(control, "printf '%s\\n' 'max_connections setting: 10' 'max_worker_processes setting: 1' 'max_wal_senders setting: 0' 'max_prepared_xacts setting: 0' 'max_locks_per_xact setting: 64'\n"...)
+	writeUpdateTargetControl(t, &f.store, updateTicketFixtureProgram, control)
 	if got := f.store.readStoppedUpdatePostgres(t.Context(), f.permitScope(), f.gone.postgres); got != updatePGStopClean {
 		t.Fatalf("new holder read stopped PostgreSQL without settings as %v, want clean stop", got)
 	}

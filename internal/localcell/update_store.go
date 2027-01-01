@@ -56,7 +56,8 @@ type updateStore struct {
 	issued    int
 	operation string
 
-	installation updateInstallationHold
+	installation        updateInstallationHold
+	targetControlDigest string
 }
 
 func newUpdateStore(ctx context.Context, c *Cell, hold *UpdateHold) (updateStore, error) {
@@ -77,6 +78,14 @@ func (s updateStore) underUpdateColdSource(source updateColdSource) (updateStore
 	if !s.checkStartingHold() {
 		return updateStore{}, errUpdateStoreScope
 	}
+	return s, nil
+}
+
+func (s updateStore) underUpdateTarget(controlDigest string) (updateStore, error) {
+	if s.targetControlDigest != "" || !update.ValidDigest(controlDigest) {
+		return updateStore{}, errUpdateStoreScope
+	}
+	s.targetControlDigest = controlDigest
 	return s, nil
 }
 

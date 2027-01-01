@@ -86,7 +86,12 @@ func (s updateStore) readStoppedUpdatePostgres(ctx context.Context, scope update
 	if !s.reapUpdatePGStopEntries(ctx, data, dataPath, pid) {
 		return updateExitUnknown
 	}
-	control, _, err := s.cell.readUpdatePGControl(ctx, "/proc/"+strconv.Itoa(os.Getpid())+"/fd/"+strconv.Itoa(int(data.Fd())))
+	var control pgControlData
+	err = s.withUpdateTargetPostgres(ctx, permits[len(permits)-1].Intent, false, func(target *Cell) error {
+		var err error
+		control, _, err = target.readUpdatePGControl(ctx, "/proc/"+strconv.Itoa(os.Getpid())+"/fd/"+strconv.Itoa(int(data.Fd())))
+		return err
+	})
 	if err != nil || !sameUpdatePGDir(data, dataPath) || !updateProcessHolds(ctx, s) {
 		return updateExitUnknown
 	}

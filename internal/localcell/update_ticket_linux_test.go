@@ -21,13 +21,16 @@ import (
 
 type updateTicketFixture struct {
 	updateCopyTestFixture
-	preparation                 updatePreparation
-	plan                        updatePlan
-	target                      update.SQLEvidence
-	witnessDigest, targetDigest string
-	gone                        *updateAllGone
-	roomCalls                   int
+	preparation                  updatePreparation
+	plan                         updatePlan
+	target                       update.SQLEvidence
+	witnessDigest, targetDigest  string
+	programDigest, controlDigest string
+	gone                         *updateAllGone
+	roomCalls                    int
 }
+
+const updateTicketFixtureProgram = "private/postgres"
 
 func newUpdateTicketFixture(t *testing.T, cell *Cell, working uint64, version int) *updateTicketFixture {
 	t.Helper()
@@ -87,6 +90,21 @@ func (f *updateTicketFixture) bind(t *testing.T) {
 	var err error
 	f.store, err = f.store.underUpdateColdSource(f.witness.initial.source)
 	updateHoldCheck(t, err)
+	if f.controlDigest != "" {
+		f.store, err = f.store.underUpdateTarget(f.controlDigest)
+		updateHoldCheck(t, err)
+		return
+	}
+	cell := f.store.cell
+	program, err := os.ReadFile(filepath.Join(cell.cfg.Binaries.PostgresDir, "postgres"))
+	updateHoldCheck(t, err)
+	control, err := os.ReadFile(filepath.Join(cell.cfg.Binaries.PostgresDir, "pg_controldata"))
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.Mkdir(cell.path("private"), 0o700))
+	updateHoldCheck(t, os.WriteFile(cell.path(updateTicketFixtureProgram), program, 0o700))
+	f.programDigest = update.Digest(program)
+	writeUpdateTargetControl(t, &f.store, updateTicketFixtureProgram, control)
+	f.controlDigest = f.store.targetControlDigest
 }
 
 func (f *updateTicketFixture) fresh(t *testing.T) {
@@ -112,8 +130,8 @@ func (f *updateTicketFixture) permitIntent(t *testing.T, start update.SQLStart, 
 	t.Helper()
 	boot := linuxRecordBoot(start.Birth)
 	return updatePermitIntent{
-		Scope: f.permitScope(), Role: updatePGPermitRole(number > 1), Number: number, Program: "private/postgres",
-		ProgramDigest: strings.Repeat("a", 64), Endpoint: "private/socket", Boot: boot,
+		Scope: f.permitScope(), Role: updatePGPermitRole(number > 1), Number: number, Program: updateTicketFixtureProgram,
+		ProgramDigest: f.programDigest, Endpoint: "private/socket", Boot: boot,
 		Namespace: updateTicketTestNamespace(t), Attempt: start.Attempt, ParentPID: 46, ParentIdentity: boot + ":10",
 	}
 }
@@ -1555,7 +1573,7 @@ func testUpdateMoveTicketNativePostgres(t *testing.T, row string) {
 		updateHoldCheck(t, err)
 		defer closeUpdateLandDirs([]*os.File{old, copyDir, candidate})
 		var partial update.MoveTicket
-		if system, err := f.store.proveUpdateTicketData(ctx, f.preparation, f.key, seen, old, candidate, copyDir, &partial); system != "" || err != errUpdateLandOldControlDiffers {
+		if system, err := f.store.proveUpdateTicketData(ctx, f.preparation, f.key, seen, f.gone.lastPG.Intent, old, candidate, copyDir, &partial); system != "" || err != errUpdateLandOldControlDiffers {
 			t.Fatalf("started and stopped old PostgreSQL did not fail its first control check: %v", err)
 		}
 		ticket, err := f.store.prepareUpdateMoveTicket(ctx, f.key, f.gone, versions, f.allowRoom)

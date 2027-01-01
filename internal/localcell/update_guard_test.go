@@ -200,7 +200,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_admit_cold_linux.go", updateAdmissionSourceFile, "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
-			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go",
+			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go", "update_target_linux.go",
 			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
@@ -1830,6 +1830,7 @@ func (s updateStore) proveUpdateExitWithMode() updateExitResult { return updateE
 		{"ticket_consumer", "update_ticket_linux.go", "package localcell\nfunc (updateStore) proveUpdateTicket(gone *updateAllGone) {}\n", ""},
 		{"ticket_constructor", "update_ticket_linux.go", "package localcell\nfunc (updateStore) proveUpdateTicket(gone *updateAllGone) { _ = new(updateAllGone) }\n", "update_ticket_linux.go: (updateStore).proveUpdateTicket can author an update departure proof"},
 		{"custody_constructor", "update_custody_linux.go", "package localcell\nfunc (updateStore) settleUpdateCustody(stop updatePGStopResult) { _ = new(updateAllGone) }\n", "update_custody_linux.go: (updateStore).settleUpdateCustody can author an update departure proof"},
+		{"target_constructor", "update_target_linux.go", "package localcell\nfunc (updateStore) withUpdateTargetPostgres() { _ = new(updateAllGone) }\n", "update_target_linux.go: (updateStore).withUpdateTargetPostgres can author an update departure proof"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			sources := map[string]string{"update_fence.go": "package localcell\ntype maintenanceFence struct{}\n", "update_exit_linux.go": clean}
@@ -2377,6 +2378,8 @@ func TestUpdateWitnessFoundationGuard(t *testing.T) {
 		{"update_store.go", "*updateCopySession", "writeUpdateCopyWitness"},
 		{"update_ticket_linux.go", "updateStore", "prepareUpdateMoveTicket"},
 		{"update_custody_linux.go", "updateStore", "settleUpdateCustody"},
+		{"update_store.go", "updateStore", "underUpdateTarget"},
+		{"update_target_linux.go", "updateStore", "withUpdateTargetPostgres"},
 		{"update_cold_linux.go", "*Cell", "verifyUpdateTicketCold"},
 		{"update_store.go", "updateStore", "saveUpdatePrivateRecord"},
 	} {

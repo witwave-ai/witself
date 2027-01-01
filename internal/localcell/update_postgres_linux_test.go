@@ -724,9 +724,10 @@ type updatePGNativeFixture struct {
 }
 
 type updatePGNativeHolds struct {
-	cell  *Cell
-	store updateStore
-	host  *lockfile.Guard
+	cell          *Cell
+	store         updateStore
+	host          *lockfile.Guard
+	targetControl string
 }
 
 func (h *updatePGNativeHolds) acquire(ctx context.Context) error {
@@ -749,6 +750,9 @@ func (h *updatePGNativeHolds) acquire(ctx context.Context) error {
 	bound, err := store.underUpdateColdSource(updateColdSource{
 		cell: h.cell, hold: pair, installationID: store.scope.InstallationID, hostSession: updateColdTestHost(revalidate),
 	})
+	if err == nil && h.targetControl != "" {
+		bound, err = bound.underUpdateTarget(h.targetControl)
+	}
 	if err != nil {
 		return errors.Join(err, host.Close(), pair.Close())
 	}
@@ -928,6 +932,10 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 	updateHoldCheck(t, err)
 	digest := sha256.Sum256(image)
 	updateHoldCheck(t, os.WriteFile(cell.path("postgres"), image, 0o700))
+	controlImage, err := os.ReadFile(filepath.Join(bin, "pg_controldata"))
+	updateHoldCheck(t, err)
+	writeUpdateTargetControl(t, &store, "postgres", controlImage)
+	holds.store, holds.targetControl, progress.updateStore = store, store.targetControlDigest, store
 	boot, err := serviceBootID()
 	updateHoldCheck(t, err)
 	start := updatePGStart{intent: updatePermitIntent{Scope: scope, Program: "postgres", ProgramDigest: hex.EncodeToString(digest[:]),
@@ -1278,7 +1286,22 @@ printf '%s\n' 'pg_control version number: 1300' 'Catalog version number: 2023070
  'max_prepared_xacts setting: 0' 'max_locks_per_xact setting: 64'
 `
 	updateHoldCheck(t, os.WriteFile(filepath.Join(store.cell.cfg.Binaries.PostgresDir, "pg_controldata"), []byte(control), 0o700))
+	writeUpdateTargetControl(t, &store, start.intent.Program, []byte(control))
 	return store, start, op, pg
+}
+
+func writeUpdateTargetControl(t *testing.T, store *updateStore, program string, image []byte) {
+	t.Helper()
+	path := store.cell.path(filepath.Dir(program), "pg_controldata")
+	updateHoldCheck(t, os.WriteFile(path, image, 0o700))
+	digest := update.Digest(image)
+	if store.targetControlDigest != "" {
+		store.targetControlDigest = digest
+		return
+	}
+	var err error
+	*store, err = store.underUpdateTarget(digest)
+	updateHoldCheck(t, err)
 }
 
 func writeUpdatePGOrdinaryProfile(t *testing.T, pg string) checkpointInventory {
@@ -1359,12 +1382,12 @@ func TestUpdatePGCopyWALSegment(t *testing.T) {
 			store, start, op, pg := newUpdatePGPreflightFixture(t)
 			start.intent.Role = updatePGPermitRole(false)
 			start.inventory.walSegmentBytes = row.admitted
-			tool := filepath.Join(store.cell.cfg.Binaries.PostgresDir, "pg_controldata")
+			tool := store.cell.path("pg_controldata")
 			raw, err := os.ReadFile(tool)
 			updateHoldCheck(t, err)
 			control := strings.Replace(string(raw), "in production", "shut down", 1)
 			control += "[ ! -f global/pg_control ] || /bin/cat global/pg_control\n"
-			updateHoldCheck(t, os.WriteFile(tool, []byte(control), 0o700))
+			writeUpdateTargetControl(t, &store, start.intent.Program, []byte(control))
 			if row.segment != "" {
 				updateHoldCheck(t, os.WriteFile(filepath.Join(pg, "global", "pg_control"), []byte(row.segment+"\n"), 0o600))
 			}

@@ -419,8 +419,13 @@ func (s updateStore) checkUpdatePGCopy(ctx context.Context, start updatePGStart,
 		}
 		return check, errUpdatePGLayout
 	}
-	control, observed, err := s.cell.readUpdatePGControl(ctx, dir)
-	if err != nil {
+	var control pgControlData
+	var observed updatePGInventory
+	if err := s.withUpdateTargetPostgres(ctx, start.intent, false, func(target *Cell) error {
+		var err error
+		control, observed, err = target.readUpdatePGControl(ctx, dir)
+		return err
+	}); err != nil {
 		return check, err
 	}
 	number, _ := updatePermitNextNumber(attempts) // readUpdatePermits already proved the sequence.

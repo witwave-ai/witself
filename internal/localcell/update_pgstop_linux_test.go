@@ -101,7 +101,7 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 			if row.name == "unneeded_wal_segment_size" {
 				control = append(control, "printf '%s\\n' 'Bytes per WAL segment: 3145728'\n"...)
 			}
-			updateHoldCheck(t, os.WriteFile(script, control, 0o700))
+			writeUpdateTargetControl(t, &store, f.intent.Program, control)
 			op := store.cell.path("journal", "updates", scope.Operation)
 			data := filepath.Join(op, "copy", "pg")
 			socket := filepath.Join(op, updatePGConfigDir, updatePGSocketDir)

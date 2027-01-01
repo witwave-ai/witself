@@ -149,11 +149,11 @@ func testUpdateLandingDatabaseDamage(t *testing.T, stage string, damage updateLa
 	if stage == "before_ticket" {
 		if candidate && control && !damage.unreadable {
 			// Make the fixture's pg_controldata reject the corrupt control byte.
-			tool := filepath.Join(f.store.cell.cfg.Binaries.PostgresDir, "pg_controldata")
+			tool := f.store.cell.path("private", "pg_controldata")
 			script, err := os.ReadFile(tool)
 			updateHoldCheck(t, err)
 			check := "#!/bin/sh\n[ \"$(command -p od -An -tu1 -N1 \"$2/global/pg_control\")\" -eq 0 ] || exit 1\n"
-			updateHoldCheck(t, os.WriteFile(tool, append([]byte(check), script...), 0o700))
+			writeUpdateTargetControl(t, &f.store, updateTicketFixtureProgram, append([]byte(check), script...))
 		}
 		inject()
 	}

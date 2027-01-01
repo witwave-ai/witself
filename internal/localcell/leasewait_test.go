@@ -217,6 +217,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).prepareUpdateMoveTicket", "(updateStore).prepareUpdateMoveTicketAt", "(updateStore).proveUpdateTicket", "(updateStore).proveUpdateTicketData",
 	"(updateStore).checkExistingUpdateMoveTicket", "(updateStore).readUpdateTicketProgress",
 	"(updateStore).settleUpdateCustody", "(*updateCopySession).settleUpdateCopyCustody",
+	"(updateStore).withUpdateTargetPostgres",
 	"(*Cell).verifyUpdateTicketCold",
 	"(updateStore).recordUpdateAbort", "(updateStore).readUpdateDisposalProgress", "(updateStore).readUpdateDisposalRecords", "(updateStore).writeUpdateDisposalRecord", "(updateStore).syncUpdateDisposalRecord", "(updateStore).saveUpdatePrivateRecord", "readUpdateDisposalRecord",
 	"(updateStore).checkUpdateSQLRecord", "(updateStore).readUpdateSQL", "(updateStore).publishUpdateSQL", "(updateStore).useUpdateSQL",
@@ -498,7 +499,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_pgstop_linux.go:(updateStore).stopUpdatePostgres":        "finishUpdatePGStop proveUpdateExit",
 	"update_pgstop_linux.go:(updateStore).hardAbortUpdatePostgres":   "finishUpdatePGStop proveUpdateDeparture",
 	"update_pgstop_linux.go:(updateStore).finishUpdatePGStop":        "readStoppedUpdatePostgres updateProcessHolds",
-	"update_pgstop_linux.go:(updateStore).readStoppedUpdatePostgres": "readUpdatePGControl reapUpdatePGStopEntries reapUpdatePGStopEntries updateProcessHolds",
+	"update_pgstop_linux.go:(updateStore).readStoppedUpdatePostgres": "readUpdatePGControl reapUpdatePGStopEntries reapUpdatePGStopEntries updateProcessHolds withUpdateTargetPostgres",
 	"update_pgstop_linux.go:(updateStore).reapUpdatePGStopEntries":   "updateProcessHolds updateProcessHolds",
 	"update_postgres_linux.go:(updateStore).removeUpdatePGSettings":  "removeUpdatePGProfile updateProcessHolds withUpdateOperation",
 	"update_postgres_linux.go:removeUpdatePGProfile":                 "readUpdateStoreFileLimited",
@@ -533,7 +534,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_postgres_linux.go:(updateStore).recoverUpdatePostgres":    "runUpdatePostgres",
 	"update_postgres_linux.go:(updateStore).runUpdatePostgres":        "checkUpdatePGCopy checkUpdatePGCopy checkUpdatePermitScope launchUpdateProcess prepareUpdatePGProfile updateProcessHolds waitUpdatePG",
 	"update_postgres_linux.go:(updateStore).prepareUpdatePGProfile":   "ensureUpdateStoreRecord readUpdateStoreBytes readUpdateStoreBytes updateProcessHolds updateProcessHolds updateProcessHolds",
-	"update_postgres_linux.go:(updateStore).checkUpdatePGCopy":        "readUpdatePGControl readUpdatePermits readUpdateStoreBytes readUpdateStoreBytes readUpdateStoreBytes walkUpdateColdPG",
+	"update_postgres_linux.go:(updateStore).checkUpdatePGCopy":        "readUpdatePGControl readUpdatePermits readUpdateStoreBytes readUpdateStoreBytes readUpdateStoreBytes walkUpdateColdPG withUpdateTargetPostgres",
 	"update_postgres_linux.go:(updateStore).waitUpdatePG":             "connectUpdatePG readUpdateStoreBytes readUpdateStoreBytes updateProcessHolds updateProcessHolds",
 	"update_postgres_linux.go:connectUpdatePG":                        "withUpdatePGSession",
 	"update_postgres_linux.go:withUpdatePGSession":                    "dialUpdatePG",
@@ -565,7 +566,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_ticket_linux.go:(updateStore).checkExistingUpdateMoveTicket":     "readUpdateTicketProgress",
 	"update_ticket_linux.go:(updateStore).proveUpdateTicket":                 "proveUpdateTicketData readUpdateFinalSQL readUpdatePermits readUpdateSQL readUpdateTicketProgress updateProcessHolds walkUpdateTree",
 	"update_ticket_linux.go:(updateStore).readUpdateTicketProgress":          "readUpdateLog readUpdatePreparationSet settleUpdateProgress",
-	"update_ticket_linux.go:(updateStore).proveUpdateTicketData":             "digestUpdateLandTree readUpdateLandOldControl verifyUpdateTicketCold",
+	"update_ticket_linux.go:(updateStore).proveUpdateTicketData":             "digestUpdateLandTree readUpdateLandOldControl verifyUpdateTicketCold withUpdateTargetPostgres",
+	"update_target_linux.go:(updateStore).withUpdateTargetPostgres":          "updateProcessHolds updateProcessHolds",
 	"update_custody_linux.go:(updateStore).settleUpdateCustody":              "readUpdateFinalSQL readUpdatePermits readUpdateSQL readUpdateTicketProgress removeUpdatePGSettings settleUpdateCopyCustody updateProcessHolds updateProcessHolds withUpdateOperation",
 	"update_custody_linux.go:(*updateCopySession).settleUpdateCopyCustody":   "updateProcessHolds",
 	"update_cold_linux.go:(*Cell).verifyUpdateTicketCold":                    "readUpdateColdPG",
@@ -2489,6 +2491,7 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		"update_witness_linux.go:publishUpdateCopyWitness":                        "c.compareAdmittedCopyMembers(inv)",
 		"update_witness_linux.go:compareAdmittedCopyMembers":                      "c.compareCopyMember(root, e.Path, st, e)",
 		"update_witness_linux.go:withCopyMember":                                  "read(io.LimitReader(checkpointContextReader{c.ctx, f}, before.Size+1))",
+		"update_target_linux.go:withUpdateTargetPostgres:reader":                  "checkpointContextReader{ctx: ctx, reader: f}",
 		"update_recovery_source_linux.go:readUpdateRecoverySource:held":           "d := updateDisposalSession{ctx: ctx, store: *s.store, parent: parent, prep: prep}",
 		"update_recovery_source_linux.go:observeUpdateRecoveryCommitted:ticket":   "c := updateCopySession{ctx: d.ctx, dir: d.parent}",
 		"update_recovery_source_linux.go:compareUpdateRecoveryWitness:reader":     "c := updateCopySession{ctx: ctx, store: d.store, dir: copyDir, key: updateTxnKey{operation: p.OperationID}}",
@@ -3651,6 +3654,10 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_ticket_settlement_detached", "update_ticket_linux.go", "s.cell.settleUpdateProgress(ctx, s.hold, log, subject, &s)", "s.cell.settleUpdateProgress(context.Background(), s.hold, log, subject, &s)", "lease_wait_live:update_ticket_linux.go:(updateStore).readUpdateTicketProgress"},
 		{"update_ticket_custody_final_sql_detached", "update_custody_linux.go", "s.readUpdateFinalSQL(ctx, key,", "s.readUpdateFinalSQL(context.Background(), key,", "lease_wait_live:update_custody_linux.go:(updateStore).settleUpdateCustody"},
 		{"update_ticket_custody_settlement_detached", "update_custody_linux.go", "s.readUpdateTicketProgress(ctx, prep)", "s.readUpdateTicketProgress(context.Background(), prep)", "lease_wait_live:update_custody_linux.go:(updateStore).settleUpdateCustody"},
+		{"update_target_start_detached", "update_postgres_linux.go", "s.withUpdateTargetPostgres(ctx, start.intent", "s.withUpdateTargetPostgres(context.Background(), start.intent", "lease_wait_live:update_postgres_linux.go:(updateStore).checkUpdatePGCopy"},
+		{"update_target_stop_detached", "update_pgstop_linux.go", "s.withUpdateTargetPostgres(ctx, permits[", "s.withUpdateTargetPostgres(context.Background(), permits[", "lease_wait_live:update_pgstop_linux.go:(updateStore).readStoppedUpdatePostgres"},
+		{"update_target_ticket_detached", "update_ticket_linux.go", "s.withUpdateTargetPostgres(ctx, intent", "s.withUpdateTargetPostgres(context.Background(), intent", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicketData"},
+		{"update_target_digest_detached", "update_target_linux.go", "checkpointContextReader{ctx: ctx, reader: f}", "checkpointContextReader{ctx: context.Background(), reader: f}", "lease_wait_scope:update_target_linux.go:withUpdateTargetPostgres:reader"},
 		{"update_manifest_readback_detached", "update_manifest_linux.go", "readManifest(ctx, s.scope.Root)",
 			"readManifest(context.Background(), s.scope.Root)", "lease_wait_live:update_manifest_linux.go:(updateStore).publishUpdateManifest"},
 		{"update_reference_readback_detached", "update_reference.go", "got, err := s.updateLandingReference(ctx,",
@@ -3836,7 +3843,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
 					strings.HasPrefix(row.name, "update_attempt_") || strings.HasPrefix(row.name, "update_ticket_") ||
 					strings.HasPrefix(row.name, "update_migration_") || row.name == "update_process_observe_detached" ||
-					strings.HasPrefix(row.name, "update_land_step_") ||
+					strings.HasPrefix(row.name, "update_land_step_") || strings.HasPrefix(row.name, "update_target_") ||
 					row.name == "update_sql_history_read_detached" {
 					want := []string{row.want}
 					if site, live := strings.CutPrefix(row.want, "lease_wait_live:"); live {

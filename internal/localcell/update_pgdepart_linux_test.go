@@ -1161,12 +1161,12 @@ func (f *updatePGDirectionFixture) requireSignals(t *testing.T, want ...string) 
 
 func (f *updatePGDirectionFixture) stoppedControl(t *testing.T, state string) {
 	t.Helper()
-	path := filepath.Join(f.store.cell.cfg.Binaries.PostgresDir, "pg_controldata")
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(filepath.Join(f.store.cell.cfg.Binaries.PostgresDir, "pg_controldata"))
 	updateHoldCheck(t, err)
 	text := strings.Replace(string(raw), "Database cluster state: shut down", "Database cluster state: "+state, 1)
 	text += "printf '%s\\n' 'max_connections setting: 100' 'max_worker_processes setting: 8' 'max_wal_senders setting: 10' 'max_prepared_xacts setting: 0' 'max_locks_per_xact setting: 64'\n"
-	updateHoldCheck(t, os.WriteFile(path, []byte(text), 0o700))
+	writeUpdateTargetControl(t, &f.store, updateTicketFixtureProgram, []byte(text))
+	f.controlDigest = f.store.targetControlDigest
 }
 
 func TestUpdatePGDepartureEntranceRefusals(t *testing.T) {
