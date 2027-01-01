@@ -241,6 +241,19 @@ func (s updateStore) proveUpdateDeparture(ctx context.Context, scope updatePermi
 	return s.proveUpdateExitWithMode(ctx, scope, reason, expected, final, survey, unix.PidfdSendSignal, s.cell.cfg.Timeout, mode)
 }
 
+func compareUpdateExitExpectations(permits map[string]updatePermitObservation, expected []updateExitExpectation) (updateExitResult, bool) {
+	for _, want := range expected {
+		if !validUpdatePermitAttempt(want.attempt) || updateExitOrder(want.role) == 0 || want.least < updatePermitIntentOnly || want.least > updatePermitPermitted {
+			return updateExitResult{}, false
+		}
+		p, found := permits[want.attempt]
+		if !found || p.State != updatePermitInvalid && (p.Intent.Role != want.role || p.State < want.least) {
+			return updateExitResult{attempt: want.attempt, state: updateExitMissingPermit}, false
+		}
+	}
+	return updateExitResult{}, true
+}
+
 func (s updateStore) proveUpdateExitWithMode(ctx context.Context, scope updatePermitScope, reason updateExitReason, expected []updateExitExpectation,
 	final updateExitFinalCheck, survey *processSurvey, send func(int, unix.Signal, *unix.Siginfo, int) error, bound time.Duration, mode updateExitMode) updateExitResult {
 	if !validUpdateExitMode(reason, mode) || s.cell == nil || s.hold == nil || !updateProcessHolds(ctx, s) {
@@ -260,14 +273,8 @@ func (s updateStore) proveUpdateExitWithMode(ctx context.Context, scope updatePe
 	if err != nil || bootErr != nil || !validUpdateBarrierBoot(boot) {
 		return updateExitResult{}
 	}
-	for _, want := range expected {
-		if !validUpdatePermitAttempt(want.attempt) || updateExitOrder(want.role) == 0 || want.least < updatePermitIntentOnly || want.least > updatePermitPermitted {
-			return updateExitResult{}
-		}
-		p, found := permits[want.attempt]
-		if !found || p.State != updatePermitInvalid && (p.Intent.Role != want.role || p.State < want.least) {
-			return updateExitResult{attempt: want.attempt, state: updateExitMissingPermit}
-		}
+	if failure, ok := compareUpdateExitExpectations(permits, expected); !ok {
+		return failure
 	}
 	attempts := make([]string, 0, len(permits))
 	order := make(map[string]int, len(permits))

@@ -237,10 +237,12 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).publishUpdateCopyWitness", "(updateStore).verifyUpdateCopyBytes", "(updateStore).verifyUpdateSourceBytes", "(updateStore).verifyWitnessedBytes",
 	"(*Cell).checkUpdateDerived", "(*Cell).readUpdateDerivedIntent", "(updateStore).writeUpdateDerived", "(updateStore).advanceUpdateTerminal",
 	"observeUpdatePermit", "readUpdatePermit", "readUpdatePermits", "(updateStore).beginUpdatePermit", "(updateStore).reapUpdatePermit", "(updateStore).checkUpdatePermitScope", "(updateStore).writeUpdatePermit", "updateProcessHolds", "runUpdateProcessHelper",
+	"(updateStore).readUpdateAttempts", "(updateStore).readUpdateAttemptsWith", "(updateStore).checkUpdateAttemptPreparation", "(updateStore).observeUpdateAttempts",
 	"launchUpdateProcess", "(updateStore).runUpdatePostgres", "(updateStore).prepareUpdatePGProfile", "(updateStore).checkUpdatePGCopy", "(updateStore).waitUpdatePG", "connectUpdatePG", "withUpdatePGSession", "dialUpdatePG",
 	"(updateStore).withUpdateProofAdmin", "(updateStore).createUpdateProofRole", "(updateStore).removeUpdateProofRole", "removeUpdateProofSQL", "validateUpdateProofRights", "updateProofBool",
 	"(updateStore).proveUpdateRestrictedExit", "(updateStore).proveUpdateExit", "(updateStore).proveUpdateDeparture", "(updateStore).proveUpdateExitWithMode",
 	"(updateStore).proveUpdateExitStage", "(updateStore).observeUpdateExitAttempt", "(updateStore).stopUpdateExitProcess", "(*processSurvey).runUpdatePass",
+	"(*processSurvey).look",
 	"(updateStore).stopUpdatePostgres", "(updateStore).hardAbortUpdatePostgres", "(updateStore).finishUpdatePGStop", "(updateStore).readStoppedUpdatePostgres", "(updateStore).reapUpdatePGStopEntries",
 	"(updateStore).removeUpdatePGSettings", "removeUpdatePGProfile",
 	"(*Cell).step", "(*Cell).begin", "(*Cell).syncLifecycleJournalPrefix", "(*Cell).finish", "(*Cell).discardJournalTail", "(*Cell).finishRemoval", "(*Cell).finishRetainedRemoval",
@@ -318,6 +320,13 @@ var leaseWaitServiceCalls = map[string]string{
 	"lifecycle.go:(*Cell).syncLifecycleJournalPrefix":                        "syncCheckpointJournalPrefix",
 	"lifecycle.go:(*Cell).begin":                                             "journal readJournal syncLifecycleJournalPrefix",
 	"lifecycle.go:(*Cell).postmaster":                                        "observePostmaster",
+
+	"update_attempts_linux.go:(updateStore).readUpdateAttempts":            "readUpdateAttemptsWith",
+	"update_attempts_linux.go:(updateStore).readUpdateAttemptsWith":        "checkUpdateAttemptPreparation checkUpdateAttemptPreparation observeUpdateAttempts readUpdatePermits updateProcessHolds updateProcessHolds withUpdateOperation",
+	"update_attempts_linux.go:(updateStore).checkUpdateAttemptPreparation": "readUpdatePreparationSet readUpdateStoreBytes",
+	"update_attempts_linux.go:(updateStore).observeUpdateAttempts":         "look runUpdatePass runUpdatePass",
+	"process_census_linux.go:(*processSurvey).excludeFamily":               "look",
+	"process_census_linux.go:(*processSurvey).pass":                        "look",
 
 	"service_adapter_admission.go:serviceAdapterAdmission":        "serviceAdapterAdmissionForStep",
 	"service_adapter_admission.go:serviceAdapterRemovalAdmission": "serviceAdapterAdmissionForStep",
@@ -1809,6 +1818,19 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_evidence_settlement_detached", "update_evidence.go", "return c.settleUpdateProgress(ctx, hold, log, subject, nil)", "return c.settleUpdateProgress(context.Background(), hold, log, subject, nil)", "lease_wait_live:update_evidence.go:(*Cell).readUpdateEvidence"},
 		{"update_sql_shutdown_detached", "update_sql_linux.go", "s.updateSQLVersions(ctx, scope, start)", "s.updateSQLVersions(context.Background(), scope, start)", "lease_wait_live:update_sql_linux.go:(updateStore).checkUpdateSQLShutdown"},
 		{"update_permit_scope_detached", "update_permit.go", `readUpdateStoreBytes(ctx, filepath.Join(operation, "preparation.json"))`, `readUpdateStoreBytes(context.Background(), filepath.Join(operation, "preparation.json"))`, "lease_wait_live:update_permit.go:(updateStore).checkUpdatePermitScope"},
+		{"update_attempt_reader_detached", "update_attempts_linux.go", "s.readUpdateAttemptsWith(ctx,", "s.readUpdateAttemptsWith(context.Background(),", "lease_wait_live:update_attempts_linux.go:(updateStore).readUpdateAttempts"},
+		{"update_attempt_holds_initial_detached", "update_attempts_linux.go", "s.cold == nil || !updateProcessHolds(ctx, s)", "s.cold == nil || !updateProcessHolds(context.Background(), s)", "lease_wait_live:update_attempts_linux.go:(updateStore).readUpdateAttemptsWith"},
+		{"update_attempt_operation_detached", "update_attempts_linux.go", "s.withUpdateOperation(ctx, subject.key,", "s.withUpdateOperation(context.Background(), subject.key,", "lease_wait_live:update_attempts_linux.go:(updateStore).readUpdateAttemptsWith"},
+		{"update_attempt_preparation_initial_detached", "update_attempts_linux.go", "!s.checkUpdateAttemptPreparation(ctx, dir, info, prep, subject) {", "!s.checkUpdateAttemptPreparation(context.Background(), dir, info, prep, subject) {", "lease_wait_live:update_attempts_linux.go:(updateStore).readUpdateAttemptsWith"},
+		{"update_attempt_permits_detached", "update_attempts_linux.go", "readUpdatePermits(ctx,", "readUpdatePermits(context.Background(),", "lease_wait_live:update_attempts_linux.go:(updateStore).readUpdateAttemptsWith"},
+		{"update_attempt_processes_detached", "update_attempts_linux.go", "s.observeUpdateAttempts(ctx,", "s.observeUpdateAttempts(context.Background(),", "lease_wait_live:update_attempts_linux.go:(updateStore).readUpdateAttemptsWith"},
+		{"update_attempt_preparation_final_detached", "update_attempts_linux.go", "!s.checkUpdateAttemptPreparation(ctx, dir, info, prep, subject) ||", "!s.checkUpdateAttemptPreparation(context.Background(), dir, info, prep, subject) ||", "lease_wait_live:update_attempts_linux.go:(updateStore).readUpdateAttemptsWith"},
+		{"update_attempt_holds_final_detached", "update_attempts_linux.go", "!updateProcessHolds(ctx, s) || ctx.Err() != nil", "!updateProcessHolds(context.Background(), s) || ctx.Err() != nil", "lease_wait_live:update_attempts_linux.go:(updateStore).readUpdateAttemptsWith"},
+		{"update_attempt_preparation_set_detached", "update_attempts_linux.go", "s.readUpdatePreparationSet(ctx, dir)", "s.readUpdatePreparationSet(context.Background(), dir)", "lease_wait_live:update_attempts_linux.go:(updateStore).checkUpdateAttemptPreparation"},
+		{"update_attempt_fence_detached", "update_attempts_linux.go", "readUpdateStoreBytes(ctx, s.cell.path", "readUpdateStoreBytes(context.Background(), s.cell.path", "lease_wait_live:update_attempts_linux.go:(updateStore).checkUpdateAttemptPreparation"},
+		{"update_attempt_restricted_survey_detached", "update_attempts_linux.go", "restricted.runUpdatePass(ctx)", "restricted.runUpdatePass(context.Background())", "lease_wait_live:update_attempts_linux.go:(updateStore).observeUpdateAttempts"},
+		{"update_attempt_full_survey_detached", "update_attempts_linux.go", "survey.runUpdatePass(ctx)", "survey.runUpdatePass(context.Background())", "lease_wait_live:update_attempts_linux.go:(updateStore).observeUpdateAttempts"},
+		{"update_attempt_pg_explanation_detached", "update_attempts_linux.go", "restricted.look(ctx, facts.full.PID)", "restricted.look(context.Background(), facts.full.PID)", "lease_wait_live:update_attempts_linux.go:(updateStore).observeUpdateAttempts"},
 		{"update_exit_permits_detached", "update_exit_linux.go", `readUpdatePermits(ctx, root, scope)`, `readUpdatePermits(context.Background(), root, scope)`, "lease_wait_live:update_exit_linux.go:(updateStore).proveUpdateExitWithMode"},
 		{"update_pg_stop_detached", "update_pgstop_linux.go", `s.proveUpdateExit(ctx, scope, reason, expected, final)`, `s.proveUpdateExit(context.Background(), scope, reason, expected, final)`, "lease_wait_live:update_pgstop_linux.go:(updateStore).stopUpdatePostgres"},
 		{"update_pg_hard_abort_detached", "update_pgstop_linux.go", `s.proveUpdateDeparture(ctx, scope, updateExitAbort,`, `s.proveUpdateDeparture(context.Background(), scope, updateExitAbort,`, "lease_wait_live:update_pgstop_linux.go:(updateStore).hardAbortUpdatePostgres"},
@@ -2056,6 +2078,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 				if row.name == "command_prefix_detached" || row.name == "update_switch_plan_detached" ||
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
+					strings.HasPrefix(row.name, "update_attempt_") ||
 					row.name == "update_sql_history_read_detached" || row.name == "update_ticket_evidence_detached" {
 					want := []string{row.want}
 					if site, live := strings.CutPrefix(row.want, "lease_wait_live:"); live {

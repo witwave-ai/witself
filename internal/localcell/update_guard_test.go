@@ -183,7 +183,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
-			"update_sql_history_linux.go",
+			"update_sql_history_linux.go", "update_attempts_linux.go",
 			"update_recovery_source_linux.go", updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
@@ -1160,6 +1160,40 @@ func TestUpdateSQLHistoryFoundationEntryStaysUnwired(t *testing.T) {
 	}
 }
 
+func TestUpdateAttemptFoundationEntryStaysUnwired(t *testing.T) {
+	const file = "update_attempts_linux.go"
+	for _, row := range []struct {
+		name, source string
+		want         []string
+	}{
+		{"shipped_selector", "func shipped(s updateStore) { s.readUpdateAttempts() }", []string{
+			"shipped.go: shipped references update helper readUpdateAttempts",
+			"shipped.go: shipped selects update helper readUpdateAttempts",
+		}},
+		{"saved_method", "var shipped = updateStore.readUpdateAttempts", []string{
+			"shipped.go: package initializer references update helper readUpdateAttempts",
+			"shipped.go: package initializer selects update helper readUpdateAttempts",
+		}},
+		{"exported_reader", "", []string{file + ": update helper became public"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+				file:              "package localcell\nfunc (updateStore) readUpdateAttempts() {}\n",
+				"shipped.go":      "package localcell\n" + row.source + "\n",
+			}
+			if row.name == "exported_reader" {
+				sources[file] = strings.Replace(sources[file], "readUpdateAttempts", "ReadUpdateAttempts", 1)
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, row.want) {
+					t.Fatalf("reader foundation with %q yielded %v, want %v", ending, got, row.want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateFoundationGuardOrdinaryWriter(t *testing.T) {
 	const writer = `package localcell
 func (c *Cell) OrdinaryWriterAdvice(ctx context.Context) MaintenanceAdvice {
@@ -1715,7 +1749,7 @@ func updateAbortPackageSources(t *testing.T, dir string) map[string]string {
 
 // Resolve methods and aliases in the Linux sources that implement staging.
 // This avoids following unrelated methods with common names such as Lock.
-func updateAbortTypedSources(t *testing.T, dir string) ([]*ast.File, *types.Info) {
+func updateAbortTypedSources(t *testing.T, dir string, replacements ...map[string]string) ([]*ast.File, *types.Info) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-json=ImportPath,Dir,GoFiles,ImportMap", dir)
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=amd64", "CGO_ENABLED=0")
@@ -1729,7 +1763,13 @@ func updateAbortTypedSources(t *testing.T, dir string) ([]*ast.File, *types.Info
 	fset := token.NewFileSet()
 	var files []*ast.File
 	for _, name := range listed.GoFiles {
-		file, err := parser.ParseFile(fset, filepath.Join(listed.Dir, name), nil, parser.SkipObjectResolution)
+		var source any
+		for _, replacement := range replacements {
+			if text, ok := replacement[name]; ok {
+				source = text
+			}
+		}
+		file, err := parser.ParseFile(fset, filepath.Join(listed.Dir, name), source, parser.SkipObjectResolution)
 		if err != nil {
 			t.Fatalf("cannot parse abort package %s: %v", dir, err)
 		}
@@ -1776,6 +1816,11 @@ func indexUpdateAbortSources(files []*ast.File, info *types.Info) updateAbortSou
 }
 
 func (index updateAbortSourceIndex) reachable(root string, forbidden []string) (map[string]bool, []string) {
+	references, effects, _ := index.reachableObjects(root, forbidden)
+	return references, effects
+}
+
+func (index updateAbortSourceIndex) reachableObjects(root string, forbidden []string) (map[string]bool, []string, map[types.Object]bool) {
 	references := map[string]bool{}
 	effects := map[string]bool{}
 	visited := map[types.Object]bool{}
@@ -1819,7 +1864,7 @@ func (index updateAbortSourceIndex) reachable(root string, forbidden []string) (
 	for _, object := range index.roots[root] {
 		walk(object)
 	}
-	return references, slices.Sorted(maps.Keys(effects))
+	return references, slices.Sorted(maps.Keys(effects)), visited
 }
 
 func TestUpdateAbortStagingReachability(t *testing.T) {
@@ -2096,6 +2141,133 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 				_, effects = updateProgressObservationReferences(t, ended, row.root)
 				if !slices.Equal(effects, []string{row.writer}) {
 					t.Fatalf("line ending %q: reader reached effects %v, want only %s", ending, effects, row.writer)
+				}
+			}
+		})
+	}
+}
+
+var updateAttemptObservationEffects = slices.Concat(updateProgressWriteEffects, []string{
+	"PidfdSendSignal", "Kill", "Signal", "Wait", "Start", "Command", "CommandContext", "Exec",
+	"acquireLock", "AcquireExisting", "AcquireFirstUse", "MarkPublicationAttempted",
+	"stopUpdateExitProcess", "waitUpdateExitProcess", "observeUpdateExitAttempt",
+	"proveUpdateRestrictedExit", "proveUpdateExit", "proveUpdateDeparture", "proveUpdateExitWithMode", "proveUpdateExitStage",
+	"updateAllGone", "restrictedGone",
+	"beginUpdatePermit", "writeUpdatePermit", "reapUpdatePermit", "launchUpdateProcess",
+	"sendUpdateProofGrant", "SendGrant", "connectUpdatePG", "dialUpdatePG", "withUpdatePGSession",
+	"readUpdateFinalSQL", "observeUpdateSQL", "useUpdateSQL", "publishUpdateSQL",
+})
+
+// The owner read reaches two shared helpers that also support writes. The
+// retry invokes its supplied reader, and directory validation passes false
+// for creation. Cut only those helper edges before checking reachability.
+func updateAttemptReadOnlyBranches(t *testing.T, index updateAbortSourceIndex) {
+	t.Helper()
+	for _, row := range []struct{ owner, branch, effect string }{
+		{"retryPublish", "h = h.defaults()", "defaults"},
+		{"privateDir", "created", "syncPrivateDirParent"},
+	} {
+		count := 0
+		for _, object := range index.roots[row.owner] {
+			ast.Inspect(index.bodies[object], func(node ast.Node) bool {
+				switch statement := node.(type) {
+				case *ast.IfStmt:
+					if admissionNodeText(statement.Cond) != row.branch {
+						return true
+					}
+				case *ast.AssignStmt:
+					if admissionNodeText(statement) != row.branch {
+						return true
+					}
+				default:
+					return true
+				}
+				ast.Inspect(node, func(child ast.Node) bool {
+					if id, ok := child.(*ast.Ident); ok && index.uses[id] != nil && index.uses[id].Name() == row.effect {
+						delete(index.uses, id)
+						count++
+					}
+					return true
+				})
+				return false
+			})
+		}
+		if count != 1 {
+			t.Fatalf("expected one reference to %s in the audited %s branch, got %d", row.effect, row.owner, count)
+		}
+	}
+}
+
+func updateAttemptPrivateDirectoryCalls(t *testing.T, index updateAbortSourceIndex, visited map[types.Object]bool) {
+	t.Helper()
+	for object := range visited {
+		body := index.bodies[object]
+		if body == nil {
+			continue
+		}
+		allowed := map[*ast.Ident]bool{}
+		ast.Inspect(body, func(node ast.Node) bool {
+			switch item := node.(type) {
+			case *ast.CallExpr:
+				id := referencesIdentifier(item.Fun)
+				if id != nil && len(item.Args) != 0 {
+					last := admissionNodeText(item.Args[len(item.Args)-1])
+					allowed[id] = last == "false" || id.Name == "privateDir" && object.Name() == "validateRoot" && last == "create"
+				}
+			case *ast.Ident:
+				if ref := index.uses[item]; ref != nil && (ref.Name() == "validateRoot" || ref.Name() == "privateDir") && !allowed[item] {
+					t.Errorf("attempt reader reaches %s with an unproved directory mode in %s", ref.Name(), object.Name())
+				}
+			}
+			return true
+		})
+	}
+}
+
+func TestUpdateAttemptObservationReachability(t *testing.T) {
+	files, info := updateAbortTypedSources(t, ".")
+	index := indexUpdateAbortSources(files, info)
+	updateAttemptReadOnlyBranches(t, index)
+	references, effects, visited := index.reachableObjects("readUpdateAttempts", updateAttemptObservationEffects)
+	if len(effects) != 0 {
+		t.Fatalf("attempt reader reaches forbidden effects or authority %v", effects)
+	}
+	updateAttemptPrivateDirectoryCalls(t, index, visited)
+	for _, required := range []string{
+		"updateTxnScan", "withUpdateOperation", "readUpdatePreparationSet", "readUpdatePermits",
+		"compareUpdateExitExpectations", "updateProcessHolds", "openUpdateExitProcess", "runUpdatePass",
+	} {
+		if !references[required] {
+			t.Fatalf("attempt reader does not reach %s", required)
+		}
+	}
+}
+
+func TestUpdateAttemptObservationEffectReversals(t *testing.T) {
+	const file, boundary = "update_attempts_linux.go", "return s.readUpdateAttemptsWith(ctx,"
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if strings.Count(source, boundary) != 1 {
+		t.Fatal("attempt reader mutation boundary is not unique")
+	}
+	for _, row := range []struct{ name, statement, effect string }{
+		{"direct_sender", "_ = unix.PidfdSendSignal(0, 0, nil, 0)", "PidfdSendSignal"},
+		{"saved_writer", "_ = s.writeUpdatePermit", "writeUpdatePermit"},
+		{"active_departure_proof", "s.proveUpdateRestrictedExit(ctx, updatePermitScope{}, updateExitAbort, nil)", "proveUpdateRestrictedExit"},
+		{"restricted_authority", "_ = updateExitResult{restrictedGone: true}", "restrictedGone"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			mutated := strings.Replace(source, boundary, row.statement+"\n\t"+boundary, 1)
+			for _, ending := range []string{"\n", "\r\n"} {
+				files, info := updateAbortTypedSources(t, ".", map[string]string{file: strings.ReplaceAll(mutated, "\n", ending)})
+				index := indexUpdateAbortSources(files, info)
+				updateAttemptReadOnlyBranches(t, index)
+				_, got := index.reachable("readUpdateAttempts", updateAttemptObservationEffects)
+				if !slices.Equal(got, []string{row.effect}) {
+					t.Fatalf("attempt reader with %q reached %v, want only %s", ending, got, row.effect)
 				}
 			}
 		})
