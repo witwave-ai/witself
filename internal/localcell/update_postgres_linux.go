@@ -531,6 +531,10 @@ func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedPro
 			}
 			return updatePGIncarnation{}, errUpdateStoreScope
 		}
+		// A server that has ended never becomes ready. An unreadable identity proves no end.
+		if birth, alive, err := processIdentity(process.PID); err == nil && (!alive || birth != process.Identity) {
+			return updatePGIncarnation{}, errUpdatePGReady
+		}
 		name := filepath.Join(dir, "postmaster.pid")
 		raw, err := readUpdateStoreBytes(ctx, name)
 		if ctx.Err() != nil {

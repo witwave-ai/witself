@@ -394,16 +394,46 @@ func TestUpdatePGReadinessEnvelope(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		f := newUpdateProcessFixture(t)
 		dir := t.TempDir()
+		birth, _, err := processIdentity(os.Getpid())
+		updateHoldCheck(t, err)
 		ctx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 		defer cancel()
 		start := time.Now()
-		if got, err := f.store.waitUpdatePG(ctx, updateLaunchedProcess{PID: os.Getpid()}, dir, nil, nil, nil, "12345", false); got != (updatePGIncarnation{}) || err != errUpdatePGReady {
+		if got, err := f.store.waitUpdatePG(ctx, updateLaunchedProcess{PID: os.Getpid(), Identity: birth}, dir, nil, nil, nil, "12345", false); got != (updatePGIncarnation{}) || err != errUpdatePGReady {
 			t.Fatalf("missing PID file returned %v", err)
 		}
 		if elapsed := time.Since(start); elapsed < 120*time.Millisecond || elapsed > 2*time.Second {
 			t.Fatal("readiness did not wait within the context bound")
 		}
 	})
+	for _, name := range []string{"ended", "number_reused"} {
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			child := exec.Command("/bin/cat")
+			input, err := child.StdinPipe()
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, child.Start())
+			birth, alive, err := processIdentity(child.Process.Pid)
+			_ = input.Close()
+			updateHoldCheck(t, child.Wait())
+			if err != nil || !alive {
+				t.Fatal("fixture child had no identity")
+			}
+			process := updateLaunchedProcess{PID: child.Process.Pid, Identity: birth}
+			if name == "number_reused" {
+				process.PID = os.Getpid()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			got, err := f.store.waitUpdatePG(ctx, process, t.TempDir(), nil, nil, nil, "12345", false)
+			if got != (updatePGIncarnation{}) || err != errUpdatePGReady {
+				t.Fatalf("ended server returned %v", err)
+			}
+			if ctx.Err() != nil {
+				t.Fatal("readiness waited out its limit for a server that had ended")
+			}
+		})
+	}
 	t.Run("ambient_pg_settings", func(t *testing.T) {
 		t.Setenv("PGOPTIONS", "")
 		if cfg, err := updatePGClientConfig("fixture"); cfg != nil || err != errUpdatePGLogin {
