@@ -201,7 +201,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			"update_admit_cold_linux.go", updateAdmissionSourceFile, "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go",
-			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
+			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
 			return false
@@ -1933,7 +1933,7 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_context_linux.go", "update_event_linux.go", updateStartingHoldFile, updateLandStepFile} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_stage_port_linux.go", "update_context_linux.go", "update_event_linux.go", updateStartingHoldFile, updateLandStepFile} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -2325,6 +2325,8 @@ var updateProgressWriteEffects = []string{
 	"writeUpdateStageClaim", "writeUpdateStageTicket", "advanceUpdateStageTicket", "consumeUpdateStageClaim", "ensureUpdateStageDir", "removeUpdateStageRecord", "advanceUpdateStageRecords",
 	"sweepUpdateStageTemporary", "PublishStage", "FaultBound", "faultBound",
 	"settleUpdateStageTicket", "settleUpdateStageOpener",
+	"writeCommandStageClaim", "issueCommandStageTicket", "settleCommandStageTicket",
+	"sweepCommandStageRecord", "consumeCommandStageClaim", "advanceCommandStageTicket",
 	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "syncUpdateStoreDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
 	"updateTxnEvaluate", "updateTxnSelect", "updateTxnSelectObserved",
 }
@@ -2396,6 +2398,9 @@ var updateAbortStagingEntries = []string{
 	"updateStageClaimPath", "updateStageObligations", "updateStageWriteView",
 	"ensureUpdateStageDir", "writeUpdateStageClaim", "settleUpdateStageOpener", "writeUpdateStageTicket", "settleUpdateStageTicket",
 	"removeUpdateStageRecord", "consumeUpdateStageClaim", "advanceUpdateStageTicket", "advanceUpdateStageRecords", "sweepUpdateStageTemporary",
+	"writeCommandStageClaim", "issueCommandStageTicket", "settleCommandStageTicket",
+	"sweepCommandStageRecord", "consumeCommandStageClaim", "advanceCommandStageTicket",
+	"WriteStageClaim", "IssueStageTicket", "SettleStageTicket", "SweepStageRecord", "ConsumeStageClaim", "AdvanceStageTicket",
 	"ObserveStages", "observeStages", "stageCensus", "stageFolderNames", "openStageName", "openStageParent", "stageNames",
 	"inspectStage", "openStageSite", "stageTree", "observeStageObject", "stageMetadata", "checkStageInventory",
 	"Sweep", "sweepStage", "sweepUpdateStage", "StageUpdate", "stageUpdate", "GenerationCapacity", "generationCapacity",
@@ -2645,6 +2650,16 @@ func TestUpdateAbortStagePublicationEffects(t *testing.T) {
 	const fixture = `package localcell
 type updateStore struct{}
 func (updateStore) sweepUpdateStageTemporary() {}
+type updateCommandScope struct{}
+func (*updateCommandScope) writeCommandStageClaim() {}
+func (*updateCommandScope) issueCommandStageTicket() {}
+func (*updateCommandScope) settleCommandStageTicket() {}
+func (*updateCommandScope) sweepCommandStageRecord() {}
+func (*updateCommandScope) consumeCommandStageClaim() {}
+func (*updateCommandScope) advanceCommandStageTicket() {}
+type Local struct {
+	WriteStageClaim, IssueStageTicket, SettleStageTicket, SweepStageRecord, ConsumeStageClaim, AdvanceStageTicket func()
+}
 type UpdateSession struct { PublishStage, FaultBound, MeasureUpdateStage func() }
 func (*UpdateSession) publishStage() {}
 func (*UpdateSession) publishHandoff() {}
@@ -2653,6 +2668,18 @@ func (*UpdateSession) measureUpdateStage() {}
 `
 	for _, row := range []struct{ effect, expression string }{
 		{"sweepUpdateStageTemporary", "updateStore.sweepUpdateStageTemporary"},
+		{"writeCommandStageClaim", "(*updateCommandScope).writeCommandStageClaim"},
+		{"issueCommandStageTicket", "(*updateCommandScope).issueCommandStageTicket"},
+		{"settleCommandStageTicket", "(*updateCommandScope).settleCommandStageTicket"},
+		{"sweepCommandStageRecord", "(*updateCommandScope).sweepCommandStageRecord"},
+		{"consumeCommandStageClaim", "(*updateCommandScope).consumeCommandStageClaim"},
+		{"advanceCommandStageTicket", "(*updateCommandScope).advanceCommandStageTicket"},
+		{"WriteStageClaim", "(Local{}).WriteStageClaim"},
+		{"IssueStageTicket", "(Local{}).IssueStageTicket"},
+		{"SettleStageTicket", "(Local{}).SettleStageTicket"},
+		{"SweepStageRecord", "(Local{}).SweepStageRecord"},
+		{"ConsumeStageClaim", "(Local{}).ConsumeStageClaim"},
+		{"AdvanceStageTicket", "(Local{}).AdvanceStageTicket"},
 		{"PublishStage", "(UpdateSession{}).PublishStage"},
 		{"publishStage", "(*UpdateSession).publishStage"},
 		{"publishHandoff", "(*UpdateSession).publishHandoff"},
@@ -2856,6 +2883,12 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 		{portFile, "readCommandClaims", "readUpdateStageClaims", "UpdateSession", "PublishStage"},
 		{portFile, "readCommandClaims", "readUpdateStageClaims", "UpdateSession", "FaultBound"},
 		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateSession", "faultBound"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateCommandScope", "writeCommandStageClaim"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateCommandScope", "issueCommandStageTicket"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateCommandScope", "settleCommandStageTicket"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateCommandScope", "sweepCommandStageRecord"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateCommandScope", "consumeCommandStageClaim"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateCommandScope", "advanceCommandStageTicket"},
 		{portFile, "readCommandVolume", "observeUpdateCapacityVolume", "*updateStore", "spendUpdateGeneration"},
 		{updateAdmissionSourceFile, "readUpdateSource", "currentUpdateReference", "updateStore", "reapUpdatePreparations"},
 	} {

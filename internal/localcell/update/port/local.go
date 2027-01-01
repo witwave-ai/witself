@@ -34,10 +34,16 @@ type Layouts struct {
 	Cell, Principals int
 }
 
-// Local provides the local observations scoped to one command callback.
+// Local provides the local observations and staging records scoped to one command callback.
 type Local struct {
 	Recovery
-	ReadClaims func(context.Context) (map[string]update.StageMember, error)
-	ReadVolume func(context.Context) (Volume, error)
-	ReadSource func(context.Context, Source) (Layouts, error)
+	ReadClaims         func(context.Context) (map[string]update.StageMember, error)
+	ReadVolume         func(context.Context) (Volume, error)
+	ReadSource         func(context.Context, Source) (Layouts, error)
+	WriteStageClaim    func(context.Context, update.StageClaim) error
+	IssueStageTicket   func(context.Context, []update.StageClaim, update.StageObservation) error
+	SettleStageTicket  func(context.Context, string) (update.StageMember, error)
+	SweepStageRecord   func(context.Context, string, update.StageObservation) error
+	ConsumeStageClaim  func(context.Context, update.StageClaim, update.StageObservation) error
+	AdvanceStageTicket func(context.Context, string, update.StageObservation) error
 }

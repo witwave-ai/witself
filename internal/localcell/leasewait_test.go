@@ -202,6 +202,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*startingUpdateHold).RevalidateInstallation", "(*startingUpdateHold).RevalidateHostSession",
 	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume",
 	"(*updateCommandScope).readUpdateSource",
+	"(*updateCommandScope).writeCommandStageClaim", "(*updateCommandScope).issueCommandStageTicket", "(*updateCommandScope).settleCommandStageTicket",
+	"(*updateCommandScope).sweepCommandStageRecord", "(*updateCommandScope).consumeCommandStageClaim", "(*updateCommandScope).advanceCommandStageTicket",
 	"(*updateCommandScope).admitCommandCold", "(*updateCommandScope).recheckCommandCold",
 	"(*updateCommandScope).readUpdateRecoverySource",
 	"(*updateCommandScope).measureUpdateBudget", "measureUpdateBudgetVolume", "measureUpdateCapacityTree", "walkUpdateCapacityTree", "measureUpdateCopy",
@@ -576,14 +578,20 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_cold_linux.go:(updateColdSource).observeUpdateColdWithPrior":     "checkUpdateColdHolds observeUpdateColdData updateColdFenceMatches",
 	"update_cold_linux.go:(updateColdSource).observeUpdateDisposalSource":    "observeUpdateColdWithPrior",
 
-	"update_port_linux.go:(*Cell).WithCommandUpdate":               "withUpdateStore",
-	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":         "withUpdateStore",
-	"update_port_linux.go:(*Cell).withUpdateStore":                 "checkCommandScope checkCommandScope newUpdateStore",
-	"update_port_linux.go:(*updateCommandScope).checkCommandScope": "checkUpdateStore",
-	"update_port_linux.go:(*updateCommandScope).withCommandRead":   "checkCommandScope checkCommandScope",
-	"update_port_linux.go:(*updateCommandScope).readCommandPrefix": "readMaintenanceFence readUpdateLog withCommandRead",
-	"update_port_linux.go:(*updateCommandScope).readCommandClaims": "readUpdateStageClaims withCommandRead",
-	"update_port_linux.go:(*updateCommandScope).readCommandVolume": "withCommandRead",
+	"update_port_linux.go:(*Cell).WithCommandUpdate":                             "withUpdateStore",
+	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":                       "withUpdateStore",
+	"update_port_linux.go:(*Cell).withUpdateStore":                               "checkCommandScope checkCommandScope newUpdateStore",
+	"update_port_linux.go:(*updateCommandScope).checkCommandScope":               "checkUpdateStore",
+	"update_port_linux.go:(*updateCommandScope).withCommandRead":                 "checkCommandScope checkCommandScope",
+	"update_port_linux.go:(*updateCommandScope).readCommandPrefix":               "readMaintenanceFence readUpdateLog withCommandRead",
+	"update_port_linux.go:(*updateCommandScope).readCommandClaims":               "readUpdateStageClaims withCommandRead",
+	"update_port_linux.go:(*updateCommandScope).readCommandVolume":               "withCommandRead",
+	"update_stage_port_linux.go:(*updateCommandScope).writeCommandStageClaim":    "withCommandRead writeUpdateStageClaim",
+	"update_stage_port_linux.go:(*updateCommandScope).issueCommandStageTicket":   "withCommandRead writeUpdateStageTicket",
+	"update_stage_port_linux.go:(*updateCommandScope).settleCommandStageTicket":  "settleUpdateStageTicket withCommandRead",
+	"update_stage_port_linux.go:(*updateCommandScope).sweepCommandStageRecord":   "sweepUpdateStageTemporary withCommandRead",
+	"update_stage_port_linux.go:(*updateCommandScope).consumeCommandStageClaim":  "consumeUpdateStageClaim withCommandRead",
+	"update_stage_port_linux.go:(*updateCommandScope).advanceCommandStageTicket": "advanceUpdateStageTicket withCommandRead",
 
 	"update_recovery_source_linux.go:(*updateCommandScope).readUpdateRecoverySource":          "withCommandRead withUpdateOperation",
 	"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource":    "observeUpdateStoppedProcesses readMaintenanceFence readUpdatePreparationSet readUpdateTerminal",
@@ -1008,7 +1016,9 @@ var leaseWaitUpdateContextPins = map[string][]string{
 			return errUpdateStoreScope
 		}`,
 		`return c.withUpdateStore(ctx, hold, installation, host, "", func(scope *updateCommandScope) error {
-			return use(port.Local{ Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix}, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, ReadSource: scope.readUpdateSource, })
+			return use(port.Local{ Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix}, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, ReadSource: scope.readUpdateSource,
+				WriteStageClaim: scope.writeCommandStageClaim, IssueStageTicket: scope.issueCommandStageTicket, SettleStageTicket: scope.settleCommandStageTicket,
+				SweepStageRecord: scope.sweepCommandStageRecord, ConsumeStageClaim: scope.consumeCommandStageClaim, AdvanceStageTicket: scope.advanceCommandStageTicket, })
 		})`,
 	},
 	updateStartingHoldFile + ":(*Cell).WithStartingUpdate": {
@@ -1481,7 +1491,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
 
-	"update_port_linux.go:(*Cell).WithCommandUpdate":            4,
+	"update_port_linux.go:(*Cell).WithCommandUpdate":            10,
 	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":      1,
 	leaseWaitUpdateAdmissionSource:                              1,
 	"update_owner.go:openUpdateOwnerRecord":                     1,
@@ -3001,6 +3011,12 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_source_admission_log_detached", updateAdmissionSourceFile, "readUpdateLog(ctx)", "readUpdateLog(context.Background())", "lease_wait_live:" + leaseWaitUpdateAdmissionSource},
 		{"update_source_admission_reference_detached", updateAdmissionSourceFile, "currentUpdateReference(ctx,", "currentUpdateReference(context.Background(),", "lease_wait_live:" + leaseWaitUpdateAdmissionSource},
 		{"update_source_admission_inventory_detached", updateAdmissionSourceFile, "readUpdateReapInventory(ctx)", "readUpdateReapInventory(context.Background())", "lease_wait_live:" + leaseWaitUpdateAdmissionSource},
+		{"command_stage_claim_detached", "update_stage_port_linux.go", "writeUpdateStageClaim(ctx,", "writeUpdateStageClaim(context.Background(),", "lease_wait_live:update_stage_port_linux.go:(*updateCommandScope).writeCommandStageClaim"},
+		{"command_stage_issue_detached", "update_stage_port_linux.go", "writeUpdateStageTicket(ctx,", "writeUpdateStageTicket(context.Background(),", "lease_wait_live:update_stage_port_linux.go:(*updateCommandScope).issueCommandStageTicket"},
+		{"command_stage_settle_detached", "update_stage_port_linux.go", "settleUpdateStageTicket(ctx,", "settleUpdateStageTicket(context.Background(),", "lease_wait_live:update_stage_port_linux.go:(*updateCommandScope).settleCommandStageTicket"},
+		{"command_stage_sweep_detached", "update_stage_port_linux.go", "sweepUpdateStageTemporary(ctx,", "sweepUpdateStageTemporary(context.Background(),", "lease_wait_live:update_stage_port_linux.go:(*updateCommandScope).sweepCommandStageRecord"},
+		{"command_stage_consume_detached", "update_stage_port_linux.go", "consumeUpdateStageClaim(ctx,", "consumeUpdateStageClaim(context.Background(),", "lease_wait_live:update_stage_port_linux.go:(*updateCommandScope).consumeCommandStageClaim"},
+		{"command_stage_advance_detached", "update_stage_port_linux.go", "advanceUpdateStageTicket(ctx,", "advanceUpdateStageTicket(context.Background(),", "lease_wait_live:update_stage_port_linux.go:(*updateCommandScope).advanceCommandStageTicket"},
 		{"pg_departure_reassigned_again", "update_pgdepart_linux.go", "\tctx = d.operation\n", "\tctx = d.operation\n\tctx = context.WithoutCancel(ctx)\n",
 			"lease_wait_reassigned:update_pgdepart_linux.go:(updatePGDeparture).recheckUpdatePGDeparture"},
 		{"update_open_log_settlement_detached", "update_log.go", "settled, err := c.observeUpdateLog(ctx, f)", "settled, err := c.observeUpdateLog(context.WithoutCancel(ctx), f)", "lease_wait_live:update_log.go:(*updateStore).openUpdateLog"},

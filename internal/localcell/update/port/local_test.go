@@ -35,7 +35,13 @@ func TestPortLocalDeclarations(t *testing.T) {
 		"Source":       {"struct", "Generation string", "Receipt string", "Commitment string", "PostgreSQL string", "Core uint64"},
 		"Layouts":      {"struct", "Cell int", "Principals int"},
 		"Local": {"struct", "Recovery", "ReadClaims func(context.Context) (map[string]update.StageMember, error)",
-			"ReadVolume func(context.Context) (Volume, error)", "ReadSource func(context.Context, Source) (Layouts, error)"},
+			"ReadVolume func(context.Context) (Volume, error)", "ReadSource func(context.Context, Source) (Layouts, error)",
+			"WriteStageClaim func(context.Context, update.StageClaim) error",
+			"IssueStageTicket func(context.Context, []update.StageClaim, update.StageObservation) error",
+			"SettleStageTicket func(context.Context, string) (update.StageMember, error)",
+			"SweepStageRecord func(context.Context, string, update.StageObservation) error",
+			"ConsumeStageClaim func(context.Context, update.StageClaim, update.StageObservation) error",
+			"AdvanceStageTicket func(context.Context, string, update.StageObservation) error"},
 	})
 }
 

@@ -10,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -278,6 +279,170 @@ func TestCommandUpdateClaimsAndVolume(t *testing.T) {
 		t.Error("caller lost the operation pair during the command callback")
 	}
 	updateHoldUnchanged(t, c, before)
+}
+
+func TestCommandUpdateStageRecords(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Run("records", func(t *testing.T) {
+		const installation = "lc_abcdefghijklmnop"
+		c, marker, pair := newCommandUpdateTestFixture(t, installation)
+		ctx := t.Context()
+		makeClaim := func(operation, sequence string) update.StageClaim {
+			document := update.Digest([]byte(sequence))
+			return update.StageClaim{Installation: installation, Operation: operation, Maintenance: 7,
+				Generation: "stable-" + sequence + "-" + document[:16], Document: document, Location: update.StageBuilder}
+		}
+		lone := makeClaim("update_aaaaaaaaaaaaaaaa", "2")
+		claimed := makeClaim("update_bbbbbbbbbbbbbbbb", "3")
+		unspent := makeClaim("update_cccccccccccccccc", "4")
+		ticket := update.StageTicket{ID: "deletion", Operation: unspent.Operation,
+			Digest: update.Digest([]byte("ticket object")), Claims: []update.StageClaim{claimed}}
+		ticketDir := c.path("journal", "updates", "tickets")
+		pending := filepath.Join(ticketDir, ".pending-7")
+		loneFile := c.path("journal", "updates", lone.Operation, "claims", "builder.json")
+		claimedFile := c.path("journal", "updates", claimed.Operation, "claims", "builder.json")
+		ticketFile := filepath.Join(ticketDir, "ticket-"+ticket.ID+".json")
+		absentFile := filepath.Join(ticketDir, "absent-"+ticket.ID+".json")
+		consumedFile := filepath.Join(ticketDir, "consumed-"+ticket.ID+".json")
+		for _, dir := range []string{ticketDir, filepath.Dir(loneFile), filepath.Dir(claimedFile), c.path("journal", "updates", unspent.Operation)} {
+			updateHoldCheck(t, os.MkdirAll(dir, 0o700))
+		}
+		seedRecords := func() {
+			updateHoldCheck(t, os.WriteFile(pending, nil, 0o600))
+			stageClaimTestWriteJSON(t, loneFile, lone)
+			stageClaimTestWriteJSON(t, claimedFile, claimed)
+			stageClaimTestWriteJSON(t, ticketFile, ticket)
+		}
+		seedRecords()
+		ticketBytes, err := json.Marshal(ticket)
+		updateHoldCheck(t, err)
+		sweep := update.StageObservation{Object: pending, Kind: update.StageWhole}
+		loneAbsence := stageClaimTestAbsence(lone.Object(), "")
+		ticketAbsence := stageClaimTestAbsence(claimed.Object(), ticket.ID)
+		issue := update.StageObservation{Object: lone.Object(), Kind: update.StageWhole, TicketKind: update.StageAbsent, Digest: ticket.Digest}
+
+		updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, installation, func(session trust.UpdateSession, _ trust.TrustState) error {
+			var saved port.Local
+			updateHoldCheck(t, c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+				saved = local
+				if local.WriteStageClaim == nil || local.IssueStageTicket == nil || local.SettleStageTicket == nil ||
+					local.SweepStageRecord == nil || local.ConsumeStageClaim == nil || local.AdvanceStageTicket == nil {
+					t.Fatal("the command entrance omitted a stage record member")
+				}
+				before := updateHoldTree(t, c)
+				if err := local.WriteStageClaim(ctx, unspent); err != errUpdateStageClaim {
+					t.Fatalf("claim without a spent operation returned %v", err)
+				}
+				updateHoldUnchanged(t, c, before)
+				if err := local.IssueStageTicket(ctx, []update.StageClaim{lone}, issue); err != errUpdateStageClaim {
+					t.Fatalf("issue without a spent operation returned %v", err)
+				}
+				updateHoldUnchanged(t, c, before)
+				if err := local.SweepStageRecord(ctx, pending, sweep); err != nil {
+					t.Fatalf("sweep of the half-written ticket returned %v", err)
+				}
+				assertCommandStageTree(t, c, before, []string{pending}, nil)
+				before = updateHoldTree(t, c)
+				updateHoldCheck(t, local.ConsumeStageClaim(ctx, lone, loneAbsence))
+				assertCommandStageTree(t, c, before, []string{loneFile}, nil)
+				before = updateHoldTree(t, c)
+				got, err := local.SettleStageTicket(ctx, claimed.Object())
+				updateHoldCheck(t, err)
+				want := update.StageMember{Claims: []update.StageClaim{claimed}, Ticket: &ticket, TicketDurable: true}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatal("settle did not return the durable ticket and its claim")
+				}
+				updateHoldUnchanged(t, c, before)
+				updateHoldCheck(t, local.AdvanceStageTicket(ctx, ticket.ID, ticketAbsence))
+				marks := map[string]string{absentFile: string(ticketBytes), consumedFile: string(ticketBytes)}
+				assertCommandStageTree(t, c, before, []string{claimedFile}, marks)
+				before = updateHoldTree(t, c)
+				updateHoldCheck(t, local.AdvanceStageTicket(ctx, ticket.ID, ticketAbsence))
+				assertCommandStageTree(t, c, before, []string{ticketFile, absentFile, consumedFile}, nil)
+				return nil
+			}))
+
+			seedRecords()
+			updateHoldCheck(t, pair.RevalidatePair(ctx, c.cfg.Root))
+			updateHoldCheck(t, session.HostSession.RevalidateHostSession(ctx, c.cfg.Root))
+			for _, row := range []struct {
+				name string
+				call func() error
+			}{
+				{"closed-settle", func() error {
+					_, err := saved.SettleStageTicket(ctx, claimed.Object())
+					return err
+				}},
+				{"closed-sweep", func() error { return saved.SweepStageRecord(ctx, pending, sweep) }},
+				{"closed-consume", func() error { return saved.ConsumeStageClaim(ctx, lone, loneAbsence) }},
+				{"closed-advance", func() error { return saved.AdvanceStageTicket(ctx, ticket.ID, ticketAbsence) }},
+			} {
+				t.Run(row.name, func(t *testing.T) {
+					before := updateHoldTree(t, c)
+					if err := row.call(); err != errUpdateCommandUnavailable {
+						t.Fatalf("stage member after command return: got %v, want %v", err, errUpdateCommandUnavailable)
+					}
+					updateHoldUnchanged(t, c, before)
+				})
+			}
+			return nil
+		}))
+	})
+	t.Run("work-canceled", func(t *testing.T) {
+		c, marker, pair := newCommandUpdateTestFixture(t, "lc_abcdefghijklmnop")
+		work, operation, _, endWork, _ := updateCancellationContexts(t)
+		dir := c.path("journal", "updates", "tickets")
+		pending := filepath.Join(dir, ".pending-7")
+		updateHoldCheck(t, os.MkdirAll(dir, 0o700))
+		updateHoldCheck(t, os.WriteFile(pending, nil, 0o600))
+		updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+			return c.WithCommandUpdate(operation, pair, marker, session.HostSession, func(local port.Local) error {
+				originalSync := syncUpdateJournalDirectory
+				defer func() { syncUpdateJournalDirectory = originalSync }()
+				syncUpdateJournalDirectory = func(parent string) error {
+					if parent == dir {
+						stageClaimTestAbsent(t, pending)
+						endWork()
+					}
+					return originalSync(parent)
+				}
+				before := updateHoldTree(t, c)
+				if err := local.SweepStageRecord(work, pending, update.StageObservation{Object: pending, Kind: update.StageWhole}); err != context.Canceled {
+					t.Fatalf("sweep canceled at the unlink's directory sync returned %v, want %v", err, context.Canceled)
+				}
+				assertCommandStageTree(t, c, before, []string{pending}, nil)
+				members, err := local.ReadClaims(operation)
+				updateHoldCheck(t, err)
+				if len(members) != 0 {
+					t.Fatal("the operation's fresh reading still saw the removed record")
+				}
+				return nil
+			})
+		}))
+	})
+}
+
+func assertCommandStageTree(t *testing.T, c *Cell, before map[string]updateHoldTreeEntry, removed []string, added map[string]string) {
+	t.Helper()
+	after := updateHoldTree(t, c)
+	allowParentTimes := func(path string) string {
+		rel, err := filepath.Rel(filepath.Dir(c.cfg.Root), path)
+		updateHoldCheck(t, err)
+		parent := filepath.Dir(rel)
+		dir := before[parent]
+		dir.ctime, dir.mtime = after[parent].ctime, after[parent].mtime
+		before[parent] = dir
+		return rel
+	}
+	for _, path := range removed {
+		delete(before, allowParentTimes(path))
+	}
+	for path, data := range added {
+		before[allowParentTimes(path)] = updateHoldTreeEntry{mode: 0o600, data: data}
+	}
+	if !maps.Equal(before, after) {
+		t.Fatal("staging changed the whole tree differently from the expected record transition")
+	}
 }
 
 func TestCommandUpdateVolumeUsesHeldRoot(t *testing.T) {

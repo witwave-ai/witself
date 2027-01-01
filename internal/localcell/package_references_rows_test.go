@@ -1860,7 +1860,8 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 			(path != updateStageFile || owner != "(*updateSession).sweepUpdateStage" && owner != "examineStageCensus")
 	case "StageAbsence", "StageMove", "StageSettle", "TicketDurable", "TicketKind", "StageTicketID", "TicketSynced", "StageUnsealed":
 		return path != claim && path != claimStore && path != updateSweepFile &&
-			(path != updateStageFile || owner != "(*updateSession).sweepUpdateStage" || name != "StageSettle")
+			(path != updateStageFile || owner != "(*updateSession).sweepUpdateStage" || name != "StageSettle") &&
+			(path != updateStageRecordsFile || owner != "recordStageStep" || name != "StageSettle")
 	}
 	return false
 }
@@ -1898,6 +1899,7 @@ func TestUpdateSweepProductionReferenceRows(t *testing.T) {
 		{updateStageFile, stageCensusMeasurementOwner, "PayloadTemporary"},
 		{updateStageFile, stageCensusMeasurementOwner, "OriginalSynced"},
 		{updateStageFile, "examineStageCensus", "StageSettle"},
+		{updateStageRecordsFile, "ordinaryStageRecord", "StageSettle"},
 		{"internal/localcell/trust/update_idle_names_linux.go", "(*updateSession).restoreIdleNames", "openStageName"},
 		{updateStageFile, "(*updateSession).stageUpdate", "publishHandoff"},
 		{updateFaultFile, "ordinaryFault", "publishHandoff"},
@@ -2678,6 +2680,11 @@ const (
 	updateCommandPortPath   = "internal/localcell/update/port/"
 	updateCommandPortLocal  = updateCommandPortPath + "local.go"
 	updateCommandPort       = "github.com/witwave-ai/witself/internal/localcell/update/port"
+	updateRunPath           = "internal/localcell/update/run/"
+	updateRunPackage        = "github.com/witwave-ai/witself/internal/localcell/update/run"
+	updateStageRecordsFile  = updateRunPath + "stage_records.go"
+	updateStageRecordsTest  = updateRunPath + "stage_records_test.go"
+	updateStagePortTest     = "internal/localcell/update_stage_port_linux_test.go"
 )
 
 func updateStartingGuardSelector(path, owner string, function *ast.FuncDecl) *ast.Ident {
@@ -2726,11 +2733,15 @@ func updateCommandPortDeclaration(path, owner string, node ast.Node) map[*ast.Id
 func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
 	allowedImport := path == updateCommandFile || path == updateCommandTest || path == updateStartingFile || path == updateStartingTest ||
 		path == updateAdmissionFile || path == updateAdmissionTest ||
-		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go"
+		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
+		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest
 	for _, spec := range file.Imports {
 		imported, _ := strconv.Unquote(spec.Path.Value)
 		if imported == updateCommandPort && (!allowedImport || spec.Name != nil) {
 			report("%s: command update port import outside the allowed files", fset.PositionFor(spec.Pos(), false))
+		}
+		if imported == updateRunPackage {
+			report("%s: update run import outside the allowed files", fset.PositionFor(spec.Pos(), false))
 		}
 	}
 	entry := func(name string) (production, test, label string) {
@@ -2840,6 +2851,11 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"renamed_import", updateCommandTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"admission_import", updateAdmissionFile, "import \"" + updateCommandPort + "\"", ""},
 		{"admission_test_import", updateAdmissionTest, "import \"" + updateCommandPort + "\"", ""},
+		{"stage_record_import", updateStageRecordsFile, "import \"" + updateCommandPort + "\"", ""},
+		{"stage_record_test_import", updateStageRecordsTest, "import \"" + updateCommandPort + "\"", ""},
+		{"stage_port_test_import", updateStagePortTest, "import \"" + updateCommandPort + "\"", ""},
+		{"command_run_import", "cmd/witself/local_update_command.go", "import \"" + updateRunPackage + "\"", "update run import"},
+		{"hostentry_run_import", "internal/localcell/hostentry/update_linux.go", "import \"" + updateRunPackage + "\"", "update run import"},
 		{"starting_entry", updateStartingFile, "func (*Cell) WithStartingUpdate() {}", ""},
 		{"starting_test_call", updateStartingTest, "func use(c *Cell) { c.WithStartingUpdate() }", ""},
 		{"starting_wrong_file", updateCommandTest, "func use(c *Cell) { c.WithStartingUpdate() }", "starting update entry reference"},

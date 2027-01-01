@@ -25,7 +25,7 @@ type updateCommandScope struct {
 }
 
 // WithCommandUpdate borrows the caller's installation, operation and writer
-// holds. Its observations are callable only within use and one at a time.
+// holds. Its port methods are callable only within use and one at a time.
 func (c *Cell) WithCommandUpdate(
 	ctx context.Context,
 	hold *UpdateHold,
@@ -39,10 +39,16 @@ func (c *Cell) WithCommandUpdate(
 	}
 	return c.withUpdateStore(ctx, hold, installation, host, "", func(scope *updateCommandScope) error {
 		return use(port.Local{
-			Recovery:   port.Recovery{ReadPrefix: scope.readCommandPrefix},
-			ReadClaims: scope.readCommandClaims,
-			ReadVolume: scope.readCommandVolume,
-			ReadSource: scope.readUpdateSource,
+			Recovery:           port.Recovery{ReadPrefix: scope.readCommandPrefix},
+			ReadClaims:         scope.readCommandClaims,
+			ReadVolume:         scope.readCommandVolume,
+			ReadSource:         scope.readUpdateSource,
+			WriteStageClaim:    scope.writeCommandStageClaim,
+			IssueStageTicket:   scope.issueCommandStageTicket,
+			SettleStageTicket:  scope.settleCommandStageTicket,
+			SweepStageRecord:   scope.sweepCommandStageRecord,
+			ConsumeStageClaim:  scope.consumeCommandStageClaim,
+			AdvanceStageTicket: scope.advanceCommandStageTicket,
 		})
 	})
 }
