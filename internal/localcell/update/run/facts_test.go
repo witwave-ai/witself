@@ -13,7 +13,7 @@ import (
 
 func TestReadPhysical(t *testing.T) {
 	var carried update.NextFacts
-	reading := port.Physical{Cause: errors.New("one physical fact could not be read")}
+	reading := port.Physical{Cause: errors.New("one physical fact could not be read"), Short: true}
 	setFacts := func(facts *update.NextFacts, start int) {
 		t.Helper()
 		value := reflect.ValueOf(facts).Elem()
@@ -32,18 +32,25 @@ func TestReadPhysical(t *testing.T) {
 	setFacts(&reading.Facts, 1)
 	setFacts(&carried, 100)
 	subject := port.Subject{ID: "operation", Generation: 3}
+	shortage := port.Shortage{Bytes: 2, Inodes: 1}
 	ctx := t.Context()
 	calls := 0
-	read := func(gotCtx context.Context, gotSubject port.Subject, selection update.NextSelection) (port.Physical, error) {
+	read := func(gotCtx context.Context, gotSubject port.Subject, selection update.NextSelection, gotShortage port.Shortage) (port.Physical, error) {
 		calls++
 		if gotCtx != ctx || gotSubject != subject || selection != carried.Selection {
 			t.Error("reader did not receive the supplied context, subject and selection")
 		}
+		if gotShortage != shortage {
+			t.Error("reader did not receive the supplied shortage")
+		}
 		return reading, nil
 	}
-	got, err := readPhysical(ctx, read, subject, carried)
+	got, err := readPhysical(ctx, read, subject, carried, shortage)
 	if err != nil || got.Cause != reading.Cause || calls != 1 {
 		t.Fatalf("reading returned cause %v and error %v after %d calls", got.Cause, err, calls)
+	}
+	if !got.Short {
+		t.Error("join discarded the reader's short flag")
 	}
 	result := reflect.ValueOf(got.Facts)
 	for i := range result.NumField() {
@@ -65,10 +72,10 @@ func TestReadPhysical(t *testing.T) {
 	}
 	t.Run("failed_read", func(t *testing.T) {
 		failed := errors.New("physical reading failed")
-		read := func(context.Context, port.Subject, update.NextSelection) (port.Physical, error) {
+		read := func(context.Context, port.Subject, update.NextSelection, port.Shortage) (port.Physical, error) {
 			return reading, failed
 		}
-		got, err := readPhysical(ctx, read, subject, carried)
+		got, err := readPhysical(ctx, read, subject, carried, shortage)
 		if got != (port.Physical{}) || err != failed {
 			t.Fatalf("failed read returned %+v, %v", got, err)
 		}

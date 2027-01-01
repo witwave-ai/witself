@@ -9,11 +9,11 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
 
-func (s *updateCommandScope) readCommandPhysical(ctx context.Context, subject port.Subject, selection update.NextSelection) (port.Physical, error) {
+func (s *updateCommandScope) readCommandPhysical(ctx context.Context, subject port.Subject, selection update.NextSelection, shortage port.Shortage) (port.Physical, error) {
 	var physical port.Physical
 	err := s.withCommandRead(ctx, func() error {
 		var err error
-		physical, err = s.observeCommandPhysical(ctx, subject, selection, processCensusProc{})
+		physical, err = s.observeCommandPhysical(ctx, subject, selection, shortage, processCensusProc{})
 		return err
 	})
 	if err != nil {
@@ -22,7 +22,7 @@ func (s *updateCommandScope) readCommandPhysical(ctx context.Context, subject po
 	return physical, nil
 }
 
-func (s *updateCommandScope) observeCommandPhysical(ctx context.Context, subject port.Subject, selection update.NextSelection, census processCensusReader) (port.Physical, error) {
+func (s *updateCommandScope) observeCommandPhysical(ctx context.Context, subject port.Subject, selection update.NextSelection, shortage port.Shortage, census processCensusReader) (port.Physical, error) {
 	store := s.store
 	cell := store.cell
 	opening, err := cell.readUpdateOpening(ctx, store, s.opening)
@@ -80,6 +80,10 @@ func (s *updateCommandScope) observeCommandPhysical(ctx context.Context, subject
 				physical.Cause = err
 			}
 			disposal.readUpdatePhysicalData(ctx, progress, scan, forward, attempts.lastPG.Intent, &physical)
+			facts.Reserve, physical.Short, err = store.readUpdatePhysicalReserve(ctx, opening.subject.key, parent, prep, shortage)
+			if physical.Cause == nil {
+				physical.Cause = err
+			}
 			if !disposal.disposalHeld() {
 				return errUpdateStoreScope
 			}
@@ -274,6 +278,38 @@ func (d *updateDisposalSession) readUpdatePhysicalReference(ctx context.Context,
 		}
 	}
 	return "", 0, err
+}
+
+func (s updateStore) readUpdatePhysicalReserve(ctx context.Context, key updateTxnKey, parent *os.File, prep updatePreparation, shortage port.Shortage) (update.NextProof, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	var seen updateReserveState
+	err := s.useUpdateReserve(ctx, key, parent, prep, false, func(_ *updateReserveSession, observed updateReserveState) error {
+		seen = observed
+		return nil
+	})
+	if err != nil {
+		if err == errUpdateReserveInvalid && s.checkUpdateStore(ctx) {
+			return update.NextOther, false, err
+		}
+		return 0, false, err
+	}
+	reported := shortage != (port.Shortage{})
+	if seen.phase == updateReserveAbsent {
+		return update.NextAbsent, reported, nil
+	}
+	for name, bytes := range seen.files {
+		shortage.Bytes -= min(shortage.Bytes, bytes)
+		if name != updateReserveWorkingName {
+			shortage.Inodes -= min(shortage.Inodes, 1)
+		}
+	}
+	short := shortage != (port.Shortage{})
+	if reported && !short {
+		return update.NextPending, false, nil
+	}
+	return update.NextExact, short, nil
 }
 
 func (s *updateCommandScope) readClosedUpdateDirection(ctx context.Context, opening updateOpeningObservation) (update.NextOperation, error) {

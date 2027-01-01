@@ -7,8 +7,8 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
 
-func readPhysical(ctx context.Context, read func(context.Context, port.Subject, update.NextSelection) (port.Physical, error), subject port.Subject, carried update.NextFacts) (port.Physical, error) {
-	physical, err := read(ctx, subject, carried.Selection)
+func readPhysical(ctx context.Context, read func(context.Context, port.Subject, update.NextSelection, port.Shortage) (port.Physical, error), subject port.Subject, carried update.NextFacts, shortage port.Shortage) (port.Physical, error) {
+	physical, err := read(ctx, subject, carried.Selection, shortage)
 	if err != nil {
 		return port.Physical{}, err
 	}

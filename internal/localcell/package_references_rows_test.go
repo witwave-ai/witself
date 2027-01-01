@@ -743,6 +743,8 @@ func updateNextPhysicalReference(path, owner, name string) bool {
 		return slices.Contains([]string{"NextProof", "NextExact", "NextPending"}, name)
 	case path == updatePhysicalFile && owner == "(*updateDisposalSession).readUpdatePhysicalReference":
 		return slices.Contains([]string{"NextVersion", "NextProof", "NextResult", "NextOriginal", "NextMissingVersion", "NextOtherVersion", "NextPending", "NextExact"}, name)
+	case path == updatePhysicalFile && owner == "(updateStore).readUpdatePhysicalReserve":
+		return slices.Contains([]string{"NextProof", "NextAbsent", "NextExact", "NextOther", "NextPending"}, name)
 	case path == updatePhysicalFile && owner == "updatePhysicalPrograms":
 		return slices.Contains([]string{"NextPrograms", "NextNever", "NextRecoveryPending", "NextRestricted", "NextPrivatePG", "NextDeparted", "NextDepartureUnproved"}, name)
 	default:
@@ -901,6 +903,10 @@ func TestUpdatePhysicalNextReferenceFixtures(t *testing.T) {
 		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalSettings", "NextAbsent", false},
 		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalReference", "NextMissingVersion", true},
 		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalReference", "NextEqual", false},
+		{updatePhysicalFile, "(updateStore).readUpdatePhysicalReserve", "NextPending", true},
+		{updatePhysicalFile, "(updateStore).readUpdatePhysicalReserve", "NextOther", true},
+		{updatePhysicalFile, "(updateStore).readUpdatePhysicalReserve", "NextReleaseReserve", false},
+		{updatePhysicalFile, updatePhysicalObserveOwner, "NextPending", false},
 		{updatePhysicalFile, "updatePhysicalPrograms", "NextDepartureUnproved", true},
 		{updatePhysicalFile, "updatePhysicalPrograms", "NextCommit", false},
 		{updateRunFactsFile, "readPhysical", "NextFacts", true},
@@ -3185,6 +3191,7 @@ const (
 	updatePhysicalTest      = "internal/localcell/update_physical_read_linux_test.go"
 	updateCommandSwitchFile = "internal/localcell/" + updateDiscardFile
 	updateCommandSwitchTest = "internal/localcell/update_discard_linux_test.go"
+	updateReserveTest       = "internal/localcell/update_reserve_linux_test.go"
 	updateStartingEntryName = "WithStartingUpdate"
 	updateStartingFile      = "internal/localcell/update_start_hold_linux.go"
 	updateStartingTest      = "internal/localcell/update_start_hold_linux_test.go"
@@ -3270,7 +3277,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
 		path == updateRunQuiesceFile || path == updateRunQuiesceTest ||
-		path == updatePhysicalFile || path == updatePhysicalTest || path == updateRunFactsFile || path == updateRunFactsTest ||
+		path == updatePhysicalFile || path == updatePhysicalTest || path == updateReserveTest || path == updateRunFactsFile || path == updateRunFactsTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
 		path == updateStageCandidateFile || path == updateStageCandidateTest ||
@@ -3399,6 +3406,8 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"opening_renamed_import", updateOpeningFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"physical_port_import", updatePhysicalFile, "import \"" + updateCommandPort + "\"", ""},
 		{"physical_test_port_import", updatePhysicalTest, "import \"" + updateCommandPort + "\"", ""},
+		{"physical_reserve_test_port_import", updateReserveTest, "import \"" + updateCommandPort + "\"", ""},
+		{"physical_reserve_product_port_import", "internal/localcell/update_reserve_linux.go", "import \"" + updateCommandPort + "\"", "command update port import"},
 		{"physical_renamed_port_import", updatePhysicalFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"run_facts_port_import", updateRunFactsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_facts_test_port_import", updateRunFactsTest, "import \"" + updateCommandPort + "\"", ""},

@@ -43,6 +43,36 @@ func TestNextUpdateOtherSelection(t *testing.T) {
 	}
 }
 
+func TestNextUpdateMissingEntry(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*NextFacts)
+		step   NextStep
+		reason NextReason
+	}{
+		{"host", func(f *NextFacts) { f.Asker = NextHost }, NextHold, nextEntry},
+		{"direct", func(f *NextFacts) { f.Asker = NextDirect }, NextHold, nextEntry},
+		{"unread asker", func(f *NextFacts) { f.Asker = "" }, NextUnfinished, nextAsker},
+		{"foreign entry", func(f *NextFacts) { f.Entry = NextOtherVersion }, NextHold, nextEntry},
+		{"missing binding", func(f *NextFacts) { f.Binding = NextMissingVersion }, NextHold, nextBinding},
+		{"closed", func(f *NextFacts) {
+			f.Operation, f.Fence = NextClosedAbort, NextFenceAbsent
+		}, NextHold, nextEntry},
+		{"abort decision due", func(f *NextFacts) {
+			f.Abort, f.Disposal = NextAbsent, NextNoDisposal
+		}, NextRecordAbort, nextAbort},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			facts := nextOldInput()
+			facts.Entry, facts.Abort, facts.Disposal = NextMissingVersion, NextExact, NextDisposalComplete
+			row.change(&facts)
+			if step, reason := NextUpdateStep(facts); step != row.step || reason != row.reason {
+				t.Fatalf("step = %v (%v), want %v (%v)", step, reason, row.step, row.reason)
+			}
+		})
+	}
+}
+
 func TestNextUpdateClosedFacts(t *testing.T) {
 	for _, row := range []struct {
 		operation NextOperation
@@ -440,6 +470,9 @@ func nextForwardCuts() []nextCut {
 
 func nextForwardTerminalCuts(facts NextFacts) []nextCut {
 	rows := []nextCut{{"33", facts, NextWriteEntry}}
+	missing := facts
+	missing.Entry = NextMissingVersion
+	rows = append(rows, nextCut{"38b-forward", missing, NextWriteEntry})
 	host := facts
 	host.Asker = NextHost
 	rows = appendNextCuts(rows, host, NextDisposeReserve, "33a/reserve", "35a/reserve")
@@ -558,7 +591,7 @@ func nextExceptionCuts() []nextCut {
 	preMark := facts
 	preMark.Abort, preMark.TerminalAbort = NextExact, NextExact
 	preMark.Entry, preMark.Disposal = NextMissingVersion, NextDisposalComplete
-	rows = append(rows, nextCut{"38b", preMark, NextHold})
+	rows = append(rows, nextCut{"38b", preMark, NextWriteEntry})
 
 	facts.Suffix = NextExact
 	rows = append(rows, nextCut{"47", facts, NextTrimSuffix})
@@ -900,10 +933,14 @@ func TestNextUpdateStartingCarriers(t *testing.T) {
 				facts.Asker = asker
 				path, end, endStep := nextWalk(t, facts)
 				assertNextCarrierNames(t, facts, path, end)
-				switch row.step {
+				want := row.step
+				if facts.Entry == NextMissingVersion && want == NextWriteEntry {
+					want = NextHold
+				}
+				switch want {
 				case NextHold, NextUnfinished, NextNotOurs:
-					if endStep != row.step {
-						t.Fatalf("starting carrier ended at %v, want %v", endStep, row.step)
+					if endStep != want {
+						t.Fatalf("starting carrier ended at %v, want %v", endStep, want)
 					}
 					return
 				}

@@ -46,7 +46,7 @@ func TestUpdateNamesFacts(t *testing.T) {
 		}, update.NextResult, update.NextNotApplicable, update.NextPublishForwardTerminal, "terminal record"},
 		{"38b-entry-missing", func(t *testing.T, f updateProjectionFixture) {
 			f.putRecord(t, f.record(f.target, 4))
-		}, update.NextMissingVersion, update.NextResult, update.NextHold, "service entry"},
+		}, update.NextMissingVersion, update.NextResult, update.NextWriteEntry, "service entry"},
 		{"49-binding-missing", func(t *testing.T, f updateProjectionFixture) {
 			f.putEntry(t, updateProjectionText(f.target))
 			f.descriptor(t, false)

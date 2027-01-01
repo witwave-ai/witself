@@ -245,6 +245,7 @@ var hostEffectOpenByFile = map[string]string{
 		readUpdatePhysicalSQL
 		readUpdatePhysicalSettings
 		readUpdatePhysicalReference
+		readUpdatePhysicalReserve
 	`,
 	"update_postgres_linux.go": `
 		startUpdatePostgres

@@ -1371,6 +1371,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"body_method_value", `func shipped(c *Cell) { result := c.maintenanceFenceAllows; _ = result }`, "", true},
 		{"body_direct_call", `func shipped(c *Cell) { _ = c.maintenanceFenceAllows(0) }`, "", true},
 		{"shipped_log_reader", `func shipped(c *Cell) { c.readUpdateLog() }`, "", true},
+		{"shipped_physical_reserve_reader", `func shipped(s updateStore) { _ = s.readUpdatePhysicalReserve }`, "", true},
 		{"shipped_update_line_guard", `var result = (*Cell).updateLineAllows`, "", true},
 		{"shipped_update_closure_settlement", `func shipped(c *Cell) { _ = c.settleUpdateJournalClosure }`, "", true},
 		{"shipped_held_census", `func shipped(s *processSurvey) { s.runWithHold(nil, nil) }`, "", true},
@@ -1466,6 +1467,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 				"update_cold_linux.go":     "package localcell\nfunc (updateColdSource) admitUpdateSource() {}\n",
 				"update_context_linux.go":  "package localcell\nfunc WithUpdateOperation() {}\n",
 				"update_log.go":            "package localcell\nfunc (c *Cell) readUpdateLog() {}\n",
+				updatePhysicalSourceFile:   "package localcell\nfunc (updateStore) readUpdatePhysicalReserve() {}\n",
 				"update_exit_linux.go":     "package localcell\nfunc (s updateStore) proveUpdateExit() {}\nfunc (s updateStore) proveUpdateRestrictedExit() {}\n",
 				"update_process_linux.go":  "package localcell\nfunc launchUpdateProcess() {}\nfunc (updateLaunchedProcess) verifyUpdateProofPeer() {}\nfunc (updateLaunchedProcess) sendUpdateProofGrant() {}\nfunc (updateLaunchedProcess) checkUpdateProofEndpoint() {}\ntype updateProcessLog struct{}\nfunc (*updateProcessLog) Write(p []byte) (int, error) { return len(p), nil }\n",
 				"update_versions_linux.go": "package localcell\ntype updateVersionOutput []byte\nfunc (*updateVersionOutput) Write(p []byte) (int, error) { return len(p), nil }\n",
@@ -2574,7 +2576,7 @@ func updateProgressObservationReferences(t *testing.T, sources map[string]string
 	bodies := map[string][]ast.Node{}
 	// readUpdateFinalSQL admits no new record. Leave its file out of this
 	// bare-name walk, which would otherwise follow the writing branch of useUpdateSQL.
-	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go", updateDiscardFile, "update_ticket_linux.go", "update_pgstop_linux.go", "update_recovery_source_linux.go", "update_custody_linux.go", "update_land_linux.go", "update_target_linux.go", "update_witness_linux.go", "update_postgres_linux.go", "update_cold_linux.go", "update_process_linux.go"} {
+	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go", updateDiscardFile, "update_ticket_linux.go", "update_pgstop_linux.go", "update_recovery_source_linux.go", "update_custody_linux.go", "update_land_linux.go", "update_target_linux.go", "update_witness_linux.go", "update_postgres_linux.go", "update_cold_linux.go", "update_process_linux.go", "update_reserve_linux.go"} {
 		if _, ok := sources[name]; !ok {
 			continue
 		}
@@ -3326,7 +3328,7 @@ func TestUpdatePhysicalObservationReachability(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			ended := referencesEnding(sources, row.ending)
 			references, effects := updateProgressObservationReferences(t, ended, root)
-			for _, reader := range []string{"projectUpdateDisposal", "readPhysicalUpdateMoveTicket", "observeUpdateRecoverySource", "readUpdatePostgresStopState", "readUpdateFinalSQL", "readUpdateCustody", "currentUpdateReference"} {
+			for _, reader := range []string{"projectUpdateDisposal", "readPhysicalUpdateMoveTicket", "observeUpdateRecoverySource", "readUpdatePostgresStopState", "readUpdateFinalSQL", "readUpdateCustody", "currentUpdateReference", "readUpdatePhysicalReserve", "observeReserve"} {
 				if !references[reader] {
 					t.Errorf("physical observation must reach %s", reader)
 				}

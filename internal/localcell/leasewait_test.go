@@ -227,6 +227,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*updateCommandScope).readCommandSwitch", "(updateStore).readCommandSwitchPreparation",
 	"(*updateDisposalSession).readUpdatePhysicalData", "(*updateDisposalSession).readUpdatePhysicalLayout", "(*updateDisposalSession).readUpdatePhysicalCandidate",
 	"(*updateDisposalSession).readUpdatePhysicalSQL", "(*updateDisposalSession).readUpdatePhysicalSettings", "(*updateDisposalSession).readUpdatePhysicalReference",
+	"(updateStore).readUpdatePhysicalReserve",
 	"(*startingUpdateHold).RevalidateInstallation", "(*startingUpdateHold).RevalidateHostSession",
 	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume", "(*updateCommandScope).readCommandTargetVersions", "(*updateCommandScope).useCommandTarget",
 	"(*updateCommandScope).readUpdateSource",
@@ -702,13 +703,14 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_copy_port_linux.go:(*updateCommandScope).startCommandCopy":           "appendUpdateProgress readCommandCopyEvent withCommandRead",
 
 	leaseWaitPhysicalFile + ":(*updateCommandScope).readCommandPhysical":            "observeCommandPhysical withCommandRead",
-	leaseWaitPhysicalFile + ":(*updateCommandScope).observeCommandPhysical":         "readClosedUpdateDirection readUpdateAttemptsWith readUpdateOpening readUpdateOpening readUpdatePhysicalData readUpdatePhysicalTerminal settleUpdateProgress updatePrivatePGOrigin withUpdateOperation",
+	leaseWaitPhysicalFile + ":(*updateCommandScope).observeCommandPhysical":         "readClosedUpdateDirection readUpdateAttemptsWith readUpdateOpening readUpdateOpening readUpdatePhysicalData readUpdatePhysicalReserve readUpdatePhysicalTerminal settleUpdateProgress updatePrivatePGOrigin withUpdateOperation",
 	leaseWaitPhysicalFile + ":(*updateCommandScope).readClosedUpdateDirection":      "readUpdatePreparationSet readUpdateTerminal settleUpdateProgress",
 	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalTerminal":  "readUpdateTerminal",
 	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalData":      "readPhysicalUpdateMoveTicket readUpdatePhysicalCandidate readUpdatePhysicalLayout readUpdatePhysicalReference readUpdatePhysicalSQL readUpdatePhysicalSettings readUpdatePreparationSet",
 	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalCandidate": "readUpdatePostgresStopState",
 	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalSQL":       "readUpdateFinalSQL",
 	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalReference": "currentUpdateReference",
+	leaseWaitPhysicalFile + ":(updateStore).readUpdatePhysicalReserve":              "checkUpdateStore useUpdateReserve",
 
 	"update_recovery_source_linux.go:(*updateCommandScope).readUpdateRecoverySource":          "withCommandRead withUpdateOperation",
 	"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource":    "observeUpdateStoppedProcesses readMaintenanceFence readUpdatePreparationSet readUpdateTerminal",

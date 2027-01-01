@@ -430,7 +430,7 @@ func TestCommandUpdateNormalize(t *testing.T) {
 			if local.ReadPhysical == nil {
 				t.Fatal("command port has no physical reader")
 			}
-			physical, err := local.ReadPhysical(ctx, subject, update.NextIntent)
+			physical, err := local.ReadPhysical(ctx, subject, update.NextIntent, port.Shortage{Bytes: 1})
 			updateHoldCheck(t, err)
 			want := port.Physical{Facts: update.NextFacts{Mark: update.NextAbsent, Prefix: update.NextExact,
 				Suffix: update.NextAbsent, Operation: update.NextOpen, Fence: update.NextFenceExact, Events: 1}}

@@ -709,7 +709,7 @@ func TestStartingUpdateNormalizeOpening(t *testing.T) {
 					if recovery.ReadPhysical == nil {
 						t.Fatal("starting port has no physical reader")
 					}
-					physical, err := recovery.ReadPhysical(ctx, subject, update.NextUntouched)
+					physical, err := recovery.ReadPhysical(ctx, subject, update.NextUntouched, port.Shortage{})
 					updateHoldCheck(t, err)
 					want := port.Physical{Facts: update.NextFacts{Mark: update.NextAbsent, Prefix: update.NextPending,
 						Suffix: update.NextAbsent, Operation: update.NextOpen, Fence: update.NextFenceAbsent, Events: 1}}
@@ -759,7 +759,7 @@ func TestStartingUpdateNormalizeOpening(t *testing.T) {
 						t.Fatal("starting normalization changed the protected event or proof")
 					}
 				} else {
-					physical, err := recovery.ReadPhysical(ctx, subject, update.NextUntouched)
+					physical, err := recovery.ReadPhysical(ctx, subject, update.NextUntouched, port.Shortage{})
 					updateHoldCheck(t, err)
 					if physical.Facts.Prefix != update.NextExact || physical.Facts.Fence != update.NextFenceExact || physical.Facts.Events != 1 ||
 						physical.Facts.Abort != update.NextAbsent || physical.Facts.Disposal != update.NextNoDisposal {
@@ -773,7 +773,7 @@ func TestStartingUpdateNormalizeOpening(t *testing.T) {
 				t.Fatal("copied normalization member survived the starting callback")
 			}
 			if !row.torn {
-				if got, err := saved.ReadPhysical(ctx, subject, update.NextUntouched); err != errUpdateCommandUnavailable || got != (port.Physical{}) {
+				if got, err := saved.ReadPhysical(ctx, subject, update.NextUntouched, port.Shortage{}); err != errUpdateCommandUnavailable || got != (port.Physical{}) {
 					t.Fatal("copied physical reader survived the starting callback")
 				}
 			}

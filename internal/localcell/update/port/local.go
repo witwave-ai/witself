@@ -56,10 +56,19 @@ type Opening struct {
 	Closed, Changed      bool
 }
 
+// Shortage reports the bytes and inodes still needed by a settlement step.
+// Zero means no shortage was reported. First return all working space, then
+// release settlement pieces for what is still missing. Release nothing unless
+// the reserve covers the whole need.
+type Shortage struct {
+	Bytes, Inodes uint64
+}
+
 // Physical is the held reading of the update's local facts.
 type Physical struct {
 	Facts update.NextFacts
 	Cause error // The first error from a single reader, for reporting only.
+	Short bool  // The reported shortage exceeds this operation's remaining reserve.
 }
 
 // Switch holds what one open update recorded about its two journal replacements.

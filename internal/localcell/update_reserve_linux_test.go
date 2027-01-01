@@ -20,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
 
 func updateReserveTestVolume(t *testing.T) string {
@@ -195,6 +196,173 @@ func (f *updateReserveTestFixture) fresh(t *testing.T) {
 
 func (f updateReserveTestFixture) create(ctx context.Context) error {
 	return f.store.createUpdateReserve(ctx, f.key, f.block, 3*f.block, 2*updateReserveTestPieces*f.block)
+}
+
+func (f updateReserveTestFixture) physicalReserve(ctx context.Context, t *testing.T, shortage port.Shortage) (update.NextProof, bool, error) {
+	t.Helper()
+	var fact update.NextProof
+	var short bool
+	var cause error
+	updateHoldCheck(t, f.store.withUpdateOperation(t.Context(), f.key, func(parent *os.File, prep updatePreparation) error {
+		fact, short, cause = f.store.readUpdatePhysicalReserve(ctx, f.key, parent, prep, shortage)
+		return nil
+	}))
+	return fact, short, cause
+}
+
+func TestUpdatePhysicalReserveShortages(t *testing.T) {
+	for _, state := range []struct {
+		name                  string
+		create                bool
+		proof                 update.NextProof
+		workingBlocks, pieces uint64
+		prepare               func(*testing.T, updateReserveTestFixture)
+	}{
+		{name: "absent", proof: update.NextAbsent},
+		{name: "whole", create: true, proof: update.NextExact, workingBlocks: 3, pieces: updateReserveTestPieces},
+		{name: "working_partly_returned", create: true, proof: update.NextExact, workingBlocks: 2, pieces: updateReserveTestPieces},
+		{name: "working_fully_returned", create: true, proof: update.NextExact, pieces: updateReserveTestPieces},
+		{name: "some_pieces_gone", create: true, proof: update.NextExact, pieces: updateReserveTestPieces - 2},
+		{name: "all_pieces_gone", create: true, proof: update.NextExact},
+		{name: "empty_folder", proof: update.NextExact, prepare: func(t *testing.T, f updateReserveTestFixture) {
+			updateHoldCheck(t, os.Mkdir(f.dir, 0o700))
+		}},
+		{name: "unfinished_ledger", proof: update.NextExact, prepare: func(t *testing.T, f updateReserveTestFixture) {
+			updateReserveInterrupt(t, "record-sync", 1, func() error { return f.create(t.Context()) })
+		}},
+	} {
+		t.Run(state.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+			if state.create {
+				updateHoldCheck(t, f.create(ctx))
+				updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, (3-state.workingBlocks)*f.block))
+				if removed := updateReserveTestPieces - state.pieces; removed != 0 {
+					updateHoldCheck(t, f.store.releaseUpdateReserve(ctx, f.key, updateReserveForward, 2*removed*f.block, removed))
+				}
+			}
+			if state.prepare != nil {
+				state.prepare(t, f)
+				f.fresh(t)
+			}
+			capacity := port.Shortage{Bytes: (state.workingBlocks + 2*state.pieces) * f.block, Inodes: state.pieces}
+			exact := state.proof
+			if capacity != (port.Shortage{}) {
+				exact = update.NextPending
+			}
+			byteOver := port.Shortage{Bytes: capacity.Bytes + 1, Inodes: capacity.Inodes}
+			inodeOver := port.Shortage{Bytes: capacity.Bytes, Inodes: capacity.Inodes + 1}
+			before := updateHoldTree(t, f.store.cell)
+			for _, row := range []struct {
+				name     string
+				shortage port.Shortage
+				want     update.NextProof
+				short    bool
+			}{
+				{"none", port.Shortage{}, state.proof, false},
+				{"exact", capacity, exact, false},
+				{"byte_over", byteOver, state.proof, true},
+				{"inode_over", inodeOver, state.proof, true},
+			} {
+				t.Run(row.name, func(t *testing.T) {
+					updateReserveTestHook(t, func(effect string) error {
+						t.Fatalf("physical reserve read reached %s", effect)
+						return unix.EIO
+					})
+					got, short, err := f.physicalReserve(ctx, t, row.shortage)
+					if err != nil || got != row.want || short != row.short {
+						t.Fatalf("reserve for %+v = (%v, %t, %v), want (%v, %t, nil)", row.shortage, got, short, err, row.want, row.short)
+					}
+				})
+			}
+			updateHoldUnchanged(t, f.store.cell, before)
+			if !state.create {
+				return // No finished ledger to release from.
+			}
+			updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, 3*f.block))
+			working := state.workingBlocks * f.block
+			release := func(need port.Shortage) error {
+				return f.store.releaseUpdateReserve(ctx, f.key, updateReserveForward, need.Bytes-min(working, need.Bytes), need.Inodes)
+			}
+			for _, need := range []port.Shortage{byteOver, inodeOver} {
+				before := updateHoldTree(t, f.store.cell)
+				if err := release(need); !errors.Is(err, errUpdateReserveInsufficient) {
+					t.Fatalf("release for %+v = %v, want insufficient reserve", need, err)
+				}
+				updateHoldUnchanged(t, f.store.cell, before)
+			}
+			updateHoldCheck(t, release(capacity))
+			if !f.hasReleased(f.checkDiskState(t), updateReserveTestPieces, 0) {
+				t.Fatal("release of the exact remainder did not leave an empty working file and no settlement pieces")
+			}
+		})
+	}
+}
+
+func TestUpdatePhysicalReserveFileAccess(t *testing.T) {
+	ctx := t.Context()
+	f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+	updateHoldCheck(t, f.create(ctx))
+	updateHoldCheck(t, updateCopyTestHooks(nil, func(effect string) error {
+		t.Fatalf("reserve observation reached %s", effect)
+		return unix.EIO
+	}, func() error {
+		return f.store.withUpdateOperation(ctx, f.key, func(parent *os.File, prep updatePreparation) error {
+			return f.store.useUpdateReserve(ctx, f.key, parent, prep, false, func(session *updateReserveSession, _ updateReserveState) error {
+				file := session.pinned[updateReserveWorkingName]
+				if file == nil {
+					t.Fatal("working file was not pinned")
+				}
+				flags, err := unix.FcntlInt(file.Fd(), unix.F_GETFL, 0)
+				updateHoldCheck(t, err)
+				if flags&unix.O_ACCMODE != unix.O_RDONLY {
+					t.Fatal("reserve observation pinned the working file for writing")
+				}
+				return nil
+			})
+		})
+	}))
+	// SPACEPLAN1 opens a writable descriptor for the truncation itself.
+	if err := f.store.shrinkUpdateReserve(ctx, f.key, f.block); err != nil {
+		t.Fatalf("working return could not truncate the reserve: %v", err)
+	}
+	if !f.hasReleased(f.checkDiskState(t), 0, 2*f.block) {
+		t.Fatal("working return did not truncate the reserved extent")
+	}
+}
+
+func TestUpdatePhysicalReserveUnread(t *testing.T) {
+	for _, name := range []string{"ended_context", "lost_hold", "operation_without_extents"} {
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
+			ctx := t.Context()
+			updateReserveTestHook(t, func(effect string) error {
+				t.Fatalf("unread reserve reached %s", effect)
+				return unix.EIO
+			})
+			updateHoldCheck(t, f.store.withUpdateOperation(ctx, f.key, func(parent *os.File, prep updatePreparation) error {
+				readCtx := ctx
+				var want error
+				switch name {
+				case "ended_context":
+					var cancel context.CancelFunc
+					readCtx, cancel = context.WithCancel(ctx)
+					cancel()
+					want = context.Canceled
+				case "lost_hold":
+					f.store.installation = updateStoreTestInstallation(func(context.Context, string) error { return errUpdateStoreScope })
+				case "operation_without_extents":
+					clearUpdateReserveTestOperationExtents(t, parent)
+					want = errUpdateReserveUnsupported
+				}
+				got, short, err := f.store.readUpdatePhysicalReserve(readCtx, f.key, parent, prep, port.Shortage{Bytes: 1, Inodes: 1})
+				if err == nil || want != nil && !errors.Is(err, want) || got != 0 || short {
+					t.Fatalf("unproved reserve = (%v, %t, %v), want unread with a cause", got, short, err)
+				}
+				return nil
+			}))
+		})
+	}
 }
 
 func TestUpdateBudgetRemainingWork(t *testing.T) {
@@ -875,6 +1043,7 @@ func TestUpdateReserveInvalidEntries(t *testing.T) {
 				t.Fatalf("invalid reserve reached %s", effect)
 				return unix.EIO
 			})
+			requireInvalidPhysicalReserve(t, f)
 			if err := f.store.disposeUpdateReserve(t.Context(), f.key); err == nil {
 				t.Fatal("disposal accepted an invalid reserve")
 			}
@@ -904,11 +1073,20 @@ func TestUpdateReserveInvalidEntries(t *testing.T) {
 			if got, err := f.store.readUpdateReserve(t.Context(), f.key); got.phase != updateReserveInvalid || err == nil {
 				t.Fatal("reader accepted the corrupted reserve record")
 			}
+			requireInvalidPhysicalReserve(t, f)
 		})
 	}
 	t.Run("missing_preparation", func(t *testing.T) {
 		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
-		updateHoldCheck(t, os.Remove(filepath.Join(filepath.Dir(f.dir), "preparation.json")))
+		ctx := t.Context()
+		updateHoldCheck(t, f.store.withUpdateOperation(ctx, f.key, func(parent *os.File, prep updatePreparation) error {
+			updateHoldCheck(t, os.Remove(filepath.Join(filepath.Dir(f.dir), "preparation.json")))
+			got, short, err := f.store.readUpdatePhysicalReserve(ctx, f.key, parent, prep, port.Shortage{Bytes: 1})
+			if got != update.NextOther || short || err != errUpdateReserveInvalid {
+				t.Fatalf("lost preparation in a held reserve = (%v, %t, %v), want other with the reserve cause", got, short, err)
+			}
+			return nil
+		}))
 		if err := f.create(t.Context()); err == nil {
 			t.Fatal("reserve creation accepted an operation without durable preparation")
 		}
@@ -916,6 +1094,16 @@ func TestUpdateReserveInvalidEntries(t *testing.T) {
 			t.Fatal("reserve creation wrote before proving its operation")
 		}
 	})
+}
+
+func requireInvalidPhysicalReserve(t *testing.T, f updateReserveTestFixture) {
+	t.Helper()
+	for _, shortage := range []port.Shortage{{}, {Bytes: 1, Inodes: 1}} {
+		got, short, err := f.physicalReserve(t.Context(), t, shortage)
+		if got != update.NextOther || short || err != errUpdateReserveInvalid {
+			t.Fatalf("invalid reserve for %+v = (%v, %t, %v), want other with the reserve cause", shortage, got, short, err)
+		}
+	}
 }
 
 func TestUpdateReservePartialRecordAndAllocation(t *testing.T) {
@@ -1419,20 +1607,24 @@ func TestUpdateReservePinnedMembers(t *testing.T) {
 	})
 }
 
+func clearUpdateReserveTestOperationExtents(t *testing.T, parent *os.File) {
+	t.Helper()
+	fd := int(parent.Fd())
+	flags, err := unix.IoctlGetUint32(fd, unix.FS_IOC_GETFLAGS)
+	updateHoldCheck(t, err)
+	if flags&drillExtentInodeFlag == 0 {
+		t.Fatal("reserve fixture operation did not begin with extents enabled")
+	}
+	updateHoldCheck(t, unix.IoctlSetPointerInt(fd, unix.FS_IOC_SETFLAGS, int(flags&^drillExtentInodeFlag)))
+}
+
 func TestUpdateReserveUnsupportedVolume(t *testing.T) {
 	t.Run("operation_without_extents", func(t *testing.T) {
 		f := newUpdateReserveTestFixture(t, newUpdateStoreFixture(t))
 		parent, err := os.Open(filepath.Dir(f.dir))
 		updateHoldCheck(t, err)
 		defer func() { updateHoldCheck(t, parent.Close()) }()
-		fd := int(parent.Fd())
-		flags, err := unix.IoctlGetUint32(fd, unix.FS_IOC_GETFLAGS)
-		updateHoldCheck(t, err)
-		const extent = 0x80000
-		if flags&extent == 0 {
-			t.Fatal("reserve fixture operation did not begin with extents enabled")
-		}
-		updateHoldCheck(t, unix.IoctlSetPointerInt(fd, unix.FS_IOC_SETFLAGS, int(flags&^extent)))
+		clearUpdateReserveTestOperationExtents(t, parent)
 		updateReserveTestHook(t, func(effect string) error {
 			t.Fatalf("unsupported operation entered filesystem effect %s", effect)
 			return unix.EIO

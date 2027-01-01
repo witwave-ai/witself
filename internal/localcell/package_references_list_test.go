@@ -137,7 +137,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*Cell).HoldUpdate (*Cell).HoldUpdateForStart (*Cell).holdUpdate
 (*Cell).WithCommandUpdate (*Cell).WithStartingUpdate (*Cell).withUpdateStore (*updateCommandScope).checkCommandScope (*updateCommandScope).withCommandRead
 (*Cell).readUpdateOpening (*updateCommandScope).normalizeCommandOpening (*updateCommandScope).settleCommandOpening updateOpeningObservation updateOpeningReceipts
-(*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical
+(*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical (updateStore).readUpdatePhysicalReserve
 (*updateCommandScope).readCommandSwitch (updateStore).readCommandSwitchPreparation commandSwitch updateSwitchLater
 (updateStore).readPhysicalUpdateMoveTicket (updateStore).readUpdatePostgresStopState
 (*startingUpdateHold).RevalidateInstallation (*startingUpdateHold).RevalidateHostSession (updateStore).checkStartingHold
@@ -1173,7 +1173,7 @@ update_plan.go
 	decodeUpdatePlan (updatePlan).updatePlanBytes
 update_physical_read_linux.go
 	import context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os
-	(*updateCommandScope).observeCommandPhysical (*Cell).readUpdateOpening x2 (*Cell).settleUpdateProgress (*updateDisposalSession).disposalHeld (*updateDisposalSession).projectUpdateDisposal (updateStore).readUpdateAttemptsWith (updateStore).updatePrivatePGOrigin (updateStore).withUpdateOperation updateTxnScan
+	(*updateCommandScope).observeCommandPhysical (*Cell).readUpdateOpening x2 (*Cell).settleUpdateProgress (*updateDisposalSession).disposalHeld (*updateDisposalSession).projectUpdateDisposal (updateStore).readUpdateAttemptsWith (updateStore).readUpdatePhysicalReserve (updateStore).updatePrivatePGOrigin (updateStore).withUpdateOperation updateTxnScan
 	(*updateCommandScope).readClosedUpdateDirection (*Cell).settleUpdateProgress (updateStore).readUpdatePreparationSet readUpdateTerminal updateOpeningObservation
 	(*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical (*updateCommandScope).withCommandRead
 	(*updateDisposalSession).readUpdatePhysicalTerminal readUpdateTerminal statUpdateDisposal
@@ -1183,6 +1183,7 @@ update_physical_read_linux.go
 	(*updateDisposalSession).readUpdatePhysicalSQL (*updateDisposalSession).disposalHeld (updateStore).readUpdateFinalSQL updateTicketSQLTargetMatches
 	(*updateDisposalSession).readUpdatePhysicalSettings openUpdateLandDir readUpdateCustody
 	(*updateDisposalSession).readUpdatePhysicalReference (*updateDisposalSession).disposalHeld (updateStore).currentUpdateReference
+	(updateStore).readUpdatePhysicalReserve (updateStore).checkUpdateStore (updateStore).useUpdateReserve
 	updatePhysicalPrograms updatePGPermitRole
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync

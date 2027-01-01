@@ -14,7 +14,7 @@ func TestPortRecoveryDeclarations(t *testing.T) {
 		"Versions": {"struct", "PostgreSQL string", "Server string", "Worker string"},
 		"Recovery": {"struct", "ReadPrefix func(context.Context) (Prefix, error)",
 			"Normalize func(context.Context, Subject) (Opening, error)",
-			"ReadPhysical func(context.Context, Subject, update.NextSelection) (Physical, error)",
+			"ReadPhysical func(context.Context, Subject, update.NextSelection, Shortage) (Physical, error)",
 			"ReadTargetVersions func(context.Context) (Versions, error)", "UseTarget func(context.Context, Target) error"},
 	})
 }

@@ -2185,7 +2185,6 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"update_cold_linux.go:readUpdateColdPGTree:pgControlData":          2,
 		"update_postgres_linux.go:checkUpdatePGControl:pgControlData":      1,
 		"update_postgres_linux.go:checkUpdatePGCopy:pgControlData":         1,
-		"update_pgstop_linux.go:readStoppedUpdatePostgres:pgControlData":   1,
 
 		"update_target_linux.go:withUpdateTargetPostgres:checkpointContextReader": 1,
 	}

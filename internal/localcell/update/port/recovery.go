@@ -41,7 +41,7 @@ type Recovery struct {
 	Normalize func(context.Context, Subject) (Opening, error)
 	// An error of the call means that the whole reading failed and there are no facts.
 	// A single fact that could not be read is no error of the call.
-	ReadPhysical       func(context.Context, Subject, update.NextSelection) (Physical, error)
+	ReadPhysical       func(context.Context, Subject, update.NextSelection, Shortage) (Physical, error)
 	ReadTargetVersions func(context.Context) (Versions, error)
 	// UseTarget is called once per scope before the first private start. The same
 	// four values may be passed again. The version lines may all be empty until

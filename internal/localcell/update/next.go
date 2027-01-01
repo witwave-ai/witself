@@ -297,7 +297,11 @@ func (f NextFacts) nextSettlement(count int, forward bool) (NextStep, NextReason
 		want, publish = NextResult, NextPublishForwardTerminal
 	}
 	closing := f.Fence == NextUnlinkUnsynced || f.Fence == NextUnlinked
-	projection, projectionReason := f.nextProjectionValidity()
+	names := f
+	if f.Entry == NextMissingVersion && f.Asker == NextCommand {
+		names.Entry = want // 38b: the command writes it in the last stage.
+	}
+	projection, projectionReason := names.nextProjectionValidity()
 	step, reason := nextFirst(
 		nextRule{f.Admission == 0, NextUnfinished, nextAdmission}, // 49, 51
 		nextRule{f.Admission != NextExact, NextHold, nextAdmission},
@@ -307,6 +311,7 @@ func (f NextFacts) nextSettlement(count int, forward bool) (NextStep, NextReason
 		nextRule{!forward && f.Abort != NextExact && (f.Abort != NextAbsent || terminal == NextExact || f.Disposal != NextNoDisposal), NextHold, nextDirection},
 		nextRule{f.Disposal == NextDisposalOther, NextHold, nextDisposal},
 		nextRule{closing && terminal != NextExact || forward && terminal == NextExact && count != 18, NextHold, nextTerminal},
+		nextRule{f.Entry == NextMissingVersion && f.Asker == "", NextUnfinished, nextAsker},
 		nextRule{projection != NextDone, projection, projectionReason},
 		nextRule{f.Reserve == 0, NextUnfinished, nextReserve}, // 49f
 		nextRule{f.Reserve == NextPending, NextReleaseReserve, nextReserve},

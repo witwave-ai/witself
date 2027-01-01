@@ -14,6 +14,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
+	"golang.org/x/sys/unix"
 )
 
 func physicalTestQuiet(t *testing.T, s *updateCommandScope) port.Subject {
@@ -30,12 +31,12 @@ func physicalTestQuiet(t *testing.T, s *updateCommandScope) port.Subject {
 	return port.Subject{}
 }
 
-func physicalTestObserve(t *testing.T, s *updateCommandScope, subject port.Subject, selection update.NextSelection, census processCensusReader) (port.Physical, error) {
+func physicalTestObserve(t *testing.T, s *updateCommandScope, subject port.Subject, selection update.NextSelection, shortage port.Shortage, census processCensusReader) (port.Physical, error) {
 	t.Helper()
 	var got port.Physical
 	err := s.withCommandRead(s.ctx, func() error {
 		var err error
-		got, err = s.observeCommandPhysical(s.ctx, subject, selection, census)
+		got, err = s.observeCommandPhysical(s.ctx, subject, selection, shortage, census)
 		return err
 	})
 	return got, err
@@ -57,12 +58,12 @@ func physicalTestSyncs(t *testing.T) (*normalizeSyncCounts, *int) {
 	return counts, effects
 }
 
-func physicalTestAssert(t *testing.T, s *updateCommandScope, subject port.Subject, selection update.NextSelection, census processCensusReader,
+func physicalTestAssert(t *testing.T, s *updateCommandScope, subject port.Subject, selection update.NextSelection, shortage port.Shortage, census processCensusReader,
 	want port.Physical, wantSyncs normalizeSyncCounts) port.Physical {
 	t.Helper()
 	before := updateHoldTree(t, s.store.cell)
 	counts, effects := physicalTestSyncs(t)
-	got, err := physicalTestObserve(t, s, subject, selection, census)
+	got, err := physicalTestObserve(t, s, subject, selection, shortage, census)
 	if *counts != wantSyncs || *effects != 0 {
 		t.Fatalf("physical reading synced %+v with %d decision effects, want %+v and zero", *counts, *effects, wantSyncs)
 	}
@@ -79,6 +80,30 @@ func physicalTestOpen(events int, fence update.NextFence) update.NextFacts {
 		Mark: update.NextAbsent, Prefix: update.NextExact, Suffix: update.NextAbsent,
 		Operation: update.NextOpen, Fence: fence, Events: update.NextCount(events + 1),
 	}
+}
+
+func physicalTestAbsentReserve(t *testing.T, s *updateCommandScope, dir string, want port.Physical) port.Physical {
+	t.Helper()
+	parent, err := os.Open(dir)
+	updateHoldCheck(t, err)
+	defer func() { updateHoldCheck(t, parent.Close()) }()
+	block, err := updateReserveVolume(parent)
+	if err != nil {
+		if want.Cause == nil {
+			want.Cause = err
+		}
+		return want
+	}
+	_, plan, err := s.store.readUpdatePreparationSet(s.ctx, dir)
+	updateHoldCheck(t, err)
+	want.Facts.Reserve = update.NextAbsent
+	if plan.ReserveBlockSize != block {
+		want.Facts.Reserve = update.NextOther
+		if want.Cause == nil {
+			want.Cause = errUpdateReserveInvalid
+		}
+	}
+	return want
 }
 
 func TestReadUpdatePhysicalFrame(t *testing.T) {
@@ -146,7 +171,7 @@ func TestReadUpdatePhysicalFrame(t *testing.T) {
 					selection = update.NextOtherSelection
 				}
 			}
-			physicalTestAssert(t, s, subject, selection, f.proc, port.Physical{Facts: want}, normalizeSyncCounts{})
+			physicalTestAssert(t, s, subject, selection, port.Shortage{}, f.proc, port.Physical{Facts: want}, normalizeSyncCounts{})
 		})
 	}
 }
@@ -166,7 +191,7 @@ func TestReadUpdatePhysicalSubject(t *testing.T) {
 			}
 			before := updateHoldTree(t, f.cell)
 			counts, effects := physicalTestSyncs(t)
-			got, err := physicalTestObserve(t, s, wrong, update.NextUntouched, f.proc)
+			got, err := physicalTestObserve(t, s, wrong, update.NextUntouched, port.Shortage{}, f.proc)
 			if *counts != (normalizeSyncCounts{}) || *effects != 0 {
 				t.Fatal("reading synced the log before refusing a mismatched subject")
 			}
@@ -222,7 +247,59 @@ func TestReadUpdatePhysicalQuietOpen(t *testing.T) {
 			want.TerminalAbort, want.TerminalForward = update.NextAbsent, update.NextAbsent
 			want.Programs = row.programs
 			cause := physicalTestPlaceholderData(&want, row.selection)
-			physicalTestAssert(t, s, subject, row.selection, f.proc, port.Physical{Facts: want, Cause: cause}, normalizeSyncCounts{file: 1, journal: 1})
+			physicalTestAssert(t, s, subject, row.selection, port.Shortage{}, f.proc,
+				physicalTestAbsentReserve(t, s, f.dir, port.Physical{Facts: want, Cause: cause}), normalizeSyncCounts{file: 1, journal: 1})
+		})
+	}
+}
+
+func TestReadUpdatePhysicalReserveThroughEntrance(t *testing.T) {
+	var volume unix.Statfs_t
+	updateHoldCheck(t, unix.Statfs(t.TempDir(), &volume))
+	if volume.Type != unix.EXT4_SUPER_MAGIC {
+		t.Skip("physical reserve fixture needs ext4 temporary storage")
+	}
+	f := newDisposalFixtureFromCopy(t, newUpdateCopyTestFixture(t, nil, updateCopyTestWorking))
+	updateHoldCheck(t, os.Remove(f.store.cell.path("journal", "maintenance.json")))
+	s := normalizeTestScope(t, f.store)
+	subject := physicalTestQuiet(t, s)
+	for _, row := range []struct {
+		name     string
+		shortage port.Shortage
+		reserve  update.NextProof
+		short    bool
+		step     update.NextStep
+		cause    error
+	}{
+		{"no_shortage", port.Shortage{}, update.NextExact, false, update.NextRecordAbort, nil},
+		{"covered_shortage", port.Shortage{Bytes: f.block, Inodes: 1}, update.NextPending, false, update.NextReleaseReserve, nil},
+		{"uncovered_shortage", port.Shortage{Inodes: update.ReservePieces + 1}, update.NextExact, true, update.NextRecordAbort, nil},
+		{"invalid_reserve", port.Shortage{Bytes: 1}, update.NextOther, false, update.NextHold, errUpdateReserveInvalid},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if row.cause != nil {
+				updateHoldCheck(t, os.Chmod(filepath.Join(filepath.Dir(f.copyDir), "reserve"), 0o755))
+			}
+			before := updateHoldTree(t, f.store.cell)
+			counts, effects := physicalTestSyncs(t)
+			got, err := s.readCommandPhysical(s.ctx, subject, update.NextUntouched, row.shortage)
+			updateHoldCheck(t, err)
+			if got.Facts.Reserve != row.reserve || got.Short != row.short || got.Cause != row.cause {
+				t.Fatalf("entrance read reserve %d, short %t, cause %v; want reserve %d, short %t, cause %v",
+					got.Facts.Reserve, got.Short, got.Cause, row.reserve, row.short, row.cause)
+			}
+			if *counts != (normalizeSyncCounts{file: 1, journal: 1}) || *effects != 0 {
+				t.Fatalf("physical reading synced %+v with %d decision effects, want one log sync, one journal sync and zero decision effects", *counts, *effects)
+			}
+			facts := got.Facts
+			facts.Selection, facts.Admission, facts.Asker = update.NextUntouched, update.NextExact, update.NextCommand
+			facts.Entry, facts.Binding = update.NextOriginal, update.NextNotApplicable
+			facts.Layout, facts.Manifest = update.NextSourceLayout, update.NextOriginal
+			facts.Reference, facts.ReferenceDurable = update.NextOriginal, update.NextExact
+			if step, reason := update.NextUpdateStep(facts); step != row.step {
+				t.Fatalf("shortage judged %d with reason %q, want %d", step, reason, row.step)
+			}
+			updateHoldUnchanged(t, f.store.cell, before)
 		})
 	}
 }
@@ -267,7 +344,7 @@ func TestReadUpdatePhysicalReopens(t *testing.T) {
 				}
 				return realSync(file)
 			}
-			got, err := physicalTestObserve(t, s, subject, update.NextUntouched, f.proc)
+			got, err := physicalTestObserve(t, s, subject, update.NextUntouched, port.Shortage{}, f.proc)
 			if !cut || err == nil || got != (port.Physical{}) {
 				t.Fatal("a changed opening did not return an error and zero facts after the sync seam")
 			}
@@ -309,13 +386,13 @@ func TestReadUpdatePhysicalDirectionContradictions(t *testing.T) {
 			want.TerminalAbort, want.TerminalForward = row.terminalAbort, row.terminalCommit
 			want.Programs = update.NextDeparted
 			cause := physicalTestPlaceholderData(&want, row.selection)
-			physical := physicalTestAssert(t, s, subject, row.selection, newUpdateAttemptCensus(t),
-				port.Physical{Facts: want, Cause: cause}, normalizeSyncCounts{file: 1, journal: 1})
+			physical := physicalTestAssert(t, s, subject, row.selection, port.Shortage{}, newUpdateAttemptCensus(t),
+				physicalTestAbsentReserve(t, s, f.dir, port.Physical{Facts: want, Cause: cause}), normalizeSyncCounts{file: 1, journal: 1})
 			if row.selection == update.NextDiscarded {
 				return
 			}
 			facts := physical.Facts
-			facts.Selection, facts.Admission, facts.Reserve = row.selection, update.NextExact, update.NextAbsent
+			facts.Selection, facts.Admission = row.selection, update.NextExact
 			facts.Entry, facts.Binding, facts.Asker = update.NextResult, update.NextResult, update.NextCommand
 			facts.Candidate, facts.SQL, facts.Settings, facts.Ticket = update.NextClean, update.NextExact, update.NextExact, update.NextExact
 			facts.Layout, facts.LayoutDurable = update.NextSecondMove, update.NextExact
@@ -368,7 +445,8 @@ func TestReadUpdatePhysicalClosed(t *testing.T) {
 			}}
 			assert := func(t *testing.T) {
 				t.Helper()
-				physicalTestAssert(t, s, subject, update.NextCommit, newUpdateAttemptCensus(t), want, normalizeSyncCounts{file: 1, journal: 1})
+				physicalTestAssert(t, s, subject, update.NextCommit, port.Shortage{Bytes: 1, Inodes: 1}, newUpdateAttemptCensus(t),
+					want, normalizeSyncCounts{file: 1, journal: 1})
 			}
 			t.Run("plain", assert)
 			t.Run("damaged_abort", func(t *testing.T) {
@@ -437,7 +515,7 @@ func TestReadUpdatePhysicalClosedWithFence(t *testing.T) {
 	s := normalizeTestScope(t, f.updateStore)
 	subject := physicalTestQuiet(t, s)
 	want := port.Physical{Facts: update.NextFacts{Mark: update.NextAbsent, Prefix: update.NextPending, Fence: update.NextFenceForeign}}
-	physicalTestAssert(t, s, subject, update.NextUntouched, newUpdateAttemptCensus(t), want, normalizeSyncCounts{})
+	physicalTestAssert(t, s, subject, update.NextUntouched, port.Shortage{}, newUpdateAttemptCensus(t), want, normalizeSyncCounts{})
 	if step, _ := update.NextUpdateStep(want.Facts); step != update.NextUnfinished {
 		t.Fatalf("a fence beside the closed line decided %d, want unfinished", step)
 	}
@@ -523,13 +601,14 @@ func TestReadUpdatePhysicalPrograms(t *testing.T) {
 			want.TerminalAbort, want.TerminalForward = update.NextAbsent, update.NextAbsent
 			want.Programs = row.programs
 			cause := physicalTestPlaceholderData(&want, row.selection)
-			physicalTestAssert(t, s, subject, row.selection, f.fake, port.Physical{Facts: want, Cause: cause}, normalizeSyncCounts{file: 1, journal: 1})
+			physicalTestAssert(t, s, subject, row.selection, port.Shortage{}, f.fake,
+				physicalTestAbsentReserve(t, s, f.dir, port.Physical{Facts: want, Cause: cause}), normalizeSyncCounts{file: 1, journal: 1})
 		})
 	}
 }
 
 func TestReadUpdatePhysicalReaderFailure(t *testing.T) {
-	for _, row := range []string{"permit_only", "permit_and_disposal"} {
+	for _, row := range []string{"permit_only", "permit_and_disposal", "permit_and_reserve"} {
 		t.Run(row, func(t *testing.T) {
 			f := newUpdateAttemptFixture(t, 16)
 			f.required(4)
@@ -547,8 +626,15 @@ func TestReadUpdatePhysicalReaderFailure(t *testing.T) {
 			}
 			want.TerminalAbort, want.TerminalForward = update.NextAbsent, update.NextAbsent
 			_ = physicalTestPlaceholderData(&want, update.NextDiscarded)
-			physicalTestAssert(t, s, subject, update.NextDiscarded, f.proc,
-				port.Physical{Facts: want, Cause: errUpdateStoreRecord}, normalizeSyncCounts{file: 1, journal: 1})
+			physical := physicalTestAbsentReserve(t, s, f.dir, port.Physical{Facts: want, Cause: errUpdateStoreRecord})
+			if row == "permit_and_reserve" {
+				updateHoldCheck(t, os.WriteFile(filepath.Join(f.dir, "reserve"), []byte("foreign"), 0o600))
+				if physical.Facts.Reserve == update.NextAbsent {
+					physical.Facts.Reserve = update.NextOther
+				}
+			}
+			physicalTestAssert(t, s, subject, update.NextDiscarded, port.Shortage{}, f.proc,
+				physical, normalizeSyncCounts{file: 1, journal: 1})
 		})
 	}
 }
@@ -565,7 +651,7 @@ func TestReadUpdatePhysicalOrigin(t *testing.T) {
 		f.appendTo(t, 11, 17)
 		s := &updateCommandScope{store: &f.updateStore, ctx: f.ctx}
 		subject := physicalTestQuiet(t, s)
-		got, err := physicalTestObserve(t, s, subject, update.NextCommit, f.proc)
+		got, err := physicalTestObserve(t, s, subject, update.NextCommit, port.Shortage{}, f.proc)
 		updateHoldCheck(t, err)
 		if got.Facts.Programs != update.NextPrivatePG || got.Facts.PGLaunchedHere != 0 || got.Cause != errUpdateLandIdentity {
 			t.Fatalf("launching hold read programs %q, origin %d, cause %v; want private PostgreSQL, unread origin and a layout refusal", got.Facts.Programs, got.Facts.PGLaunchedHere, got.Cause)
@@ -575,12 +661,12 @@ func TestReadUpdatePhysicalOrigin(t *testing.T) {
 	updateHoldCheck(t, f.withHost(t, func() {
 		s := &updateCommandScope{store: &f.updateStore, ctx: f.ctx}
 		subject := physicalTestQuiet(t, s)
-		got, err := physicalTestObserve(t, s, subject, update.NextCommit, f.proc)
+		got, err := physicalTestObserve(t, s, subject, update.NextCommit, port.Shortage{}, f.proc)
 		updateHoldCheck(t, err)
 		if got.Facts.Programs != update.NextPrivatePG || got.Facts.PGLaunchedHere != update.NextAbsent || got.Cause != errUpdateLandIdentity {
 			t.Fatalf("new hold read programs %q, origin %d, cause %v; want private PostgreSQL, absent origin and a layout refusal", got.Facts.Programs, got.Facts.PGLaunchedHere, got.Cause)
 		}
-		got, err = physicalTestObserve(t, s, subject, update.NextDiscarded, f.proc)
+		got, err = physicalTestObserve(t, s, subject, update.NextDiscarded, port.Shortage{}, f.proc)
 		updateHoldCheck(t, err)
 		if got.Facts.Programs != update.NextPrivatePG || got.Facts.PGLaunchedHere != 0 || got.Cause != errUpdateDisposalSource {
 			t.Fatal("the abort reading claimed launch authorship")
@@ -595,7 +681,7 @@ func TestReadUpdatePhysicalOriginSkipsDepartedPrograms(t *testing.T) {
 	s := normalizeTestScope(t, f.updateStore)
 	subject := physicalTestQuiet(t, s)
 	for _, selection := range []update.NextSelection{update.NextCommit, update.NextDiscarded} {
-		got, err := physicalTestObserve(t, s, subject, selection, f.proc)
+		got, err := physicalTestObserve(t, s, subject, selection, port.Shortage{}, f.proc)
 		updateHoldCheck(t, err)
 		if got.Facts.Programs != update.NextDeparted || got.Facts.PGLaunchedHere != 0 {
 			t.Fatal("a departed attempt produced private PostgreSQL launch evidence")
@@ -619,11 +705,11 @@ func TestReadUpdatePhysicalSettlementFailure(t *testing.T) {
 		}
 		return realSync(file)
 	}
-	got, err := physicalTestObserve(t, s, subject, update.NextUntouched, f.proc)
+	got, err := physicalTestObserve(t, s, subject, update.NextUntouched, port.Shortage{}, f.proc)
 	if calls != 1 || err == nil || got != (port.Physical{}) {
 		t.Fatal("failed settlement did not return an error and zero facts")
 	}
-	got, err = physicalTestObserve(t, s, subject, update.NextUntouched, f.proc)
+	got, err = physicalTestObserve(t, s, subject, update.NextUntouched, port.Shortage{}, f.proc)
 	if calls != 1 || err == nil || got != (port.Physical{}) {
 		t.Fatal("the command scope accepted another read after failed settlement")
 	}
@@ -780,7 +866,11 @@ func physicalTestAssertData(t *testing.T, s *updateCommandScope, selection updat
 	if sqlSync {
 		syncs.file++
 	}
-	return physicalTestAssert(t, s, subject, selection, census, port.Physical{Facts: want, Cause: cause}, syncs)
+	opening, err := s.store.cell.readUpdateOpening(s.ctx, s.store, s.opening)
+	updateHoldCheck(t, err)
+	dir := s.store.cell.path("journal", "updates", opening.subject.key.operation)
+	return physicalTestAssert(t, s, subject, selection, port.Shortage{}, census,
+		physicalTestAbsentReserve(t, s, dir, port.Physical{Facts: want, Cause: cause}), syncs)
 }
 
 func TestReadUpdatePhysicalForwardData(t *testing.T) {
@@ -1015,7 +1105,7 @@ func TestReadUpdatePhysicalSQLSyncFailure(t *testing.T) {
 				}
 				return old(dir)
 			}
-			got, err := physicalTestObserve(t, s, subject, update.NextCommit, newUpdateAttemptCensus(t))
+			got, err := physicalTestObserve(t, s, subject, update.NextCommit, port.Shortage{}, newUpdateAttemptCensus(t))
 			if !failed || err == nil || got != (port.Physical{}) {
 				t.Fatal("failed last-SQL sync did not refuse the whole held observation")
 			}
@@ -1188,7 +1278,7 @@ func assertPhysicalUnreadableOldControl(t *testing.T, f *updateLandingStepFixtur
 	undo := (updateLandingDamage{member: "global/pg_control", unreadable: true}).apply(t, old)
 	counts, effects := physicalTestSyncs(t)
 	physicalTestNoDataEffects(t)
-	got, err := physicalTestObserve(t, s, subject, update.NextCommit, newUpdateAttemptCensus(t))
+	got, err := physicalTestObserve(t, s, subject, update.NextCommit, port.Shortage{}, newUpdateAttemptCensus(t))
 	updateHoldCheck(t, err)
 	undo(old)
 	updateHoldUnchanged(t, f.store.cell, before)
@@ -1244,7 +1334,7 @@ func TestReadUpdatePhysicalSettingsData(t *testing.T) {
 			}
 			return nil
 		}))
-		got, err := physicalTestObserve(t, s, subject, update.NextCommit, newUpdateAttemptCensus(t))
+		got, err := physicalTestObserve(t, s, subject, update.NextCommit, port.Shortage{}, newUpdateAttemptCensus(t))
 		updateHoldCheck(t, err)
 		if got.Facts.Layout != update.NextOtherLayout || got.Facts.Settings != 0 {
 			t.Fatalf("unsearchable copy gave layout %q and settings %d", got.Facts.Layout, got.Facts.Settings)
@@ -1303,7 +1393,7 @@ func TestReadUpdatePhysicalAbortData(t *testing.T) {
 					}
 					return nil
 				}))
-				physicalTestAssert(t, s, subject, update.NextUntouched, newUpdateAttemptCensus(t),
+				physicalTestAssert(t, s, subject, update.NextUntouched, port.Shortage{}, newUpdateAttemptCensus(t),
 					port.Physical{Facts: update.NextFacts{Mark: update.NextOther}}, normalizeSyncCounts{})
 				return
 			}
