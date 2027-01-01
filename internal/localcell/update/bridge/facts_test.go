@@ -668,8 +668,15 @@ func factsWalkAbort(t *testing.T, facts update.NextFacts) {
 		}
 		step.apply()
 	}
-	if got, why := update.NextUpdateStep(facts); got != update.NextDone {
-		t.Fatalf("closed abort returned %v (%q)", got, why)
+	// A host closes beside a lagging projection and leaves it to the next command.
+	left := update.NextDone
+	if entry != update.NextOriginal {
+		left = update.NextWriteEntry
+	} else if binding != update.NextOriginal {
+		left = update.NextWriteBinding
+	}
+	if got, why := update.NextUpdateStep(facts); got != left {
+		t.Fatalf("closed abort returned %v (%q), want %v", got, why, left)
 	}
 	if facts.Operation != update.NextClosedAbort || facts.Fence != update.NextFenceAbsent ||
 		facts.Selection != update.NextUntouched || facts.Layout != update.NextSourceLayout ||
