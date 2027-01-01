@@ -638,8 +638,8 @@ var censusInitializerReview = censusExpectation{
 	requiredTargets:    censusAll,
 	requiredRegistrars: censusRequiredRegistrars[:],
 	targets: []censusTargetReview{
-		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "8cacbbe5e587d8797aa37273"}, {censusModuleScope, "", "a81bf791208506299849cf80"}}},
-		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "8129e314fdb25ef4b8113ab6"}, {censusModuleScope, "", "85b42cf69ce3e60736a69b47"}}},
+		{"linux/amd64", censusLinuxAMD64, []censusSealedSites{{censusDistributionScope, "", "8cacbbe5e587d8797aa37273"}, {censusModuleScope, "", "157c62d286cfd1bb073af839"}}},
+		{"linux/arm64", censusLinuxARM64, []censusSealedSites{{censusDistributionScope, "", "8129e314fdb25ef4b8113ab6"}, {censusModuleScope, "", "d9b24de04c12c82c25390695"}}},
 		{"darwin/amd64", censusDarwinAMD64, []censusSealedSites{{censusDistributionScope, "", "55c90373d35dedceece84146"}, {censusModuleScope, "", "95007d7a73cf3d4ff01c0ab1"}}},
 		{"darwin/arm64", censusDarwinARM64, []censusSealedSites{{censusDistributionScope, "", "2ce272cce53d3c450de705c2"}, {censusModuleScope, "", "c9a18df82331e1ab5bad842d"}}},
 	},
