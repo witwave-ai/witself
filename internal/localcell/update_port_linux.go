@@ -16,15 +16,16 @@ type updateCommandScope struct {
 	store *updateStore
 	ctx   context.Context
 
-	mu              sync.Mutex
-	closed          bool
-	failed          bool
-	reader          chan struct{}
-	target          port.Target
-	sourceRead      uint64
-	sourceAdmission *updateSourceAdmission
-	coldAdmitting   bool
-	opening         updateOpeningReceipts
+	mu                sync.Mutex
+	closed            bool
+	failed            bool
+	reader            chan struct{}
+	target            port.Target
+	sourceRead        uint64
+	sourceAdmission   *updateSourceAdmission
+	coldAdmitting     bool
+	opening           updateOpeningReceipts
+	copyWitnessDigest string
 }
 
 // WithCommandUpdate borrows the caller's installation, operation and writer
@@ -54,6 +55,10 @@ func (c *Cell) WithCommandUpdate(
 			ConsumeStageClaim:  scope.consumeCommandStageClaim,
 			AdvanceStageTicket: scope.advanceCommandStageTicket,
 			UseTarget:          scope.useCommandTarget,
+			StartCopy:          scope.startCommandCopy,
+			CheckCopyRoom:      scope.checkCommandCopyRoom,
+			CopyCold:           scope.copyCommandCold,
+			CheckStageRoom:     scope.checkCommandStageRoom,
 			AdmitCold: func(work context.Context, registration func(context.Context) (string, string, error)) error {
 				adapter, _ := NewServiceAdapter().(*systemdUserAdapter)
 				return scope.admitUpdateCold(work, adapter, registration)

@@ -190,13 +190,17 @@ func updateEventLine(subject updateTxnSubject, seen updateProgressObservation, n
 			return updateTxnEvent{}, "", errUpdateProgress
 		}
 	}
+	return newUpdateEventLine(subject, seen.progress.head, identity, updateCommitted, number)
+}
+
+func newUpdateEventLine(subject updateTxnSubject, previous updateTxnLink, identity string, step updateState, number uint64) (updateTxnEvent, string, error) {
 	kind, state := updateTxnStarted, "started"
-	if number == 18 {
+	if number%2 == 0 {
 		kind, state = updateTxnCompleted, "done"
 	}
-	event := updateTxnEvent{version: updateTxnVersion, subject: subject, previous: seen.progress.head,
-		link: updateTxnLink{id: identity, revision: number}, state: updateCommitted, kind: kind}
-	data, err := json.Marshal(updateJournalEntry{Operation: "update", Step: string(updateCommitted), State: state, At: time.Now().UTC()})
+	event := updateTxnEvent{version: updateTxnVersion, subject: subject, previous: previous,
+		link: updateTxnLink{id: identity, revision: number}, state: step, kind: kind}
+	data, err := json.Marshal(updateJournalEntry{Operation: "update", Step: string(step), State: state, At: time.Now().UTC()})
 	if err != nil {
 		return updateTxnEvent{}, "", errUpdateProgress
 	}

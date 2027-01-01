@@ -212,6 +212,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*updateCommandScope).readUpdateSource",
 	"(*updateCommandScope).writeCommandStageClaim", "(*updateCommandScope).issueCommandStageTicket", "(*updateCommandScope).settleCommandStageTicket",
 	"(*updateCommandScope).sweepCommandStageRecord", "(*updateCommandScope).consumeCommandStageClaim", "(*updateCommandScope).advanceCommandStageTicket", "(*updateCommandScope).admitUpdateCold", "(*updateCommandScope).readUpdateServiceArtifacts",
+	"(*updateCommandScope).startCommandCopy", "(*updateCommandScope).checkCommandCopyRoom", "(*updateCommandScope).copyCommandCold", "(*updateCommandScope).checkCommandStageRoom", "(*updateCommandScope).checkCommandRoom", "(*updateCommandScope).readCommandCopyEvent",
 	"(*updateCommandScope).admitCommandCold", "(*updateCommandScope).recheckCommandCold",
 	"(*updateCommandScope).readUpdateRecoverySource",
 	"(*updateCommandScope).measureUpdateBudget", "measureUpdateBudgetVolume", "measureUpdateCapacityTree", "walkUpdateCapacityTree", "measureUpdateCopy",
@@ -645,6 +646,12 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_stage_port_linux.go:(*updateCommandScope).sweepCommandStageRecord":   "sweepUpdateStageTemporary withCommandRead",
 	"update_stage_port_linux.go:(*updateCommandScope).consumeCommandStageClaim":  "consumeUpdateStageClaim withCommandRead",
 	"update_stage_port_linux.go:(*updateCommandScope).advanceCommandStageTicket": "advanceUpdateStageTicket withCommandRead",
+	"update_copy_port_linux.go:(*updateCommandScope).checkCommandCopyRoom":       "checkCommandRoom",
+	"update_copy_port_linux.go:(*updateCommandScope).checkCommandRoom":           "readCommandCopyEvent readUpdateBudgetRoom withCommandRead",
+	"update_copy_port_linux.go:(*updateCommandScope).checkCommandStageRoom":      "checkCommandRoom",
+	"update_copy_port_linux.go:(*updateCommandScope).copyCommandCold":            "copyUpdateCold createUpdateReserve publishUpdateCopyWitness readCommandCopyEvent shrinkUpdateReserve withCommandRead",
+	"update_copy_port_linux.go:(*updateCommandScope).readCommandCopyEvent":       "observeUpdateProgress readUpdateEventStart withUpdateOperation",
+	"update_copy_port_linux.go:(*updateCommandScope).startCommandCopy":           "appendUpdateProgress readCommandCopyEvent withCommandRead",
 
 	"update_recovery_source_linux.go:(*updateCommandScope).readUpdateRecoverySource":          "withCommandRead withUpdateOperation",
 	"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource":    "observeUpdateStoppedProcesses readMaintenanceFence readUpdatePreparationSet readUpdateTerminal",
@@ -1212,6 +1219,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 				WriteStageClaim: scope.writeCommandStageClaim, IssueStageTicket: scope.issueCommandStageTicket, SettleStageTicket: scope.settleCommandStageTicket,
 				SweepStageRecord: scope.sweepCommandStageRecord, ConsumeStageClaim: scope.consumeCommandStageClaim, AdvanceStageTicket: scope.advanceCommandStageTicket,
 				UseTarget: scope.useCommandTarget,
+				StartCopy: scope.startCommandCopy, CheckCopyRoom: scope.checkCommandCopyRoom, CopyCold: scope.copyCommandCold, CheckStageRoom: scope.checkCommandStageRoom,
 				AdmitCold: func(work context.Context, registration func(context.Context) (string, string, error)) error {
 					adapter, _ := NewServiceAdapter().(*systemdUserAdapter)
 					return scope.admitUpdateCold(work, adapter, registration)
@@ -1763,7 +1771,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
-	"update_port_linux.go:(*Cell).WithCommandUpdate":            13,
+	"update_port_linux.go:(*Cell).WithCommandUpdate":            17,
 	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":      2,
 	leaseWaitUpdateAdmissionSource:                              1,
 	"update_owner.go:openUpdateOwnerRecord":                     1,
@@ -2649,6 +2657,7 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		updateAdmissionSourceFile + ":admitUpdateCold:earlier_boot":               ", true, func(work context.Context, _ updateStoreScope)",
 		updateAdmissionSourceFile + ":readUpdateServiceArtifacts:registration":    "registration(ctx)",
 		updateAdmissionSourceFile + ":readUpdateServiceArtifacts:manager":         "inspect: adapter.Inspect",
+		"update_copy_port_linux.go:checkCommandRoom:measure":                      "measure(ctx, plan.ReserveBlockSize, beforeAllocation)",
 		"update_witness_linux.go:publishUpdateCopyWitness":                        "c.compareAdmittedCopyMembers(inv)",
 		"update_witness_linux.go:compareAdmittedCopyMembers":                      "c.compareCopyMember(root, e.Path, st, e)",
 		"update_witness_linux.go:withCopyMember":                                  "read(io.LimitReader(checkpointContextReader{c.ctx, f}, before.Size+1))",
@@ -3677,6 +3686,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	t.Run("update_continuation", func(t *testing.T) { checkDetached(t, "update_event_linux.go") })
 	t.Run("update_abort", func(t *testing.T) { checkDetached(t, "update_abort_linux.go") })
 	t.Run("update_opening", func(t *testing.T) { checkDetached(t, updatePrefixFile) })
+	t.Run("update_command_copy", func(t *testing.T) { checkDetached(t, "update_copy_port_linux.go") })
 	const reader, writer = "os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)", "os.OpenFile(path, flags|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, mode)"
 	const tree = "\treturn waitOutLease(ctx, label, func(string) (fs.FileInfo, error) { return privateBeneathLstat(t.recovery, t.name(name), t.want) },\n" +
 		"\t\tfunc() (*os.File, error) { return privateBeneathOpen(t.recovery, t.name(name), t.want, label) })"
@@ -3744,6 +3754,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"command_stage_sweep_detached", "update_stage_port_linux.go", "sweepUpdateStageTemporary(ctx,", "sweepUpdateStageTemporary(context.Background(),", "lease_wait_live:update_stage_port_linux.go:(*updateCommandScope).sweepCommandStageRecord"},
 		{"command_stage_consume_detached", "update_stage_port_linux.go", "consumeUpdateStageClaim(ctx,", "consumeUpdateStageClaim(context.Background(),", "lease_wait_live:update_stage_port_linux.go:(*updateCommandScope).consumeCommandStageClaim"},
 		{"command_stage_advance_detached", "update_stage_port_linux.go", "advanceUpdateStageTicket(ctx,", "advanceUpdateStageTicket(context.Background(),", "lease_wait_live:update_stage_port_linux.go:(*updateCommandScope).advanceCommandStageTicket"},
+		{"command_copy_measure_detached", "update_copy_port_linux.go", "measure(ctx, plan.ReserveBlockSize, beforeAllocation)", "measure(context.Background(), plan.ReserveBlockSize, beforeAllocation)", "lease_wait_scope:update_copy_port_linux.go:checkCommandRoom:measure"},
 		{"update_command_cold_budget_detached", updateAdmissionSourceFile, "measureUpdateBudget(ctx,", "measureUpdateBudget(context.Background(),", "lease_wait_live:" + leaseWaitUpdateAdmissionCold},
 		{"update_command_cold_read_detached", updateAdmissionSourceFile, "admitCommandCold(ctx,", "admitCommandCold(context.Background(),", "lease_wait_live:" + leaseWaitUpdateAdmissionCold},
 		{"update_command_cold_service_detached", updateAdmissionSourceFile, "readUpdateServiceArtifacts(work,", "readUpdateServiceArtifacts(context.Background(),", "lease_wait_live:" + leaseWaitUpdateAdmissionCold},
@@ -4095,7 +4106,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 				if row.name == "update_sql_ordinary_uses_history_selector" && !slices.Equal(failures, []string{row.want}) {
 					t.Fatalf("SQL history selector reported keys %v, want only %s", failures, row.want)
 				}
-				if row.name == "pg_departure_reassigned_again" || row.name == "command_prefix_detached" || row.name == "update_switch_plan_detached" ||
+				if row.name == "pg_departure_reassigned_again" || row.name == "command_prefix_detached" || row.name == "command_copy_measure_detached" || row.name == "update_switch_plan_detached" ||
 					strings.HasPrefix(row.name, "update_source_admission_") || strings.HasPrefix(row.name, "update_command_cold_") ||
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||

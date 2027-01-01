@@ -56,7 +56,7 @@ type Opening struct {
 	Closed, Changed      bool
 }
 
-// Local provides the local observations and staging records scoped to one command callback.
+// Local provides the local observations and effects scoped to one command callback.
 type Local struct {
 	Recovery
 	// Normalize reads with a zero subject or performs one due normalization
@@ -78,4 +78,11 @@ type Local struct {
 	// AdmitCold checks the stopped source after the caller has admitted its pair.
 	// The registration reader reports two empty paths for proved absence.
 	AdmitCold func(context.Context, func(context.Context) (string, string, error)) error
+	StartCopy func(context.Context) error
+	// The room checks ask for outstanding demand, including the stage tree,
+	// in blocks and names. The callback gets WORK, the block size and whether
+	// the reserve still needs to be allocated.
+	CheckCopyRoom  func(context.Context, func(context.Context, uint64, bool) (uint64, uint64, error)) error
+	CopyCold       func(context.Context) error
+	CheckStageRoom func(context.Context, func(context.Context, uint64, bool) (uint64, uint64, error)) error
 }

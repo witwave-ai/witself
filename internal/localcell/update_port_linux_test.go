@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -351,6 +352,64 @@ func TestCommandUpdateNormalize(t *testing.T) {
 			}
 			return nil
 		})
+	}))
+}
+
+func TestCommandUpdateCopyMembers(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		var saved port.Local
+		updateHoldCheck(t, c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			saved = local
+			for _, member := range []struct {
+				method string
+				value  any
+			}{
+				{"startCommandCopy", local.StartCopy},
+				{"checkCommandCopyRoom", local.CheckCopyRoom},
+				{"copyCommandCold", local.CopyCold},
+				{"checkCommandStageRoom", local.CheckStageRoom},
+			} {
+				fn := runtime.FuncForPC(reflect.ValueOf(member.value).Pointer())
+				if fn == nil || !strings.HasSuffix(fn.Name(), "(*updateCommandScope)."+member.method+"-fm") {
+					t.Fatalf("copy port member does not bind directly to %s", member.method)
+				}
+			}
+			before := updateHoldTree(t, c)
+			if err := local.StartCopy(ctx); err != errUpdateStoreScope {
+				t.Fatalf("unspent command StartCopy = %v, want store scope refusal", err)
+			}
+			if err := local.CopyCold(ctx); err != errUpdateColdChanged {
+				t.Fatalf("unspent command CopyCold = %v, want cold admission refusal", err)
+			}
+			updateHoldUnchanged(t, c, before)
+			return nil
+		}))
+		updateHoldCheck(t, marker.RevalidateInstallation(ctx, c.cfg.Root))
+		updateHoldCheck(t, session.HostSession.RevalidateHostSession(ctx, c.cfg.Root))
+		measure := func(context.Context, uint64, bool) (uint64, uint64, error) {
+			t.Fatal("escaped member called the room measurement")
+			return 0, 0, nil
+		}
+		before := updateHoldTree(t, c)
+		for _, member := range []struct {
+			name string
+			err  error
+		}{
+			{"StartCopy", saved.StartCopy(ctx)},
+			{"CheckCopyRoom", saved.CheckCopyRoom(ctx, measure)},
+			{"CopyCold", saved.CopyCold(ctx)},
+			{"CheckStageRoom", saved.CheckStageRoom(ctx, measure)},
+		} {
+			if member.err != errUpdateCommandUnavailable {
+				t.Fatalf("escaped %s = %v, want command unavailable", member.name, member.err)
+			}
+		}
+		updateHoldUnchanged(t, c, before)
+		return nil
 	}))
 }
 

@@ -88,6 +88,10 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:openUpdateProbe:(*updateCommandScope).normalizeCommandOpening"}},
 	{"command_scope_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandScopeProbe = (*updateCommandScope).withCommandRead\n"}},
 		[]string{"ref:process_linux.go:commandScopeProbe:(*updateCommandScope).withCommandRead"}},
+	{"command_copy_start_escape", [][4]string{{"process_linux.go", "append", "", "\nvar copyStartProbe = (*updateCommandScope).startCommandCopy\n"}},
+		[]string{"ref:process_linux.go:copyStartProbe:(*updateCommandScope).startCommandCopy"}},
+	{"command_cold_copy_escape", [][4]string{{"process_linux.go", "append", "", "\nvar coldCopyProbe = (*updateCommandScope).copyCommandCold\n"}},
+		[]string{"ref:process_linux.go:coldCopyProbe:(*updateCommandScope).copyCommandCold"}},
 	{"command_cold_unit_reader_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandUnitProbe = (*systemdUserAdapter).ownedUnit\n"}},
 		[]string{"ref:process_linux.go:commandUnitProbe:(*systemdUserAdapter).ownedUnit"}},
 	{"budget_extra_owner", [][4]string{{"update_budget_linux.go", "append", "", "\nvar budgetExtraOwner = measureUpdateCopy\n"}},
@@ -2930,6 +2934,8 @@ const (
 	updateStageRecordsFile  = updateRunPath + "stage_records.go"
 	updateStageRecordsTest  = updateRunPath + "stage_records_test.go"
 	updateStageRunFile      = updateRunPath + "stage_run_linux.go"
+	updateRunCopyFile       = updateRunPath + "copy.go"
+	updateRunCopyTest       = updateRunPath + "copy_test.go"
 	updateStagePortTest     = "internal/localcell/update_stage_port_linux_test.go"
 )
 
@@ -2982,7 +2988,8 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" || path == updateOpeningFile || path == updateOpeningTest ||
 		path == updateNormalizeFile || path == updateNormalizeTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
-		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile
+		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
+		path == updateRunCopyFile || path == updateRunCopyTest
 	allowedRunImport := path == updateCommandTest || path == updateStagePortTest
 	for _, spec := range file.Imports {
 		imported, _ := strconv.Unquote(spec.Path.Value)
@@ -3113,6 +3120,8 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"command_port_test_run_import", updateCommandTest, "import \"" + updateRunPackage + "\"", ""},
 		{"stage_port_test_run_import", updateStagePortTest, "import \"" + updateRunPackage + "\"", ""},
 		{"renamed_run_import", updateStagePortTest, "import renamed \"" + updateRunPackage + "\"", "update run import"},
+		{"copy_source_import", updateRunCopyFile, "import \"" + updateCommandPort + "\"", ""},
+		{"copy_source_test_import", updateRunCopyTest, "import \"" + updateCommandPort + "\"", ""},
 		{"command_run_import", "cmd/witself/local_update_command.go", "import \"" + updateRunPackage + "\"", "update run import"},
 		{"hostentry_run_import", "internal/localcell/hostentry/update_linux.go", "import \"" + updateRunPackage + "\"", "update run import"},
 		{"starting_entry", updateStartingFile, "func (*Cell) WithStartingUpdate() {}", ""},

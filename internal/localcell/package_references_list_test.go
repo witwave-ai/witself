@@ -144,6 +144,7 @@ WithUpdateOperation updateOperation
 (*updateCommandScope).readUpdateSource (*updateCommandScope).admitUpdateCold (*updateCommandScope).readUpdateServiceArtifacts
 (*updateCommandScope).writeCommandStageClaim (*updateCommandScope).issueCommandStageTicket (*updateCommandScope).settleCommandStageTicket
 (*updateCommandScope).sweepCommandStageRecord (*updateCommandScope).consumeCommandStageClaim (*updateCommandScope).advanceCommandStageTicket
+(*updateCommandScope).startCommandCopy (*updateCommandScope).checkCommandCopyRoom (*updateCommandScope).copyCommandCold (*updateCommandScope).checkCommandStageRoom (*updateCommandScope).checkCommandRoom (*updateCommandScope).readCommandCopyEvent
 (*updateCommandScope).admitCommandCold (*updateCommandScope).recheckCommandCold
 (*updateCommandScope).readUpdateRecoverySource (*updateCommandScope).measureUpdateBudget
 (*updateCommandScope).approveUpdateBudget (*updateCommandScope).measureUpdateBudgetWith makeUpdateBudgetObservation (*updateRecordBudgetUse).add calculateUpdateBudgetShortage
@@ -181,7 +182,7 @@ updateDisposalRecordBytes updateMaintenanceBytes updateTerminalLine github.com/w
 (*Cell).sameUpdateLogDirectory
 (*Cell).observeUpdateProgress (*Cell).observeUpdateProgressPrefix (*Cell).settleUpdateProgress (updateStore).appendUpdateProgress (updateStore).ensureUpdateStoreRecord readUpdateProgressRecord (*Cell).updateProgressFenceAllows readUpdateTerminal
 validateUpdateProgressProof updateTxnSwitchBinding
-(updateStore).continueUpdateProgress (updateStore).readUpdateEventStart (updateStore).readUpdateEventSelection (updateStore).readUpdateEventLanding (updateStore).updateEventHeld updateEventLine updateLandingPublicationReceipt
+(updateStore).continueUpdateProgress (updateStore).readUpdateEventStart (updateStore).readUpdateEventSelection (updateStore).readUpdateEventLanding (updateStore).updateEventHeld updateEventLine newUpdateEventLine updateLandingPublicationReceipt
 (updateColdSource).checkUpdateColdHolds (*Cell).observeUpdateStopped (*Cell).observeUpdateStoppedProcesses (*Cell).observeUpdateService
 (updateStore).publishUpdateMaintenance (updateStore).acknowledgeUpdateMaintenance (updateStore).checkUpdateMaintenancePreparation (updateStore).settleUpdateStoreRecord
 (*Cell).checkUpdateDerived (*Cell).readUpdateDerivedIntent (*Cell).updateRecordPath (*Cell).updateIntentPath (updateStore).writeUpdateDerived (updateStore).advanceUpdateTerminal
@@ -1012,6 +1013,14 @@ update_copy_linux.go
 	(updateStore).withUpdateCopyReader (updateStore).withUpdateOperation
 	planUpdateCopy readManifestBy
 	updateCopyStat openUpdateCapacityEntry
+update_copy_port_linux.go
+	import context github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update os
+	(*updateCommandScope).checkCommandCopyRoom (*updateCommandScope).checkCommandRoom
+	(*updateCommandScope).checkCommandRoom (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead (updateStore).readUpdateBudgetRoom
+	(*updateCommandScope).checkCommandStageRoom (*updateCommandScope).checkCommandRoom
+	(*updateCommandScope).copyCommandCold (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead (updateStore).copyUpdateCold (updateStore).createUpdateReserve (updateStore).shrinkUpdateReserve
+	(*updateCommandScope).readCommandCopyEvent (*Cell).observeUpdateProgress (updateStore).readUpdateEventStart (updateStore).withUpdateOperation
+	(*updateCommandScope).startCommandCopy (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead (updateStore).appendUpdateProgress github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidenceKind newUpdateEventLine
 update_custody_linux.go
 	import context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path slices strings
 	(updateStore).settleUpdateCustody (*updateCopySession).readUpdateTicketInventory (*updateCopySession).settleUpdateCopyCustody (updateStore).readUpdateFinalSQL (updateStore).readUpdateTicketProgress (updateStore).removeUpdatePGSettings (updateStore).withUpdateOperation readUpdatePermits updateProcessHolds x2 updateTicketSQLTargetMatches x2
@@ -1061,6 +1070,7 @@ update_event_linux.go
 	(updateStore).readUpdateEventSelection (*Cell).joinUpdateEvidence readUpdateStoreBytes updateTxnSelect
 	(updateStore).readUpdateEventStart (*Cell).readUpdateLog (*Cell).updateFenceAbsent (*Cell).updateProgressFenceAllows (updateStore).readUpdatePreparationSet (updateStore).updateEventHeld
 	(updateStore).updateEventHeld (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore
+	updateEventLine newUpdateEventLine
 update_evidence.go
 	import context crypto/rand github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update reflect
 	(*Cell).collectUpdateEvidence (*Cell).joinUpdateEvidence (*Cell).loadUpdateStableOwner (*Cell).readUpdateEvidenceScope (*Cell).readUpdateIdleEvidence (*Cell).readUpdateLog (*Cell).readUpdateStableOwner (*UpdateHold).RevalidatePair x2 (updateStore).readUpdatePreparationSet x2 privateDir readUpdateStoreBytes updateOperation x2
@@ -1141,7 +1151,7 @@ update_plan.go
 	decodeUpdatePlan (updatePlan).updatePlanBytes
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
-	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
+	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).checkCommandCopyRoom x2 (*updateCommandScope).checkCommandStageRoom x2 (*updateCommandScope).copyCommandCold x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).startCommandCopy x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
 	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
 	(*updateCommandScope).checkCommandScope (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2
