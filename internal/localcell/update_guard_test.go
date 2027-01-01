@@ -143,6 +143,9 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		helpers[name] = true
 	}
 	helpers["BindingCommitment"] = true
+	for _, name := range []string{"ProgressEvidence", "ProgressEvidenceKind", "DecodeProgressEvidence"} {
+		helpers[name] = true
+	}
 	for _, name := range []string{"HostMember", "EntryIdentity", "EntryText", "CustodyIdentifier", "ValidHealth"} {
 		helpers[name] = true
 	}
@@ -432,7 +435,103 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			}
 		}
 	}
+	if sources["update_selector.go"] != nil {
+		violations = append(violations, updateSwitchBindingViolations(sources)...)
+	}
 	sort.Strings(violations)
+	return violations
+}
+
+// Count binding constructions across the product package, including literals
+// and conversions through locally named types. The source comparison only
+// reads the preceding installation's binding.
+func updateSwitchBindingViolations(sources map[string]*ast.File) []string {
+	type bindingAlias struct {
+		file *ast.File
+		spec *ast.TypeSpec
+	}
+	qualifiers := map[*ast.File][]string{}
+	aliases := map[string][]bindingAlias{}
+	for _, file := range sources {
+		for _, imported := range file.Imports {
+			if path, _ := strconv.Unquote(imported.Path.Value); path == updateNextImport {
+				qualifier := "update"
+				if imported.Name != nil {
+					qualifier = imported.Name.Name
+				}
+				qualifiers[file] = append(qualifiers[file], qualifier)
+			}
+		}
+		for name, object := range file.Scope.Objects {
+			if spec, ok := object.Decl.(*ast.TypeSpec); ok {
+				aliases[name] = append(aliases[name], bindingAlias{file, spec})
+			}
+		}
+	}
+	var isBinding func(*ast.File, ast.Expr, map[*ast.TypeSpec]bool) bool
+	isBinding = func(file *ast.File, expression ast.Expr, visited map[*ast.TypeSpec]bool) bool {
+		switch expression := ast.Unparen(expression).(type) {
+		case *ast.SelectorExpr:
+			prefix, ok := expression.X.(*ast.Ident)
+			return ok && prefix.Obj == nil && expression.Sel.Name == "Binding" && slices.Contains(qualifiers[file], prefix.Name)
+		case *ast.Ident:
+			candidates := aliases[expression.Name]
+			if expression.Obj != nil {
+				spec, ok := expression.Obj.Decl.(*ast.TypeSpec)
+				if !ok {
+					return false
+				}
+				candidates = []bindingAlias{{file, spec}}
+			} else if expression.Name == "Binding" && slices.Contains(qualifiers[file], ".") {
+				return true
+			}
+			for _, candidate := range candidates {
+				if !visited[candidate.spec] {
+					visited[candidate.spec] = true
+					if isBinding(candidate.file, candidate.spec.Type, visited) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+	var violations []string
+	var constructors int
+	for name, file := range sources {
+		for _, declaration := range file.Decls {
+			referencesDeclarations(declaration, func(owner string, node ast.Node) {
+				ast.Inspect(node, func(node ast.Node) bool {
+					var target ast.Expr
+					switch node := node.(type) {
+					case *ast.BinaryExpr:
+						if name == "update_transaction.go" && owner == "updateTxnSourceBindingMatches" &&
+							admissionNodeText(node) == "previous == (update.Binding{})" {
+							return false
+						}
+					case *ast.CompositeLit:
+						target = node.Type
+					case *ast.CallExpr:
+						target = node.Fun
+						if builtin, ok := target.(*ast.Ident); ok && builtin.Name == "new" && builtin.Obj == nil && len(node.Args) == 1 {
+							target = node.Args[0]
+						}
+					}
+					if target != nil && isBinding(file, target, map[*ast.TypeSpec]bool{}) {
+						if name == "update_selector.go" && owner == "updateTxnSwitchBinding" {
+							constructors++
+						} else {
+							violations = append(violations, name+": "+owner+" constructs a switch binding outside updateTxnSwitchBinding")
+						}
+					}
+					return true
+				})
+			})
+		}
+	}
+	if constructors != 1 {
+		violations = append(violations, "update_selector.go: expected one switch binding construction in updateTxnSwitchBinding")
+	}
 	return violations
 }
 
@@ -806,6 +905,40 @@ func TestUpdateHelperFoundationFixtures(t *testing.T) {
 	}
 }
 
+func TestUpdateSwitchBindingSourceContract(t *testing.T) {
+	sources := admissionReadSources(t)
+	for _, row := range []struct {
+		name, file, before, after, want string
+	}{
+		{"shipped_builder", "commands.go", "", "\nvar borrowedSwitchBinding = updateTxnSwitchBinding\n",
+			"commands.go: package initializer references update helper updateTxnSwitchBinding"},
+		{"shipped_validator", "commands.go", "", "\nvar borrowedProgressValidator = validateUpdateProgressProof\n",
+			"commands.go: package initializer references update helper validateUpdateProgressProof"},
+		{"second_constructor", "update_selector.go", "\treturn update.Binding{", "\t_ = update.Binding{}\n\treturn update.Binding{",
+			"update_selector.go: expected one switch binding construction in updateTxnSwitchBinding"},
+		{"second_constructor_through_alias", "update_selector.go", "", "\ntype otherSwitchBinding = update.Binding\nfunc buildOtherSwitchBinding() otherSwitchBinding { return otherSwitchBinding{Intent: \"duplicate\"} }\n",
+			"update_selector.go: buildOtherSwitchBinding constructs a switch binding outside updateTxnSwitchBinding"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				mutated := referencesEnding(sources, "\n")
+				if row.before == "" {
+					mutated[row.file] += row.after
+				} else {
+					if strings.Count(mutated[row.file], row.before) != 1 {
+						t.Fatal("switch binding mutation boundary does not match once")
+					}
+					mutated[row.file] = strings.Replace(mutated[row.file], row.before, row.after, 1)
+				}
+				got := updateFoundationViolations(referencesEnding(mutated, ending))
+				if !slices.Equal(got, []string{row.want}) {
+					t.Fatalf("switch binding mutation with %q reported %v, want %s", ending, got, row.want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateRemovalFoundationGuardFixtures(t *testing.T) {
 	control := admissionReadSources(t)
 	for _, row := range []struct {
@@ -914,6 +1047,9 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_probe_supplier_import", `import candidate "` + updateProbeImport + `"; var result = candidate.Dial`, "", true},
 		{"shipped_update_set_validator", `var result = update.ValidSet`, "", true},
 		{"shipped_update_binding_commitment", `var result = update.BindingCommitment`, "", true},
+		{"shipped_progress_kind", `var result = update.ProgressEvidenceKind`, "", true},
+		{"shipped_progress_decoder", `var result = update.DecodeProgressEvidence`, "", true},
+		{"shipped_progress_evidence", `var result = update.ProgressEvidence{}`, "", true},
 		{"shipped_update_host_member", `var result = update.HostMember{}`, "", true},
 		{"shipped_update_entry_identity", `var result = update.EntryIdentity`, "", true},
 		{"shipped_update_entry_text", `func shipped(member any) { _ = member.EntryText }`, "", true},
@@ -1702,7 +1838,7 @@ func TestUpdateObservationReachability(t *testing.T) {
 	for _, ending := range []string{"\n", "\r\n"} {
 		ended := referencesEnding(sources, ending)
 		references, effects := updateProgressObservationReferences(t, ended, "observeUpdateProgress")
-		for _, required := range []string{"checkUpdateDerived", "matchesUpdatePreparation", "readUpdatePreparationSet", "readUpdateStoreBytes", "decodeUpdatePlan", "updateTxnScanPrefix"} {
+		for _, required := range []string{"checkUpdateDerived", "matchesUpdatePreparation", "readUpdatePreparationSet", "readUpdateStoreBytes", "decodeUpdatePlan", "updateTxnScanPrefix", "validateUpdateProgressProof", "DecodeProgressEvidence"} {
 			if !references[required] {
 				t.Fatalf("progress observer does not reach %s", required)
 			}

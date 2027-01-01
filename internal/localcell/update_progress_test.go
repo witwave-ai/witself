@@ -5,6 +5,7 @@ package localcell
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,9 +20,38 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
-const progressProofKind = "test-proof"
-
-var progressProofBody = []byte{0, 0xff, 1}
+func progressTestBody(revision uint64) (string, []byte) {
+	// Independent wire images. Event six uses the acknowledgment held by the
+	// fixture instead of a fixed body.
+	forms := [updateTxnEventLimit + 1]struct{ kind, body string }{
+		1:  {"prepare", ""},
+		2:  {"prepared", ""},
+		3:  {"maintenance-request", ""},
+		4:  {"maintenance-requested", ""},
+		5:  {"absence-check", ""},
+		6:  {"host-absence", ""},
+		7:  {"source-check", ""},
+		8:  {"source-quiet", ""},
+		9:  {"copy-and-stage", ""},
+		10: {"copy-witness", `{"version":1,"witness":"` + strings.Repeat("a", 64) + `"}`},
+		11: {"migration-start", ""},
+		12: {"migration-measured", `{"version":1,"postmaster":"attempt_aaaaaaaaaaaaaaaa","migrator":"attempt_bbbbbbbbbbbbbbbb","measured":"AP8B"}`},
+		13: {"programs-start", ""},
+		14: {"programs-permitted", `{"version":1,"server":"attempt_cccccccccccccccc","worker":"attempt_dddddddddddddddd"}`},
+		15: {"health-start", ""},
+		16: {"health-evidence", `{"version":1,"sql_target":"` + strings.Repeat("d", 64) + `","live":"AP8B"}`},
+		17: {"commit-verified", `{"version":1,"journal_revision":23,"binding":"` + strings.Repeat("e", 64) + `","receipt":"` + strings.Repeat("f", 64) + `"}`},
+		18: {"data-landed", `{"version":1,"ticket":"` + strings.Repeat("b", 64) + `"}`},
+	}
+	if revision >= uint64(len(forms)) {
+		return "invalid-revision", nil
+	}
+	form := forms[revision]
+	if form.body == "" {
+		return form.kind, nil
+	}
+	return form.kind, []byte(form.body)
+}
 
 type updateProgressFixture struct {
 	updateStore
@@ -66,7 +96,9 @@ func newUpdateProgressHealthFixture(t *testing.T, revision int) (updateProgressF
 	f := newUpdateProgressFixture(t)
 	event := f.events[revision-1]
 	subject := updateProgressProofSubject(event, revision)
-	wire := fmt.Appendf(nil, `{"Version":1,"Event":"event-16","Kind":"test-proof","Subject":%q,"Body":"AP8B"}`, subject)
+	body := `{"version":1,"sql_target":"` + strings.Repeat("d", 64) + `","live":"AP8B"}`
+	wire := fmt.Appendf(nil, `{"Version":1,"Event":"event-16","Kind":"health-evidence","Subject":%q,"Body":%q}`,
+		subject, base64.StdEncoding.EncodeToString([]byte(body)))
 	return f, update.Digest(wire)
 }
 
@@ -93,8 +125,16 @@ func (f updateProgressFixture) observe(t *testing.T) (updateProgressObservation,
 
 func (f updateProgressFixture) seed(t *testing.T, event updateTxnEvent, line string, eventVisible bool) {
 	t.Helper()
-	proof, err := json.Marshal(progressTestProof(event))
-	updateHoldCheck(t, err)
+	proof := progressTestProof(event)
+	if event.link.revision == 6 {
+		proof.Body = updateEvidenceTestJSON(t, f.ack())
+	}
+	f.seedProof(t, event, line, eventVisible, proof)
+}
+
+func (f updateProgressFixture) seedProof(t *testing.T, event updateTxnEvent, line string, eventVisible bool, envelope updateProgressProof) {
+	t.Helper()
+	proof := updateEvidenceTestJSON(t, envelope)
 	updateHoldCheck(t, os.WriteFile(f.path("proof", int(event.link.revision)), proof, 0o600))
 	if eventVisible {
 		event.proof = updateProgressDigest(proof)
@@ -105,8 +145,9 @@ func (f updateProgressFixture) seed(t *testing.T, event updateTxnEvent, line str
 }
 
 func progressTestProof(event updateTxnEvent) updateProgressProof {
-	return updateProgressProof{Version: updateTxnVersion, Event: event.link.id, Kind: progressProofKind,
-		Subject: updateProgressProofSubject(event, int(event.link.revision)), Body: progressProofBody}
+	kind, body := progressTestBody(event.link.revision)
+	return updateProgressProof{Version: updateTxnVersion, Event: event.link.id, Kind: kind,
+		Subject: updateProgressProofSubject(event, int(event.link.revision)), Body: body}
 }
 
 func TestUpdateProgressBindsPreparation(t *testing.T) {
@@ -170,7 +211,8 @@ func (f *updateProgressFixture) append(t *testing.T, event updateTxnEvent, line 
 	if event.link.revision == 6 {
 		ack = f.ack()
 	}
-	return f.appendUpdateProgress(t.Context(), event, line, progressProofKind, progressProofBody, ack)
+	kind, body := progressTestBody(event.link.revision)
+	return f.appendUpdateProgress(t.Context(), event, line, kind, body, ack)
 }
 
 func (f *updateProgressFixture) bindStopped(t *testing.T) {
@@ -211,6 +253,25 @@ func TestUpdateProgressEighteenLines(t *testing.T) {
 		}
 		proof, err := os.ReadFile(f.path("proof", i+1))
 		updateHoldCheck(t, err)
+		kind, body := progressTestBody(uint64(i + 1))
+		if i+1 == 6 {
+			body = updateEvidenceTestJSON(t, f.ack())
+		}
+		bodyImage := "null"
+		if body != nil {
+			bodyImage = strconv.Quote(base64.StdEncoding.EncodeToString(body))
+		}
+		subject := update.Digest(fmt.Appendf(nil, "update-progress-proof-v1 %q %q %d %q %d %q %d",
+			event.subject.key.installation, event.subject.key.operation, event.subject.key.generation,
+			event.subject.intent, i+1, event.previous.id, event.previous.revision))
+		wire := fmt.Appendf(nil, `{"Version":1,"Event":%q,"Kind":%q,"Subject":%q,"Body":%s}`, event.link.id, kind, subject, bodyImage)
+		if !bytes.Equal(proof, wire) {
+			t.Fatalf("event %d used a different proof envelope", i+1)
+		}
+		assertProgressTestEvidence(t, seen, i+1, body)
+		if i+1 == 6 && (*seen.evidence)[i].acknowledgment.source != nil {
+			t.Fatal("the decoded acknowledgment retained the writing source")
+		}
 		event.proof = updateProgressDigest(proof)
 		if seen.progress.entries[i] != event {
 			t.Fatalf("event %d lost its subject, previous head, or proof", i+1)
@@ -221,6 +282,42 @@ func TestUpdateProgressEighteenLines(t *testing.T) {
 	scanned, ok := updateTxnScan(f.events[0].subject, seen.progress)
 	if !ok || scanned.completed != updateCommitted || scanned.health.link != f.events[15].link {
 		t.Fatal("stored progress did not feed the evaluator's scan")
+	}
+}
+
+func assertProgressTestEvidence(t *testing.T, seen updateProgressObservation, number int, want []byte) {
+	t.Helper()
+	var got updateProgressEvidence
+	if seen.evidence != nil {
+		got = (*seen.evidence)[number-1]
+	}
+	if want == nil {
+		if got != (updateProgressEvidence{}) {
+			t.Fatalf("event %d reported claims without a complete body", number)
+		}
+		return
+	}
+	var exact update.ProgressEvidence
+	var object any
+	switch number {
+	case 6:
+		exact.Acknowledgment, object = true, got.acknowledgment
+	case 10:
+		exact.Copy, object = got.Copy, got.Copy
+	case 12:
+		exact.Migration, object = got.Migration, got.Migration
+	case 14:
+		exact.Programs, object = got.Programs, got.Programs
+	case 16:
+		exact.Health, object = got.Health, got.Health
+	case 17:
+		exact.Commit, object = got.Commit, got.Commit
+	case 18:
+		exact.Landing, object = got.Landing, got.Landing
+	}
+	if got.ProgressEvidence != exact || number != 6 && got.acknowledgment != nil ||
+		!bytes.Equal(updateEvidenceTestJSON(t, object), want) {
+		t.Fatalf("event %d did not report its exact typed claims", number)
 	}
 }
 
@@ -371,7 +468,7 @@ func TestUpdateProgressReplaysOnlyExactOrphanProof(t *testing.T) {
 			if mismatch == "identifier" {
 				event.link.id = "another-link"
 			} else {
-				body = []byte("different proof")
+				body = bytes.Replace(body, []byte(strings.Repeat("f", 64)), []byte(strings.Repeat("a", 64)), 1)
 			}
 			original := syncFile
 			t.Cleanup(func() { syncFile = original })
@@ -521,9 +618,10 @@ func TestUpdateProgressFence(t *testing.T) {
 			}
 			event := f.events[row.number-1]
 			line := progressTestLine(event)
+			kind, body := progressTestBody(event.link.revision)
 			before := updateLogContents(t, f.cell.path(repairLog))
 			t.Run("publish", func(t *testing.T) {
-				if err := f.appendUpdateProgress(t.Context(), event, line, progressProofKind, progressProofBody, updateFenceAcknowledgment{}); err != errUpdateProgress {
+				if err := f.appendUpdateProgress(t.Context(), event, line, kind, body, updateFenceAcknowledgment{}); err != errUpdateProgress {
 					t.Fatal("append accepted the wrong fence for this event number")
 				}
 				if _, err := os.Lstat(f.path("proof", row.number)); !errors.Is(err, os.ErrNotExist) ||
@@ -552,7 +650,8 @@ func TestUpdateProgressRefusesTerminalPublication(t *testing.T) {
 	f.step(t, updateTerminalFenceReplayed)
 	f.step(t, updateTerminalWritten)
 	event := f.events[1]
-	if err := f.appendUpdateProgress(t.Context(), event, progressTestLine(event), progressProofKind, progressProofBody,
+	kind, body := progressTestBody(event.link.revision)
+	if err := f.appendUpdateProgress(t.Context(), event, progressTestLine(event), kind, body,
 		updateFenceAcknowledgment{}); err != errUpdateProgress {
 		t.Fatal("append accepted an event after the terminal record")
 	}
@@ -574,7 +673,6 @@ func TestUpdateProgressReadsAcknowledgmentEpoch(t *testing.T) {
 			ack := f.ack()
 			ack.JournalRevision++
 			proof := progressTestProof(event)
-			proof.Kind = updateAcknowledgmentProofKind
 			var err error
 			proof.Body, err = json.Marshal(ack)
 			updateHoldCheck(t, err)
@@ -640,7 +738,11 @@ func TestUpdateProgressRefuses(t *testing.T) {
 			log := f.open + line
 			switch name {
 			case "different_line":
-				f.seed(t, event, " "+line, true)
+				other := strings.Replace(line, "2026-", "2027-", 1)
+				if other == line || !validUpdateProgressLine(event, other) {
+					t.Fatal("changed line fixture must remain canonical")
+				}
+				f.seed(t, event, other, true)
 			case "missing_event":
 				f.seed(t, event, line, false)
 			case "noncanonical_event":
@@ -652,11 +754,19 @@ func TestUpdateProgressRefuses(t *testing.T) {
 				f.seed(t, event, line, true)
 				updateHoldCheck(t, os.Remove(f.path("proof", 1)))
 			case "changed_proof":
-				f.seed(t, event, line, true)
-				path := f.path("proof", 1)
-				raw, err := os.ReadFile(path)
+				for _, step := range f.events[:16] {
+					updateHoldCheck(t, f.append(t, step, progressTestLine(step)))
+				}
+				log = updateLogContents(t, f.cell.path(repairLog))
+				path := f.path("proof", 16)
+				var proof updateProgressProof
+				original, err := readUpdateProgressRecord(t.Context(), path, &proof)
 				updateHoldCheck(t, err)
-				tampered := bytes.Replace(raw, []byte(progressProofKind), []byte("edit-proof"), 1)
+				proof.Body = bytes.Replace(proof.Body, []byte(`"AP8B"`), []byte(`"AP8C"`), 1)
+				tampered := updateEvidenceTestJSON(t, proof)
+				if bytes.Equal(tampered, original) {
+					t.Fatal("stale-digest fixture did not change the live evidence")
+				}
 				updateHoldCheck(t, os.WriteFile(path, tampered, 0o600))
 			case "gap", "beyond_limit":
 				log = f.open
@@ -669,8 +779,9 @@ func TestUpdateProgressRefuses(t *testing.T) {
 				event.subject.key.operation, event.subject.owner.fence.OperationID = "foreign", "foreign"
 				f.seed(t, event, line, true)
 			case "wrong_previous":
+				proof := progressTestProof(event)
 				event.previous.id = "other-intent"
-				f.seed(t, event, line, true)
+				f.seedProof(t, event, line, true, proof)
 			case "done_first":
 				event.kind = updateTxnCompleted
 				line = progressTestLine(event)
@@ -692,17 +803,15 @@ func TestUpdateProgressRefuses(t *testing.T) {
 }
 
 func TestUpdateProgressAppendRefuses(t *testing.T) {
-	for _, name := range []string{"proof_bound", "leading_space", "non_utc", "missing_lf", "wrong_kind", "done_first",
+	for _, name := range []string{"leading_space", "non_utc", "missing_lf", "wrong_kind", "done_first", "provided_proof",
 		"foreign_installation", "no_hold", "different_proposal", "stale_hold"} {
 		t.Run(name, func(t *testing.T) {
 			f := newUpdateProgressFixture(t)
 			event := f.events[0]
 			line := progressTestLine(event)
-			body := progressProofBody
+			kind, body := progressTestBody(event.link.revision)
 			want := error(errUpdateProgress)
 			switch name {
-			case "proof_bound":
-				body = make([]byte, updateStoreMaxBytes*3/4)
 			case "leading_space":
 				line = " " + line
 			case "non_utc":
@@ -714,6 +823,8 @@ func TestUpdateProgressAppendRefuses(t *testing.T) {
 			case "done_first":
 				event.kind = updateTxnCompleted
 				line = progressTestLine(event)
+			case "provided_proof":
+				event.proof = update.Digest([]byte("another-proof"))
 			case "foreign_installation":
 				event.subject.key.installation = "foreign"
 			case "no_hold":
@@ -726,7 +837,7 @@ func TestUpdateProgressAppendRefuses(t *testing.T) {
 				updateHoldCheck(t, f.hold.Close())
 				want = errUpdateStoreScope
 			}
-			if err := f.appendUpdateProgress(t.Context(), event, line, progressProofKind, body, updateFenceAcknowledgment{}); !errors.Is(err, want) {
+			if err := f.appendUpdateProgress(t.Context(), event, line, kind, body, updateFenceAcknowledgment{}); !errors.Is(err, want) {
 				t.Fatalf("unadmitted append returned %v", err)
 			}
 			if updateLogContents(t, f.cell.path(repairLog)) != f.open {
@@ -803,7 +914,7 @@ func TestUpdateProgressWritesProofEventThenLine(t *testing.T) {
 }
 
 func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
-	for _, row := range []string{"missing", "unbound_store", "other_holder", "other_fence", "other_link", "unknown_evaluator", "unknown_revision", "wrong_epoch",
+	for _, row := range []string{"missing", "unbound_store", "other_holder", "other_installation", "other_fence", "held_fence_location", "other_link", "unknown_evaluator", "unknown_revision", "wrong_epoch",
 		"opaque_on_disk", "host_released", "host_cut_before_line", "typed"} {
 		t.Run(row, func(t *testing.T) {
 			f := newUpdateProgressFixture(t)
@@ -829,8 +940,12 @@ func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
 				updateHoldCheck(t, f.hold.Close())
 				f.updateStore = openUpdateStoreFixture(t, f.cell)
 				f.bindStopped(t)
+			case "other_installation":
+				ack.InstallationID = "other-installation"
 			case "other_fence":
 				ack.Fence.Generation++
+			case "held_fence_location":
+				ack.Fence.Since = ack.Fence.Since.In(time.FixedZone("other", 0))
 			case "other_link":
 				ack.Previous.ID = "other-event"
 			case "unknown_evaluator":
@@ -840,7 +955,9 @@ func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
 			case "wrong_epoch":
 				ack.JournalRevision++
 			case "opaque_on_disk":
-				f.seed(t, event, line, true)
+				proof := progressTestProof(event)
+				proof.Body = []byte{0, 0xff, 1}
+				f.seedProof(t, event, line, true, proof)
 				repairSeed(t, f.cell, before+line)
 				if _, err := f.observe(t); !errors.Is(err, errUpdateProgress) {
 					t.Fatal("opaque proof and six journal lines conferred acknowledgment")
@@ -907,7 +1024,8 @@ func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
 			updateHoldCheck(t, err)
 			seen, err := f.observe(t)
 			updateHoldCheck(t, err)
-			if proof.Kind != updateAcknowledgmentProofKind || !bytes.Equal(proof.Body, body) || !seen.acked {
+			kind, _ := progressTestBody(6)
+			if proof.Kind != kind || !bytes.Equal(proof.Body, body) || !seen.acked {
 				t.Fatal("completed event lost the exact held acknowledgment")
 			}
 		})
@@ -922,7 +1040,8 @@ func TestUpdateProgressLaterEventRequiresStoppedStore(t *testing.T) {
 	}
 	event := f.events[6]
 	before := updateLogContents(t, f.cell.path(repairLog))
-	if err := unbound.appendUpdateProgress(t.Context(), event, progressTestLine(event), progressProofKind, progressProofBody,
+	kind, body := progressTestBody(event.link.revision)
+	if err := unbound.appendUpdateProgress(t.Context(), event, progressTestLine(event), kind, body,
 		updateFenceAcknowledgment{}); !errors.Is(err, errUpdateProgress) {
 		t.Fatal("later event accepted a store without the stopped source")
 	}
@@ -1049,6 +1168,266 @@ func TestUpdateDerivedPublicationCuts(t *testing.T) {
 			record, missing, err := f.cell.readDerivedUpdateRecord(subject.key.operation)
 			if err != nil || missing || record.State != updateMaintenanceRequested || record.AckedGeneration != 0 {
 				t.Fatal("independent recovery lost the completed pair")
+			}
+		})
+	}
+}
+
+func progressTestBefore(t *testing.T, number int) updateProgressFixture {
+	t.Helper()
+	f := newUpdateProgressFixture(t)
+	for _, event := range f.events[:number-1] {
+		updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+	}
+	if number == 2 {
+		updateHoldCheck(t, f.publishUpdateMaintenance(t.Context(), f.preparation, updateLogObserve(t, f.cell)))
+	}
+	if number == 6 {
+		f.bindStopped(t)
+	}
+	return f
+}
+
+func assertProgressTestAppendRefused(t *testing.T, f updateProgressFixture, event updateTxnEvent, kind string, body []byte, ack updateFenceAcknowledgment) {
+	t.Helper()
+	before := updateLogContents(t, f.cell.path(repairLog))
+	original := syncFile
+	defer func() { syncFile = original }()
+	syncFile = func(*os.File) error {
+		t.Error("refused append reached a publication sync")
+		return errUpdateProgress
+	}
+	if err := f.appendUpdateProgress(t.Context(), event, progressTestLine(event), kind, body, ack); err != errUpdateProgress {
+		t.Fatal("malformed proof did not receive a progress refusal")
+	}
+	for _, record := range []string{"proof", "event"} {
+		if _, err := os.Lstat(f.path(record, int(event.link.revision))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("refused append published progress evidence")
+		}
+	}
+	if updateLogContents(t, f.cell.path(repairLog)) != before {
+		t.Fatal("refused append changed the progress log")
+	}
+}
+
+func TestUpdateProgressProofForms(t *testing.T) {
+	for number := 1; number <= updateTxnEventLimit; number++ {
+		t.Run(strconv.Itoa(number), func(t *testing.T) {
+			f := progressTestBefore(t, number)
+			event := f.events[number-1]
+			line := progressTestLine(event)
+			prefix := updateLogContents(t, f.cell.path(repairLog))
+			control := progressTestProof(event)
+			if number == 6 {
+				control.Body = updateEvidenceTestJSON(t, f.ack())
+			}
+			reject := func(t *testing.T, proof updateProgressProof) {
+				t.Helper()
+				if proof.Kind == control.Kind && bytes.Equal(proof.Body, control.Body) &&
+					(proof.Body == nil) == (control.Body == nil) {
+					t.Fatal("malformed fixture matches its control")
+				}
+				if number != 6 {
+					t.Run("append", func(t *testing.T) {
+						assertProgressTestAppendRefused(t, f, event, proof.Kind, proof.Body, updateFenceAcknowledgment{})
+					})
+				}
+				t.Run("orphan", func(t *testing.T) {
+					f.seedProof(t, event, line, false, proof)
+					if got, err := f.observe(t); err != errUpdateProgress || got != (updateProgressObservation{}) {
+						t.Fatal("observer accepted malformed orphan evidence")
+					}
+				})
+				t.Run("complete", func(t *testing.T) {
+					f.seedProof(t, event, line, true, proof)
+					repairSeed(t, f.cell, prefix+line)
+					if got, err := f.observe(t); err != errUpdateProgress || got != (updateProgressObservation{}) {
+						t.Fatal("observer accepted a lined proof with a malformed body or kind")
+					}
+					repairSeed(t, f.cell, prefix)
+					updateHoldCheck(t, os.Remove(f.path("event", number)))
+				})
+				updateHoldCheck(t, os.Remove(f.path("proof", number)))
+			}
+			neighbor := number + 1
+			if number == updateTxnEventLimit {
+				neighbor = number - 1
+			}
+			neighborKind, _ := progressTestBody(uint64(neighbor))
+			for _, row := range []struct{ name, kind string }{
+				{"neighbor_kind", neighborKind},
+				{"unknown_kind", "unknown-evidence"},
+			} {
+				t.Run(row.name, func(t *testing.T) {
+					proof := control
+					proof.Kind = row.kind
+					reject(t, proof)
+				})
+			}
+			for name, body := range map[string][]byte{"wrong_form": []byte("false"), "empty_slice": {}} {
+				t.Run(name, func(t *testing.T) {
+					proof := control
+					proof.Body = body
+					reject(t, proof)
+				})
+			}
+			if control.Body != nil {
+				t.Run("nil_body", func(t *testing.T) {
+					proof := control
+					proof.Body = nil
+					reject(t, proof)
+				})
+				for name, body := range progressTestObjectRejections(number, string(control.Body)) {
+					t.Run(name, func(t *testing.T) {
+						proof := control
+						proof.Body = []byte(body)
+						reject(t, proof)
+					})
+				}
+			}
+		})
+	}
+}
+
+func progressTestObjectRejections(number int, body string) map[string]string {
+	firstEnd := strings.IndexByte(body, ',')
+	first, rest := body[1:firstEnd], body[firstEnd+1:len(body)-1]
+	rows := map[string]string{
+		"missing_member":   "{" + rest + "}",
+		"extra_member":     body[:len(body)-1] + `,"unexpected":0}`,
+		"duplicate_member": body[:len(body)-1] + "," + first + "}",
+		"reordered":        "{" + rest + "," + first + "}",
+		"whitespace":       "{ " + body[1:],
+		"trailing_value":   body + "false",
+	}
+	if number == 6 {
+		rows["added_version"] = body[:len(body)-1] + `,"version":1}`
+		rows["member_spelling"] = strings.Replace(body, `"InstallationID"`, `"installationID"`, 1)
+		return rows
+	}
+	rows["version"] = strings.Replace(body, `"version":1`, `"version":2`, 1)
+	rows["member_spelling"] = strings.Replace(body, `"version"`, `"Version"`, 1)
+	replace := func(name, before, after string) {
+		rows[name] = strings.Replace(body, before, after, 1)
+	}
+	digest := func(field, digit string) {
+		member := `"` + field + `":"`
+		replace(field+"_short", member+strings.Repeat(digit, 64), member+strings.Repeat(digit, 63))
+		replace(field+"_uppercase", member+strings.Repeat(digit, 64), member+strings.ToUpper(digit)+strings.Repeat(digit, 63))
+	}
+	switch number {
+	case 10:
+		digest("witness", "a")
+	case 12:
+		replace("postmaster_invalid", "attempt_aaaaaaaaaaaaaaaa", "attempt_aaaaaaaaaaaaaaa1")
+		replace("migrator_invalid", "attempt_bbbbbbbbbbbbbbbb", "attempt_bbbbbbbbbbbbbbb1")
+		replace("measured_null", `"measured":"AP8B"`, `"measured":null`)
+		replace("measured_empty", `"measured":"AP8B"`, `"measured":""`)
+	case 14:
+		replace("server_invalid", "attempt_cccccccccccccccc", "attempt_ccccccccccccccc1")
+		replace("worker_invalid", "attempt_dddddddddddddddd", "attempt_ddddddddddddddd1")
+		replace("equal_attempts", "attempt_dddddddddddddddd", "attempt_cccccccccccccccc")
+	case 16:
+		digest("sql_target", "d")
+		replace("live_zero", `"AP8B"`, `""`)
+		replace("live_oversized", `"AP8B"`, strconv.Quote(base64.StdEncoding.EncodeToString(make([]byte, 16*1024+1))))
+	case 17:
+		replace("zero_journal_revision", `"journal_revision":23`, `"journal_revision":0`)
+		digest("binding", "e")
+		digest("receipt", "f")
+	case 18:
+		digest("ticket", "b")
+	}
+	return rows
+}
+
+func TestUpdateProgressOpaqueEvidenceRoundTrip(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		number int
+		value  []byte
+	}{
+		{"one_measured_byte", 12, []byte{0xfd}},
+		{"one_live_byte", 16, []byte{0xff}},
+		{"maximum_live_bytes", 16, bytes.Repeat([]byte{0xde, 0xad}, 8192)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := progressTestBefore(t, row.number)
+			event := f.events[row.number-1]
+			kind, original := progressTestBody(event.link.revision)
+			want := bytes.Replace(original, []byte(`"AP8B"`), strconv.AppendQuote(nil, base64.StdEncoding.EncodeToString(row.value)), 1)
+			body := bytes.Clone(want)
+			updateHoldCheck(t, f.appendUpdateProgress(t.Context(), event, progressTestLine(event), kind, body, updateFenceAcknowledgment{}))
+			body[0] = 'x'
+			seen, err := f.observe(t)
+			updateHoldCheck(t, err)
+			assertProgressTestEvidence(t, seen, row.number, want)
+			value := (*seen.evidence)[row.number-1]
+			if row.number == 12 {
+				value.Migration.Measured[0] ^= 0xff
+			} else {
+				value.Health.Live[0] ^= 0xff
+			}
+			seenAgain, err := f.observe(t)
+			updateHoldCheck(t, err)
+			assertProgressTestEvidence(t, seenAgain, row.number, want)
+		})
+	}
+}
+
+func TestUpdateProgressEncodedSize(t *testing.T) {
+	const number = 12
+	f := progressTestBefore(t, number)
+	event := f.events[number-1]
+	kind, original := progressTestBody(event.link.revision)
+	value := base64.StdEncoding.EncodeToString(make([]byte, updateStoreMaxBytes*9/16))
+	body := bytes.Replace(original, []byte("AP8B"), []byte(value), 1)
+	proof := progressTestProof(event)
+	proof.Body = body
+	if len(body) > updateStoreMaxBytes || len(updateEvidenceTestJSON(t, proof)) <= updateStoreMaxBytes {
+		t.Fatal("fixture must exceed the encoded envelope limit only")
+	}
+	assertProgressTestAppendRefused(t, f, event, kind, body, updateFenceAcknowledgment{})
+}
+
+func TestUpdateProgressClaimsRequireCompleteLine(t *testing.T) {
+	for _, number := range []int{12, 14, 16} {
+		t.Run(strconv.Itoa(number), func(t *testing.T) {
+			f := progressTestBefore(t, number)
+			event := f.events[number-1]
+			line := progressTestLine(event)
+			prefix := updateLogContents(t, f.cell.path(repairLog))
+			for _, cut := range []string{"proof", "event", "within_line", "before_lf", "after_lf"} {
+				t.Run(cut, func(t *testing.T) {
+					f.seed(t, event, line, cut != "proof")
+					switch cut {
+					case "within_line":
+						repairSeed(t, f.cell, prefix+line[:len(line)/2])
+					case "before_lf":
+						repairSeed(t, f.cell, prefix+line[:len(line)-1])
+					case "after_lf":
+						repairSeed(t, f.cell, prefix+line)
+					}
+					seen, err := f.observe(t)
+					updateHoldCheck(t, err)
+					if cut == "after_lf" {
+						if seen.progress.head != event.link {
+							t.Fatal("complete line did not advance the head")
+						}
+					} else if seen.progress.head != event.previous {
+						t.Fatal("incomplete line advanced the head")
+					}
+					for revision := 1; revision <= updateTxnEventLimit; revision++ {
+						_, body := progressTestBody(uint64(revision))
+						if revision == 6 {
+							body = updateEvidenceTestJSON(t, f.ack())
+						}
+						if revision > number || revision == number && cut != "after_lf" {
+							body = nil
+						}
+						assertProgressTestEvidence(t, seen, revision, body)
+					}
+				})
 			}
 		})
 	}

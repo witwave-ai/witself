@@ -18,7 +18,6 @@ import (
 )
 
 const errUpdateProgress fixedCause = "update_progress_invalid"
-const updateAcknowledgmentProofKind = "host-absence"
 
 type updateProgressLink struct {
 	ID       string
@@ -105,12 +104,18 @@ func readUpdateProgressRecord[T updateProgressRecord | updateProgressProof | upd
 type updateProgressObservation struct {
 	preparation *updatePreparation
 	progress    updateTxnProgress
+	evidence    *[updateTxnEventLimit]updateProgressEvidence
 	suffix      updateLogSuffix
 	proposed    updateTxnEvent
 	replay      updateProgressReplay
 	acked       bool
 	cache       string
 	completed   updateState
+}
+
+type updateProgressEvidence struct {
+	update.ProgressEvidence
+	acknowledgment *updateFenceAcknowledgment
 }
 
 // A proof without its event records only the bytes and identity available for replay.
@@ -125,19 +130,25 @@ func validateUpdateAcknowledgment(event updateTxnEvent, ack updateFenceAcknowled
 		ack.JournalRevision == stopEpoch && update.PreparationWitness(ack.Evaluator).Valid()
 }
 
-func validateUpdateProgressProof(proof updateProgressProof, event updateTxnEvent, number int, stopEpoch uint64) bool {
+func validateUpdateProgressProof(proof updateProgressProof, event updateTxnEvent, number int, stopEpoch uint64) (updateProgressEvidence, bool) {
 	if proof.Version != updateTxnVersion || !updateTxnIDs(proof.Event, proof.Kind) || proof.Subject != updateProgressProofSubject(event, number) {
-		return false
+		return updateProgressEvidence{}, false
 	}
-	if number != 6 {
-		return true
+	evidence, ok := update.DecodeProgressEvidence(number, proof.Kind, proof.Body)
+	result := updateProgressEvidence{ProgressEvidence: evidence}
+	if !ok || !evidence.Acknowledgment {
+		return result, ok
 	}
 	var ack updateFenceAcknowledgment
-	if proof.Kind != updateAcknowledgmentProofKind || json.Unmarshal(proof.Body, &ack) != nil || !validateUpdateAcknowledgment(event, ack, stopEpoch) {
-		return false
+	if json.Unmarshal(proof.Body, &ack) != nil || !validateUpdateAcknowledgment(event, ack, stopEpoch) {
+		return updateProgressEvidence{}, false
 	}
 	body, err := json.Marshal(ack)
-	return err == nil && bytes.Equal(body, proof.Body)
+	if err != nil || !bytes.Equal(body, proof.Body) {
+		return updateProgressEvidence{}, false
+	}
+	result.acknowledgment = &ack
+	return result, true
 }
 
 func (c *Cell) updateProgressFenceAllows(ctx context.Context, number uint64, fence maintenanceFence) bool {
@@ -203,15 +214,16 @@ func (c *Cell) observeUpdateProgressPrefix(ctx context.Context, log updateLog, s
 			if errors.Is(proofErr, os.ErrNotExist) {
 				break
 			}
-			if proofErr != nil || !validateUpdateProgressProof(proof, proofScope, i+1, prep.StopEpoch) {
+			if _, ok := validateUpdateProgressProof(proof, proofScope, i+1, prep.StopEpoch); proofErr != nil || !ok {
 				return updateProgressObservation{}, errUpdateProgress
 			}
 			seen.replay = updateProgressReplay{number: i + 1, event: proof.Event, proof: string(raw)}
 			break
 		}
 		event := record.event(subject)
+		evidence, proofOK := validateUpdateProgressProof(proof, proofScope, i+1, prep.StopEpoch)
 		if err != nil || newUpdateProgressRecord(event, record.Line) != record ||
-			proofErr != nil || !validateUpdateProgressProof(proof, proofScope, i+1, prep.StopEpoch) ||
+			proofErr != nil || !proofOK ||
 			proof.Event != event.link.id || updateProgressDigest(raw) != event.proof ||
 			event.link.revision != uint64(i+1) || !validUpdateProgressLine(event, record.Line) {
 			return updateProgressObservation{}, errUpdateProgress
@@ -223,7 +235,11 @@ func (c *Cell) observeUpdateProgressPrefix(ctx context.Context, log updateLog, s
 			if record.Line != log.lines[i] {
 				return updateProgressObservation{}, errUpdateProgress
 			}
-			seen.acked = seen.acked || i == 5
+			if seen.evidence == nil {
+				seen.evidence = new([updateTxnEventLimit]updateProgressEvidence)
+			}
+			seen.evidence[i] = evidence
+			seen.acked = seen.acked || evidence.Acknowledgment
 			continue
 		}
 		if _, ok := updateTxnScanPrefix(subject, seen.progress); !ok {
@@ -307,7 +323,7 @@ func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log u
 // The caller supplies the subject authenticated by preparation and serializes
 // use of its operation pair. Event six requires the held acknowledgment.
 func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEvent, line, kind string, body []byte, ack updateFenceAcknowledgment) (err error) {
-	if event.link.revision >= 6 && s.cold == nil {
+	if event.link.revision == 0 || event.link.revision > updateTxnEventLimit || event.link.revision >= 6 && s.cold == nil {
 		return errUpdateProgress
 	}
 	if !s.checkUpdateStore(ctx) {
@@ -315,7 +331,7 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 	}
 	subject := event.subject
 	if subject.key.installation != s.scope.InstallationID || subject.owner.fence.Since.Location() != time.UTC ||
-		!validUpdateProgressLine(event, line) || event.link.revision != 6 && (!validUpdateOperationID(kind) || len(body) > updateStoreMaxBytes) {
+		!validUpdateProgressLine(event, line) || event.link.revision != 6 && len(body) > updateStoreMaxBytes {
 		return errUpdateProgress
 	}
 	log, err := s.cell.readUpdateLog(ctx)
@@ -336,14 +352,18 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 		if ack.source != s.cold || !validateUpdateAcknowledgment(event, ack, seen.preparation.StopEpoch) {
 			return errUpdateProgress
 		}
-		kind = updateAcknowledgmentProofKind
+		kind = update.ProgressEvidenceKind(int(revision))
 		body, err = json.Marshal(ack)
 		if err != nil {
 			return errUpdateProgress
 		}
 	}
-	proof, err := json.Marshal(updateProgressProof{Version: updateTxnVersion, Event: event.link.id, Kind: kind,
-		Subject: updateProgressProofSubject(event, int(revision)), Body: body})
+	envelope := updateProgressProof{Version: updateTxnVersion, Event: event.link.id, Kind: kind,
+		Subject: updateProgressProofSubject(event, int(revision)), Body: body}
+	if _, ok := validateUpdateProgressProof(envelope, event, int(revision), seen.preparation.StopEpoch); !ok {
+		return errUpdateProgress
+	}
+	proof, err := json.Marshal(envelope)
 	if err != nil || len(proof) > updateStoreMaxBytes {
 		return errUpdateProgress
 	}

@@ -1,6 +1,7 @@
 package localcell
 
 import (
+	"encoding/base64"
 	"fmt"
 	"math"
 	"strconv"
@@ -14,8 +15,12 @@ import (
 const updateTxnTestBoot = "linux-993dec2a-a76a-43a5-a4a2-639b6af30237"
 const updateTxnRestartBoot = "linux-993dec2a-a76a-43a5-a4a2-639b6af30238"
 
-// TestUpdateTxnWrittenHealthProof checks this envelope against the Linux writer.
-var updateTxnTestHealthProof = update.Digest([]byte(`{"Version":1,"Event":"event-16","Kind":"test-proof","Body":"AP8B"}`))
+// The portable fixture pins a canonical revision 16 envelope for its synthetic
+// subject. TestUpdateTxnWrittenHealthProof checks the separate Linux subject.
+var updateTxnTestHealthProof = update.Digest(fmt.Appendf(nil,
+	`{"Version":1,"Event":"event-16","Kind":"health-evidence","Subject":%q,"Body":%q}`,
+	update.Digest([]byte(`update-progress-proof-v1 "installation" "operation" 7 "intent" 16 "event-15" 15`)),
+	base64.StdEncoding.EncodeToString([]byte(`{"version":1,"sql_target":"`+strings.Repeat("d", 64)+`","live":"AP8B"}`))))
 
 func TestUpdateFixedCauses(t *testing.T) {
 	for cause, want := range map[fixedCause]string{

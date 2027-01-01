@@ -154,6 +154,7 @@ newUpdateStore (updateStore).checkUpdateStore (updateStore).checkReadUpdateStore
 (*Cell).settleUpdateJournalClosure
 (*Cell).sameUpdateLogDirectory
 (*Cell).observeUpdateProgress (*Cell).observeUpdateProgressPrefix (*Cell).settleUpdateProgress (updateStore).appendUpdateProgress (updateStore).ensureUpdateStoreRecord readUpdateProgressRecord (*Cell).updateProgressFenceAllows readUpdateTerminal
+validateUpdateProgressProof updateTxnSwitchBinding
 (updateColdSource).checkUpdateColdHolds (*Cell).observeUpdateStopped (*Cell).observeUpdateStoppedProcesses (*Cell).observeUpdateService
 (updateStore).publishUpdateMaintenance (updateStore).acknowledgeUpdateMaintenance (updateStore).checkUpdateMaintenancePreparation (updateStore).settleUpdateStoreRecord
 (*Cell).checkUpdateDerived (*Cell).readUpdateDerivedIntent (updateStore).writeUpdateDerived (updateStore).advanceUpdateTerminal
@@ -170,6 +171,7 @@ openUpdateProcessLog runUpdateProcessHelper openUpdatePGDir updatePGStopEntry (*
 openUpdateCapacityEntry publishUpdateReserveRecord publishUpdatePrivateRecord
 github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation
 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep
+github.com/witwave-ai/witself/internal/localcell/update.DecodeProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidenceKind
 (updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).withUpdateCopy (updateStore).withUpdateCopyReader (*updateCopySession).admitCopyEffects
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
 (updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData readUpdateLandOldControl
@@ -1010,13 +1012,15 @@ update_progress.go
 	import bytes context crypto/sha256 encoding/json errors fmt github.com/witwave-ai/witself/internal/localcell/update os path/filepath strings time
 	(*Cell).checkUpdateDerived (*Cell).readUpdateDerivedIntent readUpdateStoreBytes
 	(*Cell).observeUpdateProgress (*Cell).observeUpdateProgressPrefix
-	(*Cell).observeUpdateProgressPrefix (*Cell).checkUpdateDerived (*Cell).matchesUpdatePreparation (*Cell).updateProgressFenceAllows os.ReadDir privateDir x3 readUpdateProgressRecord x2
+	(*Cell).observeUpdateProgressPrefix (*Cell).checkUpdateDerived (*Cell).matchesUpdatePreparation (*Cell).updateProgressFenceAllows os.ReadDir privateDir x3 readUpdateProgressRecord x2 validateUpdateProgressProof x2
 	(*Cell).readUpdateDerivedIntent readUpdateStoreBytes
 	(*Cell).settleUpdateProgress (*Cell).observeUpdateProgressPrefix x2 (*Cell).settleUpdateLog x2 (*Cell).updateFenceAbsent (*UpdateHold).RevalidatePair (updateStore).checkUpdateStore readUpdateTerminal
-	(updateStore).appendUpdateProgress (*Cell).changeUpdateLog (*Cell).observeUpdateProgress x2 (*Cell).readUpdateLog (*Cell).settleUpdateLog (*Cell).updateProgressFenceAllows (updateStore).checkUpdateStore x2 (updateStore).ensureUpdateStoreRecord x2
+	(updateStore).appendUpdateProgress (*Cell).changeUpdateLog (*Cell).observeUpdateProgress x2 (*Cell).readUpdateLog (*Cell).settleUpdateLog (*Cell).updateProgressFenceAllows (updateStore).checkUpdateStore x2 (updateStore).ensureUpdateStoreRecord x2 github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidenceKind validateUpdateProgressProof
 	(updateStore).writeUpdateDerived (*Cell).readUpdateDerivedIntent (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).checkUpdateStore (updateStore).writeUpdateStoreRecord
 	readUpdateProgressRecord readUpdateStoreBytes
 	(*Cell).updateProgressFenceAllows (*Cell).updateFenceAbsent readUpdateStoreBytes
+	updateProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidence
+	validateUpdateProgressProof github.com/witwave-ai/witself/internal/localcell/update.DecodeProgressEvidence
 update_prole_linux.go
 	import context crypto/rand encoding/base64 github.com/jackc/pgx/v5/pgconn github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath strconv time
 	(updateStore).withUpdateProofAdmin openUpdatePGDir readUpdatePermit
@@ -1093,7 +1097,7 @@ update_reserve_linux.go
 	(updateStore).useUpdateReserve (*updateReserveSession).observeReserve (*updateReserveSession).reserveEffect x2 openUpdateCapacityEntry
 update_selector.go
 	import github.com/witwave-ai/witself/internal/localcell/update math
-	updateTxnSelectObserved github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
+	updateTxnSelectObserved github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment updateTxnSwitchBinding
 update_sql_linux.go
 	import context crypto/sha256 encoding/base32 encoding/json errors github.com/jackc/pgx/v5/pgconn github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix os path/filepath strconv
 	(updateStore).recordUpdateSQL (updateStore).readUpdatePreparationSet openUpdatePGDir

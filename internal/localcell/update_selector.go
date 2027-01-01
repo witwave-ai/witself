@@ -238,6 +238,14 @@ func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, obser
 	return updateTxnSelectionUnknown
 }
 
+func updateTxnSwitchBinding(intent updateTxnIntent, progress updateTxnScanResult) update.Binding {
+	return update.Binding{
+		Intent: intent.id, Installation: intent.key.installation, Operation: intent.key.operation, Generation: uint64(intent.key.generation),
+		HealthLink: progress.health.link.id, HealthRevision: progress.health.link.revision,
+		HealthProof: progress.health.proof, CandidateData: intent.stagedData,
+	}
+}
+
 func updateTxnSelectObserved(intent updateTxnIntent, progress updateTxnScanResult, observed updateTxnSelection, previous updateTxnProjection, settlement updateTxnSettlement) updateTxnSelectionResult {
 	if observed.bridge.previous != previous {
 		return updateTxnSelectionUnknown
@@ -265,11 +273,7 @@ func updateTxnSelectObserved(intent updateTxnIntent, progress updateTxnScanResul
 	if progress.health == (updateTxnEvent{}) {
 		return updateTxnSelectionUnknown
 	}
-	bound := update.BindingCommitment(update.Binding{
-		Intent: intent.id, Installation: intent.key.installation, Operation: intent.key.operation, Generation: uint64(intent.key.generation),
-		HealthLink: progress.health.link.id, HealthRevision: progress.health.link.revision,
-		HealthProof: progress.health.proof, CandidateData: intent.stagedData,
-	})
+	bound := update.BindingCommitment(updateTxnSwitchBinding(intent, progress))
 	activating := staged
 	activating.revision++
 	activating.rows.target.state = updateTxnRowActivating

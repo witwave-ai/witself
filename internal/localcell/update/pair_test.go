@@ -522,6 +522,8 @@ func TestPairImports(t *testing.T) {
 		"sql_evidence.go": {"bytes", "encoding/json", "errors", "path", "strconv", "strings", "unicode/utf8"},
 		"switch_proof.go": nil,
 		"migration.go":    {"encoding/json", "slices"},
+
+		"progress_evidence.go": {"bytes", "encoding/json"},
 	}
 	files, err := os.ReadDir(".")
 	if err != nil {
@@ -562,6 +564,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const bridge = "internal/localcell/update/bridge/bridge.go"
 	const claimStore = "internal/localcell/update_claim.go"
 	const progress = "internal/localcell/update_progress.go"
+	const progressEvidence = "internal/localcell/update/progress_evidence.go"
 	const sweep = "internal/localcell/trust/update_sweep_linux.go"
 	const stage = "internal/localcell/trust/update_stage_linux.go"
 	const session = "internal/localcell/trust/update_session_linux.go"
@@ -598,6 +601,10 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"EntryText":             {binding, plan, trustProjection},
 		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_transaction.go"},
 		"TargetDiscardRevision": {projection, trustProjection},
+
+		"ProgressEvidence":       {progressEvidence, progress},
+		"ProgressEvidenceKind":   {progressEvidence, progress},
+		"DecodeProgressEvidence": {progressEvidence, progress},
 	}
 	for _, name := range strings.Fields(`
 		MoveTicket DataMove ManifestTuple ReadMoveTicket DecideLanding

@@ -66,6 +66,16 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_evidence.go:unheldSettlement:(*Cell).settleUpdateProgress"}},
 	{"update_binding_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryBinding() { _ = update.BindingCommitment }\n"}},
 		[]string{"ref:update_selector.go:ordinaryBinding:github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment"}},
+	{"update_switch_binding_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nvar ordinarySwitchBinding = updateTxnSwitchBinding\n"}},
+		[]string{"ref:update_selector.go:ordinarySwitchBinding:updateTxnSwitchBinding"}},
+	{"update_progress_writer_validator_bypass", [][4]string{{"update_progress.go", "replace", "validateUpdateProgressProof(envelope, event, int(revision), seen.preparation.StopEpoch)", "(updateProgressEvidence{}), true"}},
+		[]string{"ref:update_progress.go:(updateStore).appendUpdateProgress:validateUpdateProgressProof"}},
+	{"update_progress_orphan_validator_bypass", [][4]string{{"update_progress.go", "replace", "if _, ok := validateUpdateProgressProof(proof, proofScope, i+1, prep.StopEpoch);", "if _, ok := (updateProgressEvidence{}), true;"}},
+		[]string{"ref:update_progress.go:(*Cell).observeUpdateProgressPrefix:validateUpdateProgressProof"}},
+	{"update_progress_record_validator_bypass", [][4]string{{"update_progress.go", "replace", "evidence, proofOK := validateUpdateProgressProof(proof, proofScope, i+1, prep.StopEpoch)", "evidence, proofOK := updateProgressEvidence{}, true"}},
+		[]string{"ref:update_progress.go:(*Cell).observeUpdateProgressPrefix:validateUpdateProgressProof"}},
+	{"update_progress_shared_decoder_bypass", [][4]string{{"update_progress.go", "replace", "update.DecodeProgressEvidence(number, proof.Kind, proof.Body)", "(updateProgressEvidence{}).ProgressEvidence, true"}},
+		[]string{"ref:update_progress.go:validateUpdateProgressProof:github.com/witwave-ai/witself/internal/localcell/update.DecodeProgressEvidence"}},
 	{"update_custody_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryCustody() { _ = update.CustodyIdentifier }\n"}},
 		[]string{"ref:update_selector.go:ordinaryCustody:github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier"}},
 	{"update_set_ordinary_reference", [][4]string{{"update_record.go", "append", "", "\nfunc ordinarySet() { _ = update.ValidSet }\n"}},
@@ -676,6 +686,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const pairBudget = "internal/localcell/update/budget.go"
 	const switchProof = "internal/localcell/update/switch_proof.go"
 	const migrationEvidence = "internal/localcell/update/migration.go"
+	const progressEvidence = "internal/localcell/update/progress_evidence.go"
 	const reserve = "internal/localcell/update_reserve_linux.go"
 	const identifier = "internal/localcell/update/identifier.go"
 	const discard = "internal/localcell/update/discard.go"
@@ -924,7 +935,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 								(path != discard || owner != "ConsentToDiscard")
 						case "ValidAttemptIdentifier":
 							referenced = !binding && !evidence && (path != permit || owner != "validUpdatePermitAttempt") &&
-								(path != store || owner != "(updateStore).useUpdateSQL")
+								(path != store || owner != "(updateStore).useUpdateSQL") &&
+								(path != progressEvidence || owner != "progressEvidenceV1")
 						case "ValidProcessNumber":
 							referenced = !evidence && (path != updateLiveProbeFile || owner != "(*liveJudgement).AcceptAnswer") &&
 								(path != updateProbeOrder || owner != "(programOrder).valid") &&

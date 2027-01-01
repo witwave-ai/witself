@@ -117,7 +117,8 @@ func (f *updateEvidenceFixture) appendEvent(t *testing.T, number int) {
 		ack, err = f.acknowledgeUpdateMaintenance(t.Context(), f.preparation, f.preparation.StopEpoch, event.subject)
 		updateHoldCheck(t, err)
 	}
-	updateHoldCheck(t, f.appendUpdateProgress(t.Context(), event, progressTestLine(event), progressProofKind, progressProofBody, ack))
+	kind, body := progressTestBody(event.link.revision)
+	updateHoldCheck(t, f.appendUpdateProgress(t.Context(), event, progressTestLine(event), kind, body, ack))
 	if number == 1 {
 		updateHoldCheck(t, f.publishUpdateMaintenance(t.Context(), f.preparation, updateLogObserve(t, f.cell)))
 	}
@@ -145,6 +146,15 @@ func (f updateEvidenceFixture) landReference(t *testing.T) {
 	updateHoldCheck(t, f.writeUpdateStoreRecord(t.Context(), f.cell.path("journal", "updates", updateReferenceName), nil, raw))
 }
 
+func (f updateEvidenceFixture) switchBinding(seen updateProgressObservation) update.Binding {
+	health := seen.progress.entries[15]
+	return update.Binding{
+		Intent: f.plan.IntentID, Installation: f.scope.InstallationID, Operation: f.preparation.OperationID,
+		Generation: uint64(f.preparation.Initial.Counter), CandidateData: f.preparation.Data,
+		HealthLink: health.link.id, HealthRevision: health.link.revision, HealthProof: health.proof,
+	}
+}
+
 func (f updateEvidenceFixture) selection(meaning update.HandoffMeaning, continuous bool, seen updateProgressObservation) update.HandoffSelection {
 	p, prep := f.plan, f.preparation
 	old := update.HandoffProjection{
@@ -161,15 +171,10 @@ func (f updateEvidenceFixture) selection(meaning update.HandoffMeaning, continuo
 	} else {
 		staged.Revision++
 	}
-	health := seen.progress.entries[15]
 	activating := staged
 	activating.Revision++
 	activating.Target.State = "activating"
-	activating.Target.Binding = update.BindingCommitment(update.Binding{
-		Intent: p.IntentID, Installation: f.scope.InstallationID, Operation: prep.OperationID,
-		Generation: uint64(prep.Initial.Counter), CandidateData: prep.Data,
-		HealthLink: health.link.id, HealthRevision: health.link.revision, HealthProof: health.proof,
-	})
+	activating.Target.Binding = update.BindingCommitment(f.switchBinding(seen))
 	current, previous := old, update.HandoffProjection{}
 	switch meaning {
 	case update.HandoffOwnStaged:
@@ -189,6 +194,127 @@ func (f updateEvidenceFixture) selection(meaning update.HandoffMeaning, continuo
 	return update.HandoffSelection{
 		Current: current, Previous: previous, Old: old, Meaning: meaning, Revision: current.Revision,
 		Count: seen.progress.head.revision, Continuous: continuous, Receipt: current.Target.Receipt,
+	}
+}
+
+func TestUpdateEvidenceSettledSwitchBinding(t *testing.T) {
+	const health = 16
+	f := newUpdateEvidenceFixture(t, false)
+	f.appendThrough(t, health)
+	seen, _, err := f.cell.settleUpdateProgress(t.Context(), f.hold, updateLogObserve(t, f.cell), f.events[0].subject, nil)
+	updateHoldCheck(t, err)
+	scanned, ok := updateTxnScan(f.events[0].subject, seen.progress)
+	if !ok || scanned.health.link != f.events[health-1].link {
+		t.Fatal("settled scan lacked the complete health event")
+	}
+	observed := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, f.reader(update.HandoffCommitted, false))
+	expectUpdateEvidenceReason(t, observed, updateEvidenceComplete)
+	intent := observed.input.preparation.expected
+	want := f.switchBinding(seen)
+	binding := updateTxnSwitchBinding(intent, scanned)
+	t.Run("commitment", func(t *testing.T) {
+		if update.BindingCommitment(binding) != observed.input.selection.journal.rows.target.binding {
+			t.Fatal("switch binding disagreed with the independent settled commitment")
+		}
+	})
+	t.Run("fresh_selection", func(t *testing.T) {
+		if got := updateTxnSelect(intent, scanned, observed.input.selection, observed.observer); got != updateTxnCommitSelected {
+			t.Fatal("fresh selection refused the independently bound commit")
+		}
+	})
+	for _, row := range []struct {
+		name   string
+		field  func(update.Binding) any
+		change func(*updateTxnIntent, *updateTxnScanResult)
+	}{
+		{"intent", func(b update.Binding) any { return b.Intent },
+			func(i *updateTxnIntent, _ *updateTxnScanResult) { i.id = "different-intent" }},
+		{"installation", func(b update.Binding) any { return b.Installation },
+			func(i *updateTxnIntent, _ *updateTxnScanResult) { i.key.installation = "different-installation" }},
+		{"operation", func(b update.Binding) any { return b.Operation },
+			func(i *updateTxnIntent, _ *updateTxnScanResult) { i.key.operation = "different-operation" }},
+		{"generation", func(b update.Binding) any { return b.Generation },
+			func(i *updateTxnIntent, _ *updateTxnScanResult) { i.key.generation++ }},
+		{"health_link", func(b update.Binding) any { return b.HealthLink },
+			func(_ *updateTxnIntent, s *updateTxnScanResult) { s.health.link.id = "different-health-link" }},
+		{"health_revision", func(b update.Binding) any { return b.HealthRevision },
+			func(_ *updateTxnIntent, s *updateTxnScanResult) { s.health.link.revision++ }},
+		{"health_proof", func(b update.Binding) any { return b.HealthProof },
+			func(_ *updateTxnIntent, s *updateTxnScanResult) {
+				s.health.proof = update.Digest([]byte("different-envelope"))
+			}},
+		{"candidate_data", func(b update.Binding) any { return b.CandidateData },
+			func(i *updateTxnIntent, _ *updateTxnScanResult) {
+				i.stagedData = update.Digest([]byte("different-data"))
+			}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if row.field(binding) != row.field(want) {
+				t.Fatal("switch binding member disagreed with the complete progress and checked intent")
+			}
+			changedIntent, changedScan := intent, scanned
+			row.change(&changedIntent, &changedScan)
+			if got := updateTxnSelect(changedIntent, changedScan, observed.input.selection, observed.observer); got != updateTxnSelectionUnknown {
+				t.Fatal("fresh selection admitted the original commitment after one binding member changed")
+			}
+		})
+	}
+	t.Run("sql_target_as_proof", func(t *testing.T) {
+		changed := scanned
+		changed.health.proof = (*seen.evidence)[health-1].Health.SQLTarget
+		if got := updateTxnSelect(intent, changed, observed.input.selection, observed.observer); got != updateTxnSelectionUnknown {
+			t.Fatal("fresh selection accepted the SQL target digest as the proof envelope digest")
+		}
+	})
+}
+
+func TestUpdateEvidenceSwitchNeedsCompleteHealth(t *testing.T) {
+	for _, state := range []string{"orphan", "proposal", "torn", "changed_body", "missing_health_commitment"} {
+		t.Run(state, func(t *testing.T) {
+			const health = 16
+			f := newUpdateEvidenceFixture(t, false)
+			f.appendThrough(t, health-1)
+			event := f.events[health-1]
+			line := progressTestLine(event)
+			prefix := updateLogContents(t, f.cell.path(repairLog))
+			genuine := progressTestProof(event)
+			genuineEvent := event
+			genuineEvent.proof = updateProgressDigest(updateEvidenceTestJSON(t, genuine))
+			var fixed updateProgressObservation
+			if state != "missing_health_commitment" {
+				fixed.progress.entries[health-1] = genuineEvent
+			}
+			selection := f.selection(update.HandoffCommitted, false, fixed)
+			reader := updateEvidenceReader{
+				selection: func(_ context.Context, _ int, _ updatePreparationInput, seen updateProgressObservation) update.HandoffSelection {
+					result := selection
+					result.Count = seen.progress.head.revision
+					return result
+				},
+				revision: func(context.Context) (uint64, bool) { return selection.Revision, true },
+			}
+			wantCount, wantState := uint64(health-1), f.events[health-3].state
+			switch state {
+			case "orphan":
+				f.seed(t, event, line, false)
+			case "proposal":
+				f.seed(t, event, line, true)
+			case "torn":
+				f.seed(t, event, line, true)
+				repairSeed(t, f.cell, prefix+line[:len(line)-1])
+			case "changed_body":
+				genuine.Body = bytes.Replace(genuine.Body, []byte(`"AP8B"`), []byte(`"AP8C"`), 1)
+				f.seedProof(t, event, line, true, genuine)
+				repairSeed(t, f.cell, prefix+line)
+				wantCount, wantState = health, event.state
+			}
+			joined := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
+			expectUpdateEvidenceReason(t, joined, updateEvidenceComplete)
+			if joined.input.progress.head.revision != wantCount {
+				t.Fatal("held selection read the wrong complete prefix")
+			}
+			updateTxnWant(t, updateTxnEvaluate(joined.input, joined.observer), updateTxnHold, wantState, updateTxnUnsettledSelection)
+		})
 	}
 }
 
@@ -601,8 +727,14 @@ func TestUpdateEvidenceRequiredRecords(t *testing.T) {
 		{"proof", updateEvidenceProgress,
 			func(f updateEvidenceFixture) string { return f.path("proof", 1) },
 			func(t *testing.T, f updateEvidenceFixture) []byte {
-				return updateEvidenceTestJSON(t, updateProgressProof{Version: updateTxnVersion,
-					Event: f.events[1].link.id, Kind: progressProofKind, Body: progressProofBody})
+				event := f.events[0]
+				proof := progressTestProof(event)
+				proof.Event = f.events[1].link.id
+				raw := updateEvidenceTestJSON(t, proof)
+				event.proof = updateProgressDigest(raw)
+				record := newUpdateProgressRecord(event, progressTestLine(event))
+				updateHoldCheck(t, os.WriteFile(f.path("event", 1), updateEvidenceTestJSON(t, record), 0o600))
+				return raw
 			},
 		},
 		{"reference", updateEvidenceReference,
