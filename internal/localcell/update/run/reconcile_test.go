@@ -3,6 +3,7 @@ package run
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -268,6 +269,7 @@ func TestReconcileClosedNames(t *testing.T) {
 		}{
 			{"both_lag", false, false, false, "closed judge entry:SIDE:write closed judge binding:SIDE:write closed judge"},
 			{"binding_lags", true, false, false, "closed entry:SIDE:sync judge binding:SIDE:write closed judge"},
+			{"entry_lags", false, true, false, "closed judge entry:SIDE:write closed binding:SIDE:sync judge"},
 			{"both_right", true, true, false, "closed entry:SIDE:sync binding:SIDE:sync judge"},
 			{"binding_fails", false, false, true, "closed judge entry:SIDE:write closed judge binding:SIDE:write"},
 		} {
@@ -384,6 +386,9 @@ func TestReconcileErrors(t *testing.T) {
 				c.forwarded != (port.Forwarded{}) && result.Forwarded != c.forwarded || result.Settlement.Closed {
 				t.Errorf("failure lost the last answers or error: %+v, %v", result, err)
 			}
+			if wantRead := i >= 2; (result.Selection == update.NextStaged) != wantRead || !wantRead && result.Selection != "" {
+				t.Errorf("failure left the selection %q", result.Selection)
+			}
 			if i >= len(strings.Fields(reconcileDecide+reconcileBackOut+reconcileWrite+" judge")) && result.Settlement.Step != update.NextDisposeReserve {
 				t.Errorf("failure lost the last settlement: %+v", result.Settlement)
 			}
@@ -407,6 +412,49 @@ func TestReconcileKeepsOpeningOnLaterReadError(t *testing.T) {
 	if err != errSettleTestCut || result.Opening != c.opening || result.Forwarded != c.forwarded || result.Selection != update.NextStaged {
 		t.Errorf("later read failure lost the last answers: %+v, %v", result, err)
 	}
+}
+
+// A reading that fails has no facts to give, as the real one. The selection that
+// was read before it stays in the answer.
+func TestReconcileKeepsSelectionOnEmptyReading(t *testing.T) {
+	empty := func(c *reconcileTestCell, ctx context.Context, call string) (update.NextFacts, error) {
+		c.cutCall = len(c.trace) + 1
+		return update.NextFacts{}, c.record(ctx, call)
+	}
+	t.Run("open", func(t *testing.T) {
+		c := newReconcileAbort(t)
+		calls := c.callsForRun()
+		observe := calls.Observe
+		calls.Observe = func(ctx context.Context) (update.NextFacts, error) {
+			if c.facts.Abort == update.NextExact {
+				return empty(c, ctx, "observe")
+			}
+			return observe(ctx)
+		}
+		result, err := reconcile(c.ctx, calls)
+		c.wantTrace(reconcileDecide + "read normalized observe")
+		if err != errSettleTestCut || result.Selection != update.NextStaged {
+			t.Errorf("empty open reading left %+v with %v", result, err)
+		}
+	})
+	t.Run("closed", func(t *testing.T) {
+		c := newReconcileAbort(t)
+		c.closed(update.NextClosedAbort)
+		c.subject.Generation = 0
+		calls := c.callsForRun()
+		observe := calls.ObserveClosed
+		calls.ObserveClosed = func(ctx context.Context, subject port.Subject) (update.NextFacts, error) {
+			if slices.Contains(c.trace, "entry:source:write") {
+				return empty(c, ctx, "closed")
+			}
+			return observe(ctx, subject)
+		}
+		result, err := reconcile(c.ctx, calls)
+		c.wantTrace("read normalized closed judge entry:source:write closed")
+		if err != errSettleTestCut || result.Selection != update.NextStaged || !result.NamesMoved {
+			t.Errorf("empty closed reading left %+v with %v", result, err)
+		}
+	})
 }
 
 func TestReconcileReturnsLatestForwardAnswer(t *testing.T) {
