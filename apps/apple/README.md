@@ -10,9 +10,9 @@ screens under a floating tab bar:
   how much of it is used, a row of bars for each of the seven kinds, the AI
   tools the entries came from. Each kind is on its own scale, and the kinds
   are never added together.
-- **Hub**: what the account runs on. A local hub is a computer of one's own,
-  a managed hub is run by Witself; the code and the documents of the product
-  call both a cell, the app never does. What the hub runs on stands in the
+- **Hub**: what the account runs on. A local hub runs on a computer of one's
+  own, a managed hub is run by Witself; the code and the documents of the
+  product call both a cell, the app never does. What the hub runs on stands in the
   middle, with one arc around it for each of its parts and a spoke to every
   agent; light runs along the spokes of those that are working. A tap on an
   agent opens it on the Now screen. Below are the hub's health and what it

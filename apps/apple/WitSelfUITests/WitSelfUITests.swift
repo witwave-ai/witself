@@ -306,7 +306,7 @@ final class WitSelfUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["4 agents"].exists)
         // What the four agents hold together.
         assertValue("17,761 memories · 4,544 facts", of: labelled("Holds", in: app))
-        assertValue("stays on Studio Mac", of: labelled("Your data", in: app))
+        assertValue("kept on Studio Mac", of: labelled("Your data", in: app))
         assertValue("Dec 27, on the same disk", of: labelled("Last checkpoint", in: app))
 
         menu.tap()

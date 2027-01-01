@@ -1,8 +1,8 @@
 import SwiftUI
 
 /// The Hub screen: what the account runs on, and how it is doing. A local
-/// hub is a computer of one's own, a managed hub is run by Witself; both
-/// look the same here. There is nothing to change, it only shows.
+/// hub runs on a computer of one's own, a managed hub is run by Witself;
+/// both look the same here. There is nothing to change, it only shows.
 /// Everything shown is built-in sample data.
 struct HubScreen: View {
     let model: SampleModel

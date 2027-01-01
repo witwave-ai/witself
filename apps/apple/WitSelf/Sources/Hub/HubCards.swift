@@ -55,14 +55,18 @@ struct HubFactsCard: View {
                     Text(fact.name)
                         .conceptFont(13.5, unit: unit, relativeTo: .footnote)
                         .foregroundStyle(Theme.mute)
+                        .lineLimit(1)
                         .layoutPriority(1)
                     Spacer(minLength: 0)
                     Text(fact.value)
                         .conceptFont(13.5, weight: .semibold, unit: unit, relativeTo: .footnote)
                         .monospacedDigit()
                         .foregroundStyle(Theme.softInk)
+                        .multilineTextAlignment(.trailing)
+                        // Large text in a narrow column: none of it may
+                        // be cut off.
+                        .lineLimit(2)
                 }
-                .lineLimit(1)
                 .minimumScaleFactor(0.7)
                 .padding(.vertical, 7 * unit)
                 .accessibilityElement(children: .ignore)

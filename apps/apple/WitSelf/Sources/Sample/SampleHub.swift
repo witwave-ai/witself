@@ -31,8 +31,10 @@ struct SampleHub: Identifiable, Equatable, Sendable {
             let checkpoint = today.adding(days: -3).monthAndDay(short: true)
             return [
                 stored,
-                Fact(name: "Your data", value: "stays on \(name)"),
-                // A checkpoint is no backup: it goes with the disk.
+                Fact(name: "Your data", value: "kept on \(name)"),
+                // A checkpoint is no backup: it goes with the disk. It is
+                // taken while the hub stands still, so the hub has been
+                // running since.
                 Fact(name: "Last checkpoint", value: "\(checkpoint), on the same disk"),
                 Fact(name: "Software", value: "up to date"),
             ]
@@ -53,7 +55,7 @@ extension SampleHub {
     static let studioMac = SampleHub(
         kind: .local,
         name: "Studio Mac",
-        note: "running for 12 days",
+        note: "running for 3 days",
         parts: ["Server", "Worker", "Database"],
         health: "all parts ready"
     )

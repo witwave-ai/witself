@@ -100,7 +100,7 @@ struct HubStage: View {
         context.stroke(
             wheel.circle(middle),
             with: .color(color.opacity(0.3)),
-            style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [1, 7], dashPhase: -time * 4)
+            style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [1, 7], dashPhase: -(time * 4).truncatingRemainder(dividingBy: 8))
         )
     }
 

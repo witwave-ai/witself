@@ -97,6 +97,7 @@ struct DemoOptions: Equatable, Sendable {
             case "-WSDemoHub":
                 if let kind = HubKind(rawValue: value.lowercased()) {
                     hubKind = kind
+                    hasHub = AppTab.hasHub
                 } else if value == "0" {
                     hasHub = false
                 }
