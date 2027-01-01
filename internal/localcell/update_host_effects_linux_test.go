@@ -259,6 +259,11 @@ func TestStartingUpdateFirstEffectChecks(t *testing.T) {
 			assertStartingUpdateZero(t, got)
 			return err
 		}},
+		{"finishCommandForward", func(t *testing.T) error {
+			got, err := scope.finishCommandForward(t.Context(), updateOpeningObservation{}.Subject, update.NextFacts{Asker: update.NextCommand}, struct{ Bytes, Inodes uint64 }{}, nil, nil)
+			assertStartingUpdateZero(t, got)
+			return err
+		}},
 		{"admitUpdateCold", func(t *testing.T) error {
 			return scope.admitUpdateCold(t.Context(), nil, nil)
 		}},

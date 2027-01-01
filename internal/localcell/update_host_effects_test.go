@@ -90,6 +90,7 @@ var hostEffectLimits = []hostEffectCheck{
 	{hostEffectName{"update_permit.go", "beginUpdatePermit"}, "intent.Role != updatePGPermitRole(true) && s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_sql_linux.go", "recordUpdateSQL"}, "!final && s.heldByStartingHost()", "update.SQLEvidence{}, errUpdateStartingHost"},
 	{hostEffectName{updateSettlementSourceFile, "finishCommandUpdate"}, "given.Asker == update.NextCommand && s.store.heldByStartingHost()", "port.Settlement{}, errUpdateStartingHost"},
+	{hostEffectName{updateForwardSourceFile, "finishCommandForward"}, "given.Asker == update.NextCommand && s.store.heldByStartingHost()", "port.Forwarded{}, errUpdateStartingHost"},
 	{hostEffectName{"update_reserve_linux.go", "shrinkUpdateReserve"}, "returned != total && s.heldByStartingHost()", "errUpdateStartingHost"},
 }
 
@@ -265,7 +266,8 @@ var hostEffectOpenByFile = map[string]string{
 		removeUpdatePGSettings
 	`,
 	"update_prefix_linux.go":     "readUpdateOpening normalizeCommandOpening settleCommandOpening",
-	updateDiscardFile:            "readCommandSwitchPreparation withCommandAbortStep",
+	updateDiscardFile:            "readCommandSwitchPreparation withCommandAbortStep selectCommandSwitch",
+	updateForwardSourceFile:      "forwardCommandUpdate departCommandPostgres readCommandSelection",
 	updateStatusSourceFile:       "readUpdateStatusRecords",
 	"update_private_pg_linux.go": "updatePrivatePGOrigin updatePrivatePGLaunchedHere",
 	"update_process_linux.go":    "updateProcessHolds",
@@ -376,6 +378,7 @@ var hostEffectOpenEdges = []hostEffectEdge{
 	{hostEffectName{"update_port_linux.go", "readCommandClaims"}, "readUpdateStageClaims"},
 	{hostEffectName{"update_reference.go", "currentUpdateReference"}, "readUpdateReapInventory"},
 	{hostEffectName{updateSettlementSourceFile, "settleCommandUpdate"}, "finishCommandUpdate"},
+	{hostEffectName{updateForwardSourceFile, "forwardCommandUpdate"}, "finishCommandForward"},
 	{hostEffectName{"update_evidence.go", "readUpdateIdleEvidence"}, "readUpdateReapInventory"},
 }
 

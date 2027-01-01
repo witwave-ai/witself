@@ -16,6 +16,7 @@ func TestPortRecoveryDeclarations(t *testing.T) {
 			"Normalize func(context.Context, Subject) (Opening, error)",
 			"ReadPhysical func(context.Context, Subject, update.NextSelection, Shortage) (Physical, error)",
 			"Settle func(context.Context, Subject, update.NextFacts) (Settlement, error)",
+			"Forward func(context.Context, Subject, update.NextFacts, Shortage, func(Switch) (update.HandoffSelection, error)) (Forwarded, error)",
 			"ReadTargetVersions func(context.Context) (Versions, error)", "UseTarget func(context.Context, Target) error"},
 	})
 }

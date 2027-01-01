@@ -673,6 +673,22 @@ func TestCommandUpdateNormalize(t *testing.T) {
 			if settled != (port.Settlement{Step: update.NextNotOurs, Reason: "removal mark"}) {
 				t.Fatalf("command settlement = %+v, want a begun removal", settled)
 			}
+			if local.Forward == nil {
+				t.Fatal("command port has no forward member")
+			}
+			committed := update.NextFacts{Selection: update.NextCommit, Admission: update.NextExact,
+				Entry: update.NextOriginal, Binding: update.NextNotApplicable, Asker: update.NextCommand}
+			if _, err := local.Forward(ctx, subject, committed, port.Shortage{}, nil); !errors.Is(err, errUpdateStoreScope) {
+				t.Fatalf("forward step without a judge: %v, want %v", err, errUpdateStoreScope)
+			}
+			forwarded, err := local.Forward(ctx, subject, committed, port.Shortage{}, func(port.Switch) (update.HandoffSelection, error) {
+				t.Error("a begun removal asked for a selection")
+				return update.HandoffSelection{}, nil
+			})
+			updateHoldCheck(t, err)
+			if forwarded != (port.Forwarded{Step: update.NextNotOurs, Reason: "removal mark"}) {
+				t.Fatalf("command forward step = %+v, want a begun removal", forwarded)
+			}
 			return nil
 		})
 	}))

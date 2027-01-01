@@ -41,6 +41,8 @@ func TestPortLocalDeclarations(t *testing.T) {
 		"Shortage":   {"struct", "Bytes uint64", "Inodes uint64"},
 		"Physical":   {"struct", "Facts update.NextFacts", "Cause error", "Short bool"},
 		"Settlement": {"struct", "Step update.NextStep", "Reason update.NextReason", "Cause error", "Changed bool", "Closed bool"},
+		"Forwarded": {"struct", "Step update.NextStep", "Reason update.NextReason", "Cause error", "Changed bool",
+			"Shortage Shortage", "Held bool"},
 		"Switch": {"struct", "Subject Subject", "Before string", "Source string", "Target string", "Document string", "Installed string",
 			"Member update.HostMember", "Limit uint64", "Count uint64", "Later bool", "Binding update.Binding"},
 		"Final": {"struct", "Opening Opening", "Direction update.NextOperation", "Switch Switch", "Stopped error"},

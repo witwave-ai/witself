@@ -808,6 +808,25 @@ func updateNextSettlementReference(path, owner, name string) bool {
 	}
 }
 
+// The forward step names the judge, the answers of its own arms and no others.
+func updateNextForwardReference(path, owner, name string) bool {
+	switch {
+	case path == updateCommandPortLocal && owner == "Forwarded":
+		return name == "NextStep" || name == "NextReason"
+	case path == updateForwardFile && owner == "(*updateCommandScope).forwardCommandUpdate":
+		return name == "NextFacts"
+	case path == updateForwardFile && owner == updateForwardOwner:
+		return slices.Contains([]string{"NextFacts", "NextUpdateStep", "NextCommand", "NextUnfinished", "NextAppendCommit", "NextEndRestricted",
+			"NextEndPrivatePG", "NextRestoreSettings", "NextPublishTicket", "NextMoveSource", "NextAppendLanding"}, name)
+	case path == updateForwardFile && owner == "updateForwardArm":
+		return slices.Contains([]string{"NextStep", "NextSelection", "NextCommit", "NextUnfinished", "NextAppendCommit", "NextEndRestricted",
+			"NextEndPrivatePG", "NextRestoreSettings", "NextPublishTicket", "NextMoveSource", "NextSyncSource", "NextMoveCandidate", "NextSyncCandidate",
+			"NextPublishManifest", "NextAdvanceReference", "NextSyncReference", "NextAppendLanding"}, name)
+	default:
+		return false
+	}
+}
+
 // updateSettledLiteral finds the one literal that the settling step passes on
 // directly, as the fourth argument of its one call. Every other maker stays a
 // production reference, and a second call allows none.
@@ -1096,6 +1115,38 @@ func TestUpdateSettlementNextReferenceFixtures(t *testing.T) {
 		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextSettlementReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("settlement classifier reference allowed = %v, want %v", got, row.allowed)
+			}
+		})
+	}
+}
+
+func TestUpdateForwardNextReferenceFixtures(t *testing.T) {
+	const entrance, arm = "(*updateCommandScope).forwardCommandUpdate", "updateForwardArm"
+	for _, row := range []struct {
+		path, owner, name string
+		allowed           bool
+	}{
+		{updateCommandPortLocal, "Forwarded", "NextStep", true},
+		{updateCommandPortLocal, "Forwarded", "NextReason", true},
+		{updateCommandPortLocal, "Forwarded", "NextFacts", false},
+		{updateForwardFile, entrance, "NextFacts", true},
+		{updateForwardFile, entrance, "NextUpdateStep", false},
+		{updateForwardFile, updateForwardOwner, "NextUpdateStep", true},
+		{updateForwardFile, updateForwardOwner, "NextAppendLanding", true},
+		{updateForwardFile, updateForwardOwner, "NextRecordAbort", false},
+		{updateForwardFile, updateForwardOwner, "NextWriteEntry", false},
+		{updateForwardFile, updateForwardOwner, "NextHost", false},
+		{updateForwardFile, arm, "NextCommit", true},
+		{updateForwardFile, arm, "NextSyncReference", true},
+		{updateForwardFile, arm, "NextUpdateStep", false},
+		{updateForwardFile, arm, "NextReleaseReserve", false},
+		{updateForwardFile, arm, "NextPersistSQL", false},
+		{updateForwardFile, "(*updateCommandScope).departCommandPostgres", "NextEndRestricted", false},
+		{updateSettlementFile, updateForwardOwner, "NextUpdateStep", false},
+	} {
+		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
+			if got := updateNextForwardReference(row.path, row.owner, row.name); got != row.allowed {
+				t.Fatalf("forward classifier reference allowed = %v, want %v", got, row.allowed)
 			}
 		})
 	}
@@ -2046,7 +2097,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							path == namesReader && owner == "updateNameVersion" && slices.Contains([]string{"NextVersion", "NextOriginal", "NextResult", "NextMissingVersion", "NextNotApplicable", "NextOtherVersion"}, id.Name)
 						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) &&
 							!updateNextMarkReference(path, owner, id.Name) && !updateNextOpeningReference(path, owner, id.Name) && !updateNextPhysicalReference(path, owner, id.Name) &&
-							!updateNextSettlementReference(path, owner, id.Name) && !updateDiscardRunReference(path, owner, id.Name) && !updateStatusNameReference(path, owner, id.Name) &&
+							!updateNextSettlementReference(path, owner, id.Name) && !updateNextForwardReference(path, owner, id.Name) && !updateDiscardRunReference(path, owner, id.Name) && !updateStatusNameReference(path, owner, id.Name) &&
 							!updateNextPrivatePGReference(path, owner, id.Name) && !originComparisons[id] ||
 							updateSweepProductionReference(path, owner, id.Name, isFunction && id == function.Name) || updateInputProductionReference(path, owner, id.Name)
 					}
@@ -3458,6 +3509,8 @@ const (
 	updatePhysicalTest      = "internal/localcell/update_physical_read_linux_test.go"
 	updateSettlementFile    = "internal/localcell/" + updateSettlementSourceFile
 	updateSettlementTest    = "internal/localcell/update_settle_linux_test.go"
+	updateForwardFile       = "internal/localcell/" + updateForwardSourceFile
+	updateForwardTest       = "internal/localcell/update_forward_linux_test.go"
 	updateCommandSwitchFile = "internal/localcell/" + updateDiscardFile
 	updateCommandSwitchTest = "internal/localcell/update_discard_linux_test.go"
 	updateCandidateFile     = "internal/localcell/" + updateCandidateSourceFile
@@ -3600,7 +3653,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
 		path == updateRunQuiesceFile || path == updateRunQuiesceTest ||
 		path == updateRunCandidateFile || path == updateRunCandidateTest || path == updateQuiesceTest ||
-		path == updatePhysicalFile || path == updatePhysicalTest || path == updateSettlementFile || path == updateSettlementTest || path == updateReserveTest || path == updateRunFactsFile || path == updateRunFactsTest ||
+		path == updatePhysicalFile || path == updatePhysicalTest || path == updateSettlementFile || path == updateSettlementTest || path == updateForwardFile || path == updateForwardTest || path == updateReserveTest || path == updateRunFactsFile || path == updateRunFactsTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
 		path == updateStageCandidateFile || path == updateStageCandidateTest ||
@@ -3736,6 +3789,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"settlement_port_import", updateSettlementFile, "import \"" + updateCommandPort + "\"", ""},
 		{"settlement_test_port_import", updateSettlementTest, "import \"" + updateCommandPort + "\"", ""},
 		{"settlement_renamed_port_import", updateSettlementFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"forward_port_import", updateForwardFile, "import \"" + updateCommandPort + "\"", ""},
+		{"forward_test_port_import", updateForwardTest, "import \"" + updateCommandPort + "\"", ""},
+		{"forward_renamed_port_import", updateForwardFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"run_facts_port_import", updateRunFactsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_facts_test_port_import", updateRunFactsTest, "import \"" + updateCommandPort + "\"", ""},
 		{"switch_import", updateCommandSwitchFile, "import \"" + updateCommandPort + "\"", ""},

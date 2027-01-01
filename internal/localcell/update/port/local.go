@@ -81,6 +81,17 @@ type Settlement struct {
 	Closed  bool // This very call wrote and synced the closing line.
 }
 
+// Forwarded answers one call of Forward. Step and Reason are the judge's answer
+// to the reading of this call. Cause is the one of Physical, for reporting only.
+type Forwarded struct {
+	Step     update.NextStep
+	Reason   update.NextReason
+	Cause    error
+	Changed  bool     // This call made an effect.
+	Shortage Shortage // The room that the step lacked. It then made no effect.
+	Held     bool     // Not even the whole remaining reserve makes room for the step.
+}
+
 // Switch holds what one open update recorded about its two journal replacements.
 type Switch struct {
 	Subject             Subject

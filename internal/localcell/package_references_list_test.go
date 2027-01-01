@@ -139,7 +139,8 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*Cell).readUpdateOpening (*updateCommandScope).normalizeCommandOpening (*updateCommandScope).settleCommandOpening updateOpeningObservation updateOpeningReceipts
 (*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical (updateStore).readUpdatePhysicalReserve
 (*updateCommandScope).settleCommandUpdate (*updateCommandScope).finishCommandUpdate
-(*updateCommandScope).readCommandSwitch (updateStore).readCommandSwitchPreparation commandSwitch updateSwitchLater
+(*updateCommandScope).forwardCommandUpdate (*updateCommandScope).finishCommandForward (*updateCommandScope).departCommandPostgres (*updateCommandScope).readCommandSelection updateForwardArm commandEvidence
+(*updateCommandScope).readCommandSwitch (updateStore).readCommandSwitchPreparation (updateStore).selectCommandSwitch commandSwitch judgeCommandSwitch updateSwitchLater
 (*Cell).ReadUpdateStatus (*Cell).readUpdateStatusOnce (*Cell).readUpdateStatusRecords (*Cell).updateStatusServer updateStatusPhase
 (*updateCommandScope).readCommandFinal (*updateCommandScope).readClosedUpdateDirection updateReadingRefusal
 (updateStore).readPhysicalUpdateMoveTicket (updateStore).readUpdatePostgresStopState
@@ -1053,17 +1054,26 @@ update_custody_linux.go
 	readUpdateCustody updateCustodyAbsent x3
 update_forward_pg_linux.go
 	import context errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update os strings
-	(updateStore).withUpdateForwardPG (*Cell).readUpdateLog (updateStore).checkUpdatePGDeparture (updateStore).readUpdateAttempts (updateStore).readUpdateTicketProgress (updateStore).withUpdateOperation
+	(updateStore).withUpdateForwardPG (*Cell).readUpdateLog (*updateCommandScope).readCommandSelection (updateStore).checkUpdatePGDeparture (updateStore).readUpdateAttempts (updateStore).readUpdateTicketProgress (updateStore).withUpdateOperation
 	(updateStore).recoverUpdateForwardPG (updateStore).readUpdateFinalSQL (updateStore).recoverUpdatePostgres updatePGPermitRole
 	(updateStore).persistUpdateForwardSQL (updateStore).readUpdateAttempts (updateStore).removeUpdateProofRole (updateStore).updatePrivatePGLaunchedHere
 	(updateStore).readUpdateForwardPassword (*updateCopySession).readCopyMember (*updateCopySession).readUpdateTicketInventory
+update_forward_linux.go
+	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os
+	(*updateCommandScope).forwardCommandUpdate (*updateCommandScope).finishCommandForward (*updateCommandScope).withCommandRead
+	(*updateCommandScope).finishCommandForward (*Cell).readUpdateOpening (*updateCommandScope).departCommandPostgres x3 (*updateCommandScope).keptTargetVersions (*updateCommandScope).observeCommandPhysical (*updateCommandScope).readCommandSelection (updateStore).continueUpdateProgress x2 (updateStore).landUpdateOperation (updateStore).prepareUpdateMoveTicket (updateStore).settleUpdateCustody commandEvidence x2 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep updateForwardArm updateOperation
+	(*updateCommandScope).departCommandPostgres (updatePGDeparture).checkUpdatePGDepartureFinal (updateStore).departUpdatePostgres
+	(*updateCommandScope).readCommandSelection (updateStore).readUpdateTicketProgress (updateStore).selectCommandSwitch
+	commandEvidence commandSwitch judgeCommandSwitch x2 updateSwitchLater
 update_discard_linux.go
 	import context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os path/filepath
 	(*updateCommandScope).backOutCommandAbort (*updateCommandScope).withCommandAbortStep (updateStore).backOutUpdate
 	(*updateCommandScope).decideCommandAbort (*updateCommandScope).withCommandAbortStep (updateStore).decideUpdateAbort
 	(*updateCommandScope).readCommandSwitch (*Cell).observeUpdateProgressPrefix (*Cell).readUpdateOpening (*updateCommandScope).withCommandRead (updateStore).readCommandSwitchPreparation commandSwitch updateReadingRefusal updateSwitchLater
 	(*updateCommandScope).releaseCommandAbort (*updateCommandScope).withCommandAbortStep (updateStore).disposeUpdateAbortReserve
-	(*updateCommandScope).withCommandAbortStep (*updateCommandScope).withCommandRead (updateStore).readCommandSwitchPreparation commandSwitch updateTxnScan
+	(*updateCommandScope).withCommandAbortStep (*updateCommandScope).withCommandRead (updateStore).selectCommandSwitch
+	(updateStore).selectCommandSwitch (updateStore).readCommandSwitchPreparation judgeCommandSwitch
+	judgeCommandSwitch commandSwitch updateTxnScan
 	(updateStore).readCommandSwitchPreparation (updateStore).readUpdatePreparationSet readUpdateStoreBytes
 	commandSwitch updateTxnSwitchBinding
 update_final_linux.go
@@ -1114,7 +1124,7 @@ update_event_linux.go
 update_evidence.go
 	import context crypto/rand github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update reflect
 	(*Cell).collectUpdateEvidence (*Cell).joinUpdateEvidence (*Cell).loadUpdateStableOwner (*Cell).readUpdateEvidenceScope (*Cell).readUpdateIdleEvidence (*Cell).readUpdateLog (*Cell).readUpdateStableOwner (*UpdateHold).RevalidatePair x2 (updateStore).readUpdatePreparationSet x2 privateDir readUpdateStoreBytes updateOperation x2
-	(*Cell).joinUpdateEvidence (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (*UpdateHold).RevalidatePair x3 (updateStore).currentUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment commandSwitch x2 updateEvidenceObserver updateOperation x3 updateSwitchLater x2
+	(*Cell).joinUpdateEvidence (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (*UpdateHold).RevalidatePair x3 (updateStore).currentUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment commandSwitch x2 judgeCommandSwitch x2 updateEvidenceObserver updateOperation x3 updateSwitchLater x2
 	(*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence (*Cell).observeUpdateProgress
 	(*Cell).readUpdateEvidenceScope readUpdateStoreFileLimited
 	(*Cell).readUpdateIdleEvidence (*Cell).readUpdateEvidenceScope (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog x2 (*UpdateHold).RevalidatePair x2 (updateStore).readUpdateReapInventory newUpdateStore updateOperation x2
@@ -1206,7 +1216,7 @@ update_physical_read_linux.go
 	updatePhysicalPrograms updatePGPermitRole
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
-	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).beginCommandUpdate x2 (*updateCommandScope).backOutCommandAbort x2 (*updateCommandScope).checkCommandCopyRoom x2 (*updateCommandScope).checkCommandMigrationRoom x2 (*updateCommandScope).checkCommandStageRoom x2 (*updateCommandScope).checkCommandSweptRoom x2 (*updateCommandScope).copyCommandCold x2 (*updateCommandScope).decideCommandAbort x2 (*updateCommandScope).finishCommandCopy x2 (*updateCommandScope).measureCommandTarget x2 (*updateCommandScope).migrateCommandCandidate x2 (*updateCommandScope).openCommandUpdate x2 (*updateCommandScope).prepareCommandUpdate x2 (*updateCommandScope).quiesceCommandUpdate x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandFinal x2 (*updateCommandScope).readCommandPhysical x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandRoom x2 (*updateCommandScope).readCommandSwitch x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).recheckCommandSource x2 (*updateCommandScope).reapCommandPreparations x2 (*updateCommandScope).releaseCommandAbort x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).settleCommandUpdate x2 (*updateCommandScope).startCommandCandidate x2 (*updateCommandScope).startCommandCopy x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
+	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).beginCommandUpdate x2 (*updateCommandScope).backOutCommandAbort x2 (*updateCommandScope).checkCommandCopyRoom x2 (*updateCommandScope).checkCommandMigrationRoom x2 (*updateCommandScope).checkCommandStageRoom x2 (*updateCommandScope).checkCommandSweptRoom x2 (*updateCommandScope).copyCommandCold x2 (*updateCommandScope).decideCommandAbort x2 (*updateCommandScope).finishCommandCopy x2 (*updateCommandScope).measureCommandTarget x2 (*updateCommandScope).migrateCommandCandidate x2 (*updateCommandScope).openCommandUpdate x2 (*updateCommandScope).prepareCommandUpdate x2 (*updateCommandScope).quiesceCommandUpdate x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandFinal x2 (*updateCommandScope).readCommandPhysical x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandRoom x2 (*updateCommandScope).readCommandSwitch x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).recheckCommandSource x2 (*updateCommandScope).reapCommandPreparations x2 (*updateCommandScope).releaseCommandAbort x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).settleCommandUpdate x2 (*updateCommandScope).forwardCommandUpdate x2 (*updateCommandScope).startCommandCandidate x2 (*updateCommandScope).startCommandCopy x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
 	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (*updateCommandScope).closeCommandCandidate (updateStore).underUpdateColdSource newUpdateStore updateOperation
 	(*updateCommandScope).checkCommandScope (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2
@@ -1233,11 +1243,11 @@ update_postgres_linux.go
 	sameUpdatePGDir openUpdatePGDir
 update_pgdepart_linux.go
 	import bytes context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os reflect slices
-	(updateStore).checkUpdatePGDeparture (updatePGDeparture).readUpdatePGDeparture x2 (updateStore).syncUpdateDisposalRecord (updateStore).withUpdateOperation updateAttemptExpectations updateOperation updateTxnScan
+	(updateStore).checkUpdatePGDeparture (*updateCommandScope).readCommandSelection (updatePGDeparture).readUpdatePGDeparture x2 (updateStore).syncUpdateDisposalRecord (updateStore).withUpdateOperation updateAttemptExpectations updateOperation updateTxnScan
 	(updateStore).departUpdatePostgres (updatePGDeparture).checkUpdatePGDepartureFinal x9 (updatePGDeparture).finishUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureAttempts x3 (updateStore).checkUpdatePGDeparture (updateStore).hardAbortUpdatePostgres (updateStore).proveUpdateRestrictedExit (updateStore).stopUpdatePostgres x2 updateExitFinalCheck updateOperation
 	(updatePGDeparture).checkUpdatePGDepartureFinal (updatePGDeparture).readUpdatePGDepartureFinal (updatePGDeparture).recheckUpdatePGDeparture (updatePGDeparture).updatePGDepartureHeld (updateStore).checkUpdateSQLShutdown (updateStore).updatePrivatePGOrigin
 	(updatePGDeparture).finishUpdatePGDeparture (updatePGDeparture).checkUpdatePGDepartureFinal x5 (updatePGDeparture).readUpdatePGDepartureFinal (updatePGDeparture).recheckUpdatePGDeparture (updatePGDeparture).updatePGDepartureHeld x2 readUpdatePermits
-	(updatePGDeparture).readUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateDisposalRecords compareUpdateExitExpectations readUpdatePermits statUpdateDisposal x4 updateAbortFor updateAttemptExpectations updateTxnScan updateTxnSelect
+	(updatePGDeparture).readUpdatePGDeparture (*updateCommandScope).readCommandSelection (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateDisposalRecords compareUpdateExitExpectations readUpdatePermits statUpdateDisposal x4 updateAbortFor updateAttemptExpectations updateTxnScan updateTxnSelect
 	(updatePGDeparture).readUpdatePGDepartureAttempts (updatePGDeparture).recheckUpdatePGDeparture (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateAttempts compareUpdateExitExpectations
 	(updatePGDeparture).readUpdatePGDepartureFinal (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateFinalSQL
 	(updatePGDeparture).readUpdatePGDepartureProgress (*Cell).observeUpdateProgress (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdatePreparationSet readUpdateStoreBytes statUpdateDisposal updateMaintenanceBytes
@@ -1376,7 +1386,7 @@ update_remainder_linux.go
 	import bytes context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath
 	(updateStore).backOutUpdate (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).readUpdateAbortDeparture (*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).settleUpdateDisposal x3 (*updateDisposalSession).settleUpdateRemainder (updatePGDeparture).checkUpdatePGDepartureFinal (updateStore).departUpdatePostgres (updateStore).withUpdateDisposal
 	(updateStore).disposeUpdateAbortReserve (*updateDisposalSession).readUpdateAbortDeparture (*updateDisposalSession).readUpdateDisposal (updateStore).checkUpdatePGDeparture (updateStore).disposeUpdateReserve (updateStore).withUpdateDisposal
-	(*updateDisposalSession).readUpdateAbortDeparture (*Cell).readUpdateLog (updateStore).readUpdateAttempts (updateStore).settleUpdateAbortFacts updateEvidenceObserver
+	(*updateDisposalSession).readUpdateAbortDeparture (*updateCommandScope).readCommandSelection (*Cell).readUpdateLog (updateStore).readUpdateAttempts (updateStore).settleUpdateAbortFacts updateEvidenceObserver
 	(*updateDisposalSession).settleUpdateRemainder (*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).disposalEffect x8 (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalSourceInPlace x2 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).readUpdateDisposal golang.org/x/sys/unix.Unlinkat x3 openUpdatePGDir x2 readUpdateRemainderSocket statUpdateDisposal x2 updateRemainderProfileMember x3 walkUpdateDisposal
 	readUpdateRemainderSocket readUpdatePGLeftover x2
 	readUpdatePGLeftover openUpdateCapacityEntry statUpdateDisposal updatePGStopEntry
@@ -1423,7 +1433,7 @@ update_stage_port_linux.go
 	(*updateCommandScope).writeCommandStageClaim (*updateCommandScope).withCommandRead (updateStore).writeUpdateStageClaim
 update_start_hold_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update/port
-	(*Cell).WithStartingUpdate (*Cell).withUpdateStore (*startingUpdateHold).RevalidateHostSession (*startingUpdateHold).RevalidateInstallation (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).readCommandPhysical x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).settleCommandUpdate x2 (*updateCommandScope).useCommandTarget x2
+	(*Cell).WithStartingUpdate (*Cell).withUpdateStore (*startingUpdateHold).RevalidateHostSession (*startingUpdateHold).RevalidateInstallation (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).readCommandPhysical x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).settleCommandUpdate x2 (*updateCommandScope).forwardCommandUpdate x2 (*updateCommandScope).useCommandTarget x2
 	(*startingUpdateHold).RevalidateHostSession (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 	(*startingUpdateHold).RevalidateInstallation (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 update_store.go
@@ -1510,7 +1520,7 @@ update_status_linux.go
 	import context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os path/filepath strings
 	(*Cell).ReadUpdateStatus (*Cell).readUpdateStatusOnce
 	(*Cell).readUpdateStatusOnce (*Cell).readUpdateLog x2 (*Cell).readUpdateMark (*Cell).readUpdateStatusRecords (*Cell).sameUpdateEvidenceLog (*Cell).updateFenceAbsent
-	(*Cell).readUpdateStatusRecords (*Cell).observeUpdateEvidence (*Cell).observeUpdateProgressPrefix (*Cell).readUpdateEvidenceScope (*Cell).updateStatusServer (updateStore).readCommandSwitchPreparation commandSwitch x2 readUpdateTerminal updateStatusPhase x2 updateSwitchLater x2
+	(*Cell).readUpdateStatusRecords judgeCommandSwitch (*Cell).observeUpdateEvidence (*Cell).observeUpdateProgressPrefix (*Cell).readUpdateEvidenceScope (*Cell).updateStatusServer (updateStore).readCommandSwitchPreparation commandSwitch x2 readUpdateTerminal updateStatusPhase x2 updateSwitchLater x2
 	(*Cell).updateStatusServer isUpdatePGPermitRole readUpdatePermits
 update_writer.go
 	import bytes context crypto/sha256 errors github.com/witwave-ai/witself/internal/localcell/update os

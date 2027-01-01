@@ -54,6 +54,7 @@ func (c *Cell) WithCommandUpdate(
 				Normalize:          scope.normalizeCommandOpening,
 				ReadPhysical:       scope.readCommandPhysical,
 				Settle:             scope.settleCommandUpdate,
+				Forward:            scope.forwardCommandUpdate,
 				ReadTargetVersions: scope.readCommandTargetVersions,
 				UseTarget:          scope.useCommandTarget,
 			},

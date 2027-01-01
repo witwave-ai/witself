@@ -44,28 +44,43 @@ func (s *updateCommandScope) withCommandAbortStep(
 		store := *s.store
 		key := updateTxnKey{store.scope.InstallationID, subject.ID, subject.Generation}
 		return step(store, ctx, key, func(seen updateProgressObservation) (updateTxnSelection, error) {
-			dir := store.cell.path("journal", "updates", key.operation)
-			input, err := store.readCommandSwitchPreparation(ctx, dir)
-			if err != nil {
-				return updateTxnSelection{}, err
-			}
-			intent := input.plan.updatePlanIntent(input.updatePreparation)
-			txn := updateTxnSubject{intent.id, key, input.updateTxnOwner()}
-			scan, ok := updateTxnScan(txn, seen.progress)
-			if !ok {
-				return updateTxnSelection{}, errUpdateProgress
-			}
-			projected, err := judge(commandSwitch(subject, input, scan))
-			if err != nil {
-				return updateTxnSelection{}, err
-			}
-			selection, ok := updateTxnAdmitSelection(intent.handoff, projected)
-			if !ok {
-				return updateTxnSelection{}, errUpdateRecoverySelection
-			}
-			return selection, nil
+			return store.selectCommandSwitch(ctx, subject, seen, judge)
 		})
 	})
+}
+
+func (s updateStore) selectCommandSwitch(ctx context.Context, subject port.Subject, seen updateProgressObservation,
+	judge func(port.Switch) (update.HandoffSelection, error)) (updateTxnSelection, error) {
+	input, err := s.readCommandSwitchPreparation(ctx, s.cell.path("journal", "updates", subject.ID))
+	if err != nil {
+		return updateTxnSelection{}, err
+	}
+	_, projected, err := judgeCommandSwitch(subject, input, seen, judge)
+	if err != nil {
+		return updateTxnSelection{}, err
+	}
+	selection, ok := updateTxnAdmitSelection(input.plan.updatePlanIntent(input.updatePreparation).handoff, projected)
+	if !ok {
+		return updateTxnSelection{}, errUpdateRecoverySelection
+	}
+	return selection, nil
+}
+
+// judgeCommandSwitch asks what the durable journal selects beside settled
+// facts. An error comes with the zero selection.
+func judgeCommandSwitch(subject port.Subject, input updatePreparationInput, seen updateProgressObservation,
+	judge func(port.Switch) (update.HandoffSelection, error)) (port.Switch, update.HandoffSelection, error) {
+	intent := input.plan.updatePlanIntent(input.updatePreparation)
+	scan, ok := updateTxnScan(updateTxnSubject{intent.id, intent.key, input.updateTxnOwner()}, seen.progress)
+	if !ok {
+		return port.Switch{}, update.HandoffSelection{}, errUpdateProgress
+	}
+	image := commandSwitch(subject, input, scan)
+	selection, err := judge(image)
+	if err != nil {
+		return image, update.HandoffSelection{}, err
+	}
+	return image, selection, nil
 }
 
 func (s *updateCommandScope) readCommandSwitch(ctx context.Context, subject port.Subject) (port.Switch, error) {

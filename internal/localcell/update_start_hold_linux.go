@@ -41,12 +41,14 @@ func (c *Cell) WithStartingUpdate(ctx context.Context, hold *UpdateHold, guard *
 		// appends no line and chooses no direction. ReadPhysical only syncs the
 		// already settled log and its directory. Both stay within A2.1 and A2.2.
 		// Settle removes the reserve, writes the terminal record, removes the fence
-		// and closes the line (A2.4 and A2.11). It refuses the asker of a command.
+		// and closes the line (A2.4 and A2.11). Forward takes the steps between the
+		// commit and event 18, and starts nothing. Both refuse the asker of a command.
 		return use(port.Recovery{
 			ReadPrefix:         scope.readCommandPrefix,
 			Normalize:          scope.normalizeCommandOpening,
 			ReadPhysical:       scope.readCommandPhysical,
 			Settle:             scope.settleCommandUpdate,
+			Forward:            scope.forwardCommandUpdate,
 			ReadTargetVersions: scope.readCommandTargetVersions,
 			UseTarget:          scope.useCommandTarget,
 		})

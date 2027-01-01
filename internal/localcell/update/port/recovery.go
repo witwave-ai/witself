@@ -33,7 +33,7 @@ type Versions struct {
 }
 
 // Recovery provides the shared prefix reader, opening settlement, physical facts
-// and closing steps for a command and for a starting host.
+// and the forward and closing steps for a command and for a starting host.
 type Recovery struct {
 	ReadPrefix func(context.Context) (Prefix, error)
 	// Normalize reads with a zero subject or performs one due normalization
@@ -49,7 +49,17 @@ type Recovery struct {
 	// A step that is not its own comes back with Changed false, and then no byte
 	// was written. After an error nothing is known about an effect, and the next
 	// reading says what stands.
-	Settle             func(context.Context, Subject, update.NextFacts) (Settlement, error)
+	Settle func(context.Context, Subject, update.NextFacts) (Settlement, error)
+	// Forward takes at most one step after the definitive commit, up to complete
+	// event 18. Of the facts it reads only Selection, Admission, Entry, Binding
+	// and Asker, and the caller took them under the same holds after its last
+	// effect. The shortage is the one that the call before reported, or zero. The
+	// function judges one image of the journal against the recorded facts that it
+	// gets. It must not call another member of the port, because one reading runs
+	// at a time. A step that this call does not own comes back with Changed false,
+	// and then no byte was written. After an error nothing is known about an
+	// effect, and the next reading says what stands.
+	Forward            func(context.Context, Subject, update.NextFacts, Shortage, func(Switch) (update.HandoffSelection, error)) (Forwarded, error)
 	ReadTargetVersions func(context.Context) (Versions, error)
 	// UseTarget is called once per scope before the first private start. The same
 	// four values may be passed again. The version lines may all be empty until

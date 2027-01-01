@@ -30,6 +30,8 @@ type updatePGDepartureInput struct {
 	attempts      updateAttemptFacts
 	source        updateRecoverySource
 	target        updatePGDepartureTarget
+
+	restrictedOnly bool // End no private server, whatever lives.
 }
 
 type updatePGDepartureView struct {
@@ -263,6 +265,9 @@ func (s updateStore) departUpdatePostgres(ctx context.Context, in updatePGDepart
 	result.restricted = s.proveUpdateRestrictedExit(ctx, d.scope, d.reason, d.expected)
 	if !result.restricted.restrictedGone {
 		return result, errUpdateProcess
+	}
+	if in.restrictedOnly {
+		return result, nil
 	}
 	facts, err := d.readUpdatePGDepartureAttempts(ctx)
 	if err != nil {

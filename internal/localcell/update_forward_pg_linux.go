@@ -22,7 +22,7 @@ const (
 // clean with final SQL, settle custody and seal the ticket, which answers
 // subsequent SQL questions.
 func (s updateStore) withUpdateForwardPG(ctx context.Context, key updateTxnKey, readSelection func(context.Context) (updateTxnSelection, error),
-	step func(*os.File, updatePreparation, updateTxnSubject, updateProgressObservation, updateAttemptFacts, update.SQLEvidence) error) error {
+	step func(*os.File, updatePGDepartureInput, update.SQLEvidence) error) error {
 	entered := false
 	err := s.withUpdateOperation(ctx, key, func(parent *os.File, prep updatePreparation) error {
 		entered = true
@@ -47,16 +47,16 @@ func (s updateStore) withUpdateForwardPG(ctx context.Context, key updateTxnKey, 
 		if err != nil {
 			return errUpdateForwardPG
 		}
-		_, err = s.checkUpdatePGDeparture(ctx, updatePGDepartureInput{
+		in := updatePGDepartureInput{
 			prep: prep, plan: plan, subject: subject, progress: progress, log: log,
 			readSelection: readSelection, observer: updateTxnFresh{}, attempts: attempts,
 			source: updateRecoverySource{location: updateRecoveryAtRoot, candidate: updateRecoveryAtCopy},
 			target: updatePGDepartureTarget{key: key, candidate: prep.Data, digest: digest},
-		})
-		if err != nil {
+		}
+		if _, err := s.checkUpdatePGDeparture(ctx, in); err != nil {
 			return err
 		}
-		return step(parent, prep, subject, progress, attempts, target)
+		return step(parent, in, target)
 	})
 	if !entered {
 		return errUpdateForwardPG
@@ -66,13 +66,12 @@ func (s updateStore) withUpdateForwardPG(ctx context.Context, key updateTxnKey, 
 
 func (s updateStore) persistUpdateForwardSQL(ctx context.Context, key updateTxnKey, readSelection func(context.Context) (updateTxnSelection, error),
 	start updatePGStart, process updateLaunchedProcess, inc updatePGIncarnation) error {
-	return s.withUpdateForwardPG(ctx, key, readSelection, func(_ *os.File, _ updatePreparation, subject updateTxnSubject,
-		progress updateProgressObservation, attempts updateAttemptFacts, _ update.SQLEvidence) error {
-		if !s.updatePrivatePGLaunchedHere(ctx, subject, progress, attempts, &process) {
+	return s.withUpdateForwardPG(ctx, key, readSelection, func(_ *os.File, in updatePGDepartureInput, _ update.SQLEvidence) error {
+		if !s.updatePrivatePGLaunchedHere(ctx, in.subject, in.progress, in.attempts, &process) {
 			return errUpdateForwardPG
 		}
 		departed := func() bool {
-			current, err := s.readUpdateAttempts(ctx, subject, progress, true)
+			current, err := s.readUpdateAttempts(ctx, in.subject, in.progress, true)
 			return err == nil && current.state == updateAttemptPostgresLive
 		}
 		{
@@ -94,8 +93,8 @@ func (s updateStore) persistUpdateForwardSQL(ctx context.Context, key updateTxnK
 // surviving server as a launch of another acquisition.
 func (s updateStore) recoverUpdateForwardPG(ctx context.Context, key updateTxnKey, readSelection func(context.Context) (updateTxnSelection, error),
 	stop updatePGStopResult) (start updatePGStart, process updateLaunchedProcess, inc updatePGIncarnation, err error) {
-	err = s.withUpdateForwardPG(ctx, key, readSelection, func(parent *os.File, prep updatePreparation, _ updateTxnSubject,
-		progress updateProgressObservation, _ updateAttemptFacts, target update.SQLEvidence) error {
+	err = s.withUpdateForwardPG(ctx, key, readSelection, func(parent *os.File, in updatePGDepartureInput, target update.SQLEvidence) error {
+		prep := in.prep
 		gone := stop.allGone
 		if gone == nil || stop.state != updatePGStopClean && stop.state != updatePGStopDirty {
 			return errUpdateForwardPG
@@ -108,7 +107,7 @@ func (s updateStore) recoverUpdateForwardPG(ctx context.Context, key updateTxnKe
 		if !updatePermitBudgetAllows(gone.permits, updatePGPermitRole(true)) {
 			return errUpdateForwardStarts
 		}
-		password, err := s.readUpdateForwardPassword(ctx, key, parent, prep, progress)
+		password, err := s.readUpdateForwardPassword(ctx, key, parent, prep, in.progress)
 		if err != nil {
 			return err
 		}
