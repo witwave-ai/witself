@@ -75,7 +75,11 @@ func (s *updateCommandScope) observeCommandPhysical(ctx context.Context, subject
 			if err == nil {
 				facts.Programs = updatePhysicalPrograms(attempts)
 				if forward && facts.Programs == update.NextPrivatePG {
-					facts.PGLaunchedHere, _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, nil)
+					var retained *updateLaunchedProcess
+					if s.candidate.process.Handle != nil {
+						retained = &s.candidate.process
+					}
+					facts.PGLaunchedHere, _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, retained)
 				}
 			} else if physical.Cause == nil {
 				physical.Cause = err

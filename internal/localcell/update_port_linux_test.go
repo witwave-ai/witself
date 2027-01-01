@@ -32,6 +32,7 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 	"github.com/witwave-ai/witself/internal/localcell/update/run"
+	"golang.org/x/sys/unix"
 )
 
 func newCommandUpdateTestFixture(t *testing.T, id string) (*Cell, *trust.InstallationHold, *UpdateHold) {
@@ -257,6 +258,37 @@ func TestCommandUpdateUseTarget(t *testing.T) {
 			return nil
 		})
 	}))
+}
+
+func TestCommandUpdateClosesPrivatePGHandle(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	child := keepUpdatePGDirectionChild(t, c.cfg.Root, filepath.Join(t.TempDir(), "signals"), false)
+	before := attemptProcessHandles(t, child.pid)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		// Seed the retained handle under the same scope entrance used by WithCommandUpdate.
+		return c.withUpdateStore(ctx, pair, marker, session.HostSession, "", func(scope *updateCommandScope) error {
+			fd, err := unix.PidfdOpen(child.pid, 0)
+			updateHoldCheck(t, err)
+			handle := os.NewFile(uintptr(fd), "private-postgres")
+			t.Cleanup(func() { _ = handle.Close() })
+			scope.candidate.process = updateLaunchedProcess{Handle: handle, PID: child.pid, Identity: child.birth}
+			if attemptProcessHandles(t, child.pid) != before+1 {
+				t.Fatal("fixture did not add precisely one private PostgreSQL handle")
+			}
+			return nil
+		})
+	}))
+	if attemptProcessHandles(t, child.pid) != before {
+		t.Fatal("scope exit retained the private PostgreSQL handle")
+	}
+	birth, alive, err := processIdentity(child.pid)
+	updateHoldCheck(t, err)
+	if !alive || birth != child.birth {
+		t.Fatal("closing the scope ended the private PostgreSQL process")
+	}
 }
 
 func TestCommandUpdateReadSource(t *testing.T) {

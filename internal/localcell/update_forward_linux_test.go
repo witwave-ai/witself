@@ -20,6 +20,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
+	"golang.org/x/sys/unix"
 )
 
 // forwardTestFixture stands at complete event 16 beside a definitive commit.
@@ -367,8 +368,8 @@ var forwardTestArms = []struct {
 	{"NextRecordAbort", update.NextRecordAbort, update.NextUnfinished},
 	{"NextEndRestricted", update.NextEndRestricted, update.NextEndRestricted},
 	{"NextEndPrivatePG", update.NextEndPrivatePG, update.NextEndPrivatePG},
-	{"NextPersistSQL", update.NextPersistSQL, update.NextUnfinished},
-	{"NextRecoverCandidate", update.NextRecoverCandidate, update.NextUnfinished},
+	{"NextPersistSQL", update.NextPersistSQL, update.NextPersistSQL},
+	{"NextRecoverCandidate", update.NextRecoverCandidate, update.NextRecoverCandidate},
 	{"NextRestoreSettings", update.NextRestoreSettings, update.NextRestoreSettings},
 	{"NextPublishTicket", update.NextPublishTicket, update.NextPublishTicket},
 	{"NextMoveSource", update.NextMoveSource, update.NextMoveSource},
@@ -1041,6 +1042,224 @@ func TestForwardUpdateOwnDeparture(t *testing.T) {
 	}
 	f.walk(t, update.NextMoveSource, update.NextAppendLanding)
 	f.landed(t)
+}
+
+func forwardPGTestStep(t *testing.T, s *updateCommandScope, image update.HandoffSelection) (port.Forwarded, error) {
+	t.Helper()
+	subject := physicalTestQuiet(t, s)
+	return s.forwardCommandUpdate(s.ctx, subject, forwardPGTestFacts(), port.Shortage{}, func(sw port.Switch) (update.HandoffSelection, error) {
+		image.Count = sw.Count
+		return image, nil
+	})
+}
+
+func forwardPGTestFacts() update.NextFacts {
+	return update.NextFacts{Selection: update.NextCommit, Admission: update.NextExact, Asker: update.NextCommand,
+		Entry: update.NextOriginal, Binding: update.NextOriginal}
+}
+
+func forwardPGTestUnrecorded(t *testing.T) (*updateForwardPGFixture, update.HandoffSelection) {
+	t.Helper()
+	f := newUpdateForwardPGFixture(t, true)
+	updateHoldCheck(t, os.Remove(f.finalPath()))
+	p := f.progressFixture(t)
+	seen, err := p.observe(t)
+	updateHoldCheck(t, err)
+	image := updateEvidenceFixture{updateProgressFixture: *p, plan: f.plan}.selection(update.HandoffCommitted, false, seen)
+	image.Receipt, image.Current.Target.Receipt = f.selection.receipt, f.selection.receipt
+	return f, image
+}
+
+func TestForwardUpdatePGOneStartAfterFailedLaunch(t *testing.T) {
+	f, image := forwardPGTestUnrecorded(t)
+	// The process helper exits before binding a permit when its executable is absent.
+	updateHoldCheck(t, os.Remove(f.store.cell.path(updateTicketFixtureProgram)))
+	s := normalizeTestScope(t, f.store)
+	defer s.closeCommandCandidate()
+	before := updatePermitTree(t, f.permits)
+	if _, err := forwardPGTestStep(t, s, image); err != errUpdateProcess {
+		t.Fatalf("recovery did not reach the missing executable: %v", err)
+	}
+	kept := s.candidate
+	if kept.process.Handle == nil || kept.start.intent.Attempt != kept.process.Attempt || kept.incarnation != (updatePGIncarnation{}) {
+		t.Fatal("failed recovery did not retain its start and process handle with no incarnation")
+	}
+	permit := readUpdatePermit(t.Context(), s.store.scope.Root, f.permitScope(), kept.process.Attempt)
+	if permit.State != updatePermitIntentOnly || permit.Intent.Role != updatePGPermitRole(true) || permit.Intent.Number != 2 {
+		t.Fatal("failed recovery did not leave the numbered launch intent")
+	}
+	after := updatePermitTree(t, f.permits)
+	if len(after) != len(before)+2 {
+		t.Fatal("failed recovery did not leave exactly one additional intent")
+	}
+	if !updateProcessHolds(s.ctx, *s.store) {
+		t.Fatal("the failed launch ended the hold")
+	}
+	for _, shortage := range []port.Shortage{{}, {Bytes: 1 << 60, Inodes: 3}} {
+		subject := physicalTestQuiet(t, s)
+		got, err := s.forwardCommandUpdate(s.ctx, subject, forwardPGTestFacts(), shortage, func(port.Switch) (update.HandoffSelection, error) {
+			t.Fatal("the same holder reached departure for a second recovery start")
+			return update.HandoffSelection{}, nil
+		})
+		if err != nil || got.Step != update.NextRecoverCandidate || got.Changed || got.Held || got.Shortage != (port.Shortage{}) {
+			t.Fatalf("the same holder did not leave its recovery answer unchanged: %+v, %v", got, err)
+		}
+	}
+	if !reflect.DeepEqual(after, updatePermitTree(t, f.permits)) {
+		t.Fatal("the same holder changed the permits again")
+	}
+}
+
+func TestForwardUpdatePGStartsExhausted(t *testing.T) {
+	f, image := forwardPGTestUnrecorded(t)
+	writeUpdatePermitBudgetFixture(t, f.permits, f.gone.lastPG.Intent, "recovery", updateRecoveryPermitLimit)
+	s := normalizeTestScope(t, f.store)
+	before := updatePermitTree(t, f.permits)
+	got, err := forwardPGTestStep(t, s, image)
+	if err != nil || got.Step != update.NextRecoverCandidate || got.Changed || !got.Held || got.Cause != errUpdateForwardStarts {
+		t.Fatalf("exhausted recovery = %+v, %v, want held with the starts cause", got, err)
+	}
+	if !reflect.DeepEqual(before, updatePermitTree(t, f.permits)) || !updateProcessHolds(t.Context(), f.store) {
+		t.Fatal("exhausted recovery changed the permits or ended the hold")
+	}
+}
+
+func TestForwardUpdatePGShortage(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		step update.NextStep
+	}{
+		{"recover", update.NextRecoverCandidate},
+		{"record", update.NextPersistSQL},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f, _ := forwardPGTestUnrecorded(t)
+			s := normalizeTestScope(t, f.store)
+			if row.step == update.NextPersistSQL {
+				child := keepUpdatePGDirectionChild(t, filepath.Dir(f.copyDir), filepath.Join(t.TempDir(), "signals"), false)
+				start := update.SQLStart{Attempt: "attempt_2222222222222222", Birth: child.birth, PID: child.pid}
+				f.permit(t, start, 2)
+				permit := readUpdatePermit(t.Context(), f.store.scope.Root, f.permitScope(), start.Attempt)
+				fd, err := unix.PidfdOpen(child.pid, 0)
+				updateHoldCheck(t, err)
+				s.candidate.process = updateLaunchedProcess{Handle: os.NewFile(uintptr(fd), "private-postgres"), PID: child.pid,
+					Identity: child.birth, Attempt: start.Attempt}
+				t.Cleanup(s.closeCommandCandidate)
+				s.store.hold.mu.Lock()
+				s.store.hold.privatePGPermission = permit.PermissionDigest
+				s.store.hold.mu.Unlock()
+			}
+			before := updatePermitTree(t, f.permits)
+			short := port.Shortage{Bytes: 1 << 60, Inodes: 3}
+			subject := physicalTestQuiet(t, s)
+			got, err := s.forwardCommandUpdate(s.ctx, subject, forwardPGTestFacts(), short, func(port.Switch) (update.HandoffSelection, error) {
+				t.Fatal("uncovered PostgreSQL step entered a write before releasing room")
+				return update.HandoffSelection{}, nil
+			})
+			if err != nil || got.Step != row.step || got.Changed || !got.Held || got.Shortage != short {
+				t.Fatalf("uncovered PostgreSQL step = %+v, %v, want a held shortage of %+v", got, err, short)
+			}
+			// Without a carried shortage the step asks for its room itself, and
+			// the answer stops it at the same place.
+			questions := 0
+			err = s.withCommandRead(s.ctx, func() error {
+				var err error
+				got, err = s.finishCommandForward(s.ctx, subject, forwardPGTestFacts(), port.Shortage{}, func(port.Switch) (update.HandoffSelection, error) {
+					t.Fatal("PostgreSQL step without room entered a write")
+					return update.HandoffSelection{}, nil
+				}, updateForwardReadings{census: processCensusProc{}, shortage: func(_ context.Context, _ updateTxnKey, work updateForwardRoomWork) (updateBudgetShortage, error) {
+					questions++
+					if work.step != row.step {
+						t.Fatalf("the room question names step %d, want %d", work.step, row.step)
+					}
+					return updateBudgetShortage(short), nil
+				}})
+				return err
+			})
+			if err != nil || questions != 1 || got.Step != row.step || got.Changed || got.Held || got.Shortage != short {
+				t.Fatalf("PostgreSQL step without room = %+v, %v after %d questions, want the shortage %+v after one", got, err, questions, short)
+			}
+			if !reflect.DeepEqual(before, updatePermitTree(t, f.permits)) || s.recoveryStarted {
+				t.Fatal("uncovered PostgreSQL step used a recovery allowance or changed the permits")
+			}
+		})
+	}
+}
+
+func forwardPGTestNativeScope(t *testing.T, f *updateForwardPGNativeFixture) (*updateCommandScope, update.HandoffSelection) {
+	t.Helper()
+	s := &updateCommandScope{store: &f.store, ctx: f.ctx}
+	t.Cleanup(s.closeCommandCandidate)
+	journal := updateEventTestReadHandoff(t, f.store.cell)
+	return s, update.HandoffSelection{Current: journal.Current, Previous: journal.Previous, Old: journal.Old,
+		Meaning: journal.Meaning, Revision: journal.Current.Revision, Receipt: journal.Current.Target.Receipt}
+}
+
+func forwardPGTestRequireStep(t *testing.T, s *updateCommandScope, image update.HandoffSelection, want update.NextStep) {
+	t.Helper()
+	got, err := forwardPGTestStep(t, s, image)
+	if err != nil || got.Step != want || !got.Changed || got.Held {
+		t.Fatalf("PostgreSQL forward step = %+v, %v, want changed step %d", got, err, want)
+	}
+}
+
+func forwardPGTestNativeStart(t *testing.T, f *updateForwardPGNativeFixture, s *updateCommandScope, image update.HandoffSelection) updateForwardPGNativeLaunch {
+	t.Helper()
+	got, err := forwardPGTestStep(t, s, image)
+	kept := s.candidate
+	if kept.process.Handle != nil {
+		// The fixture owns a separate handle for failure cleanup.
+		cleanup := kept.process
+		fd, dupErr := unix.FcntlInt(cleanup.Handle.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+		updateHoldCheck(t, dupErr)
+		cleanup.Handle = os.NewFile(uintptr(fd), "private-postgres-cleanup")
+		f.register(cleanup)
+	}
+	if err != nil || got.Step != update.NextRecoverCandidate || !got.Changed || got.Held {
+		t.Fatalf("native recovery = %+v, %v, want a changed recovery step", got, err)
+	}
+	return updateForwardPGNativeLaunch{kept.start, kept.process, kept.incarnation}
+}
+
+func TestForwardUpdatePGNativeRecordAndDepart(t *testing.T) {
+	f := newUpdateForwardPGNativeFixture(t)
+	f.reacquire(t)
+	f.depart(t, nil, updatePGStopClean, true)
+	s, image := forwardPGTestNativeScope(t, f)
+	last := forwardPGTestNativeStart(t, f, s, image)
+	forwardPGTestRequireStep(t, s, image, update.NextPersistSQL)
+	f.requireFinal(t, last)
+	forwardPGTestRequireStep(t, s, image, update.NextEndPrivatePG)
+	if _, alive, err := processIdentity(last.process.PID); err != nil || alive {
+		t.Fatal("the launching holder did not end its own private server")
+	}
+	forwardPGTestRequireStep(t, s, image, update.NextRestoreSettings)
+	updateReapAbsent(t, f.profileDir)
+}
+
+func TestForwardUpdatePGNativeOneStart(t *testing.T) {
+	f := newUpdateForwardPGNativeFixture(t)
+	f.reacquire(t)
+	f.depart(t, nil, updatePGStopClean, true)
+	s, image := forwardPGTestNativeScope(t, f)
+	last := forwardPGTestNativeStart(t, f, s, image)
+	f.kill(t, last)
+	permits := filepath.Join(f.progress.dir, "permits")
+	before := updatePermitTree(t, permits)
+	got, err := forwardPGTestStep(t, s, image)
+	if err != nil || got.Step != update.NextRecoverCandidate || got.Changed || got.Held {
+		t.Fatalf("same holder after recovery died = %+v, %v, want unchanged recovery", got, err)
+	}
+	if !reflect.DeepEqual(before, updatePermitTree(t, permits)) {
+		t.Fatal("the same holder used another recovery permit")
+	}
+	s.closeCommandCandidate()
+	f.reacquire(t)
+	s, image = forwardPGTestNativeScope(t, f)
+	next := forwardPGTestNativeStart(t, f, s, image)
+	if next.process.Attempt == last.process.Attempt || !update.ValidAttemptIdentifier(next.process.Attempt) {
+		t.Fatal("a new holder did not get a fresh private recovery attempt")
+	}
 }
 
 func TestForwardUpdateTarget(t *testing.T) {

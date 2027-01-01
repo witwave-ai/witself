@@ -68,7 +68,7 @@ func (s *updateCommandScope) finishCommandForward(ctx context.Context, named por
 	forwarded := port.Forwarded{Cause: physical.Cause}
 	forwarded.Step, forwarded.Reason = update.NextUpdateStep(facts)
 	arm := updateForwardArm(forwarded.Step, given.Selection)
-	if arm == update.NextUnfinished {
+	if arm == update.NextUnfinished || arm == update.NextRecoverCandidate && s.recoveryStarted {
 		return forwarded, nil
 	}
 	if physical.Short {
@@ -77,7 +77,7 @@ func (s *updateCommandScope) finishCommandForward(ctx context.Context, named por
 	}
 	work := updateForwardRoomWork{forwarded.Step, facts.Layout, facts.Manifest, facts.Reference}
 	switch arm {
-	case update.NextAppendCommit, update.NextMoveSource, update.NextAppendLanding:
+	case update.NextAppendCommit, update.NextPersistSQL, update.NextRecoverCandidate, update.NextMoveSource, update.NextAppendLanding:
 		key := updateTxnKey{s.store.scope.InstallationID, named.ID, named.Generation}
 		forwarded.Shortage, err = s.readCommandForwardRoom(ctx, key, work, readings.shortage)
 		if err != nil {
@@ -105,6 +105,22 @@ func (s *updateCommandScope) finishCommandForward(ctx context.Context, named por
 		err = s.store.continueUpdateProgress(ctx, key, 17, nil, commandEvidence(named, judge), nil)
 	case update.NextEndRestricted, update.NextEndPrivatePG:
 		_, err = s.departCommandPostgres(ctx, key, read, arm == update.NextEndRestricted)
+	case update.NextPersistSQL:
+		candidate := s.candidate
+		err = s.store.persistUpdateForwardSQL(ctx, key, read, candidate.start, candidate.process, candidate.incarnation)
+	case update.NextRecoverCandidate:
+		var stopped updatePGStopResult
+		if stopped, err = s.departCommandPostgres(ctx, key, read, false); err == nil {
+			s.recoveryStarted = true
+			start, process, incarnation, recoverErr := s.store.recoverUpdateForwardPG(ctx, key, read, stopped)
+			s.closeCommandCandidate()
+			s.candidate = updateCommandCandidate{start: start, process: process, incarnation: incarnation}
+			if recoverErr == errUpdateForwardStarts {
+				forwarded.Cause, forwarded.Held = recoverErr, true
+				return forwarded, nil
+			}
+			err = recoverErr
+		}
 	case update.NextRestoreSettings:
 		var stopped updatePGStopResult
 		if stopped, err = s.departCommandPostgres(ctx, key, read, false); err == nil {
@@ -210,7 +226,7 @@ func updateForwardArm(step update.NextStep, selection update.NextSelection) upda
 		return update.NextUnfinished
 	}
 	switch step {
-	case update.NextAppendCommit, update.NextEndRestricted, update.NextEndPrivatePG,
+	case update.NextAppendCommit, update.NextEndRestricted, update.NextPersistSQL, update.NextEndPrivatePG, update.NextRecoverCandidate,
 		update.NextRestoreSettings, update.NextPublishTicket, update.NextAppendLanding, update.NextReleaseReserve:
 		return step
 	case update.NextMoveSource, update.NextSyncSource, update.NextMoveCandidate, update.NextSyncCandidate,
@@ -220,14 +236,15 @@ func updateForwardArm(step update.NextStep, selection update.NextSelection) upda
 	return update.NextUnfinished
 }
 
-// departCommandPostgres proves the departure for this very call. Nobody keeps
-// the result, and no holder has a launch of its own to hand in here.
+// departCommandPostgres proves the departure for this very call, with the
+// retained process and incarnation when this holder launched the server.
 func (s *updateCommandScope) departCommandPostgres(ctx context.Context, key updateTxnKey,
 	read func(context.Context) (updateTxnSelection, error), restrictedOnly bool) (updatePGStopResult, error) {
+	candidate := s.candidate
 	var stopped updatePGStopResult
 	err := s.store.withUpdateForwardPG(ctx, key, read, func(_ *os.File, in updatePGDepartureInput, _ update.SQLEvidence) error {
 		in.restrictedOnly = restrictedOnly
-		result, err := s.store.departUpdatePostgres(ctx, in, nil, nil)
+		result, err := s.store.departUpdatePostgres(ctx, in, &candidate.process, &candidate.incarnation)
 		stopped = result.stopped
 		return err
 	})

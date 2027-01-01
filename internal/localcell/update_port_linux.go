@@ -31,6 +31,7 @@ type updateCommandScope struct {
 	eventHead         updateTxnLink
 	quietProfile      *updatePGConfig
 	candidate         updateCommandCandidate
+	recoveryStarted   bool
 	landing           *updateLandingPublicationReceipt
 }
 

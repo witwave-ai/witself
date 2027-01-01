@@ -655,7 +655,7 @@ func TestReadUpdatePhysicalOrigin(t *testing.T) {
 	normalizeTestPG(t, f.cell)
 	updateHoldCheck(t, f.withHost(t, func() {
 		f.appendTo(t, 0, 11)
-		f.launch(t, updatePGPermitRole(false), 1, updateAttemptFixtureExpected[0].attempt)
+		process := f.launch(t, updatePGPermitRole(false), 1, updateAttemptFixtureExpected[0].attempt)
 		for _, want := range updateAttemptFixtureExpected[1:] {
 			f.write(f.record(want), updatePermitPermitted)
 		}
@@ -666,6 +666,12 @@ func TestReadUpdatePhysicalOrigin(t *testing.T) {
 		updateHoldCheck(t, err)
 		if got.Facts.Programs != update.NextPrivatePG || got.Facts.PGLaunchedHere != 0 || got.Cause != errUpdateLandIdentity {
 			t.Fatalf("launching hold read programs %q, origin %d, cause %v; want private PostgreSQL, unread origin and a layout refusal", got.Facts.Programs, got.Facts.PGLaunchedHere, got.Cause)
+		}
+		s.candidate.process = process
+		got, err = physicalTestObserve(t, s, subject, update.NextCommit, port.Shortage{}, f.proc)
+		updateHoldCheck(t, err)
+		if got.Facts.Programs != update.NextPrivatePG || got.Facts.PGLaunchedHere != update.NextExact || got.Cause != errUpdateLandIdentity {
+			t.Fatalf("launching hold with retained process read programs %q, origin %d, cause %v; want private PostgreSQL, exact origin and a layout refusal", got.Facts.Programs, got.Facts.PGLaunchedHere, got.Cause)
 		}
 	}))
 	f.acquireAgain(t)

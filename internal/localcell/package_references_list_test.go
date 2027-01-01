@@ -141,6 +141,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*updateCommandScope).settleCommandUpdate (*updateCommandScope).finishCommandUpdate
 (*updateCommandScope).forwardCommandUpdate (*updateCommandScope).finishCommandForward (*updateCommandScope).departCommandPostgres (*updateCommandScope).readCommandSelection updateForwardArm commandEvidence
 (*updateCommandScope).readCommandForwardRoom (*updateCommandScope).releaseCommandForwardRoom (updateStore).readUpdateForwardBudgetRoom (updateStore).inspectUpdateReserve updateForwardRoomDemand
+(updateStore).persistUpdateForwardSQL (updateStore).recoverUpdateForwardPG
 (*updateCommandScope).readCommandSwitch (updateStore).readCommandSwitchPreparation (updateStore).selectCommandSwitch commandSwitch judgeCommandSwitch updateSwitchLater
 (*Cell).ReadUpdateStatus (*Cell).readUpdateStatusOnce (*Cell).readUpdateStatusRecords (*Cell).updateStatusServer updateStatusPhase
 (*updateCommandScope).readCommandFinal (*updateCommandScope).readClosedUpdateDirection updateReadingRefusal
@@ -1065,7 +1066,7 @@ update_forward_pg_linux.go
 update_forward_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os
 	(*updateCommandScope).forwardCommandUpdate (*updateCommandScope).finishCommandForward (*updateCommandScope).withCommandRead (updateStore).readUpdateForwardBudgetRoom x4
-	(*updateCommandScope).finishCommandForward (*Cell).readUpdateOpening (*updateCommandScope).departCommandPostgres x3 (*updateCommandScope).keptTargetVersions (*updateCommandScope).observeCommandPhysical (*updateCommandScope).readCommandForwardRoom x3 (*updateCommandScope).readCommandSelection (*updateCommandScope).releaseCommandForwardRoom (updateStore).continueUpdateProgress x2 (updateStore).landUpdateOperation (updateStore).prepareUpdateMoveTicket (updateStore).readUpdateForwardBudgetRoom x4 (updateStore).settleUpdateCustody commandEvidence x2 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep x2 updateForwardArm updateOperation
+	(*updateCommandScope).finishCommandForward (*Cell).readUpdateOpening (*updateCommandScope).closeCommandCandidate (*updateCommandScope).departCommandPostgres x4 (*updateCommandScope).keptTargetVersions (*updateCommandScope).observeCommandPhysical (*updateCommandScope).readCommandForwardRoom x3 (*updateCommandScope).readCommandSelection (*updateCommandScope).releaseCommandForwardRoom (updateStore).continueUpdateProgress x2 (updateStore).landUpdateOperation (updateStore).persistUpdateForwardSQL (updateStore).prepareUpdateMoveTicket (updateStore).readUpdateForwardBudgetRoom x4 (updateStore).recoverUpdateForwardPG (updateStore).settleUpdateCustody commandEvidence x2 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep x2 updateForwardArm updateOperation
 	(*updateCommandScope).readCommandForwardRoom (updateStore).inspectUpdateReserve updateOperation
 	(*updateCommandScope).releaseCommandForwardRoom (*updateCommandScope).readCommandForwardRoom (updateStore).readUpdateReserve (updateStore).releaseUpdateReserve (updateStore).shrinkUpdateReserve
 	(*updateCommandScope).departCommandPostgres (updatePGDeparture).checkUpdatePGDepartureFinal (updateStore).departUpdatePostgres

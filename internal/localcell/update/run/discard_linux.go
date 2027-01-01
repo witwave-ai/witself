@@ -174,10 +174,19 @@ func discardJournal(seen port.Switch, journal trust.HandoffJournal, observed tru
 }
 
 func discardHandoff(seen port.Switch, journal trust.HandoffJournal, observed trust.UpdateObservation, source trust.HandoffHostMember) (bridge.HandoffBridge, trust.HandoffPredecessor) {
-	old, err := trust.DecodeSavedHandoff(seen.Before)
+	plan, evidence, err := switchHandoff(seen, journal, observed, source)
 	if err != nil {
 		return bridge.HandoffBridge{}, trust.HandoffPredecessor{}
 	}
+	compared, reason := bridge.Handoff(plan, journal, evidence)
+	if reason != "" {
+		return bridge.HandoffBridge{}, trust.HandoffPredecessor{}
+	}
+	return compared, trust.HandoffPredecessor{Generation: seen.Source, Revision: plan.Old.Generations[seen.Source].Revision}
+}
+
+func switchHandoff(seen port.Switch, journal trust.HandoffJournal, observed trust.UpdateObservation, source trust.HandoffHostMember) (bridge.HandoffPlan, bridge.HandoffEvidence, error) {
+	old, err := trust.DecodeSavedHandoff(seen.Before)
 	plan := bridge.HandoffPlan{
 		Old: old, Source: seen.Source, Target: seen.Target, Limit: seen.Limit,
 		TargetAnchor: trust.HandoffAnchor{Document: seen.Document, Installed: seen.Installed},
@@ -197,9 +206,5 @@ func discardHandoff(seen port.Switch, journal trust.HandoffJournal, observed tru
 	case "activating", "faulted":
 		evidence.Binding = seen.Binding
 	}
-	compared, reason := bridge.Handoff(plan, journal, evidence)
-	if reason != "" {
-		return bridge.HandoffBridge{}, trust.HandoffPredecessor{}
-	}
-	return compared, trust.HandoffPredecessor{Generation: seen.Source, Revision: old.Generations[seen.Source].Revision}
+	return plan, evidence, err
 }

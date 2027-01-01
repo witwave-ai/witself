@@ -879,7 +879,7 @@ func updatePrivatePGOriginViolations(name string, declaration ast.Decl, nextRefs
 			if assignment, ok := child.(*ast.AssignStmt); ok && physical && physicalFact == nil && assignment.Tok == token.ASSIGN &&
 				len(assignment.Lhs) == 2 && len(assignment.Rhs) == 1 &&
 				types.ExprString(assignment.Lhs[0]) == "facts.PGLaunchedHere" && types.ExprString(assignment.Lhs[1]) == "_" &&
-				types.ExprString(assignment.Rhs[0]) == "store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, nil)" {
+				types.ExprString(assignment.Rhs[0]) == "store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, retained)" {
 				physicalFact = referencesIdentifier(assignment.Lhs[0])
 			}
 			if identifier, ok := child.(*ast.Ident); ok {
@@ -1834,7 +1834,7 @@ func (d updatePGDeparture) otherCheck() bool {
 `
 	const physical = `package localcell
 func (s *updateCommandScope) observeCommandPhysical() {
-	facts.PGLaunchedHere, _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, nil)
+	facts.PGLaunchedHere, _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, retained)
 }
 `
 	for _, row := range []struct{ name, file, source, want string }{
@@ -1859,9 +1859,11 @@ func (s *updateCommandScope) observeCommandPhysical() {
 		{"second_fact_producer", "update_permit.go", `package localcell; func (updateStore) writeUpdatePermit() { facts.PGLaunchedHere = proof }`,
 			"update_permit.go: (updateStore).writeUpdatePermit" + factViolation},
 		{"physical_forwards_origin", updatePhysicalSourceFile, physical, ""},
-		{"physical_manufactures_origin", updatePhysicalSourceFile, strings.Replace(physical, ", _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, nil)", " = proof", 1),
+		{"physical_omits_process", updatePhysicalSourceFile, strings.Replace(physical, "attempts, retained", "attempts, nil", 1),
 			updatePhysicalSourceFile + ": " + updatePhysicalObserveOwner + factViolation},
-		{"physical_uses_origin_twice", updatePhysicalSourceFile, strings.Replace(physical, "\n}", "\n\tfacts.PGLaunchedHere, _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, nil)\n}", 1),
+		{"physical_manufactures_origin", updatePhysicalSourceFile, strings.Replace(physical, ", _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, retained)", " = proof", 1),
+			updatePhysicalSourceFile + ": " + updatePhysicalObserveOwner + factViolation},
+		{"physical_uses_origin_twice", updatePhysicalSourceFile, strings.Replace(physical, "\n}", "\n\tfacts.PGLaunchedHere, _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, retained)\n}", 1),
 			updatePhysicalSourceFile + ": " + updatePhysicalObserveOwner + factViolation},
 		{"fact_literal", "update_permit.go", `package localcell; func (updateStore) writeUpdatePermit() { _ = update.NextFacts{PGLaunchedHere: proof} }`,
 			"update_permit.go: (updateStore).writeUpdatePermit" + factViolation},
@@ -3259,6 +3261,9 @@ func TestUpdateSettlementReachability(t *testing.T) {
 					slices.Sort(effects)
 				}
 				references, got := updateProgressObservationReferences(t, referencesEnding(changed, ending), root)
+				if references["persistUpdateForwardSQL"] || references["recoverUpdateForwardPG"] {
+					t.Fatalf("line ending %q: settlement reaches private PostgreSQL forward effects", ending)
+				}
 				if !references["observeCommandPhysical"] || !references["disposeUpdateReserve"] || !slices.Equal(got, effects) {
 					t.Fatalf("line ending %q: the settling step reaches %v, want %v", ending, got, effects)
 				}
@@ -3287,6 +3292,9 @@ func TestUpdateForwardReachability(t *testing.T) {
 					slices.Sort(effects)
 				}
 				references, got := updateProgressObservationReferences(t, referencesEnding(changed, ending), root)
+				if !references["persistUpdateForwardSQL"] || !references["recoverUpdateForwardPG"] {
+					t.Fatalf("line ending %q: forward step omits private PostgreSQL forward effects", ending)
+				}
 				if !references["observeCommandPhysical"] || !references["landUpdateOperation"] || !slices.Equal(got, effects) {
 					t.Fatalf("line ending %q: the forward step reaches %v, want %v", ending, got, effects)
 				}
