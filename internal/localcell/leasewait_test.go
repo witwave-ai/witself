@@ -197,6 +197,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).WithCommandUpdate", "(*updateCommandScope).checkCommandScope", "(*updateCommandScope).withCommandRead",
 	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume",
 	"(*updateCommandScope).admitCommandCold", "(*updateCommandScope).recheckCommandCold",
+	"(*updateCommandScope).readUpdateRecoverySource",
 	"(*Cell).readUpdateStableOwner", "(*Cell).loadUpdateStableOwner", "openUpdateOwnerRecord", "(*Cell).matchesUpdatePreparation",
 	"newUpdateStore", "(updateStore).checkUpdateStore", "(updateStore).checkReadUpdateStore", "readUpdateStoreBytes", "readUpdateStoreFile", "readUpdateStoreFileLimited", "(updateStore).canInitializeUpdateCounter", "(*updateStore).spendUpdateGeneration",
 	"(updateStore).withUpdateLandingNames", "(updateStore).publishUpdateLandingRecord", "(updateStore).updateLandingReference", "clearUpdateReferenceTemps",
@@ -525,6 +526,12 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_port_linux.go:(*updateCommandScope).readCommandPrefix": "readMaintenanceFence readUpdateLog withCommandRead",
 	"update_port_linux.go:(*updateCommandScope).readCommandClaims": "readUpdateStageClaims withCommandRead",
 	"update_port_linux.go:(*updateCommandScope).readCommandVolume": "withCommandRead",
+
+	"update_recovery_source_linux.go:(*updateCommandScope).readUpdateRecoverySource":          "withCommandRead withUpdateOperation",
+	"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource":    "observeUpdateStoppedProcesses readMaintenanceFence readUpdatePreparationSet readUpdateTerminal",
+	"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoveryCommitted": "updateColdFenceMatches",
+	"update_recovery_source_linux.go:(*updateDisposalSession).compareUpdateRecoveryWitness":   "digestUpdateLandTree readUpdateLandOldControl readUpdateLandOldControl",
+	"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoveryTicket":    "digestUpdateLandTree recheckUpdateLandTrees",
 
 	"update_barrier.go:(*Cell).readUpdateBarrierBoot":               "openRegularBy",
 	"update_barrier.go:(updateColdObservation).proveUpdateBarrier":  "checkUpdateColdHolds readUpdateBarrierBoot",
@@ -932,6 +939,18 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal/readUpdateDisposalRecords",
 						"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal/writeUpdateDisposalRecord":
 						own = leaseWaitDisposalContext(info, holder, call)
+					case "update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource/observeUpdateStoppedProcesses",
+						"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource/readMaintenanceFence",
+						"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource/readUpdatePreparationSet",
+						"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource/readUpdateTerminal",
+						"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoveryTicket/digestUpdateLandTree",
+						"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoveryTicket/recheckUpdateLandTrees":
+						own = leaseWaitBoundContext(info, holder, call, "ctx, s, p := d.ctx, d.store, d.prep")
+					case "update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoveryCommitted/updateColdFenceMatches":
+						own = leaseWaitBoundContext(info, holder, call, "ctx, s := d.ctx, d.store")
+					case "update_recovery_source_linux.go:(*updateDisposalSession).compareUpdateRecoveryWitness/digestUpdateLandTree",
+						"update_recovery_source_linux.go:(*updateDisposalSession).compareUpdateRecoveryWitness/readUpdateLandOldControl":
+						own = leaseWaitBoundContext(info, holder, call, "ctx, p := d.ctx, d.prep")
 					case "update_manifest_linux.go:updateManifestBytes/readManifestBy":
 						// This validator reads supplied bytes and ignores both read
 						// parameters. A different reader must carry a live context.
@@ -1309,13 +1328,19 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 	// Callbacks and session-bound readers use the same context as the call sites
 	// checked above. These bindings are not first arguments to named readers.
 	for site, text := range map[string]string{
-		"update_admit_cold_linux.go:readUpdateAdmissionPG:reader":         "reader := updateCopySession{ctx: ctx, dir: root}",
-		"update_admit_cold_linux.go:readUpdateAdmissionDescriptor:reader": "reader := updateCopySession{ctx: ctx}",
-		"update_admit_cold_linux.go:readUpdateAdmissionService:artifacts": "service(ctx, s.scope)",
-		"update_admit_cold_linux.go:readUpdateAdmissionService:manager":   "artifacts.inspect(ctx, d)",
-		"update_witness_linux.go:publishUpdateCopyWitness":                "c.compareAdmittedCopyMembers(inv)",
-		"update_witness_linux.go:compareAdmittedCopyMembers":              "c.compareCopyMember(root, e.Path, st, e)",
-		"update_witness_linux.go:withCopyMember":                          "read(io.LimitReader(checkpointContextReader{c.ctx, f}, before.Size+1))",
+		"update_admit_cold_linux.go:readUpdateAdmissionPG:reader":                 "reader := updateCopySession{ctx: ctx, dir: root}",
+		"update_admit_cold_linux.go:readUpdateAdmissionDescriptor:reader":         "reader := updateCopySession{ctx: ctx}",
+		"update_admit_cold_linux.go:readUpdateAdmissionService:artifacts":         "service(ctx, s.scope)",
+		"update_admit_cold_linux.go:readUpdateAdmissionService:manager":           "artifacts.inspect(ctx, d)",
+		"update_witness_linux.go:publishUpdateCopyWitness":                        "c.compareAdmittedCopyMembers(inv)",
+		"update_witness_linux.go:compareAdmittedCopyMembers":                      "c.compareCopyMember(root, e.Path, st, e)",
+		"update_witness_linux.go:withCopyMember":                                  "read(io.LimitReader(checkpointContextReader{c.ctx, f}, before.Size+1))",
+		"update_recovery_source_linux.go:readUpdateRecoverySource:held":           "d := updateDisposalSession{ctx: ctx, store: *s.store, parent: parent, prep: prep}",
+		"update_recovery_source_linux.go:observeUpdateRecoveryCommitted:ticket":   "c := updateCopySession{ctx: d.ctx, dir: d.parent}",
+		"update_recovery_source_linux.go:compareUpdateRecoveryWitness:reader":     "c := updateCopySession{ctx: ctx, store: d.store, dir: copyDir, key: updateTxnKey{operation: p.OperationID}}",
+		"update_recovery_source_linux.go:compareUpdateRecoveryWitness:comparison": "c.compareCopyTree(inventory, true)",
+		"update_recovery_source_linux.go:observeUpdateRecoveryTicket:layout":      "l.observeUpdateLand(ctx, 0)",
+		"update_recovery_source_linux.go:observeUpdateRecoveryTicket:hold":        "check: s.updateLandingScope(ticket, true)",
 	} {
 		file, _, _ := strings.Cut(site, ":")
 		failures["lease_wait_scope:"+site] = strings.Count(lf[file], text) != 1
@@ -1715,6 +1740,12 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	const checkpoint, start = "func (c *Cell) Checkpoint(ctx context.Context, options CheckpointOptions) error {\n", "func (c *Cell) Start(ctx context.Context) error {\n"
 	const source, ops = "\topen, release, err := c.openCheckpointSource(", "\t\tops.open = func(path string) (*os.File, error) { return openPrivateReader(ctx, path) }\n"
 	const begin, inspect, witness = "\tif err := c.begin(context.Background(), \"start\"); err != nil {\n", "\tinspection, err := c.Inspect(ctx)\n", source + "ctx)\n\tif err != nil {\n\t\treturn errCheckpointWitness\n"
+	const recoveryFile = "update_recovery_source_linux.go"
+	const recoveryEntry = "lease_wait_live:" + recoveryFile + ":(*updateCommandScope).readUpdateRecoverySource"
+	const recoveryObserve = "lease_wait_live:" + recoveryFile + ":(*updateDisposalSession).observeUpdateRecoverySource"
+	const recoveryCompared = "lease_wait_live:" + recoveryFile + ":(*updateDisposalSession).compareUpdateRecoveryWitness"
+	const recoveryTicket = "lease_wait_live:" + recoveryFile + ":(*updateDisposalSession).observeUpdateRecoveryTicket"
+	const recoveryScope = "lease_wait_scope:" + recoveryFile + ":"
 	// WU (LC-LEASE-2E7, n4): a step loop runs its step on an alias of the step context taken before the carry.
 	alias := func(file, from, run string) (string, string) {
 		_, rest, _ := strings.Cut(sources[file], from)
@@ -1808,6 +1839,28 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_disposal_context_detached", "update_dispose_linux.go", "updateDisposalSession{ctx: ctx,", "updateDisposalSession{ctx: context.Background(),", "lease_wait_carry"},
 		{"update_disposal_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).proveDisposalSource"},
 		{"update_disposal_ticket_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{control: source.control})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{control: source.control})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).recheckDisposalSource"},
+		{"update_recovery_command_detached", recoveryFile, "s.withCommandRead(ctx,", "s.withCommandRead(context.Background(),", recoveryEntry},
+		{"update_recovery_operation_detached", recoveryFile, "withUpdateOperation(ctx, op.intent.key", "withUpdateOperation(context.Background(), op.intent.key", recoveryEntry},
+		{"update_recovery_session_detached", recoveryFile, "updateDisposalSession{ctx: ctx,", "updateDisposalSession{ctx: context.Background(),", recoveryScope + "readUpdateRecoverySource:held"},
+		{"update_recovery_preparation_detached", recoveryFile, "readUpdatePreparationSet(ctx, dir)", "readUpdatePreparationSet(context.Background(), dir)", recoveryObserve},
+		{"update_recovery_fence_detached", recoveryFile, "readMaintenanceFence(ctx)", "readMaintenanceFence(context.Background())", recoveryObserve},
+		{"update_recovery_terminal_detached", recoveryFile, "readUpdateTerminal(ctx,", "readUpdateTerminal(context.Background(),", recoveryObserve},
+		{"update_recovery_stopped_detached", recoveryFile, "observeUpdateStoppedProcesses(ctx,", "observeUpdateStoppedProcesses(context.Background(),", recoveryObserve},
+		{"update_recovery_fence_recheck_detached", recoveryFile, "updateColdFenceMatches(ctx,", "updateColdFenceMatches(context.WithoutCancel(ctx),",
+			"lease_wait_live:" + recoveryFile + ":(*updateDisposalSession).observeUpdateRecoveryCommitted"},
+		{"update_recovery_ticket_reader_detached", recoveryFile, "updateCopySession{ctx: d.ctx, dir: d.parent}", "updateCopySession{ctx: context.Background(), dir: d.parent}",
+			recoveryScope + "observeUpdateRecoveryCommitted:ticket"},
+		{"update_recovery_witness_reader_detached", recoveryFile, "updateCopySession{ctx: ctx, store: d.store", "updateCopySession{ctx: context.Background(), store: d.store",
+			recoveryScope + "compareUpdateRecoveryWitness:reader"},
+		{"update_recovery_comparison_wrong_tree", recoveryFile, "c.compareCopyTree(inventory, true)", "c.compareCopyTree(inventory, false)",
+			recoveryScope + "compareUpdateRecoveryWitness:comparison"},
+		{"update_recovery_control_detached", recoveryFile, "if _, err := readUpdateLandOldControl(ctx, old,", "if _, err := readUpdateLandOldControl(context.Background(), old,", recoveryCompared},
+		{"update_recovery_control_recheck_detached", recoveryFile, "_, err = readUpdateLandOldControl(ctx, old,", "_, err = readUpdateLandOldControl(context.Background(), old,", recoveryCompared},
+		{"update_recovery_old_digest_detached", recoveryFile, "digestUpdateLandTree(ctx, old)", "digestUpdateLandTree(context.Background(), old)", recoveryCompared},
+		{"update_recovery_ticket_digest_detached", recoveryFile, "digestUpdateLandTree(ctx, f)", "digestUpdateLandTree(context.Background(), f)", recoveryTicket},
+		{"update_recovery_landing_observation_detached", recoveryFile, "l.observeUpdateLand(ctx, 0)", "l.observeUpdateLand(context.Background(), 0)", recoveryScope + "observeUpdateRecoveryTicket:layout"},
+		{"update_recovery_landing_trees_detached", recoveryFile, "l.recheckUpdateLandTrees(ctx, view)", "l.recheckUpdateLandTrees(context.Background(), view)", recoveryTicket},
+		{"update_recovery_landing_hold_detached", recoveryFile, "check: s.updateLandingScope(ticket, true)", "check: s.updateLandingScope(ticket, false)", recoveryScope + "observeUpdateRecoveryTicket:hold"},
 		{"update_copy_session_detached", "update_copy_linux.go", "c := updateCopySession{ctx: ctx,", "c := updateCopySession{ctx: context.Background(),", "lease_wait_carry"},
 		{"update_copy_fence_detached", "update_copy_linux.go", "return readUpdateColdRecord(ctx, name, dst)", "return readUpdateColdRecord(context.Background(), name, dst)", "lease_wait_placeholder:update_copy_linux.go:(*updateCopySession).checkCopyHolds"},
 		{"update_reserve_pin_detached", "update_reserve_linux.go", "r.pinReserveFile(ctx, name, settle)", "r.pinReserveFile(context.Background(), name, settle)", "lease_wait_placeholder:update_reserve_linux.go:(*updateReserveSession).observeReserve"},
@@ -2002,7 +2055,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 				}
 				if row.name == "command_prefix_detached" || row.name == "update_switch_plan_detached" ||
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
-					strings.HasPrefix(row.name, "update_temporary_") ||
+					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
 					row.name == "update_sql_history_read_detached" || row.name == "update_ticket_evidence_detached" {
 					want := []string{row.want}
 					if site, live := strings.CutPrefix(row.want, "lease_wait_live:"); live {

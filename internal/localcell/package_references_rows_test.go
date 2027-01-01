@@ -719,6 +719,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const claimStore = "internal/localcell/update_claim.go"
 	const plan = "internal/localcell/update_plan.go"
 	const store = "internal/localcell/update_store.go"
+	const recoverySource = "internal/localcell/update_recovery_source_linux.go"
 	const sqlEvidence = "internal/localcell/update/sql_evidence.go"
 	const evidenceJoin = "internal/localcell/update_evidence.go"
 	const cold = "internal/localcell/update_cold_linux.go"
@@ -786,6 +787,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					path == reader && (owner == "readUpdateTrust" || owner == "revalidateUpdateJournal") ||
 					path == stableLock && owner == "(*Guard).RevalidateAt"
 				function, isFunction := node.(*ast.FuncDecl)
+				typeSpec, isTypeSpec := node.(*ast.TypeSpec)
 				var registrationAdmission *ast.Ident
 				if path == registration && owner == "recordRegistration" && isFunction {
 					registrationAdmission = registrationStartAdmission(function)
@@ -817,6 +819,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != land || owner != "ReadMoveTicket" || !isFunction || id != function.Name) &&
 							(path != store || owner != "(updateStore).updateLandingScope") &&
 							(path != markReader || owner != "(*Cell).readUpdateMark") &&
+							(path != recoverySource || owner != "(*updateDisposalSession).observeUpdateRecoveryTicket") &&
 							(path != "internal/localcell/update_ticket_linux.go" || owner != "(updateStore).prepareUpdateMoveTicketAt")
 					case "AdmitServiceRegistration":
 						declaration := path == startGuard && owner == "(*Cell).AdmitServiceRegistration" && isFunction && id == function.Name
@@ -1015,10 +1018,18 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "RevalidateAt":
 						referenced = path != host || owner != "withUpdateHost"
 					case "updateSettled":
-						// No step settles an operation yet, so nothing may attest it.
+						// Recovery borrows settled evidence. Only the log may attest it.
 						settledParameter := path == terminal && owner == "(updateStore).advanceUpdateTerminal" && isFunction &&
 							slices.ContainsFunc(function.Type.Params.List, func(field *ast.Field) bool { return field.Type == id })
-						referenced = !settledParameter && (path != log || owner != "updateSettled" && owner != "updateLogClosure")
+						borrowed := false
+						if isTypeSpec && path == recoverySource && owner == "updateRecoveryOperation" {
+							if record, ok := typeSpec.Type.(*ast.StructType); ok {
+								borrowed = slices.ContainsFunc(record.Fields.List, func(field *ast.Field) bool {
+									return len(field.Names) == 1 && field.Names[0].Name == "settled" && field.Type == id
+								})
+							}
+						}
+						referenced = !settledParameter && !borrowed && (path != log || owner != "updateSettled" && owner != "updateLogClosure")
 					case "holdUpdate":
 						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
 					case "RevalidateInstallation":

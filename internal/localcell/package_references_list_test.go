@@ -134,6 +134,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*Cell).WithCommandUpdate (*updateCommandScope).checkCommandScope (*updateCommandScope).withCommandRead
 (*updateCommandScope).readCommandPrefix (*updateCommandScope).readCommandClaims (*updateCommandScope).readCommandVolume
 (*updateCommandScope).admitCommandCold (*updateCommandScope).recheckCommandCold
+(*updateCommandScope).readUpdateRecoverySource
 updateAdmissionIdentities (updateColdWitness).readUpdateAdmissionPG (updateStore).readUpdateAdmissionService readUpdateAdmissionDescriptor
 renderUpdatePGConfig updatePGClientConfig updatePGStartRoles
 (updateStore).underUpdateColdSource observeUpdateCapacityVolume
@@ -146,6 +147,9 @@ newUpdateStore (updateStore).checkUpdateStore (updateStore).checkReadUpdateStore
 (updateStore).withUpdateDisposal (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalAbsent (*updateDisposalSession).syncDisposalRecord
 (*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).settleUpdateDisposal
 (*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalSourceInPlace walkUpdateDisposal statUpdateDisposal
+(*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource
+(*updateDisposalSession).observeUpdateRecoverySource (*updateDisposalSession).observeUpdateRecoveryBeforeCommit
+(*updateDisposalSession).observeUpdateRecoveryCommitted (*updateDisposalSession).compareUpdateRecoveryWitness (*updateDisposalSession).observeUpdateRecoveryTicket
 (updateColdSource).observeUpdateColdWithPrior (updateColdSource).observeUpdateDisposalSource
 (updateColdSource).observeUpdateCold (updateColdObservation).syncUpdateCold (updateColdObservation).recheckUpdateCold (updateColdWitness).measureUpdatePGSource
 (updateStore).writeUpdateStageClaim (updateStore).readUpdateStageClaims (updateStore).writeUpdateStageTicket (updateStore).advanceUpdateStageTicket
@@ -181,10 +185,12 @@ github.com/witwave-ai/witself/internal/store.VerifySyncPrincipalCatalog
 installerOwnerCatalogSQL installerMigratorCatalogSQL installerStartupGrantsSQL installerStartupAccessGrantSQL
 (updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).withUpdateCopy (updateStore).withUpdateCopyReader (*updateCopySession).admitCopyEffects
 (*updateCopySession).compareAdmittedCopyMembers (*updateCopySession).compareCopyMember (*updateCopySession).readCopyMember (*updateCopySession).withCopyMember
+(*updateCopySession).readCopyInventory (*updateCopySession).compareCopyTree
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
 (updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData readUpdateLandOldControl
 (*Cell).verifyUpdateTicketCold
 openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData (updateStore).updateLandingScope (updateLanding).recheckUpdateLandTrees (updateLanding).observeUpdateLand
+(updateLanding).recheckUpdateLandParents
 digestUpdateLandTree walkUpdateTree
 publishUpdateRecordTemp
 (updateStore).withUpdateLandingNames (updateStore).publishUpdateLandingRecord (updateStore).updateLandingReference clearUpdateReferenceTemps
@@ -924,11 +930,11 @@ update_dispose_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os reflect
 	(*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld statUpdateDisposal
 	(*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalHeld x2
-	(*updateDisposalSession).proveDisposalSource (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalSourceInPlace (updateColdSource).observeUpdateDisposalSource statUpdateDisposal
-	(*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).disposalHeld x4 (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).readUpdatePreparationSet (updateStore).writeUpdateDisposalRecord statUpdateDisposal x4 walkUpdateDisposal x2
+	(*updateDisposalSession).proveDisposalSource (*updateCopySession).compareCopyTree (*updateCopySession).readCopyInventory (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalSourceInPlace (updateColdSource).observeUpdateDisposalSource statUpdateDisposal
+	(*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).disposalHeld x4 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).readUpdatePreparationSet (updateStore).writeUpdateDisposalRecord statUpdateDisposal x4 walkUpdateDisposal x2
 	(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).syncUpdateDisposalRecord statUpdateDisposal x2
 	(*updateDisposalSession).recheckDisposalSource (updateColdSource).observeUpdateDisposalSource
-	(*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).disposalAbsent x2 (*updateDisposalSession).disposalEffect x6 (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).disposalSourceInPlace x2 (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord golang.org/x/sys/unix.Unlinkat x2 statUpdateDisposal x2 walkUpdateDisposal x2
+	(*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).disposalAbsent x2 (*updateDisposalSession).disposalEffect x6 (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).disposalSourceInPlace x2 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord golang.org/x/sys/unix.Unlinkat x2 statUpdateDisposal x2 walkUpdateDisposal x2
 	(*updateDisposalSession).syncDisposalRecord (*updateDisposalSession).disposalHeld (updateStore).syncUpdateDisposalRecord
 	(updateStore).withUpdateDisposal (updateStore).withUpdateOperation
 	statUpdateDisposal golang.org/x/sys/unix.Openat2
@@ -962,11 +968,11 @@ update_hold_linux.go
 	(*UpdateHold).RevalidatePair (*UpdateHold).check
 update_land_linux.go
 	import context crypto/sha256 encoding/hex errors fmt github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io maps os path slices
-	(updateLanding).finishUpdateLanding (updateLanding).observeUpdateLand x2 (updateLanding).recheckUpdateLandTrees x3 golang.org/x/sys/unix.Mkdirat golang.org/x/sys/unix.Renameat2 openUpdateLandDir x2 readUpdateLandOldControl readUpdateStoreBytes
+	(updateLanding).finishUpdateLanding (updateLanding).observeUpdateLand x2 (updateLanding).recheckUpdateLandParents x2 (updateLanding).recheckUpdateLandTrees x3 golang.org/x/sys/unix.Mkdirat golang.org/x/sys/unix.Renameat2 openUpdateLandDir x2 readUpdateLandOldControl readUpdateStoreBytes
 	(updateLanding).observeUpdateLand digestUpdateLandTree x2 openUpdateLandDir readUpdateLandOldControl
 	(updateLanding).recheckUpdateLandParents openUpdateLandParents
 	(updateLanding).recheckUpdateLandTrees (updateLanding).recheckUpdateLandTrees openUpdateLandDir x2 readUpdateLandOldControl x2 readUpdateStoreBytes
-	(updateLanding).updateLandEffect (updateLanding).recheckUpdateLandTrees openUpdateLandDir readUpdateLandOldControl readUpdateStoreBytes
+	(updateLanding).updateLandEffect (updateLanding).recheckUpdateLandParents (updateLanding).recheckUpdateLandTrees openUpdateLandDir readUpdateLandOldControl readUpdateStoreBytes
 	digestUpdateLandTree walkUpdateTree
 	openUpdateLandDir golang.org/x/sys/unix.Openat2 os.NewFile
 	openUpdateLandParents openUpdateLandDir
@@ -1071,7 +1077,7 @@ update_reference.go
 	(updateStore).currentUpdateReference (*Cell).readUpdateLog (updateStore).canInitializeUpdateJournalNames (updateStore).checkReadUpdateStore x3 (updateStore).readUpdateReapInventory (updateStore).readUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment readUpdateStoreBytes
 	(updateStore).readUpdateReference readUpdateStoreBytes
 	(updateStore).updateLandingReference (updateStore).currentUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
-	(updateStore).readUpdateLandingNames (updateLanding).recheckUpdateLandTrees (updateStore).updateLandingReference (updateStore).withUpdateLandingNames openUpdateLandDir readUpdateLandOldControl readUpdateStoreBytes
+	(updateStore).readUpdateLandingNames (updateLanding).recheckUpdateLandParents (updateLanding).recheckUpdateLandTrees (updateStore).updateLandingReference (updateStore).withUpdateLandingNames openUpdateLandDir readUpdateLandOldControl readUpdateStoreBytes
 	(updateStore).publishUpdateReference (updateLanding).recheckUpdateLandTrees x3 clearUpdateReferenceTemps (updateStore).publishUpdateLandingRecord (updateStore).updateLandingReference x3 (updateStore).withUpdateLandingNames openUpdateLandDir x4 readUpdateLandOldControl x3 readUpdateStoreBytes x4
 	clearUpdateReferenceTemps golang.org/x/sys/unix.Unlinkat
 update_helper_entry_linux.go
@@ -1168,7 +1174,7 @@ update_ticket_linux.go
 	(updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).withUpdateOperation
 	(updateStore).prepareUpdateMoveTicketAt (*Cell).updateProgressFenceAllows (updateLanding).observeUpdateLand (updateStore).proveUpdateTicket (updateStore).saveUpdatePrivateRecord digestUpdateLandTree x3 openUpdateLandDir x2 openUpdateLandParents readUpdateLandOldControl readUpdateStoreBytes
 	(updateStore).proveUpdateTicket (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).proveUpdateTicketData (updateStore).readUpdateFinalSQL (updateStore).readUpdatePreparationSet readUpdatePermits walkUpdateTree
-	(updateStore).proveUpdateTicketData (*Cell).verifyUpdateTicketCold digestUpdateLandTree os.MkdirAll os.MkdirTemp os.Remove os.WriteFile readUpdateLandOldControl
+	(updateStore).proveUpdateTicketData (*Cell).verifyUpdateTicketCold (*updateCopySession).compareCopyTree (*updateCopySession).readCopyInventory digestUpdateLandTree os.MkdirAll os.MkdirTemp os.Remove os.WriteFile readUpdateLandOldControl
 	readUpdateLandOldControl (*updateCopySession).readCopyMember
 update_terminal.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update os time
@@ -1186,9 +1192,10 @@ update_witness_linux.go
 	(*updateCopySession).readCopyManifest (*updateCopySession).readCopyMember
 	(*updateCopySession).readCopyMember (*updateCopySession).withCopyMember
 	(*updateCopySession).readCopyWitness (*updateCopySession).readCopyMember x2
+	(*updateCopySession).readWitnessedCopy (*updateCopySession).readCopyInventory
 	(*updateCopySession).withCopyMember openUpdateCapacityEntry
-	(updateStore).publishUpdateCopyWitness (*updateCopySession).admitCopyEffects (*updateCopySession).compareAdmittedCopyMembers (updateStore).withUpdateCopyReader (updateStore).readUpdatePreparationSet
-	(updateStore).verifyWitnessedBytes (updateStore).withUpdateCopyReader
+	(updateStore).publishUpdateCopyWitness (*updateCopySession).admitCopyEffects (*updateCopySession).compareAdmittedCopyMembers (*updateCopySession).compareCopyTree x2 (*updateCopySession).readCopyInventory (updateStore).withUpdateCopyReader (updateStore).readUpdatePreparationSet
+	(updateStore).verifyWitnessedBytes (*updateCopySession).compareCopyTree (updateStore).withUpdateCopyReader
 update_mark.go
 	import context errors github.com/witwave-ai/witself/internal/localcell/update os path/filepath
 	(*Cell).readUpdateMark openPrivateReader privateDir readRegular
@@ -1200,4 +1207,12 @@ update_writer.go
 	(*Cell).RemovalBegun (*Cell).readUpdateMark
 	(*Cell).settleUpdateJournalClosure openRegularWriter
 	(*Cell).updateLineAllows (*Cell).settleUpdateJournalClosure
+update_recovery_source_linux.go
+	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix os reflect
+	(*updateCommandScope).readUpdateRecoverySource (*updateCommandScope).withCommandRead (*updateDisposalSession).observeUpdateRecoverySource (updateStore).withUpdateOperation
+	(*updateDisposalSession).observeUpdateRecoverySource (*Cell).observeUpdateStoppedProcesses (*updateDisposalSession).disposalHeld x2 (*updateDisposalSession).observeUpdateRecoveryBeforeCommit (*updateDisposalSession).observeUpdateRecoveryCommitted (updateStore).readUpdatePreparationSet readUpdateTerminal
+	(*updateDisposalSession).observeUpdateRecoveryBeforeCommit (*updateDisposalSession).disposalHeld (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource statUpdateDisposal x6
+	(*updateDisposalSession).observeUpdateRecoveryCommitted (*updateCopySession).readCopyMember (*updateDisposalSession).compareUpdateRecoveryWitness (*updateDisposalSession).disposalHeld (*updateDisposalSession).observeUpdateRecoveryTicket openUpdateLandDir x3 statUpdateDisposal x3
+	(*updateDisposalSession).compareUpdateRecoveryWitness (*updateCopySession).compareCopyTree (*updateCopySession).readCopyInventory (*updateCopySession).readCopyMember x2 digestUpdateLandTree readUpdateLandOldControl x2
+	(*updateDisposalSession).observeUpdateRecoveryTicket (updateLanding).observeUpdateLand (updateLanding).recheckUpdateLandParents (updateLanding).recheckUpdateLandTrees x2 (updateStore).updateLandingScope digestUpdateLandTree x2 openUpdateLandDir openUpdateLandParents readUpdateLandOldControl readUpdateStoreBytes
 `

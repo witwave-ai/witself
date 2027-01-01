@@ -573,6 +573,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const landRunner = "internal/localcell/update_land_linux.go"
 	const landStore = "internal/localcell/update_store.go"
 	const ticket = "internal/localcell/update_ticket_linux.go"
+	const recoverySource = "internal/localcell/update_recovery_source_linux.go"
 	const binding = "internal/localcell/update/binding.go"
 	const plan = "internal/localcell/update_plan.go"
 	const projection = "internal/localcell/update/projection.go"
@@ -619,6 +620,9 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		entries[name] = append(entries[name], ticket)
 	}
 	entries["ReadMoveTicket"] = append(entries["ReadMoveTicket"], "internal/localcell/update_mark.go")
+	for _, name := range []string{"ReadMoveTicket", "DecideLanding", "LandMoveFirst", "LandSyncFirst", "LandSyncSecond"} {
+		entries[name] = append(entries[name], recoverySource)
+	}
 	entries["ManifestTuple"] = append(entries["ManifestTuple"], "internal/localcell/update_cold_linux.go")
 	entries["MoveSourceExact"] = []string{landing, ticket, landRunner}
 	entries["MoveSourceDiffers"] = []string{landing, ticket, landRunner}

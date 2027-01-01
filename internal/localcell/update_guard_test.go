@@ -184,7 +184,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			"update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go",
-			updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
+			"update_recovery_source_linux.go", updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
 			return false
@@ -1435,6 +1435,31 @@ func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
 				violations := updateFoundationViolations(sources)
 				if len(violations) != 1 || violations[0] != "shipped.go: shipped references update helper retainedUpdateFixture" {
 					t.Fatalf("want only the shipped call refused, got %v", violations)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateRecoverySourceFoundationGuard(t *testing.T) {
+	const method = "readUpdateRecoverySource"
+	for _, row := range []struct{ name, source, owner string }{
+		{"shipped_call", "func Start(s *updateCommandScope) { s." + method + "() }", "Start"},
+		{"saved_method", "var retainedReader = (*updateCommandScope)." + method, "package initializer"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go":                 "package localcell\nfunc maintenanceFixture() {}\n",
+				"update_recovery_source_linux.go": "package localcell\nfunc (*updateCommandScope) " + method + "() {}\n",
+				"shipped.go":                      "package localcell\n" + row.source + "\n",
+			}
+			want := []string{
+				"shipped.go: " + row.owner + " references update helper " + method,
+				"shipped.go: " + row.owner + " selects update helper " + method,
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+					t.Fatalf("line ending %q: recovery source reference findings = %v, want %v", ending, got, want)
 				}
 			}
 		})
