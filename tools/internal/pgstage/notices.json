@@ -360,19 +360,6 @@
     "reason": "Recorded, unchanged: whole file; background on the encodings, no licence text in it."
   },
   {
-    "path": "src/backend/utils/mb/conversion_procs/euc_tw_and_big5/big5.c",
-    "source": "source/src/backend/utils/mb/conversion_procs/euc_tw_and_big5/big5.c",
-    "spans": [
-      [
-        0,
-        356
-      ]
-    ],
-    "sha256": "d3649a53b76f9180c462435472f6788f295d00837542c4d4a3ff4581f15a4d9c",
-    "size": 356,
-    "reason": "Added (required): says that the code is partially copied from lv, which is copyrighted by NARITA Tomio. Compiled into euc_tw_and_big5.so. The source states no permission."
-  },
-  {
     "path": "src/backend/utils/mb/wstrcmp.c",
     "source": "source/src/backend/utils/mb/wstrcmp.c",
     "spans": [

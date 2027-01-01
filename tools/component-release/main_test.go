@@ -36,7 +36,7 @@ func TestPostgresqlCommand(t *testing.T) {
 			t.Fatal("documented command did not succeed silently")
 		}
 		archive, entries, err := trust.InspectArchive(t.Context(), out, "zip")
-		if err != nil || archive.Name != filepath.Base(out) || len(entries) != 83 {
+		if err != nil || archive.Name != filepath.Base(out) || len(entries) != 82 {
 			t.Fatal("documented command did not produce an inspectable archive")
 		}
 		commandFileCheck(t, os.Remove(out))
@@ -270,7 +270,7 @@ func commandStage(t *testing.T, program func(name string) string) (stage, out st
 	dir := filepath.Join(root, "output")
 	out = filepath.Join(dir, "postgresql-16.16-linux-amd64.zip")
 	commandFileCheck(t, os.Mkdir(dir, 0o700))
-	members := make([]map[string]any, 0, 83)
+	members := make([]map[string]any, 0, 82)
 	var notices []string
 	add := func(path, mode, payload string, perm fs.FileMode) {
 		t.Helper()
@@ -337,7 +337,6 @@ src/backend/utils/mb/README
 src/backend/utils/mb/Unicode/euc-jis-2004-std.txt
 src/backend/utils/mb/Unicode/sjis-0213-2004-std.txt
 src/backend/utils/mb/conversion_procs/README.euc_jp
-src/backend/utils/mb/conversion_procs/euc_tw_and_big5/big5.c
 src/backend/utils/mb/wstrcmp.c
 src/backend/utils/mb/wstrncmp.c
 src/bin/pg_controldata/pg_controldata.c

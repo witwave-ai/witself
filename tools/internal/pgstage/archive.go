@@ -1107,7 +1107,6 @@ var approvedStageNotices = [...]string{
 	"src/backend/utils/mb/Unicode/euc-jis-2004-std.txt",
 	"src/backend/utils/mb/Unicode/sjis-0213-2004-std.txt",
 	"src/backend/utils/mb/conversion_procs/README.euc_jp",
-	"src/backend/utils/mb/conversion_procs/euc_tw_and_big5/big5.c",
 	"src/backend/utils/mb/wstrcmp.c",
 	"src/backend/utils/mb/wstrncmp.c",
 	"src/bin/pg_controldata/pg_controldata.c",

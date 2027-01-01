@@ -4,7 +4,6 @@ library postgresql/lib/euc2004_sjis2004.so
 library postgresql/lib/euc_cn_and_mic.so
 library postgresql/lib/euc_jp_and_sjis.so
 library postgresql/lib/euc_kr_and_mic.so
-library postgresql/lib/euc_tw_and_big5.so
 library postgresql/lib/latin2_and_win1250.so
 library postgresql/lib/latin_and_mic.so
 library postgresql/lib/libpq.so.5
@@ -979,6 +978,7 @@ exclude postgresql/include/sqlca.h
 exclude postgresql/include/sqlda-compat.h
 exclude postgresql/include/sqlda-native.h
 exclude postgresql/include/sqlda.h
+exclude postgresql/lib/euc_tw_and_big5.so
 exclude postgresql/lib/libecpg.a
 exclude postgresql/lib/libecpg.so
 exclude postgresql/lib/libecpg.so.6
