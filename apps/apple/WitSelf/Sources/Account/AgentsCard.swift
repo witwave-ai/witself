@@ -4,15 +4,23 @@ import SwiftUI
 /// whether it is working. A tap opens the agent on the Now screen.
 struct AgentsCard: View {
     let agents: [SampleAgent]
+    /// The account's plan, which limits how many agents it may have.
+    let plan: SamplePlan
     let unit: CGFloat
     let show: (SampleAgent) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
+            CardTitle(
+                title: "Agents",
+                detail: "\(agents.count) of \(plan.agentLimit) on the \(plan.name) plan",
+                unit: unit
+            )
+            .padding(.horizontal, Theme.cardInset * unit)
+            .padding(.top, Theme.cardTop * unit)
+            .padding(.bottom, CardTitle.gap * unit)
             ForEach(agents) { agent in
-                if agent.id != agents.first?.id {
-                    CardDivider()
-                }
+                CardDivider()
                 Button {
                     show(agent)
                 } label: {
@@ -25,8 +33,9 @@ struct AgentsCard: View {
                 .accessibilityIdentifier("account.agent.\(agent.id)")
             }
         }
-        .glassCard(cornerRadius: 22 * unit)
-        .clipShape(RoundedRectangle(cornerRadius: 22 * unit, style: .continuous))
+        .card(unit: unit)
+        // What lights up under a finger stays inside the card's corners.
+        .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius * unit, style: .continuous))
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
@@ -53,7 +62,7 @@ struct AgentsCard: View {
         }
         .lineLimit(1)
         .minimumScaleFactor(0.7)
-        .padding(.horizontal, 16 * unit)
+        .padding(.horizontal, Theme.cardInset * unit)
         .padding(.vertical, 7 * unit)
         .frame(minHeight: max(49 * unit, 44))
     }

@@ -20,6 +20,13 @@ enum Theme {
     static let tabIdle = Color(hex: 0x7F928B)
     /// The tint of the tab bar's glass.
     static let barGround = Color(hex: 0x14201C)
+
+    /// The corner radius of every card, at unit 1.
+    static let cardRadius: CGFloat = 24
+    /// The room between a card's edge and its content: at the sides, and
+    /// above its title.
+    static let cardInset: CGFloat = 16
+    static let cardTop: CGFloat = 14
 }
 
 extension Color {

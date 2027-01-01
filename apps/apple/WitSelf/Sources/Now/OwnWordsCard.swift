@@ -41,11 +41,11 @@ struct OwnWordsCard: View {
                     .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
             }
         }
-        .padding(.horizontal, 16 * unit)
-        .padding(.top, 14 * unit)
+        .padding(.horizontal, Theme.cardInset * unit)
+        .padding(.top, Theme.cardTop * unit)
         .padding(.bottom, 7 * unit)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(cornerRadius: 26 * unit)
+        .card(unit: unit)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("now.ownWords")
     }
@@ -57,9 +57,7 @@ struct OwnWordsCard: View {
                 .frame(width: 12 * unit, height: 12 * unit)
                 .accessibilityHidden(true)
             Text("IN \(agent.name.uppercased())'S OWN WORDS")
-                .conceptFont(10.5, weight: .bold, design: .monospaced, unit: unit, relativeTo: .caption2)
-                .tracking(1.47 * unit)
-                .foregroundStyle(Theme.mute)
+                .cardTitleStyle(unit: unit)
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
                 .accessibilityLabel("The last 24 hours, in \(agent.name)'s own words")
@@ -68,10 +66,8 @@ struct OwnWordsCard: View {
     }
 
     private var window: some View {
-        Text("LAST 24 HOURS")
-            .conceptFont(9.5, design: .monospaced, unit: unit, relativeTo: .caption2)
-            .tracking(0.76 * unit)
-            .foregroundStyle(Theme.mute)
+        Text("last 24 hours")
+            .cardDetailStyle(unit: unit)
             .lineLimit(1)
             .fixedSize()
             .accessibilityHidden(true)

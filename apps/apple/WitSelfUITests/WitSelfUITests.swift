@@ -42,7 +42,8 @@ final class WitSelfUITests: XCTestCase {
             assertOnScreen(usageTitle, in: window)
             reach(tools(in: app), in: app, window: window)
 
-            // The Account screen, from its title down to the version at its foot.
+            // The Account screen, from its title past the version to the last
+            // link at its foot.
             accountTab.tap()
             let accountTitle = element("account.title", in: app)
             let version = app.staticTexts.matching(NSPredicate(
@@ -56,6 +57,7 @@ final class WitSelfUITests: XCTestCase {
             assertOnScreen(accountTitle, in: window)
             XCTAssertLessThan(accountTitle.frame.maxY, version.frame.minY)
             reach(version, in: app, window: window)
+            reach(element("account.page.documentation", in: app), in: app, window: window)
 
             nowTab.tap()
             XCTAssertTrue(title.waitForExistence(timeout: 5))
@@ -103,11 +105,11 @@ final class WitSelfUITests: XCTestCase {
 
         element("tab.account", in: app).tap()
         let accountTitle = element("account.title", in: app)
-        let version = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Version ")).element
+        let lastLink = element("account.page.documentation", in: app)
         XCTAssertTrue(accountTitle.waitForExistence(timeout: 5))
-        XCTAssertTrue(version.exists)
+        XCTAssertTrue(lastLink.exists)
         assertOnScreen(accountTitle, in: window)
-        XCTAssertLessThanOrEqual(version.frame.maxY, bar.frame.minY, "the Account screen runs under the tab bar")
+        XCTAssertLessThanOrEqual(lastLink.frame.maxY, bar.frame.minY, "the Account screen runs under the tab bar")
         assertStaysPut(accountTitle, in: app, "the Account screen scrolls")
     }
 
