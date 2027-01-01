@@ -39,10 +39,20 @@ type forwardTestFixture struct {
 func newForwardTestFixture(t *testing.T, options updateLandingStepOptions) *forwardTestFixture {
 	t.Helper()
 	f := newForwardTestFixtureWithWorkingReserve(t, options)
-	reserve, err := f.store.readUpdateReserve(t.Context(), f.key)
-	updateHoldCheck(t, err)
-	updateHoldCheck(t, f.store.shrinkUpdateReserve(t.Context(), f.key, reserve.record.WorkingBytes))
+	forwardTestReturnWorking(t, f.store, f.key)
 	return f
+}
+
+// forwardTestReturnWorking gives the whole working space back, as the copy and
+// the migration have done before event 16. A step that needs room asks for that
+// first.
+func forwardTestReturnWorking(t *testing.T, store updateStore, key updateTxnKey) {
+	t.Helper()
+	reserve, err := store.readUpdateReserve(t.Context(), key)
+	updateHoldCheck(t, err)
+	if reserve.files[updateReserveWorkingName] != 0 {
+		updateHoldCheck(t, store.shrinkUpdateReserve(t.Context(), key, reserve.record.WorkingBytes))
+	}
 }
 
 func newForwardTestFixtureWithWorkingReserve(t *testing.T, options updateLandingStepOptions) *forwardTestFixture {
@@ -1067,6 +1077,7 @@ func forwardPGTestUnrecorded(t *testing.T) (*updateForwardPGFixture, update.Hand
 	updateHoldCheck(t, err)
 	image := updateEvidenceFixture{updateProgressFixture: *p, plan: f.plan}.selection(update.HandoffCommitted, false, seen)
 	image.Receipt, image.Current.Target.Receipt = f.selection.receipt, f.selection.receipt
+	forwardTestReturnWorking(t, f.store, p.events[0].subject.key)
 	return f, image
 }
 
@@ -1190,6 +1201,7 @@ func forwardPGTestNativeScope(t *testing.T, f *updateForwardPGNativeFixture) (*u
 	t.Helper()
 	s := &updateCommandScope{store: &f.store, ctx: f.ctx}
 	t.Cleanup(s.closeCommandCandidate)
+	forwardTestReturnWorking(t, f.store, f.key())
 	journal := updateEventTestReadHandoff(t, f.store.cell)
 	return s, update.HandoffSelection{Current: journal.Current, Previous: journal.Previous, Old: journal.Old,
 		Meaning: journal.Meaning, Revision: journal.Current.Revision, Receipt: journal.Current.Target.Receipt}
