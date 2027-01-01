@@ -224,7 +224,7 @@ func updateEventTestSettleLandingAt(t *testing.T, store updateStore, key updateT
 
 func TestUpdateEventContinuationChild(t *testing.T) {
 	const arg = "update-event-continuation-child"
-	if len(os.Args) != 8 || os.Args[4] != arg {
+	if len(os.Args) != 9 || os.Args[4] != arg {
 		return
 	}
 	t.Setenv("WITSELF_HOME", t.TempDir())
@@ -233,8 +233,12 @@ func TestUpdateEventContinuationChild(t *testing.T) {
 	number, err := strconv.ParseUint(os.Args[6], 10, 64)
 	updateHoldCheck(t, err)
 	cut := os.Args[7]
-	land := updateEventTestOpen(t, cell)
-	store := land.store
+	var store updateStore
+	if os.Args[8] == "starting" {
+		store, _ = startingUpdateTestStore(t, updateStore{cell: cell}, nil, false)
+	} else {
+		store = updateEventTestOpen(t, cell).store
+	}
 	log := updateLogObserve(t, cell)
 	dir := cell.path("journal", "updates", log.updateID)
 	prep, _, err := store.readUpdatePreparationSet(t.Context(), dir)
@@ -324,10 +328,10 @@ func updateEventTestCut(t *testing.T, store updateStore, key updateTxnKey, numbe
 	updateHoldUnchanged(t, store.cell, interrupted)
 }
 
-func updateEventTestChild(t *testing.T, cell *Cell, number uint64, cut string) {
+func updateEventTestChild(t *testing.T, cell *Cell, number uint64, cut, holder string) {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^TestUpdateEventContinuationChild$", "--",
-		"update-event-continuation-child", cell.cfg.Root, strconv.FormatUint(number, 10), cut)
+		"update-event-continuation-child", cell.cfg.Root, strconv.FormatUint(number, 10), cut, holder)
 	output, err := cmd.CombinedOutput()
 	if err != nil || !bytes.Contains(output, []byte("continuation child finished")) {
 		redacted := regexp.MustCompile(`[a-fA-F0-9]{64}`).ReplaceAll(output, []byte("<hex>"))
@@ -367,6 +371,7 @@ func TestUpdateEventContinuationCuts(t *testing.T) {
 		event bool
 		line  string
 	}{
+		{"clean", nil, false, false, "absent"},
 		{"before_proof", []string{"before_proof"}, false, false, "absent"},
 		{"proof_only", []string{"proof"}, true, false, "absent"},
 		{"event_only", []string{"event"}, true, true, "absent"},
@@ -376,63 +381,68 @@ func TestUpdateEventContinuationCuts(t *testing.T) {
 		{"two_event_half", []string{"event", "half_line"}, true, true, "half"},
 		{"final_reread", []string{"final_reread"}, true, true, "complete"},
 	}
-	for _, number := range []uint64{17, 18} {
-		for _, row := range rows {
-			t.Run(fmt.Sprintf("%d/%s", number, row.name), func(t *testing.T) {
-				f := newUpdateEventTestFixture(t, number, update.HandoffCommitted)
-				f.close(t)
-				beforeRetry := time.Time{}
-				var prior updateEventTestImage
-				for _, cut := range row.cuts {
-					updateEventTestChild(t, f.cell, number, cut)
-					afterCut := f.image(t, number)
-					assertUpdateEventTestSurvivors(t, prior, afterCut)
-					prior = afterCut
-					beforeRetry = time.Now().UTC()
-				}
-				if (prior.proof != nil) != row.proof || (prior.event != nil) != row.event {
-					t.Fatal("the cut did not preserve the specified immutable files")
-				}
-				var proposed updateProgressRecord
-				if prior.event != nil {
-					updateHoldCheck(t, json.Unmarshal(prior.event, &proposed))
-				}
-				line := prior.log[len(f.prefix):]
-				switch row.line {
-				case "absent":
-					if line != "" {
-						t.Fatal("a proof or event publication also published a line")
+	// A starting host may finish what either kind of holder left.
+	for _, holders := range []struct{ cut, retry, name string }{
+		{"command", "command", ""}, {"command", "starting", "command_then_starting/"}, {"starting", "starting", "starting_then_starting/"},
+	} {
+		for _, number := range []uint64{17, 18} {
+			for _, row := range rows {
+				t.Run(fmt.Sprintf("%s%d/%s", holders.name, number, row.name), func(t *testing.T) {
+					f := newUpdateEventTestFixture(t, number, update.HandoffCommitted)
+					f.close(t)
+					beforeRetry := time.Time{}
+					prior := f.image(t, number)
+					for _, cut := range row.cuts {
+						updateEventTestChild(t, f.cell, number, cut, holders.cut)
+						afterCut := f.image(t, number)
+						assertUpdateEventTestSurvivors(t, prior, afterCut)
+						prior = afterCut
+						beforeRetry = time.Now().UTC()
 					}
-				case "complete":
-					if line != proposed.Line {
-						t.Fatal("the complete cut did not leave the exact proposed line")
+					if (prior.proof != nil) != row.proof || (prior.event != nil) != row.event {
+						t.Fatal("the cut did not preserve the specified immutable files")
 					}
-				case "half":
-					if line == "" || line == proposed.Line || !strings.HasPrefix(proposed.Line, line) {
-						t.Fatal("the torn cut did not leave an authenticated partial line")
+					var proposed updateProgressRecord
+					if prior.event != nil {
+						updateHoldCheck(t, json.Unmarshal(prior.event, &proposed))
 					}
-				}
-				updateEventTestChild(t, f.cell, number, "pass")
-				final := f.image(t, number)
-				assertUpdateEventTestSurvivors(t, prior, final)
-				event, proof := f.assertCompletion(t, number, final)
-				if !row.event {
-					entry, ok := canonicalUpdateLogLine(event.Line)
-					if !ok || entry.At.Before(beforeRetry) {
-						t.Fatal("successor did not assign a new time to the unproposed event")
+					line := prior.log[len(f.prefix):]
+					switch row.line {
+					case "absent":
+						if line != "" {
+							t.Fatal("a proof or event publication also published a line")
+						}
+					case "complete":
+						if line != proposed.Line {
+							t.Fatal("the complete cut did not leave the exact proposed line")
+						}
+					case "half":
+						if line == "" || line == proposed.Line || !strings.HasPrefix(proposed.Line, line) {
+							t.Fatal("the torn cut did not leave an authenticated partial line")
+						}
 					}
-				}
-				if row.name == "before_proof" {
-					var attempted updateProgressProof
-					updateHoldCheck(t, json.Unmarshal(updateEventTestRead(t, f.cell.path(updateEventTestAttempt)), &attempted))
-					if attempted.Event == "" || proof.Event == attempted.Event {
-						t.Fatal("successor reused an event identity that was never published")
+					updateEventTestChild(t, f.cell, number, "pass", holders.retry)
+					final := f.image(t, number)
+					assertUpdateEventTestSurvivors(t, prior, final)
+					event, proof := f.assertCompletion(t, number, final)
+					if !row.event {
+						entry, ok := canonicalUpdateLogLine(event.Line)
+						if !ok || entry.At.Before(beforeRetry) {
+							t.Fatal("successor did not assign a new time to the unproposed event")
+						}
 					}
-					if !bytes.Equal(attempted.Body, proof.Body) {
-						t.Fatal("the same durable facts produced different proof bodies under different holders")
+					if row.name == "before_proof" {
+						var attempted updateProgressProof
+						updateHoldCheck(t, json.Unmarshal(updateEventTestRead(t, f.cell.path(updateEventTestAttempt)), &attempted))
+						if attempted.Event == "" || proof.Event == attempted.Event {
+							t.Fatal("successor reused an event identity that was never published")
+						}
+						if !bytes.Equal(attempted.Body, proof.Body) {
+							t.Fatal("the same durable facts produced different proof bodies under different holders")
+						}
 					}
-				}
-			})
+				})
+			}
 		}
 	}
 }
@@ -659,7 +669,7 @@ func TestUpdateEventContinuationComplete(t *testing.T) {
 		t.Run(fmt.Sprintf("%d/request_%d", row.complete, row.request), func(t *testing.T) {
 			f := newUpdateEventTestFixture(t, row.complete, update.HandoffCommitted)
 			f.close(t)
-			updateEventTestChild(t, f.cell, row.complete, "pass")
+			updateEventTestChild(t, f.cell, row.complete, "pass", "command")
 			store := updateEventTestOpen(t, f.cell).store
 			before := updateHoldTree(t, f.cell)
 			publication, journal := syncUpdateStoreDirectory, syncUpdateJournalDirectory
@@ -873,7 +883,7 @@ func TestUpdateEventContinuationLostCompleteRecord(t *testing.T) {
 		t.Run(strconv.FormatUint(number, 10), func(t *testing.T) {
 			f := newUpdateEventTestFixture(t, number, update.HandoffCommitted)
 			f.close(t)
-			updateEventTestChild(t, f.cell, number, "permanent_record_loss")
+			updateEventTestChild(t, f.cell, number, "permanent_record_loss", "command")
 			fresh := updateEventTestOpen(t, f.cell).store
 			if len(updateLogObserve(t, f.cell).lines) != int(number) {
 				t.Fatal("fixture lost the line that names the missing event")
@@ -1074,10 +1084,19 @@ func TestUpdateEventContinuationAssociation(t *testing.T) {
 }
 
 func TestUpdateEventContinuationLosesHold(t *testing.T) {
-	for _, name := range []string{"installation", "pair", "host"} {
+	for _, name := range []string{"installation", "pair", "host", "starting/pair", "starting/host"} {
 		for _, cut := range []string{"before_settlement", "after_selection", "at_append"} {
+			held, starting := strings.CutPrefix(name, "starting/")
+			if starting && cut == "before_settlement" {
+				continue // The stricter rows below compare the whole tree.
+			}
 			t.Run(name+"/"+cut, func(t *testing.T) {
 				f := newUpdateEventTestFixture(t, 17, update.HandoffCommitted)
+				store, host := f.updateStore, f.land.host
+				if starting {
+					f.close(t)
+					store, host = startingUpdateTestStore(t, f.updateStore, nil, false)
+				}
 				oldSync := syncFile
 				defer func() { syncFile = oldSync }()
 				lost := false
@@ -1086,13 +1105,13 @@ func TestUpdateEventContinuationLosesHold(t *testing.T) {
 						return
 					}
 					lost = true
-					switch name {
+					switch held {
 					case "installation":
 						updateHoldCheck(t, f.marker.Close())
 					case "pair":
-						updateHoldCheck(t, f.hold.Close())
+						updateHoldCheck(t, store.hold.Close())
 					case "host":
-						updateHoldCheck(t, f.land.host.Close())
+						updateHoldCheck(t, host.Close())
 					}
 				}
 				reader := updateEventTestReader(t, f.cell, false, nil)
@@ -1118,7 +1137,7 @@ func TestUpdateEventContinuationLosesHold(t *testing.T) {
 						return oldSync(file)
 					}
 				}
-				if err := f.continueUpdateProgress(t.Context(), f.key, 17, nil, reader, nil); err == nil || !lost {
+				if err := store.continueUpdateProgress(t.Context(), f.key, 17, nil, reader, nil); err == nil || !lost {
 					t.Fatalf("continuation did not refuse the lost %s hold at %s", name, cut)
 				}
 				image := f.image(t, 17)

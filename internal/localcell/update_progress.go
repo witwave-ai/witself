@@ -276,7 +276,7 @@ func (c *Cell) observeUpdateProgressPrefix(ctx context.Context, log updateLog, s
 // Only the held flush and subsequent observation establish a settled prefix.
 // Return the log read after the flush so a caller can check that prefix again.
 func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log updateLog, subject updateTxnSubject, store *updateStore) (updateProgressObservation, updateLog, error) {
-	if store == nil || store.cell != c || hold == nil || store.hold != hold || hold.starting ||
+	if store == nil || store.cell != c || hold == nil || store.hold != hold ||
 		hold.PublicationUnproved() || !store.checkUpdateStore(ctx) {
 		return updateProgressObservation{}, updateLog{}, errUpdatePartialState
 	}

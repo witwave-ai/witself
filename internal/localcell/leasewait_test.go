@@ -1481,7 +1481,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		`raw, err := readUpdateStoreBytes(ctx, c.path("journal", "maintenance.json"))`,
 	},
 	"update_progress.go:(*Cell).settleUpdateProgress": {
-		`if store == nil || store.cell != c || hold == nil || store.hold != hold || hold.starting ||
+		`if store == nil || store.cell != c || hold == nil || store.hold != hold ||
 		hold.PublicationUnproved() || !store.checkUpdateStore(ctx) {
 			return updateProgressObservation{}, updateLog{}, errUpdatePartialState
 		}
@@ -3407,7 +3407,7 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 		if !errors.Is(err, os.ErrNotExist)`, []string{"lease_wait_update_context:update_progress.go:(*Cell).observeUpdateProgressPrefix"}},
 		{"update_progress_admission_check_detached", "update_progress.go", "hold.PublicationUnproved() || !store.checkUpdateStore(ctx)", "hold.PublicationUnproved() || !store.checkUpdateStore(context.WithoutCancel(ctx))",
 			[]string{"lease_wait_update_context:update_progress.go:(*Cell).settleUpdateProgress"}},
-		{"update_progress_starting_hold_admitted", "update_progress.go", "store.hold != hold || hold.starting ||", "store.hold != hold ||",
+		{"update_progress_store_check_dropped", "update_progress.go", "hold.PublicationUnproved() || !store.checkUpdateStore(ctx)", "hold.PublicationUnproved()",
 			[]string{"lease_wait_update_context:update_progress.go:(*Cell).settleUpdateProgress"}},
 		{"update_progress_closed_sync_detached", "update_progress.go", "settled, err := c.settleUpdateLog(ctx, hold, log, updateLogSuffix{}, store)", "settled, err := c.settleUpdateLog(context.WithoutCancel(ctx), hold, log, updateLogSuffix{}, store)",
 			[]string{"lease_wait_update_context:update_progress.go:(*Cell).settleUpdateProgress"}},
