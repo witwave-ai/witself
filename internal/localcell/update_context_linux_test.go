@@ -1551,6 +1551,9 @@ func copyUpdateCancellationNativeFirst(t *testing.T, f updatePGNativeFixture) (d
 	image, err := os.ReadFile(f.store.cell.path(start.intent.Program))
 	updateHoldCheck(t, err)
 	updateHoldCheck(t, os.WriteFile(clone.store.cell.path(start.intent.Program), image, 0o700))
+	control, err := os.ReadFile(f.store.cell.path(filepath.Dir(start.intent.Program), "pg_controldata"))
+	updateHoldCheck(t, err)
+	writeUpdateTargetControl(t, &clone.store, start.intent.Program, control)
 	clone.store.cell.cfg.Binaries.PostgresDir = f.store.cell.cfg.Binaries.PostgresDir
 	return clone, start
 }
