@@ -235,6 +235,9 @@ func TestStartingUpdateFirstEffectChecks(t *testing.T) {
 		{"admitUpdateCold", func(t *testing.T) error {
 			return scope.admitUpdateCold(t.Context(), nil, nil)
 		}},
+		{"reapCommandPreparations", func(t *testing.T) error {
+			return scope.reapCommandPreparations(t.Context())
+		}},
 		{"startCommandCopy", func(t *testing.T) error {
 			return scope.startCommandCopy(t.Context())
 		}},

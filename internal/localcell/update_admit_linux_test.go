@@ -747,6 +747,104 @@ func TestAdmitUpdateColdEndedAndLost(t *testing.T) {
 	}
 }
 
+func TestCommandReapPreparations(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		token  update.ResultToken
+		reason update.ResultReason
+		cause  error
+	}{
+		{name: "admitted"},
+		{"without_cold", update.ResultUnfinished, update.ReasonStateUnclear, nil},
+		{"ended_work", update.ResultRefused, update.ReasonStopped, context.Canceled},
+		{"ended_command", update.ResultRefused, update.ReasonStopped, context.Canceled},
+		{"lost_hold_before", update.ResultUnfinished, update.ReasonLockLost, errUpdateStoreScope},
+		{"remove_error", update.ResultUnfinished, update.ReasonStateUnclear, errUpdateStoreRecord},
+		{"remove_error_and_cancel", update.ResultUnfinished, update.ReasonStateUnclear, context.Canceled},
+		{"lost_hold_during", update.ResultUnfinished, update.ReasonLockLost, errUpdateStoreScope},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withColdAdmissionScope(t, seedUpdateColdAdmissionJournal(t), func(c *Cell, scope *updateCommandScope) {
+				pending := c.path("journal", "updates", ".pending-1")
+				pendingContent := []byte("{")
+				updateReferenceTestWrite(t, *scope.store, ".pending-1", pendingContent)
+				operation := t.Context()
+				_, err := scope.readUpdateSource(operation, updateAdmissionTestSource())
+				updateHoldCheck(t, err)
+				if row.name != "without_cold" {
+					requireUpdateBudgetTestVolume(t, scope)
+					adapter, _, _ := systemdFixture(t)
+					updateHoldCheck(t, scope.admitUpdateCold(operation, adapter, absentUpdateColdRegistration))
+				}
+
+				log := c.path("journal", "operations.jsonl")
+				logBefore, err := os.ReadFile(log)
+				updateHoldCheck(t, err)
+				pg := &Cell{cfg: Config{Root: c.path("pg")}}
+				pgBefore := checkpointTreeState(t, pg)
+				work, cancel := context.WithCancel(operation)
+				defer cancel()
+				ctx := WithUpdateOperation(work, operation)
+				preserveUpdateReapHooks(t)
+				remove := removeUpdateReap
+				attempted := false
+				removeUpdateReap = func(path string) error {
+					if path != pending || attempted {
+						t.Fatal("Reap tried an unexpected removal")
+					}
+					attempted = true
+					switch row.name {
+					case "remove_error":
+					case "remove_error_and_cancel":
+						cancel()
+					case "lost_hold_during":
+						updateHoldCheck(t, scope.store.hold.Close())
+					default:
+						return remove(path)
+					}
+					return errors.New("fixture removal failed")
+				}
+				switch row.name {
+				case "ended_work":
+					cancel()
+				case "ended_command":
+					command, endCommand := context.WithCancel(operation)
+					endCommand()
+					scope.ctx = command
+				case "lost_hold_before":
+					updateHoldCheck(t, scope.store.hold.Close())
+				}
+
+				err = scope.reapCommandPreparations(ctx)
+				if row.reason == "" {
+					updateHoldCheck(t, err)
+					updateReapAbsent(t, pending)
+				} else {
+					checkCommandReapRefusal(t, err, row.token, row.reason, row.cause)
+					updateReapFileUnchanged(t, pending, pendingContent)
+				}
+				wantRemoval := row.name == "admitted" || strings.HasPrefix(row.name, "remove_error") || row.name == "lost_hold_during"
+				if attempted != wantRemoval {
+					t.Fatalf("Reap attempted removal = %t, want %t", attempted, wantRemoval)
+				}
+				updateReapFileUnchanged(t, log, logBefore)
+				checkpointUnchanged(t, pg, pgBefore)
+			})
+		})
+	}
+}
+
+func checkCommandReapRefusal(t *testing.T, err error, token update.ResultToken, reason update.ResultReason, cause error) {
+	t.Helper()
+	refusal, ok := err.(*update.Refusal)
+	if !ok || refusal == nil || refusal.Token != token || refusal.Reason != reason || refusal.Object != "" {
+		t.Fatalf("Reap returned %v, want *update.Refusal (%s, %s) and an empty object", err, token, reason)
+	}
+	if cause != nil && !errors.Is(refusal, cause) {
+		t.Fatal("Reap refusal lost its cause")
+	}
+}
+
 func TestAdmitUpdateColdVolumeBeforeSync(t *testing.T) {
 	const isolated = "WITSELF_TEST_ADMISSION_MOUNT_NAMESPACE"
 	namespace, err := os.Readlink("/proc/self/ns/mnt")

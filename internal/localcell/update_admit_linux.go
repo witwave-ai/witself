@@ -139,6 +139,30 @@ func (s *updateCommandScope) admitUpdateCold(ctx context.Context, adapter *syste
 	return nil
 }
 
+func (s *updateCommandScope) reapCommandPreparations(ctx context.Context) error {
+	if s.store.heldByStartingHost() {
+		return errUpdateStartingHost
+	}
+	stage := updateAdmissionCold
+	err := s.withCommandRead(ctx, func() error {
+		s.mu.Lock()
+		admitted := s.sourceAdmission != nil && s.sourceAdmission.cold != nil && !s.coldAdmitting
+		s.mu.Unlock()
+		if !admitted {
+			return &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonStateUnclear}
+		}
+		stage = updateAdmissionReap
+		return s.store.reapUpdatePreparations(ctx)
+	})
+	if err != nil {
+		if stage == updateAdmissionCold && err == s.ctx.Err() {
+			return updateAdmissionRefusal(s.ctx, err, stage)
+		}
+		return updateAdmissionRefusal(ctx, err, stage)
+	}
+	return nil
+}
+
 func (s *updateCommandScope) readUpdateServiceArtifacts(ctx context.Context, adapter *systemdUserAdapter, registration func(context.Context) (string, string, error)) (updateAdmissionService, error) {
 	scope := s.store.scope
 	d, _, err := readUpdateAdmissionDescriptor(ctx, s.store.hold.directories[0], scope)
@@ -189,12 +213,17 @@ const (
 	updateAdmissionNames
 	updateAdmissionVolume
 	updateAdmissionCold
+	updateAdmissionReap
 )
 
 func updateAdmissionRefusal(ctx context.Context, err error, stage updateAdmissionStage) *update.Refusal {
 	refusal := &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonRecordsNotReadable, Cause: err}
 	if errors.Is(err, errUpdateStoreScope) || errors.Is(err, errUpdateColdHold) || errors.Is(err, errUpdateCommandUnavailable) {
 		refusal.Reason = update.ReasonLockLost
+		return refusal
+	}
+	if stage == updateAdmissionReap {
+		refusal.Reason = update.ReasonStateUnclear
 		return refusal
 	}
 	if ctx.Err() != nil {

@@ -39,6 +39,7 @@ var hostEffectRefusals = []hostEffectCheck{
 	{hostEffectName{"update_admit_cold_linux.go", "admitCommandCold"}, "s.store.heldByStartingHost()", "updateColdAdmission{}, errUpdateStartingHost"},
 	{hostEffectName{"update_admit_linux.go", "admitUpdateCold"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_admit_linux.go", "readUpdateSource"}, "s.store.heldByStartingHost()", "port.Layouts{}, errUpdateStartingHost"},
+	{hostEffectName{"update_admit_linux.go", "reapCommandPreparations"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_claim.go", "advanceUpdateStageTicket"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_claim.go", "consumeUpdateStageClaim"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_claim.go", "readUpdateStageClaims"}, "s.heldByStartingHost()", "nil, errUpdateStartingHost"},
@@ -359,7 +360,7 @@ var hostEffectProofCallers = map[hostEffectName]string{
 var hostEffectCommandAssembly = hostEffectName{"update_port_linux.go", "WithCommandUpdate"}
 
 var hostEffectCommandMembers = map[string]bool{
-	"readUpdateSource": true, "admitUpdateCold": true,
+	"readUpdateSource": true, "admitUpdateCold": true, "reapCommandPreparations": true,
 	"startCommandCopy": true, "copyCommandCold": true, "finishCommandCopy": true,
 	"writeCommandStageClaim": true, "issueCommandStageTicket": true, "settleCommandStageTicket": true,
 	"sweepCommandStageRecord": true, "consumeCommandStageClaim": true, "advanceCommandStageTicket": true,

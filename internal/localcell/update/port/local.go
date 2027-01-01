@@ -78,6 +78,7 @@ type Local struct {
 	// AdmitCold checks the stopped source after the caller has admitted its pair.
 	// The registration reader reports two empty paths for proved absence.
 	AdmitCold func(context.Context, func(context.Context) (string, string, error)) error
+	Reap      func(context.Context) error
 	StartCopy func(context.Context) error
 	// The room checks ask for outstanding demand, including the stage tree,
 	// in blocks and names. The callback gets WORK, the block size and whether

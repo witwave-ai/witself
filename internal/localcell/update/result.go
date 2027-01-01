@@ -89,6 +89,18 @@ const (
 	ReasonStateUnclear        ResultReason = "state_unclear"
 )
 
+// These are the additional reasons used when admitting a new update.
+const (
+	ReasonDevelopmentBuild        ResultReason = "development_build"
+	ReasonSetNotAccepted          ResultReason = "set_not_accepted"
+	ReasonAlreadyInstalled        ResultReason = "already_installed"
+	ReasonTargetNotNewer          ResultReason = "target_not_newer"
+	ReasonReleasePairNotSupported ResultReason = "release_pair_not_supported"
+	ReasonNamesNotOurs            ResultReason = "names_not_ours"
+	ReasonNotEnoughSpace          ResultReason = "not_enough_space"
+	ReasonFileSystemNotSupported  ResultReason = "file_system_not_supported"
+)
+
 // Refusal carries the closed answer and its private cause. Object, when set,
 // is a name relative to the installation.
 type Refusal struct {

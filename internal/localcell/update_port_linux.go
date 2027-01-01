@@ -63,6 +63,7 @@ func (c *Cell) WithCommandUpdate(
 			FinishCopy:         scope.finishCommandCopy,
 			CheckMigrationRoom: scope.checkCommandMigrationRoom,
 			CheckColdSource:    scope.recheckCommandSource,
+			Reap:               scope.reapCommandPreparations,
 			AdmitCold: func(work context.Context, registration func(context.Context) (string, string, error)) error {
 				adapter, _ := NewServiceAdapter().(*systemdUserAdapter)
 				return scope.admitUpdateCold(work, adapter, registration)

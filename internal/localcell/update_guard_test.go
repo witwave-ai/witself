@@ -2355,7 +2355,7 @@ func TestUpdateSourceAdmissionFoundationGuard(t *testing.T) {
 }
 
 func TestUpdateCommandColdAdmissionFoundationGuard(t *testing.T) {
-	for _, helper := range []string{"admitUpdateCold", "readUpdateServiceArtifacts"} {
+	for _, helper := range []string{"admitUpdateCold", "readUpdateServiceArtifacts", "reapCommandPreparations"} {
 		t.Run(helper, func(t *testing.T) {
 			checkUpdateAdmissionFoundationReference(t, updateAdmissionSourceFile, "_ = scope."+helper, helper)
 		})

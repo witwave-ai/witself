@@ -272,6 +272,9 @@ func TestCommandUpdateReadSource(t *testing.T) {
 			if local.AdmitCold == nil {
 				t.Fatal("command port has no cold admission reader")
 			}
+			if local.Reap == nil {
+				t.Fatal("command port has no preparation reaper")
+			}
 			before := updateHoldTree(t, c)
 			got, err := local.ReadSource(ctx, updateAdmissionTestSource())
 			checkUpdateAdmissionRefusal(t, got, err, update.ResultRefused, "cell_never_started")
@@ -279,8 +282,10 @@ func TestCommandUpdateReadSource(t *testing.T) {
 				t.Fatal("command port read the registration without successful source evidence")
 				return "", "", nil
 			})
-			updateHoldUnchanged(t, c, before)
 			checkAdmitUpdateColdRefusal(t, err, update.ResultUnfinished, "state_unclear", nil)
+			err = local.Reap(ctx)
+			checkCommandReapRefusal(t, err, update.ResultUnfinished, update.ReasonStateUnclear, nil)
+			updateHoldUnchanged(t, c, before)
 			return nil
 		})
 	}))

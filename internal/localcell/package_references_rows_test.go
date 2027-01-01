@@ -677,6 +677,8 @@ func updateNextOpeningReference(path, owner, name string) bool {
 		return slices.Contains([]string{"NextFenceAbsent", "NextPending", "NextFacts", "NextUpdateStep", "NextSyncPrefix", "NextReplayFence", "NextSyncFence"}, name)
 	case path == updateNormalizeFile && owner == "checkDiscard":
 		return slices.Contains([]string{"NextAbsent", "NextFenceAbsent", "NextNoOperation", "NextOpen"}, name)
+	case path == updateRunAdmissionFile && owner == "classifyAdmissionOpening":
+		return slices.Contains([]string{"NextAbsent", "NextExact", "NextNoOperation", "NextOpen", "NextTornOpener", "NextForeign", "NextFenceAbsent"}, name)
 	default:
 		return false
 	}
@@ -770,6 +772,26 @@ func TestUpdateOpeningNextReferenceFixtures(t *testing.T) {
 				t.Fatalf("opening classifier reference allowed = %v, want %v", got, row.allowed)
 			}
 		})
+	}
+}
+
+func TestUpdateAdmissionNextReferenceFixtures(t *testing.T) {
+	const owner = "classifyAdmissionOpening"
+	for _, name := range []string{"NextAbsent", "NextExact", "NextNoOperation", "NextOpen", "NextTornOpener", "NextForeign", "NextFenceAbsent"} {
+		for _, row := range []struct {
+			name, path string
+			allowed    bool
+		}{
+			{"admission", updateRunAdmissionFile, true},
+			{"other_run", updateStageRunFile, false},
+			{"install", "internal/localcell/install/install_linux_amd64.go", false},
+		} {
+			t.Run(name+"/"+row.name, func(t *testing.T) {
+				if got := updateNextOpeningReference(row.path, owner, name); got != row.allowed {
+					t.Fatalf("admission classifier reference allowed = %v, want %v", got, row.allowed)
+				}
+			})
+		}
 	}
 }
 
@@ -1369,7 +1391,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != record && id != retainedHoldType
 					case "UpdateSession":
 						referenced = (path != session || owner != "WithUpdateSession" && owner != "UpdateSession") &&
-							!updateStageRunReference(path, owner, id.Name) && (path != updateStageCandidateFile || owner != "StageCandidate")
+							!updateStageRunReference(path, owner, id.Name) && (path != updateStageCandidateFile || owner != "StageCandidate") &&
+							(path != updateRunAdmissionFile || owner != "admitUpdate" && owner != "judgeAdmissionError")
 					case "readUpdateTrust":
 						referenced = (path != switchStep || owner != "(*updateSession).issueSwitchObservation") && (path != host || owner != "withUpdateHost") &&
 							(path != updateSweepFile || owner != "(*updateSession).generationCapacity")
@@ -1492,8 +1515,11 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != publication || !slices.Contains([]string{"(*managedPublicationProbe).revalidateHolds", "(*managedRecordTarget).createPending",
 							"(*managedRecordTarget).publishRecord", "(*managedRecordTarget).afterFailure", "(*managedRecordTarget).syncDirectory"}, owner)) &&
 							(path != session || owner != "settleManagedUpdateRecord" && owner != "settleObservedUpdateRecord")
-					case "ProjectEntry", "ProjectBinding", "LookIdleNames", "RestoreIdleNames":
+					case "ProjectEntry", "ProjectBinding":
 						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
+					case "LookIdleNames", "RestoreIdleNames":
+						referenced = (path != session || owner != "WithUpdateSession" && owner != "UpdateSession") &&
+							(path != updateRunAdmissionFile || owner != "admitUpdate")
 					case "projectEntry", "projectBinding":
 						referenced = (path != session || owner != "WithUpdateSession") &&
 							(path != projection || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name)
@@ -1764,7 +1790,8 @@ func updateInputProductionReference(path, owner, name string) bool {
 	const session = "internal/localcell/trust/update_session_linux.go"
 	switch name {
 	case "ReadUpdateInput":
-		return path != session || owner != "UpdateSession" && owner != "WithUpdateSession"
+		return (path != session || owner != "UpdateSession" && owner != "WithUpdateSession") &&
+			(path != updateRunAdmissionFile || owner != "admitUpdate")
 	case "readUpdateInput":
 		return (path != session || owner != "WithUpdateSession") &&
 			(path != updateInputFile || owner != "(*updateSession).readUpdateInput")
@@ -1814,10 +1841,11 @@ func checkUpdateSelectionReferences(report func(string, ...any), fset *token.Fil
 				switch id.Name {
 				case "ReadUpdateSelection":
 					forbidden = !wiring[id] && (path != session || owner != "UpdateSession") &&
-						(path != updateStageCandidateFile || owner != "StageCandidate")
+						(path != updateStageCandidateFile || owner != "StageCandidate") &&
+						(path != updateRunAdmissionFile || owner != "admitUpdate")
 				case "UpdateSelectionInput":
 					forbidden = !selectionRead && !selectionCollect && (path != session || owner != "UpdateSession") &&
-						(path != updateSelectionFile || owner != id.Name)
+						(path != updateSelectionFile || owner != id.Name) && (path != updateRunAdmissionFile || owner != "admissionAnswer")
 				case "readUpdateSelection":
 					forbidden = !wiring[id] && (!selectionRead || !definition)
 				case "collectUpdateSelection":
@@ -2963,6 +2991,8 @@ const (
 	updateRunPackage        = "github.com/witwave-ai/witself/internal/localcell/update/run"
 	updateNormalizeFile     = updateRunPath + "normalize.go"
 	updateNormalizeTest     = updateRunPath + "normalize_test.go"
+	updateRunAdmissionFile  = updateRunPath + "admission_linux.go"
+	updateRunAdmissionTest  = updateRunPath + "admission_linux_amd64_test.go"
 	updateStageRecordsFile  = updateRunPath + "stage_records.go"
 	updateStageRecordsTest  = updateRunPath + "stage_records_test.go"
 	updateStageRunFile      = updateRunPath + "stage_run_linux.go"
@@ -3022,6 +3052,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateAdmissionFile || path == updateAdmissionTest ||
 		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" || path == updateOpeningFile || path == updateOpeningTest ||
 		path == updateNormalizeFile || path == updateNormalizeTest ||
+		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
 		path == updateStageCandidateFile || path == updateStageCandidateTest ||
@@ -3149,6 +3180,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"normalize_port_import", updateNormalizeFile, "import \"" + updateCommandPort + "\"", ""},
 		{"normalize_test_port_import", updateNormalizeTest, "import \"" + updateCommandPort + "\"", ""},
 		{"normalize_renamed_port_import", updateNormalizeFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"run_admission_port_import", updateRunAdmissionFile, "import \"" + updateCommandPort + "\"", ""},
+		{"run_admission_test_port_import", updateRunAdmissionTest, "import \"" + updateCommandPort + "\"", ""},
+		{"run_admission_renamed_port_import", updateRunAdmissionFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"stage_record_import", updateStageRecordsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_record_test_import", updateStageRecordsTest, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_run_port_import", updateStageRunFile, "import \"" + updateCommandPort + "\"", ""},

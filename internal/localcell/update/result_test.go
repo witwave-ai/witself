@@ -33,16 +33,24 @@ func TestResultReasons(t *testing.T) {
 		}
 	}
 	for name, want := range map[string]ResultReason{
-		"ReasonCellNeverStarted":    "cell_never_started",
-		"ReasonCellDiffers":         "cell_differs",
-		"ReasonHistoryMissing":      "history_missing",
-		"ReasonLeftoverUnexplained": "leftover_unexplained",
-		"ReasonProcessesNotVisible": "processes_not_visible",
-		"ReasonBusy":                "busy",
-		"ReasonStopped":             "stopped",
-		"ReasonLockLost":            "lock_lost",
-		"ReasonRecordsNotReadable":  "records_not_readable",
-		"ReasonStateUnclear":        "state_unclear",
+		"ReasonDevelopmentBuild":        "development_build",
+		"ReasonSetNotAccepted":          "set_not_accepted",
+		"ReasonAlreadyInstalled":        "already_installed",
+		"ReasonTargetNotNewer":          "target_not_newer",
+		"ReasonReleasePairNotSupported": "release_pair_not_supported",
+		"ReasonNamesNotOurs":            "names_not_ours",
+		"ReasonNotEnoughSpace":          "not_enough_space",
+		"ReasonFileSystemNotSupported":  "file_system_not_supported",
+		"ReasonCellNeverStarted":        "cell_never_started",
+		"ReasonCellDiffers":             "cell_differs",
+		"ReasonHistoryMissing":          "history_missing",
+		"ReasonLeftoverUnexplained":     "leftover_unexplained",
+		"ReasonProcessesNotVisible":     "processes_not_visible",
+		"ReasonBusy":                    "busy",
+		"ReasonStopped":                 "stopped",
+		"ReasonLockLost":                "lock_lost",
+		"ReasonRecordsNotReadable":      "records_not_readable",
+		"ReasonStateUnclear":            "state_unclear",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := declared[name]; got != string(want) {

@@ -48,6 +48,7 @@ func TestPortLocalDeclarations(t *testing.T) {
 			"AdvanceStageTicket func(context.Context, string, update.StageObservation) error",
 			"UseTarget func(context.Context, Target) error",
 			"AdmitCold func(context.Context, func(context.Context) (string, string, error)) error",
+			"Reap func(context.Context) error",
 			"StartCopy func(context.Context) error",
 			"CheckCopyRoom func(context.Context, func(context.Context, uint64, bool) (uint64, uint64, error)) error",
 			"CopyCold func(context.Context) error",

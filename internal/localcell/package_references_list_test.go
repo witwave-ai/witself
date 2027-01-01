@@ -141,7 +141,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 WithUpdateOperation updateOperation
 (*updateCommandScope).readCommandPrefix (*updateCommandScope).readCommandClaims (*updateCommandScope).readCommandVolume (*updateCommandScope).readCommandTargetVersions (*updateCommandScope).useCommandTarget (*updateCommandScope).keptTargetVersions
-(*updateCommandScope).readUpdateSource (*updateCommandScope).admitUpdateCold (*updateCommandScope).readUpdateServiceArtifacts
+(*updateCommandScope).readUpdateSource (*updateCommandScope).admitUpdateCold (*updateCommandScope).readUpdateServiceArtifacts (*updateCommandScope).reapCommandPreparations
 (*updateCommandScope).writeCommandStageClaim (*updateCommandScope).issueCommandStageTicket (*updateCommandScope).settleCommandStageTicket
 (*updateCommandScope).sweepCommandStageRecord (*updateCommandScope).consumeCommandStageClaim (*updateCommandScope).advanceCommandStageTicket
 (*updateCommandScope).startCommandCopy (*updateCommandScope).checkCommandCopyRoom (*updateCommandScope).copyCommandCold (*updateCommandScope).checkCommandStageRoom (*updateCommandScope).checkCommandRoom (*updateCommandScope).readCommandCopyEvent
@@ -920,6 +920,7 @@ update_admit_linux.go
 	import context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os path/filepath
 	(*updateCommandScope).readUpdateSource (*updateCommandScope).withCommandRead (*Cell).readUpdateLog (updateStore).canInitializeUpdateJournalNames (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory os.ReadDir readManifestBy
 	(*updateCommandScope).admitUpdateCold (*updateCommandScope).admitCommandCold (*updateCommandScope).measureUpdateBudget (*updateCommandScope).readUpdateServiceArtifacts
+	(*updateCommandScope).reapCommandPreparations (*updateCommandScope).withCommandRead (updateStore).reapUpdatePreparations
 	(*updateCommandScope).readUpdateServiceArtifacts (*systemdUserAdapter).ownedUnit readUpdateAdmissionDescriptor
 update_attempts_linux.go
 	import bytes cmp context golang.org/x/sys/unix maps os reflect slices
@@ -1158,7 +1159,7 @@ update_plan.go
 	decodeUpdatePlan (updatePlan).updatePlanBytes
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
-	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).checkCommandCopyRoom x2 (*updateCommandScope).checkCommandMigrationRoom x2 (*updateCommandScope).checkCommandStageRoom x2 (*updateCommandScope).checkCommandSweptRoom x2 (*updateCommandScope).copyCommandCold x2 (*updateCommandScope).finishCommandCopy x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).recheckCommandSource x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).startCommandCopy x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
+	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).checkCommandCopyRoom x2 (*updateCommandScope).checkCommandMigrationRoom x2 (*updateCommandScope).checkCommandStageRoom x2 (*updateCommandScope).checkCommandSweptRoom x2 (*updateCommandScope).copyCommandCold x2 (*updateCommandScope).finishCommandCopy x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).recheckCommandSource x2 (*updateCommandScope).reapCommandPreparations x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).startCommandCopy x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
 	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
 	(*updateCommandScope).checkCommandScope (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2
