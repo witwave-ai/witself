@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -274,6 +276,227 @@ func TestUpdateStageCuts(t *testing.T) {
 				t.Fatal("later staging did not retire the earlier claims")
 			}
 		})
+	}
+}
+
+// stageBuilderSync watches the syncs of a builder through the check that every
+// one of them makes first: the object then stands open on a held handle.
+type stageBuilderSync struct {
+	parent, builder string
+	seen            []string
+}
+
+// held names the object that is about to be synced and its open handles.
+func (w *stageBuilderSync) held(t *testing.T) (string, []int) {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	requireInstallationPublishFixture(t, err)
+	handles := map[string][]int{}
+	name := w.parent
+	for _, entry := range entries {
+		link, err := os.Readlink("/proc/self/fd/" + entry.Name())
+		if err != nil {
+			continue // The handle that listed the folder is closed again.
+		}
+		fd, err := strconv.Atoi(entry.Name())
+		requireInstallationPublishFixture(t, err)
+		handles[link] = append(handles[link], fd)
+		if strings.HasPrefix(link, w.builder+"/") {
+			name = link
+		}
+	}
+	// The walk holds the builder open all the time and once more for its sync.
+	if name == w.parent && len(handles[w.builder]) == 2 {
+		name = w.builder
+	}
+	return name, handles[name]
+}
+
+// order gives every file, every folder with the deepest first, and the parent.
+func (w *stageBuilderSync) order(t *testing.T) []string {
+	t.Helper()
+	var files, folders []string
+	requireInstallationPublishFixture(t, filepath.WalkDir(w.builder, func(name string, entry os.DirEntry, err error) error {
+		if err == nil && entry.IsDir() {
+			folders = append(folders, name)
+		} else {
+			files = append(files, name)
+		}
+		return err
+	}))
+	slices.SortStableFunc(folders, func(a, b string) int { return strings.Count(b, "/") - strings.Count(a, "/") })
+	return append(append(files, folders...), w.parent)
+}
+
+// stoppedStageBuilder leaves the builder of a staging that ended before effect.
+func stoppedStageBuilder(t *testing.T, effect string) (*stageCutFixture, *stageBuilderSync) {
+	t.Helper()
+	f := newStageCutFixture(t)
+	stopped := errors.New("staging stopped")
+	if err := f.run(t, f.pair, func(step string) error {
+		if step == effect {
+			return stopped
+		}
+		return nil
+	}); err != stopped {
+		t.Fatalf("fixture did not stop before %s: %v", effect, err)
+	}
+	f.nextStaging(t)
+	parent := filepath.Join(f.input.root, "journal", "updates", sweepOrigin, "build")
+	return f, &stageBuilderSync{parent: parent, builder: filepath.Join(parent, f.next.Name)}
+}
+
+func (f *stageCutFixture) nextStaging(t *testing.T) {
+	t.Helper()
+	f.resetHolds(t)
+	f.request.Operation, f.request.Maintenance = sweepIssuer, 3
+}
+
+// atBuilderSync runs hook before each effect of the sync of a builder.
+func (f *stageCutFixture) atBuilderSync(hook func() error) UpdateOperationPair {
+	return updatePairTestAdapter{f.pair, func(ctx context.Context, root string) error {
+		if stageStackContains("syncStageBuilder") {
+			if err := hook(); err != nil {
+				return err
+			}
+		}
+		return f.pair.RevalidatePair(ctx, root)
+	}}
+}
+
+func TestUpdateStageSyncsBuilderBeforeTicket(t *testing.T) {
+	for _, effect := range []string{"write archive file", "sync archive file", "sync metadata"} {
+		t.Run(effect, func(t *testing.T) {
+			f, w := stoppedStageBuilder(t, effect)
+			want := w.order(t)
+			record := f.request.StageRecord
+			f.request.StageRecord = func(name string, m update.StageMember, o update.StageObservation, step update.StageStep) (update.StageMember, error) {
+				if step == update.StageIssue && !slices.Equal(w.seen, want) {
+					seen := strings.ReplaceAll(strings.Join(w.seen, " "), w.parent+"/", "")
+					t.Fatalf("the ticket followed %d syncs, want every file, every folder and the parent (%d): %s", len(w.seen), len(want), seen)
+				}
+				return record(name, m, o, step)
+			}
+			err := f.run(t, f.atBuilderSync(func() error {
+				name, _ := w.held(t)
+				w.seen = append(w.seen, name)
+				return nil
+			}), nil)
+			if err != nil || f.tickets != 1 {
+				t.Fatalf("later staging did not clear the stopped builder: %d tickets, %v", f.tickets, err)
+			}
+		})
+	}
+}
+
+// Each sync in turn fails for real: the held handle becomes one on which the
+// kernel answers fstat and refuses fsync.
+func TestUpdateStageFailedBuilderSync(t *testing.T) {
+	f, w := stoppedStageBuilder(t, "sync metadata")
+	before := stageRefusalSnapshot(t, f.input.root)
+	for index, target := range w.order(t) {
+		name, err := filepath.Rel(filepath.Dir(w.parent), target)
+		requireInstallationPublishFixture(t, err)
+		t.Run(name, func(t *testing.T) {
+			if index != 0 {
+				f.nextStaging(t)
+			}
+			step := 0
+			err := f.run(t, f.atBuilderSync(func() error {
+				if step++; step != index+1 {
+					return nil
+				}
+				held, handles := w.held(t)
+				if held != target {
+					t.Fatal("the sync to break is not the expected one")
+				}
+				path, err := unix.Open(target, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+				requireInstallationPublishFixture(t, err)
+				for _, fd := range handles {
+					requireInstallationPublishFixture(t, unix.Dup3(path, fd, unix.O_CLOEXEC))
+				}
+				return unix.Close(path)
+			}), nil)
+			if f.tickets != 0 || len(f.steps) != 0 {
+				t.Fatal("a ticket followed a failed sync")
+			}
+			if err != ReasonStateIO || step != index+1 {
+				t.Fatalf("the failed sync returned %v after %d effects", err, step)
+			}
+			after := stageRefusalSnapshot(t, f.input.root)
+			for name, old := range before {
+				if got, ok := after[name]; strings.HasPrefix(name, w.parent) && (!ok || got.body != old.body ||
+					!os.SameFile(old.info, got.info) || old.info.Mode() != got.info.Mode() || !old.info.ModTime().Equal(got.info.ModTime())) {
+					t.Fatal("the failed sync changed the builder")
+				}
+			}
+		})
+	}
+	f.nextStaging(t)
+	if err := f.run(t, f.pair, nil); err != nil || f.tickets != 1 {
+		t.Fatalf("staging stayed closed after the failed syncs: %v", err)
+	}
+}
+
+func TestUpdateStageBuilderSyncRefusals(t *testing.T) {
+	lost := errors.New("the sync lost its hold")
+	for _, row := range []struct {
+		name string
+		want error
+	}{
+		{"changed_after_measurement", ReasonStateIO},
+		{"changed_before_its_sync", ReasonStateIO},
+		{"lost_hold", lost},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f, w := stoppedStageBuilder(t, "sync metadata")
+			grow := func() {
+				file, err := os.OpenFile(filepath.Join(w.builder, "generation.json"), os.O_WRONLY|os.O_APPEND, 0)
+				requireInstallationPublishFixture(t, err)
+				_, err = file.WriteString(" ")
+				requireInstallationPublishFixture(t, err)
+				requireInstallationPublishFixture(t, file.Close())
+			}
+			syncs, grown := 0, false
+			pair := f.atBuilderSync(func() error {
+				syncs++
+				if name, _ := w.held(t); row.name == "changed_before_its_sync" && !grown && filepath.Base(name) == "generation.json" {
+					grown = true
+					grow()
+				}
+				if row.name == "lost_hold" && syncs == 3 {
+					return lost
+				}
+				return nil
+			}).(updatePairTestAdapter)
+			watched := pair.revalidate
+			pair.revalidate = func(ctx context.Context, root string) error {
+				// The census checks its holds before and after it measures. The
+				// growth at the last check always follows the measurement.
+				if row.name == "changed_after_measurement" && stageStackContains("observeStages") {
+					grow()
+				}
+				return watched(ctx, root)
+			}
+			if err := f.run(t, pair, nil); err != row.want {
+				t.Fatalf("the sync returned %v, want %v", err, row.want)
+			}
+			if f.tickets != 0 || !sweepExists(t, w.builder) {
+				t.Fatal("a ticket names a builder that was not synced as it was measured")
+			}
+		})
+	}
+}
+
+// Everything below payload/ was synced before the introduction.
+func TestUpdateStageIntroducedGenerationNeedsNoSync(t *testing.T) {
+	f, _ := stoppedStageBuilder(t, "seal generation")
+	err := f.run(t, f.atBuilderSync(func() error {
+		t.Fatal("an introduced generation was synced like a builder")
+		return nil
+	}), nil)
+	if err != nil || f.tickets != 1 {
+		t.Fatalf("later staging did not clear the introduced generation: %d tickets, %v", f.tickets, err)
 	}
 }
 

@@ -252,11 +252,11 @@ func readUpdateRemainderSocket(socket *os.File, permits []updatePermitObservatio
 			return nil, nil, errUpdateDisposalBoundary
 		}
 	}
-	node, err := readUpdateRemainderSocketEntry(socket, updatePGSocketName, unix.S_IFSOCK|0o700)
+	node, err := readUpdatePGLeftover(socket, updatePGSocketName, unix.S_IFSOCK|0o700)
 	if err != nil {
 		return nil, nil, err
 	}
-	lock, err := readUpdateRemainderSocketEntry(socket, updatePGSocketName+".lock", unix.S_IFREG|0o600)
+	lock, err := readUpdatePGLeftover(socket, updatePGSocketName+".lock", unix.S_IFREG|0o600)
 	endpoint, relErr := filepath.Rel(root, path)
 	if err != nil || relErr != nil || lock != nil && len(lock.lines) != 0 && !updatePGStopOwns(lock, permits, data, endpoint, true) {
 		return nil, nil, errUpdateDisposalBoundary
@@ -264,7 +264,10 @@ func readUpdateRemainderSocket(socket *os.File, permits []updatePermitObservatio
 	return node, lock, nil
 }
 
-func readUpdateRemainderSocketEntry(dir *os.File, name string, mode uint32) (*updatePGStopNode, error) {
+// readUpdatePGLeftover answers a private regular file with fewer than two
+// complete lines as a node without lines: it names no data directory. Only a
+// caller with a complete departure proof may take such a file as its own.
+func readUpdatePGLeftover(dir *os.File, name string, mode uint32) (*updatePGStopNode, error) {
 	st, err := statUpdateDisposal(dir, name)
 	if err != nil || st.Ino != 0 && (st.Mode != mode || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1) {
 		return nil, errUpdateDisposalBoundary
@@ -280,8 +283,8 @@ func readUpdateRemainderSocketEntry(dir *os.File, name string, mode uint32) (*up
 		return nil, errUpdateDisposalBoundary
 	}
 
-	// The normal stop rejects short locks. Here a private file with no
-	// complete data-directory line is attributable after departure and disposal.
+	// updatePGStopEntry refuses a short file as well as a foreign one. Only the
+	// short one passes here.
 	file, err := openUpdateCapacityEntry(dir, name, unix.O_RDONLY|unix.O_NOATIME|unix.O_NONBLOCK)
 	if err != nil {
 		return nil, errUpdateDisposalBoundary

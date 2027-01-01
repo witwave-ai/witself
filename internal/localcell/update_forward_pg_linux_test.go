@@ -379,6 +379,27 @@ func TestUpdateForwardPGStop(t *testing.T) {
 	}
 }
 
+// A cut can leave the lock files of the private server empty. The real stop must
+// then give the recovery an answer that it accepts.
+func TestUpdateForwardPGAfterShortLockFiles(t *testing.T) {
+	f := newUpdateForwardPGFixture(t, true)
+	updateHoldCheck(t, os.Remove(f.finalPath()))
+	f.control(t, "in production", 100, false)
+	left := []string{filepath.Join(f.candidate(), "postmaster.pid"), filepath.Join(f.settings, updatePGSocketDir, updatePGSocketName+".lock")}
+	for _, path := range left {
+		updateHoldCheck(t, os.WriteFile(path, nil, 0o600))
+	}
+	prior := f.gone.lastPG.Intent
+	stop := f.store.finishUpdatePGStop(t.Context(), f.permitScope(), updateExitResult{allGone: f.gone}, false)
+	if stop.state != updatePGStopDirty || stop.allGone != f.gone {
+		t.Fatalf("the stop beside short lock files answered %v, want dirty", stop.state)
+	}
+	for _, path := range left {
+		updateReapAbsent(t, path)
+	}
+	f.starts(t, stop.state, 2, prior.Program, prior.ProgramDigest)
+}
+
 func TestUpdateForwardPGInputs(t *testing.T) {
 	for _, row := range []string{"old_database_changed", "copy_setting_changed", "copied_password_changed", "source_password_absent", "copy_link"} {
 		t.Run(row, func(t *testing.T) {

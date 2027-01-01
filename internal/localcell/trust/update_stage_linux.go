@@ -619,6 +619,11 @@ func (s *updateSession) sweepUpdateStage(r UpdateStageRequest, staged bool) erro
 				return ReasonStateInvalid
 			}
 		}
+		if step == update.StageIssue && m.Claims[0].Location == update.StageBuilder {
+			if err := s.syncStageBuilder(name, o.Digest); err != nil {
+				return err
+			}
+		}
 		if err := s.use(s.checkPublicationEffect); err != nil {
 			return err
 		}

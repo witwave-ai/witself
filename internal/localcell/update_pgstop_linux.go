@@ -64,19 +64,24 @@ func (s updateStore) readStoppedUpdatePostgres(ctx context.Context, scope update
 	dataPath := filepath.Join(op, "copy", "pg")
 	socketPath := filepath.Join(op, updatePGConfigDir, updatePGSocketDir)
 	endpoint, _ := filepath.Rel(s.cell.cfg.Root, socketPath)
-	pid, err := updatePGStopEntry(data, "postmaster.pid", unix.S_IFREG)
-	if err != nil || !updatePGStopOwns(pid, permits, dataPath, endpoint, false) {
+	// The caller has proved every permitted process gone. PostgreSQL creates a
+	// lock file before it writes it, so a cut can leave one that names nobody.
+	owns := func(node *updatePGStopNode, socket bool) bool {
+		return node != nil && len(node.lines) == 0 || updatePGStopOwns(node, permits, dataPath, endpoint, socket)
+	}
+	pid, err := readUpdatePGLeftover(data, "postmaster.pid", unix.S_IFREG|0o600)
+	if err != nil || !owns(pid, false) {
 		return updateExitUnknown
 	}
 	socket, err := openUpdatePGDir(int(operation.Fd()), updatePGConfigDir+"/"+updatePGSocketDir)
 	switch {
 	case err == nil:
 		defer func() { _ = socket.Close() }()
-		lock, lockErr := updatePGStopEntry(socket, updatePGSocketName+".lock", unix.S_IFREG)
+		lock, lockErr := readUpdatePGLeftover(socket, updatePGSocketName+".lock", unix.S_IFREG|0o600)
 		node, nodeErr := updatePGStopEntry(socket, updatePGSocketName, unix.S_IFSOCK)
-		if lockErr != nil || nodeErr != nil || !updatePGStopOwns(lock, permits, dataPath, endpoint, true) ||
+		if lockErr != nil || nodeErr != nil || !owns(lock, true) ||
 			node != nil && lock == nil ||
-			pid != nil && lock != nil && !slices.Equal(pid.lines[:3], lock.lines[:3]) ||
+			pid != nil && lock != nil && len(pid.lines) != 0 && len(lock.lines) != 0 && !slices.Equal(pid.lines[:3], lock.lines[:3]) ||
 			!s.reapUpdatePGStopEntries(ctx, socket, socketPath, node, lock) {
 			return updateExitUnknown
 		}

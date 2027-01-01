@@ -527,7 +527,14 @@ func (s updateStore) saveUpdatePrivateRecord(ctx context.Context, parent *os.Fil
 	if publish && errors.Is(readErr, os.ErrNotExist) {
 		pending := ".pending-" + name
 		pendingPath := filepath.Join(pinned, pending)
-		before, info, inspectErr := readUpdateStoreFile(ctx, pendingPath)
+		var before []byte
+		info, inspectErr := updateLockNamedFile(pendingPath)
+		// These two tickets record what their holder saw: device numbers and the
+		// old folder's state. The next holder may see others, and nothing was
+		// published from a leftover, so its bytes do not matter.
+		if name != updateDisposalName && name != updateMoveTicketName {
+			before, info, inspectErr = readUpdateStoreFile(ctx, pendingPath)
+		}
 		if !errors.Is(inspectErr, os.ErrNotExist) {
 			if inspectErr != nil || len(before) > len(next) || !bytes.HasPrefix(next, bytes.TrimRight(before, "\x00")) {
 				return errUpdateStoreRecord

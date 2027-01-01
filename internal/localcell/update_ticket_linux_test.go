@@ -1510,16 +1510,6 @@ func TestUpdateMoveTicketPendingPrefix(t *testing.T) {
 				}
 				return nil
 			})
-			if row == "foreign_prefix" {
-				before := updateTicketDatabases(t, f)
-				got, err := f.prepare(t)
-				if removed {
-					t.Fatal("publication removed the same-length foreign pending prefix")
-				}
-				assertUpdateTicketDataRefusal(t, f, before, got, err, errUpdateTicketUnreadable)
-				checkUpdateTicketFile(t, pending, prefix, info)
-				return
-			}
 			witness := filepath.Join(f.copyDir, checkpointWitnessName)
 			raw, err := os.ReadFile(witness)
 			updateHoldCheck(t, err)
@@ -1538,6 +1528,79 @@ func TestUpdateMoveTicketPendingPrefix(t *testing.T) {
 			}
 			updateReapAbsent(t, pending)
 			updateReapFileUnchanged(t, f.ticketPath(), complete)
+		})
+	}
+}
+
+// After the commit the old folder may change between two holders, and with it
+// the ticket's word about it (M639 point 18).
+func TestUpdateMoveTicketPendingOfEarlierOldState(t *testing.T) {
+	for _, row := range []struct {
+		name         string
+		left, proved string
+	}{
+		{"differs_then_exact", update.MoveSourceDiffers, update.MoveSourceExact},
+		{"exact_then_differs", update.MoveSourceExact, update.MoveSourceDiffers},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			relation := filepath.Join(f.source(), "base", "100")
+			original, err := os.ReadFile(relation)
+			updateHoldCheck(t, err)
+			set := func(state string) {
+				body := original
+				if state == update.MoveSourceDiffers {
+					body = []byte("used after the commit")
+				}
+				updateHoldCheck(t, os.WriteFile(relation, body, 0o600))
+			}
+			set(row.left)
+			restore := afterUpdateTicketTestEffect(t, func(site string) error {
+				if site == "record-sync" {
+					return errors.New("cut before publishing the ticket")
+				}
+				return nil
+			})
+			if _, err := f.prepare(t); err == nil {
+				t.Fatal("fixture did not stop before publishing the ticket")
+			}
+			restore()
+			f.missing(t)
+			pending := filepath.Join(filepath.Dir(f.ticketPath()), ".pending-"+updateMoveTicketName)
+			raw, err := os.ReadFile(pending)
+			updateHoldCheck(t, err)
+			if left, err := update.ReadMoveTicket(raw); err != nil || left.OldState != row.left {
+				t.Fatalf("fixture did not leave a complete ticket with the earlier state: %v", err)
+			}
+			set(row.proved)
+			f.fresh(t)
+			ticket, err := f.prepare(t)
+			if err != nil {
+				t.Fatalf("a leftover ticket with another old state stopped the ticket: %v", err)
+			}
+			if ticket.OldState != row.proved {
+				t.Fatalf("the published ticket says %v, want %v", ticket.OldState, row.proved)
+			}
+			updateReapAbsent(t, pending)
+			want, err := ticket.Canonical()
+			updateHoldCheck(t, err)
+			updateReapFileUnchanged(t, f.ticketPath(), want)
+		})
+	}
+}
+
+func TestUpdateMoveTicketUnsafePending(t *testing.T) {
+	for _, form := range unsafeLeftoverForms {
+		t.Run(form, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			root := filepath.Dir(f.ticketPath())
+			stands := plantUnsafeLeftover(t, filepath.Join(root, ".pending-"+updateMoveTicketName), filepath.Join(root, "beside"), form)
+			before := updateTicketDatabases(t, f)
+			got, err := f.prepare(t)
+			assertUpdateTicketDataRefusal(t, f, before, got, err, errUpdateTicketUnreadable)
+			stands()
 		})
 	}
 }

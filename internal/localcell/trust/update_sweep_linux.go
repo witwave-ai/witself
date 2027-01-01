@@ -490,6 +490,56 @@ func (s *updateSession) stageSync(parent *os.File) error {
 	return s.stageEffect(parent, "", nil, parent.Sync)
 }
 
+// syncStageBuilder makes a builder durable before a ticket fixes its digest.
+// An interrupted staging never synced its last file, and a power cut after the
+// ticket could shorten it: the tree would then never match the ticket again.
+func (s *updateSession) syncStageBuilder(object, digest string) error {
+	return s.use(func() error {
+		folder, leaf, _ := stageObjectName(object)
+		parent, err := s.openStageIssuer(folder)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = parent.Close() }()
+		dir, st, err := openStageName(parent, leaf, unix.O_RDONLY|unix.O_DIRECTORY)
+		if err != nil {
+			return ReasonStateIO
+		}
+		defer func() { _ = dir.Close() }()
+		root := stageNode{leaf, st}
+		measured, nodes, err := stageTree(s.ctx, dir, root, "")
+		if err != nil || measured != digest {
+			return ReasonStateIO
+		}
+		// Every file comes first, then the folders with the deepest first.
+		rank := func(node stageNode) int {
+			if node.stat.Mode&unix.S_IFMT == unix.S_IFREG {
+				return stageDepthLimit + 1
+			}
+			return strings.Count(node.name, "/")
+		}
+		slices.SortStableFunc(nodes, func(a, b stageNode) int { return cmp.Compare(rank(b), rank(a)) })
+		for _, node := range nodes {
+			file, _, err := openStageName(parent, node.name, unix.O_RDONLY|unix.O_NONBLOCK)
+			if err != nil {
+				return ReasonStateIO
+			}
+			err = s.stageEffect(parent, leaf, &root, func() error {
+				var now unix.Stat_t
+				if unix.Fstat(int(file.Fd()), &now) != nil || !stageStatMatches(now, node.stat) {
+					return ReasonStateIO
+				}
+				return file.Sync()
+			})
+			_ = file.Close()
+			if err != nil {
+				return err
+			}
+		}
+		return s.stageSync(parent)
+	})
+}
+
 func (s *updateSession) removeStageNode(parent *os.File, leaf string, node stageNode) error {
 	flags := 0
 	if node.stat.Mode&unix.S_IFMT == unix.S_IFDIR {

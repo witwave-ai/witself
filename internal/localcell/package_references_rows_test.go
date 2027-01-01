@@ -338,8 +338,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:remainderProfileProbe:updateRemainderProfileMember"}},
 	{"update_disposal_remainder_socket_alias", [][4]string{{"process_linux.go", "append", "", "\nvar remainderSocketProbe = readUpdateRemainderSocket\n"}},
 		[]string{"ref:process_linux.go:remainderSocketProbe:readUpdateRemainderSocket"}},
-	{"update_disposal_remainder_socket_entry_alias", [][4]string{{"process_linux.go", "append", "", "\nvar remainderSocketEntryProbe = readUpdateRemainderSocketEntry\n"}},
-		[]string{"ref:process_linux.go:remainderSocketEntryProbe:readUpdateRemainderSocketEntry"}},
+	{"update_disposal_remainder_socket_entry_alias", [][4]string{{"process_linux.go", "append", "", "\nvar remainderSocketEntryProbe = readUpdatePGLeftover\n"}},
+		[]string{"ref:process_linux.go:remainderSocketEntryProbe:readUpdatePGLeftover"}},
 	{"update_stage_ticket_place_alias", [][4]string{{"update_selector.go", "append", "", "\nvar stageTicketPlaceProbe = update.StageTicket.SweepPlace\n"}},
 		[]string{"ref:update_selector.go:stageTicketPlaceProbe:(github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace"}},
 	{"file_removed", [][4]string{{"doc.go", "-", "", ""}}, []string{"file:doc.go"}},
@@ -2272,7 +2272,7 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 		return path != updateSweepFile && path != updateStageFile && (path != idleNames || owner != "(*updateSession).stageDescriptor")
 	case "stageEntryLimit", "stageDepthLimit", "stageForeign", "openStageParent", "stageNames", "stageTemporary",
 		"stageOperation", "stageObjectName", "stageStatMatches", "stageNode", "stageTree", "stageSite", "openStageSite", "stageRetained", "observeStageObject", "stageMetadata",
-		"inspectStage", "checkStageParent", "stageEffect", "stageSync", "removeStageNode", "syncStageAbsence", "openStageIssuer", "moveStage", "deleteStage",
+		"inspectStage", "checkStageParent", "stageEffect", "stageSync", "removeStageNode", "syncStageAbsence", "syncStageBuilder", "openStageIssuer", "moveStage", "deleteStage",
 		"stageFolderNames", "stageCensus", "checkStageInventory":
 		return path != updateSweepFile && path != updateStageFile
 	case "stageTrustTemporary":

@@ -174,7 +174,7 @@ updateDisposalRecordBytes updateMaintenanceBytes updateTerminalLine github.com/w
 (*updateDisposalSession).readUpdateAbortDeparture
 (updateStore).withUpdateDisposal (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalAbsent (*updateDisposalSession).syncDisposalRecord
 (*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).projectUpdateDisposal (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).settleUpdateRemainder
-readUpdateRemainderSocket readUpdateRemainderSocketEntry updateRemainderProfileMember
+readUpdateRemainderSocket readUpdatePGLeftover updateRemainderProfileMember
 (*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalSourceInPlace walkUpdateDisposal statUpdateDisposal
 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource
 (*updateDisposalSession).observeUpdateRecoverySource (*updateDisposalSession).observeUpdateRecoveryBeforeCommit
@@ -1233,7 +1233,7 @@ update_pgstop_linux.go
 	import context errors golang.org/x/sys/unix io os path/filepath slices strconv strings
 	(updateStore).finishUpdatePGStop (updatePGDeparture).checkUpdatePGDepartureFinal updateProcessHolds
 	(updateStore).stopUpdatePostgres updateExitFinalCheck
-	(updateStore).readStoppedUpdatePostgres (updateStore).readUpdatePostgresStopState openUpdatePGDir x3 updatePGStopEntry x3
+	(updateStore).readStoppedUpdatePostgres (updateStore).readUpdatePostgresStopState openUpdatePGDir x3 readUpdatePGLeftover x2 updatePGStopEntry
 	(updateStore).readUpdatePostgresStopState (*Cell).readUpdatePGControl (updateStore).withUpdateTargetPostgres openUpdatePGDir updateProcessHolds
 	(updateStore).reapUpdatePGStopEntries golang.org/x/sys/unix.Unlinkat updateProcessHolds x2
 	updatePGStopEntry golang.org/x/sys/unix.Openat
@@ -1362,8 +1362,8 @@ update_remainder_linux.go
 	(updateStore).disposeUpdateAbortReserve (*updateDisposalSession).readUpdateAbortDeparture (*updateDisposalSession).readUpdateDisposal (updateStore).checkUpdatePGDeparture (updateStore).disposeUpdateReserve (updateStore).withUpdateDisposal
 	(*updateDisposalSession).readUpdateAbortDeparture (*Cell).readUpdateLog (updateStore).readUpdateAttempts (updateStore).settleUpdateAbortFacts updateEvidenceObserver
 	(*updateDisposalSession).settleUpdateRemainder (*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).disposalEffect x8 (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalSourceInPlace x2 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).readUpdateDisposal golang.org/x/sys/unix.Unlinkat x3 openUpdatePGDir x2 readUpdateRemainderSocket statUpdateDisposal x2 updateRemainderProfileMember x3 walkUpdateDisposal
-	readUpdateRemainderSocket readUpdateRemainderSocketEntry x2
-	readUpdateRemainderSocketEntry openUpdateCapacityEntry statUpdateDisposal updatePGStopEntry
+	readUpdateRemainderSocket readUpdatePGLeftover x2
+	readUpdatePGLeftover openUpdateCapacityEntry statUpdateDisposal updatePGStopEntry
 	updateRemainderProfileMember statUpdateDisposal
 update_reserve_linux.go
 	import bytes cmp context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath reflect slices strconv

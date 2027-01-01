@@ -1,6 +1,7 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -359,6 +361,161 @@ func TestUpdateDisposalDoubleCuts(t *testing.T) {
 			}
 			f.renew(t)
 			f.runToTerminal(t, false)
+		})
+	}
+}
+
+// The device number of the copy can change with a restart, and the ticket of the
+// next holder then differs from the one that a cut left unpublished.
+func TestUpdateDisposalPendingTicketOfEarlierDevice(t *testing.T) {
+	for _, row := range []string{"complete", "cut_inside_number"} {
+		t.Run(row, func(t *testing.T) {
+			f := newDisposalFixture(t, nil)
+			f.seedCopy(t)
+			updateHoldCheck(t, f.apply(t, update.NextRecordAbort))
+			afterUpdateDisposalRecordEffect = func(name, site string) error {
+				if name == updateDisposalName && site == "record-sync" {
+					return errUpdateDisposalEffect
+				}
+				return nil
+			}
+			t.Cleanup(func() { afterUpdateDisposalRecordEffect = nil })
+			if f.apply(t, update.NextPublishDisposal) == nil {
+				t.Fatal("fixture did not stop before publishing the ticket")
+			}
+			afterUpdateDisposalRecordEffect = nil
+			root := filepath.Dir(f.copyDir)
+			pending := filepath.Join(root, ".pending-"+updateDisposalName)
+			var ticket updateDisposalTicket
+			if _, err := readUpdateDisposalRecord(t.Context(), pending, &ticket); err != nil || ticket.PG.Inode == 0 {
+				t.Fatalf("fixture did not leave a complete ticket: %v", err)
+			}
+			want := updateDisposalRecordBytes(ticket)
+			// The first two digits differ, so a cut behind them differs too.
+			device := uint64(987654)
+			if strings.HasPrefix(strconv.FormatUint(ticket.Copy.Device, 10), "98") {
+				device = 123456
+			}
+			ticket.Copy.Device, ticket.PG.Device = device, device
+			leftover := updateDisposalRecordBytes(ticket)
+			if row == "cut_inside_number" {
+				at := bytes.Index(leftover, strconv.AppendUint(nil, device, 10))
+				if at < 0 {
+					t.Fatal("fixture ticket does not name the earlier device")
+				}
+				leftover = leftover[:at+2]
+			}
+			updateHoldCheck(t, os.WriteFile(pending, leftover, 0o600))
+			f.renew(t)
+			if err := f.apply(t, update.NextPublishDisposal); err != nil {
+				t.Fatalf("a leftover ticket of an earlier device stopped the disposal: %v", err)
+			}
+			updateReapAbsent(t, pending)
+			updateReapFileUnchanged(t, filepath.Join(root, updateDisposalName), want)
+			f.runToTerminal(t, false)
+			updateReapAbsent(t, f.copyDir)
+		})
+	}
+}
+
+var unsafeLeftoverForms = []string{"mode", "second_name", "link", "folder"}
+
+// plantUnsafeLeftover puts an empty object at path that is no private file with
+// one name, and returns the check that it still stands.
+func plantUnsafeLeftover(t *testing.T, path, beside, form string) func() {
+	t.Helper()
+	switch form {
+	case "mode":
+		updateHoldCheck(t, os.WriteFile(path, nil, 0o600))
+		updateHoldCheck(t, os.Chmod(path, 0o644))
+	case "second_name":
+		updateHoldCheck(t, os.WriteFile(path, nil, 0o600))
+		updateHoldCheck(t, os.Link(path, beside))
+	case "link":
+		updateHoldCheck(t, os.WriteFile(beside, nil, 0o600))
+		updateHoldCheck(t, os.Symlink(beside, path))
+	case "folder":
+		updateHoldCheck(t, os.Mkdir(path, 0o700))
+	default:
+		t.Fatalf("unknown unsafe form %q", form)
+	}
+	before, err := os.Lstat(path)
+	updateHoldCheck(t, err)
+	return func() {
+		t.Helper()
+		after, err := os.Lstat(path)
+		if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() {
+			t.Fatalf("the unsafe leftover did not stay in place: %v", err)
+		}
+	}
+}
+
+func TestUpdateDisposalUnsafePendingTicket(t *testing.T) {
+	for _, form := range unsafeLeftoverForms {
+		t.Run(form, func(t *testing.T) {
+			f := newDisposalFixture(t, nil)
+			f.seedCopy(t)
+			updateHoldCheck(t, f.apply(t, update.NextRecordAbort))
+			root := filepath.Dir(f.copyDir)
+			stands := plantUnsafeLeftover(t, filepath.Join(root, ".pending-"+updateDisposalName), filepath.Join(root, "beside"), form)
+			if err := f.apply(t, update.NextPublishDisposal); err != errUpdateStoreRecord {
+				t.Fatalf("an unsafe leftover returned %v", err)
+			}
+			stands()
+			updateReapAbsent(t, filepath.Join(root, updateDisposalName))
+		})
+	}
+}
+
+// The completion holds only digests, so its leftover is still compared.
+func TestUpdateDisposalForeignPendingCompletion(t *testing.T) {
+	f := newDisposalFixture(t, nil)
+	f.seedCopy(t)
+	f.ticket(t)
+	updateHoldCheck(t, f.apply(t, update.NextRemoveCandidate))
+	root := filepath.Dir(f.copyDir)
+	pending := filepath.Join(root, ".pending-"+updateDisposedName)
+	foreign := updateDisposalRecordBytes(updateDisposalCompletion{Ticket: update.Digest([]byte("other ticket"))})
+	updateHoldCheck(t, os.WriteFile(pending, foreign, 0o600))
+	updateHoldCheck(t, f.store.withUpdateDisposal(t.Context(), f.key, func(d *updateDisposalSession) error {
+		updateHoldCheck(t, d.settleUpdateDisposal(update.NextSyncDisposal))
+		if d.settleUpdateDisposal(update.NextCompleteDisposal) == nil {
+			t.Fatal("a foreign leftover completion was removed")
+		}
+		return nil
+	}))
+	updateReapFileUnchanged(t, pending, foreign)
+	updateReapAbsent(t, filepath.Join(root, updateDisposedName))
+}
+
+func TestUpdatePendingTicketSwappedBetweenLooks(t *testing.T) {
+	for _, name := range []string{updateDisposalName, updateMoveTicketName} {
+		t.Run(name, func(t *testing.T) {
+			f := newDisposalFixture(t, nil)
+			root := filepath.Dir(f.copyDir)
+			pending := filepath.Join(root, ".pending-"+name)
+			updateHoldCheck(t, os.WriteFile(pending, []byte("tick"), 0o600)) // A prefix of the record.
+			swapped := false
+			err := f.store.withUpdateOperation(t.Context(), f.key, func(parent *os.File, _ updatePreparation) error {
+				return f.store.saveUpdatePrivateRecord(t.Context(), parent, name, []byte("ticket"), func() bool {
+					if !swapped {
+						swapped = true
+						updateHoldCheck(t, os.Rename(pending, pending+"-beside"))
+						updateHoldCheck(t, os.WriteFile(pending, []byte("other"), 0o600))
+					}
+					return true
+				}, true)
+			})
+			if !swapped {
+				t.Fatalf("the writer refused before its second look: %v", err)
+			}
+			if raw, readErr := os.ReadFile(pending); readErr != nil || string(raw) != "other" {
+				t.Fatal("the removal took a file that it had not looked at")
+			}
+			if err != errUpdateStoreRecord {
+				t.Fatalf("a swapped leftover returned %v", err)
+			}
+			updateReapAbsent(t, filepath.Join(root, name))
 		})
 	}
 }

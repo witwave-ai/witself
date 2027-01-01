@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -69,6 +70,7 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 	for _, row := range []struct {
 		name, pid, lock          string
 		socket, prepared, reused bool
+		dirty                    bool
 		want                     updateExitState
 	}{
 		{name: "nothing_left", want: updatePGStopClean},
@@ -81,7 +83,28 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 		{name: "foreign_pid", pid: "live", lock: "own", socket: true},
 		{name: "foreign_pid_alone", pid: "live"},
 		{name: "foreign_lock", pid: "own", lock: "live", socket: true},
-		{name: "empty_pid", pid: "empty", lock: "own", socket: true},
+		{name: "empty_pid", pid: "empty", lock: "own", socket: true, want: updatePGStopClean},
+		{name: "empty_pid_clean", pid: "empty", want: updatePGStopClean},
+		{name: "empty_pid_dirty", pid: "empty", dirty: true, want: updatePGStopDirty},
+		{name: "one_line_pid_clean", pid: "one_line", want: updatePGStopClean},
+		{name: "one_line_pid_dirty", pid: "one_line", dirty: true, want: updatePGStopDirty},
+		{name: "empty_lock_clean", lock: "empty", want: updatePGStopClean},
+		{name: "empty_lock_dirty", lock: "empty", dirty: true, want: updatePGStopDirty},
+		{name: "one_line_lock_clean", lock: "one_line", want: updatePGStopClean},
+		{name: "one_line_lock_dirty", lock: "one_line", dirty: true, want: updatePGStopDirty},
+		{name: "empty_pid_beside_own_lock", pid: "empty", lock: "own", want: updatePGStopClean},
+		{name: "empty_lock_beside_own_pid", pid: "own", lock: "empty", want: updatePGStopClean},
+		{name: "both_empty", pid: "empty", lock: "empty", want: updatePGStopClean},
+		{name: "both_empty_with_socket", pid: "empty", lock: "empty", socket: true, want: updatePGStopClean},
+		{name: "empty_pid_with_unattributed_socket", pid: "empty", socket: true},
+		{name: "two_line_foreign_pid", pid: "two_lines"},
+		{name: "empty_pid_wrong_mode", pid: "mode"},
+		{name: "empty_pid_second_name", pid: "second_name"},
+		{name: "empty_pid_link", pid: "link"},
+		{name: "two_line_foreign_lock", lock: "two_lines"},
+		{name: "empty_lock_wrong_mode", lock: "mode"},
+		{name: "empty_lock_second_name", lock: "second_name"},
+		{name: "empty_lock_link", lock: "link"},
 		{name: "unreadable_pid", pid: "unreadable", lock: "own", socket: true},
 		{name: "foreign_data_directory", pid: "directory"},
 		{name: "different_start_epoch", pid: "own", lock: "epoch"},
@@ -98,6 +121,9 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 			updateHoldCheck(t, err)
 			control = []byte(strings.Replace(string(control), "#!/bin/sh\n", "#!/bin/sh\n[ -d pg_twophase ] || exit 16\n", 1))
 			control = append(control, "printf '%s\\n' 'max_connections setting: 10' 'max_worker_processes setting: 1' 'max_wal_senders setting: 0' 'max_prepared_xacts setting: 0' 'max_locks_per_xact setting: 64'\n"...)
+			if row.dirty {
+				control = []byte(strings.Replace(string(control), "state: shut down", "state: in production", 1))
+			}
 			if row.name == "unneeded_wal_segment_size" {
 				control = append(control, "printf '%s\\n' 'Bytes per WAL segment: 3145728'\n"...)
 			}
@@ -119,6 +145,10 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 					pid = os.Getpid()
 				case "empty":
 					return ""
+				case "one_line":
+					return fmt.Sprintf("%d\n%s", pid, data[:len(data)/2])
+				case "two_lines":
+					return fmt.Sprintf("%d\n%s\n", pid, op)
 				case "unreadable":
 					return fmt.Sprintf("unknown\n%s\n%d\n%d\n%s\n", dir, epoch, updatePGPort, endpoint)
 				case "directory":
@@ -132,18 +162,27 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 			}
 			files := map[string]string{}
 			if row.pid != "" {
-				files[filepath.Join(data, "postmaster.pid")] = lockData(row.pid)
+				files[filepath.Join(data, "postmaster.pid")] = row.pid
 			}
 			if row.lock != "" {
-				files[filepath.Join(socket, updatePGSocketName+".lock")] = lockData(row.lock)
+				files[filepath.Join(socket, updatePGSocketName+".lock")] = row.lock
 			}
-			for path, body := range files {
-				updateHoldCheck(t, os.WriteFile(path, []byte(body), 0o600))
+			for path, kind := range files {
+				if slices.Contains(unsafeLeftoverForms, kind) {
+					plantUnsafeLeftover(t, path, filepath.Join(op, "beside"), kind)
+					continue
+				}
+				updateHoldCheck(t, os.WriteFile(path, []byte(lockData(kind)), 0o600))
 			}
 			if row.socket {
 				dir, err := openUpdatePGDir(unix.AT_FDCWD, socket)
 				updateHoldCheck(t, err)
 				listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: updatePGSocketPath(dir), Net: "unix"})
+				if errors.Is(err, unix.EPERM) {
+					updateHoldCheck(t, dir.Close())
+					_, _ = fmt.Fprintf(os.Stderr, "NOT RUN %s: this host refuses Unix sockets\n", t.Name())
+					t.Skip("this host refuses Unix sockets")
+				}
 				updateHoldCheck(t, err)
 				listener.SetUnlinkOnClose(false)
 				updateHoldCheck(t, listener.Close())
@@ -175,15 +214,16 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 					t.Fatalf("stopped copy disposition = %v, want %v", got, row.want)
 				}
 			}
+			removed := row.want == updatePGStopClean || row.want == updatePGStopDirty
 			for path := range files {
-				_, err := os.Stat(path)
-				if row.want == updatePGStopClean && !errors.Is(err, os.ErrNotExist) || row.want != updatePGStopClean && err != nil {
+				_, err := os.Lstat(path)
+				if removed && !errors.Is(err, os.ErrNotExist) || !removed && err != nil {
 					t.Fatal("lock file removal disagrees with attribution")
 				}
 			}
 			if row.socket {
 				_, err := os.Lstat(filepath.Join(socket, updatePGSocketName))
-				if row.want == updatePGStopClean && !errors.Is(err, os.ErrNotExist) || row.want != updatePGStopClean && err != nil {
+				if removed && !errors.Is(err, os.ErrNotExist) || !removed && err != nil {
 					t.Fatal("socket removal disagrees with attribution")
 				}
 			}
