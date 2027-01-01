@@ -406,6 +406,67 @@ func (p proofLinkPair) reach(t *testing.T, stage int) {
 	}
 }
 
+func TestProofLinkVerifyEndpoint(t *testing.T) {
+	t.Run("preserves_grant_turn", func(t *testing.T) {
+		p := newProofLinkPair(t)
+		accept := func(uint64, uint64) bool { return true }
+		proofLinkErr(t, p.update.VerifyEndpoint(p.ctx, accept), nil)
+		if p.update.binding != (Binding{}) || p.update.migration != ([32]byte{}) {
+			t.Fatal("checking the endpoint wrote grant state")
+		}
+		proofLinkPeerIdle(t, p.program.file)
+		p.reach(t, 1)
+	})
+	t.Run("passes_measured_identity", func(t *testing.T) {
+		p := newProofLinkPair(t)
+		called := false
+		err := p.update.VerifyEndpoint(p.ctx, func(dev, ino uint64) bool {
+			called = true
+			if !p.verify(dev, ino) {
+				t.Error("verifier received the wrong endpoint identity")
+			}
+			return true
+		})
+		proofLinkErr(t, err, nil)
+		if !called {
+			t.Fatal("endpoint did not reach the verifier")
+		}
+	})
+	for _, row := range []struct {
+		name   string
+		verify func(uint64, uint64) bool
+	}{
+		{"missing_verifier", nil},
+		{"refusing_verifier", func(uint64, uint64) bool { return false }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			p := newProofLinkPair(t)
+			proofLinkErr(t, p.update.VerifyEndpoint(p.ctx, row.verify), errLinkPeer)
+			proofLinkPeerClosed(t, p.program.file)
+		})
+	}
+	t.Run("early_packet", func(t *testing.T) {
+		p := newProofLinkPair(t)
+		proofLinkWrite(t, p.program.file, []byte("early packet"), nil)
+		calls := 0
+		err := p.update.VerifyEndpoint(p.ctx, func(uint64, uint64) bool {
+			calls++
+			return true
+		})
+		proofLinkErr(t, err, errLinkOrder)
+		if calls != 0 {
+			t.Fatal("early packet reached the verifier")
+		}
+		proofLinkPeerClosed(t, p.program.file)
+	})
+	t.Run("grant_already_sent", func(t *testing.T) {
+		p := newProofLinkPair(t)
+		p.reach(t, 1)
+		proofLinkErr(t, p.update.VerifyEndpoint(p.ctx, p.verify), errLinkOrder)
+		proofLinkPeerClosed(t, p.program.file)
+	})
+}
+
 func TestProofLinkOutOfTurnOperations(t *testing.T) {
 	for _, row := range []struct {
 		name  string
@@ -714,6 +775,7 @@ func TestProofLinkContextLimits(t *testing.T) {
 		{"receive_answer", 1, func(p proofLinkPair, ctx context.Context) error { _, err := p.update.ReceiveAnswer(ctx); return err }},
 		{"next_request", 2, func(p proofLinkPair, ctx context.Context) error { _, err := p.ch.NextRequest(ctx); return err }},
 		{"receive_sample", 3, func(p proofLinkPair, ctx context.Context) error { _, err := p.update.ReceiveSample(ctx); return err }},
+		{"verify_endpoint", 0, func(p proofLinkPair, ctx context.Context) error { return p.update.VerifyEndpoint(ctx, p.verify) }},
 		{"send_grant", 0, func(p proofLinkPair, ctx context.Context) error { return p.update.SendGrant(ctx, p.grant, p.verify) }},
 		{"send_answer", 1, func(p proofLinkPair, ctx context.Context) error { return p.ch.SendAnswer(ctx, p.answer) }},
 		{"send_request", 2, func(p proofLinkPair, ctx context.Context) error {
@@ -1156,6 +1218,21 @@ func TestProofLinkRejectsForeignEvidence(t *testing.T) {
 }
 
 func TestProofLinkRejectsForeignSocketCreator(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		call func(*UpdateLink, context.Context, func(uint64, uint64) bool) error
+	}{
+		{"send_grant", func(line *UpdateLink, ctx context.Context, verify func(uint64, uint64) bool) error {
+			return line.SendGrant(ctx, proofLinkGrant(ServerRole), verify)
+		}},
+		{"verify_endpoint", (*UpdateLink).VerifyEndpoint},
+	} {
+		t.Run(row.name, func(t *testing.T) { checkProofLinkForeignSocketCreator(t, row.call) })
+	}
+}
+
+func checkProofLinkForeignSocketCreator(t *testing.T, call func(*UpdateLink, context.Context, func(uint64, uint64) bool) error) {
+	t.Helper()
 	address := &net.UnixAddr{Name: filepath.Join(t.TempDir(), "listener"), Net: "unixpacket"}
 	listener, err := net.ListenUnix(address.Net, address)
 	if err != nil {
@@ -1173,13 +1250,34 @@ func TestProofLinkRejectsForeignSocketCreator(t *testing.T) {
 	t.Cleanup(func() { _ = socket.Close() })
 	link := &UpdateLink{proofLink: &proofLink{conn: socket}}
 	verified := false
-	err = link.SendGrant(proofLinkContext(t), proofLinkGrant(ServerRole), func(uint64, uint64) bool {
+	err = call(link, proofLinkContext(t), func(uint64, uint64) bool {
 		verified = true
 		return true
 	})
 	proofLinkErr(t, err, errLinkPeer)
 	if verified {
 		t.Fatal("foreign credentials reached the process verifier")
+	}
+}
+
+func TestProofLinkClosedWhileWaitingForGrant(t *testing.T) {
+	p := newProofLinkPair(t)
+	var calls probeCalls
+	request := fixtureRequest(ServerRole, &calls)
+	request.Channel = p.ch
+	ctx, cancel := context.WithDeadline(t.Context(), request.HoldDeadline)
+	defer cancel()
+	result := make(chan Outcome, 1)
+	go func() { result <- Run(ctx, ServerRole, request) }()
+	waitForProofLinkRead(t, p.program.proofLink)
+	proofLinkErr(t, p.update.Close(), nil)
+	select {
+	case got := <-result:
+		if got != Refused || calls.acquisitions != 0 {
+			t.Fatal("closed proof line did not refuse before acquisition")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("proof program kept waiting for a grant after the line closed")
 	}
 }
 

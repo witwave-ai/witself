@@ -55,6 +55,56 @@ func fixtureRequest(role string, calls *probeCalls) Request {
 	}
 }
 
+func TestRestrictedProbeGrantBudget(t *testing.T) {
+	for _, row := range []struct {
+		name      string
+		grantTime time.Duration
+		check     func(t *testing.T, deadline, granted, expires time.Time)
+	}{
+		{"starts_after_grant", time.Minute, func(t *testing.T, deadline, granted, _ time.Time) {
+			if deadline.Before(granted.Add(updateProbeTimeout)) {
+				t.Fatal("acquisition lost part of its budget while waiting for the grant")
+			}
+		}},
+		{"bounds_acquisition", time.Minute, func(t *testing.T, deadline, _, _ time.Time) {
+			if deadline.After(time.Now().Add(updateProbeTimeout)) {
+				t.Fatal("acquisition exceeded the five-second budget")
+			}
+		}},
+		{"earlier_grant_expiry", 2 * time.Second, func(t *testing.T, deadline, _, expires time.Time) {
+			if !deadline.Equal(expires) {
+				t.Fatal("acquisition deadline did not honor the earlier grant expiry")
+			}
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var calls probeCalls
+			request := fixtureRequest(ServerRole, &calls)
+			ctx, cancel := context.WithDeadline(t.Context(), request.HoldDeadline)
+			defer cancel()
+			var granted, expires time.Time
+			request.Channel.TakeGrant = func(context.Context) (Grant, error) {
+				time.Sleep(20 * time.Millisecond)
+				granted = time.Now()
+				expires = granted.Add(row.grantTime)
+				return Grant{Binding: request.Binding, Expires: expires}, nil
+			}
+			request.Acquire = func(ctx context.Context) (Session, error) {
+				calls.acquisitions++
+				deadline, ok := ctx.Deadline()
+				if !ok {
+					t.Fatal("acquisition lacked a deadline")
+				}
+				row.check(t, deadline, granted, expires)
+				return Session{}, nil
+			}
+			if got := Run(ctx, ServerRole, request); got != AcquisitionFailed || calls.acquisitions != 1 {
+				t.Fatalf("probe outcome = %d with %d acquisitions, want one acquisition", got, calls.acquisitions)
+			}
+		})
+	}
+}
+
 func TestRestrictedProbeBindingIdentifiers(t *testing.T) {
 	for _, row := range []struct {
 		name, operation, attempt string

@@ -306,6 +306,12 @@ func (p updateLaunchedProcess) sendUpdateProofGrant(ctx context.Context, line *p
 	})
 }
 
+func (p updateLaunchedProcess) checkUpdateProofEndpoint(ctx context.Context, line *probe.UpdateLink, binding probe.Binding) error {
+	return line.VerifyEndpoint(ctx, func(dev, ino uint64) bool {
+		return p.verifyUpdateProofPeer(binding, dev, ino)
+	})
+}
+
 // This checks the order, the live launch handle and the inherited endpoint after exec.
 func (p updateLaunchedProcess) verifyUpdateProofPeer(binding probe.Binding, dev, ino uint64) bool {
 	if p.proofBinding == (probe.Binding{}) || binding != p.proofBinding {

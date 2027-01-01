@@ -28,8 +28,8 @@ type switchGateFixture struct {
 	pidfds  [3]*os.File
 	gate    *SwitchGate
 
-	checkProcesses, checkHolds func(context.Context) error
-	checks                     []string
+	checkProcesses func(context.Context) error
+	checks         []string
 }
 
 func switchPIDFD(t *testing.T, pid int) *os.File {
@@ -85,7 +85,6 @@ func newSwitchGateFixture(t *testing.T, accepted int) *switchGateFixture {
 		f.pidfds[i] = switchPIDFD(t, os.Getpid())
 	}
 	f.checkProcesses = func(context.Context) error { return nil }
-	f.checkHolds = func(context.Context) error { return nil }
 	return f
 }
 
@@ -95,10 +94,6 @@ func (f *switchGateFixture) open(t *testing.T) {
 		func(ctx context.Context) error {
 			f.checks = append(f.checks, "processes")
 			return f.checkProcesses(ctx)
-		},
-		func(ctx context.Context) error {
-			f.checks = append(f.checks, "holds")
-			return f.checkHolds(ctx)
 		})
 	if err != nil {
 		t.Fatal("create switch gate:", err)
@@ -194,8 +189,10 @@ func (f *switchGateFixture) provedIntent(t *testing.T) {
 
 func (f *switchGateFixture) released(t *testing.T) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), updateProbeCloseTime)
+	defer cancel()
 	for i, line := range f.lines {
-		got, err := line.program.Channel().NextRequest(f.ctx)
+		got, err := line.program.Channel().NextRequest(ctx)
 		if err != nil || got.Kind != RequestRelease {
 			t.Fatalf("peer %d terminal request = %v, %v, want release", i, got.Kind, err)
 		}
@@ -210,6 +207,17 @@ func (f *switchGateFixture) released(t *testing.T) {
 		}
 	}
 }
+
+func proofLinkPeerIdle(t *testing.T, file *os.File) {
+	t.Helper()
+	var packet [1]byte
+	n, _, _, _, err := unix.Recvmsg(int(file.Fd()), packet[:], nil, unix.MSG_PEEK|unix.MSG_DONTWAIT)
+	if err != unix.EAGAIN {
+		t.Fatalf("program line was not open and empty: read %d bytes, %v", n, err)
+	}
+}
+
+func permitSwitchRelease(context.Context) error { return nil }
 
 func TestSwitchGateAdmission(t *testing.T) {
 	for _, row := range []struct {
@@ -232,7 +240,6 @@ func TestSwitchGateAdmission(t *testing.T) {
 		{"judge_already_used", 2, func(f *switchGateFixture) { f.judge.Ask(BeforeIntent, time.Now()) }},
 		{"missing_handle", 2, func(f *switchGateFixture) { f.pidfds[2] = nil }},
 		{"missing_process_check", 2, func(f *switchGateFixture) { f.checkProcesses = nil }},
-		{"missing_hold_check", 2, func(f *switchGateFixture) { f.checkHolds = nil }},
 		{"cancelled_context", 2, func(f *switchGateFixture) { f.cancel() }},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -240,7 +247,7 @@ func TestSwitchGateAdmission(t *testing.T) {
 			if row.change != nil {
 				row.change(f)
 			}
-			gate, err := NewSwitchGate(f.ctx, f.judge, f.binding, f.lines[0].update, f.lines[1].update, f.pidfds, f.checkProcesses, f.checkHolds)
+			gate, err := NewSwitchGate(f.ctx, f.judge, f.binding, f.lines[0].update, f.lines[1].update, f.pidfds, f.checkProcesses)
 			if gate != nil || err == nil {
 				t.Fatal("gate admitted unusable live proof")
 			}
@@ -249,7 +256,7 @@ func TestSwitchGateAdmission(t *testing.T) {
 	t.Run("judge_cannot_be_reused", func(t *testing.T) {
 		f := newSwitchGateFixture(t, 2)
 		f.open(t)
-		gate, err := NewSwitchGate(f.ctx, f.judge, f.binding, f.lines[0].update, f.lines[1].update, f.pidfds, f.checkProcesses, f.checkHolds)
+		gate, err := NewSwitchGate(f.ctx, f.judge, f.binding, f.lines[0].update, f.lines[1].update, f.pidfds, f.checkProcesses)
 		if gate != nil || err == nil {
 			t.Fatal("a second gate acquired the same live judgement")
 		}
@@ -282,7 +289,7 @@ func TestSwitchGateBinding(t *testing.T) {
 			f := newSwitchGateFixture(t, 2)
 			binding := f.binding
 			row.change(&binding)
-			gate, err := NewSwitchGate(f.ctx, f.judge, binding, f.lines[0].update, f.lines[1].update, f.pidfds, f.checkProcesses, f.checkHolds)
+			gate, err := NewSwitchGate(f.ctx, f.judge, binding, f.lines[0].update, f.lines[1].update, f.pidfds, f.checkProcesses)
 			if gate != nil || !errors.Is(err, errSwitchProof) {
 				t.Fatal("gate accepted a mismatched or incomplete binding")
 			}
@@ -361,10 +368,13 @@ func TestSwitchGateBothQuestionsBeforeEitherAnswer(t *testing.T) {
 	if got := f.gate.Resolve(BeforeCommit, SwitchReplaced); got != SwitchForward {
 		t.Fatalf("next = %v, want forward", got)
 	}
-	if want := []string{"processes", "holds", "processes", "holds"}; !slices.Equal(f.checks, want) {
+	if want := []string{"processes", "processes"}; !slices.Equal(f.checks, want) {
 		t.Fatalf("full round callbacks = %v, want %v", f.checks, want)
 	}
-	f.gate.Abandon()
+	for _, line := range f.lines {
+		proofLinkPeerIdle(t, line.program.file)
+	}
+	proofLinkErr(t, f.gate.Release(f.ctx, permitSwitchRelease), nil)
 	f.released(t)
 }
 
@@ -389,15 +399,12 @@ func TestSwitchGateRoundRefusals(t *testing.T) {
 			{"processes", func(f *switchGateFixture) {
 				f.checkProcesses = func(context.Context) error { return unavailable }
 			}, nil, []string{"processes"}},
-			{"holds", func(f *switchGateFixture) {
-				f.checkHolds = func(context.Context) error { return unavailable }
-			}, nil, []string{"processes", "holds"}},
-			{"deadline_during_holds", func(f *switchGateFixture) {
-				f.checkHolds = func(context.Context) error {
+			{"deadline_during_processes", func(f *switchGateFixture) {
+				f.checkProcesses = func(context.Context) error {
 					f.judge.until = time.Now().Add(-time.Nanosecond)
 					return nil
 				}
-			}, nil, []string{"processes", "holds"}},
+			}, nil, []string{"processes"}},
 			{"line_lost_while_sampling", nil, func(f *switchGateFixture) switchPeerReply {
 				return func(Channel, Sample) error { return f.lines[1].program.Close() }
 			}, nil},
@@ -560,10 +567,8 @@ func TestSwitchGateLossBetweenMoments(t *testing.T) {
 			lose := row.loss(t, f)
 			f.open(t)
 			f.provedIntent(t)
-			for i, line := range f.lines {
-				if err := line.program.idle(); err != nil {
-					t.Fatalf("line %d ended or received an early release: %v", i, err)
-				}
+			for _, line := range f.lines {
+				proofLinkPeerIdle(t, line.program.file)
 			}
 			lose()
 			full, final := f.proofChecks(t, BeforeCommit)
@@ -657,7 +662,7 @@ func TestSwitchGateChecksAreSingleUse(t *testing.T) {
 		if err := final(); err == nil {
 			t.Fatal("final check passed after a repeated full round")
 		}
-		if want := []string{"processes", "holds"}; !slices.Equal(f.checks, want) {
+		if want := []string{"processes"}; !slices.Equal(f.checks, want) {
 			t.Fatalf("repeated full check invoked callbacks: %v", f.checks)
 		}
 		assertSwitchNotReplaced(t, f, BeforeIntent)
@@ -704,17 +709,49 @@ func TestSwitchGateTerminalRelease(t *testing.T) {
 			t.Fatalf("next = %v, want give up", got)
 		}
 		f.gate.Abandon()
+		for _, line := range f.lines {
+			proofLinkPeerIdle(t, line.program.file)
+		}
+		proofLinkErr(t, f.gate.Release(f.ctx, permitSwitchRelease), nil)
 		f.released(t)
 	})
 	t.Run("abandon_after_intent", func(t *testing.T) {
 		f := newSwitchGateFixture(t, 2)
 		f.open(t)
 		f.provedIntent(t)
+		f.cancel()
 		if got := f.gate.Abandon(); got != SwitchHold {
 			t.Fatalf("next = %v, want hold", got)
 		}
-		f.gate.Abandon()
-		f.released(t)
+		for _, line := range f.lines {
+			proofLinkPeerIdle(t, line.program.file)
+		}
+	})
+	t.Run("unproved_intent", func(t *testing.T) {
+		f := newSwitchGateFixture(t, 2)
+		f.open(t)
+		_, final := f.full(t, BeforeIntent)
+		proofLinkErr(t, final(), nil)
+		if got := f.gate.Resolve(BeforeIntent, SwitchUnproved); got != SwitchStopHere {
+			t.Fatalf("next = %v, want new holder", got)
+		}
+		for _, line := range f.lines {
+			proofLinkPeerIdle(t, line.program.file)
+		}
+	})
+	t.Run("proved_commit_after_context_ends", func(t *testing.T) {
+		f := newSwitchGateFixture(t, 2)
+		f.open(t)
+		f.provedIntent(t)
+		_, final := f.full(t, BeforeCommit)
+		proofLinkErr(t, final(), nil)
+		f.cancel()
+		if got := f.gate.Resolve(BeforeCommit, SwitchReplaced); got != SwitchForward {
+			t.Fatalf("proved commit after cancellation: next = %v, want forward", got)
+		}
+		for _, line := range f.lines {
+			proofLinkPeerIdle(t, line.program.file)
+		}
 	})
 	t.Run("proved_commit_after_program_exit", func(t *testing.T) {
 		f := newSwitchGateFixture(t, 2)
@@ -731,6 +768,8 @@ func TestSwitchGateTerminalRelease(t *testing.T) {
 		if got := f.gate.Resolve(BeforeCommit, SwitchReplaced); got != SwitchStopHere {
 			t.Fatalf("repeated commit readback: next = %v, want new holder", got)
 		}
+		proofLinkPeerIdle(t, f.lines[0].program.file)
+		proofLinkErr(t, f.gate.Release(f.ctx, permitSwitchRelease), nil)
 		request, err := f.lines[0].program.Channel().NextRequest(f.ctx)
 		if err != nil || request.Kind != RequestRelease {
 			t.Fatalf("surviving program request = %v, %v, want release", request.Kind, err)
@@ -741,8 +780,18 @@ func TestSwitchGateTerminalRelease(t *testing.T) {
 		f.open(t)
 		f.cancel()
 		for _, line := range f.lines {
-			proofLinkPeerClosed(t, line.program.file)
+			poll := []unix.PollFd{{Fd: int32(line.program.file.Fd()), Events: unix.POLLIN | unix.POLLRDHUP}}
+			for {
+				_, err := unix.Poll(poll, int((updateProbeCloseTime/10)/time.Millisecond))
+				if err != unix.EINTR {
+					proofLinkErr(t, err, nil)
+					break
+				}
+			}
+			proofLinkPeerIdle(t, line.program.file)
 		}
+		full, _ := f.proofChecks(t, BeforeIntent)
+		proofLinkErr(t, full(), errSwitchProof)
 	})
 	t.Run("context_interrupts_sampling", func(t *testing.T) {
 		f := newSwitchGateFixture(t, 2)
@@ -768,6 +817,117 @@ func TestSwitchGateTerminalRelease(t *testing.T) {
 	})
 }
 
+func TestSwitchGateRelease(t *testing.T) {
+	t.Run("requires_surrender", func(t *testing.T) {
+		f := newSwitchGateFixture(t, 2)
+		f.open(t)
+		asked := 0
+		permitted := func(context.Context) error {
+			asked++
+			return nil
+		}
+		assertRefused := func() {
+			t.Helper()
+			proofLinkErr(t, f.gate.Release(f.ctx, permitted), errSwitchProof)
+			if asked != 0 {
+				t.Fatal("active gate asked for release permission")
+			}
+			for _, line := range f.lines {
+				proofLinkPeerIdle(t, line.program.file)
+			}
+		}
+		assertRefused()
+		f.provedIntent(t)
+		assertRefused()
+		f.gate.Abandon()
+		proofLinkErr(t, f.gate.Release(f.ctx, permitted), nil)
+		if asked != 1 {
+			t.Fatalf("release asked for permission %d times, want 1", asked)
+		}
+		f.released(t)
+	})
+	t.Run("requires_callback", func(t *testing.T) {
+		f := newSwitchGateFixture(t, 2)
+		f.open(t)
+		f.gate.Abandon()
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				t.Fatalf("nil release callback panicked: %v", recovered)
+			}
+		}()
+		proofLinkErr(t, f.gate.Release(f.ctx, nil), errSwitchProof)
+		for _, line := range f.lines {
+			proofLinkPeerIdle(t, line.program.file)
+		}
+		proofLinkErr(t, f.gate.Release(f.ctx, permitSwitchRelease), nil)
+		f.released(t)
+	})
+	t.Run("permission_refused", func(t *testing.T) {
+		f := newSwitchGateFixture(t, 2)
+		f.open(t)
+		f.gate.Abandon()
+		unsettled := errors.New("fixture settlement unproved")
+		proofLinkErr(t, f.gate.Release(f.ctx, func(ctx context.Context) error {
+			if ctx != f.ctx {
+				t.Fatal("permission check did not receive the settlement context")
+			}
+			return unsettled
+		}), unsettled)
+		for _, line := range f.lines {
+			proofLinkPeerIdle(t, line.program.file)
+		}
+		proofLinkErr(t, f.gate.Release(f.ctx, permitSwitchRelease), nil)
+		f.released(t)
+	})
+	t.Run("settlement_context", func(t *testing.T) {
+		f := newSwitchGateFixture(t, 2)
+		f.open(t)
+		f.cancel()
+		f.gate.Abandon()
+		proofLinkErr(t, f.gate.Release(proofLinkContext(t), permitSwitchRelease), nil)
+		f.released(t)
+	})
+	t.Run("blocked_line", func(t *testing.T) {
+		f := newSwitchGateFixture(t, 2)
+		f.open(t)
+		f.gate.Abandon()
+		fd := int(f.lines[1].update.file.Fd())
+		for {
+			_, err := unix.SendmsgN(fd, []byte{0}, nil, nil, unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
+			if err == unix.EAGAIN {
+				break
+			}
+			proofLinkErr(t, err, nil)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 4*updateProbeCloseTime)
+		defer cancel()
+		start := time.Now()
+		proofLinkErr(t, f.gate.Release(ctx, permitSwitchRelease), nil)
+		if elapsed := time.Since(start); elapsed > 2*updateProbeCloseTime {
+			t.Fatalf("release took %v, want near its %v bound", elapsed, updateProbeCloseTime)
+		}
+		request, err := f.lines[0].program.Channel().NextRequest(ctx)
+		if err != nil || request.Kind != RequestRelease {
+			t.Fatalf("ready program request = %v, %v, want release", request.Kind, err)
+		}
+		for _, line := range f.lines {
+			proofLinkPeerClosed(t, line.program.file)
+		}
+	})
+	t.Run("close_without_release", func(t *testing.T) {
+		f := newSwitchGateFixture(t, 2)
+		f.open(t)
+		f.gate.Abandon()
+		for _, line := range f.lines {
+			proofLinkErr(t, line.update.Close(), nil)
+			got, err := line.program.Channel().NextRequest(f.ctx)
+			if err == nil || got.Kind == RequestRelease {
+				t.Fatalf("closed program line request = %v, %v, want failure", got.Kind, err)
+			}
+		}
+	})
+}
+
 type switchReleaseContext struct {
 	context.Context
 	entered chan struct{}
@@ -790,12 +950,11 @@ func (ctx switchReleaseContext) Deadline() (time.Time, bool) {
 func TestSwitchGateConcurrentReleaseIsSingleUse(t *testing.T) {
 	f := newSwitchGateFixture(t, 2)
 	f.open(t)
+	f.gate.Abandon()
 	ctx := switchReleaseContext{Context: f.ctx, entered: make(chan struct{}), unblock: make(chan struct{})}
-	f.gate.ctx = ctx
-	finished := make(chan struct{}, 2)
+	finished := make(chan error, 2)
 	release := func() {
-		f.gate.release()
-		finished <- struct{}{}
+		finished <- f.gate.Release(ctx, permitSwitchRelease)
 	}
 	go release()
 	select {
@@ -805,7 +964,10 @@ func TestSwitchGateConcurrentReleaseIsSingleUse(t *testing.T) {
 	}
 	go release()
 	select {
-	case <-finished:
+	case err := <-finished:
+		if err != nil {
+			t.Error("duplicate release failed:", err)
+		}
 	case <-ctx.entered:
 		t.Error("duplicate release reached a second bounded request")
 	case <-ctx.Done():
@@ -813,7 +975,8 @@ func TestSwitchGateConcurrentReleaseIsSingleUse(t *testing.T) {
 	}
 	close(ctx.unblock)
 	select {
-	case <-finished:
+	case err := <-finished:
+		proofLinkErr(t, err, nil)
 	case <-ctx.Done():
 		t.Fatal("first release did not finish")
 	}

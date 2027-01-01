@@ -14,7 +14,7 @@ import (
 const errSwitchProof linkError = "switch_live_proof_refused"
 
 // SwitchGate owns one live judge and its coordinator endpoints. The caller
-// serializes its calls, including the checks carried by its proofs.
+// serializes its calls until surrender. Release calls may overlap afterward.
 type SwitchGate struct{ *switchGate }
 
 type switchGate struct {
@@ -22,9 +22,8 @@ type switchGate struct {
 	judge                            *liveJudgement
 	lines                            [2]*UpdateLink
 	processes                        [3]*os.File
-	checkProcesses, checkSwitchHolds func(context.Context) error
+	verifyCandidateProcessIdentities func(context.Context) error
 	binding                          string
-	stop                             func() bool
 	released                         atomic.Bool
 	moment                           LiveMoment
 	fullCalled, fullOK               bool
@@ -34,11 +33,11 @@ type switchGate struct {
 // NewSwitchGate binds the lines that delivered the judge's accepted answers to
 // the complete binding for event 16.
 // The caller retains the two program pidfds and the postmaster pidfd, and
-// supplies bounded checks of their recorded identities and the held locks.
+// supplies one bounded, kernel-only check of the three recorded processes.
 func NewSwitchGate(ctx context.Context, judge *LiveJudge, binding update.Binding, server, worker *UpdateLink, processes [3]*os.File,
-	checkProcesses, checkSwitchHolds func(context.Context) error,
+	checkProcesses func(context.Context) error,
 ) (*SwitchGate, error) {
-	if ctx.Err() != nil || judge == nil || judge.liveJudgement == nil || checkProcesses == nil || checkSwitchHolds == nil ||
+	if ctx.Err() != nil || judge == nil || judge.liveJudgement == nil || checkProcesses == nil ||
 		judge.switchClaimed || judge.moment != 0 || !judge.bothAnswered() || judge.Status(time.Now()).Reason != LivePending ||
 		!server.switchReady(judge.want[0]) || !worker.switchReady(judge.want[1]) {
 		return nil, errSwitchProof
@@ -56,9 +55,8 @@ func NewSwitchGate(ctx context.Context, judge *LiveJudge, binding update.Binding
 	}
 	judge.switchClaimed = true
 	g := &switchGate{ctx: ctx, judge: judge.liveJudgement, lines: [2]*UpdateLink{server, worker},
-		processes: processes, checkProcesses: checkProcesses, checkSwitchHolds: checkSwitchHolds,
+		processes: processes, verifyCandidateProcessIdentities: checkProcesses,
 		binding: update.BindingCommitment(binding), moment: BeforeIntent}
-	g.stop = context.AfterFunc(ctx, g.release)
 	return &SwitchGate{g}, nil
 }
 
@@ -112,7 +110,7 @@ func (g *switchGate) full(moment LiveMoment) error {
 	ctx, cancel := context.WithDeadline(g.ctx, g.deadline())
 	defer cancel()
 	if !g.sample(ctx, request) || !g.processesAlive() ||
-		g.checkProcesses(ctx) != nil || g.checkSwitchHolds(ctx) != nil ||
+		g.verifyCandidateProcessIdentities(ctx) != nil ||
 		ctx.Err() != nil || !time.Now().Before(g.deadline()) {
 		return g.refuse()
 	}
@@ -204,15 +202,21 @@ func (g *switchGate) Abandon() SwitchNext {
 
 func (g *switchGate) end() {
 	g.moment = 0
-	g.stop()
-	g.release()
 }
 
-func (g *switchGate) release() {
-	if !g.released.CompareAndSwap(false, true) {
-		return
+// Release asks for durable settlement after surrender, then sends the terminal
+// requests and closes both endpoints. Delivery is best effort.
+func (g *switchGate) Release(ctx context.Context, permitted func(context.Context) error) error {
+	if g.moment != 0 || permitted == nil {
+		return errSwitchProof
 	}
-	ctx, cancel := context.WithTimeout(g.ctx, updateProbeCloseTime)
+	if err := permitted(ctx); err != nil {
+		return err
+	}
+	if !g.released.CompareAndSwap(false, true) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, updateProbeCloseTime)
 	defer cancel()
 	var wg sync.WaitGroup
 	for _, line := range g.lines {
@@ -222,4 +226,5 @@ func (g *switchGate) release() {
 		})
 	}
 	wg.Wait()
+	return nil
 }

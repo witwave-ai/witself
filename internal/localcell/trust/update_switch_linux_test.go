@@ -1476,7 +1476,7 @@ func switchPublisherGate(t *testing.T, binding update.Binding, checkProcesses fu
 		t.Cleanup(func() { _ = handle.Close() })
 		handles[i] = handle
 	}
-	gate, err := probe.NewSwitchGate(ctx, judge, binding, lines[0], lines[1], handles, checkProcesses, func(context.Context) error { return nil })
+	gate, err := probe.NewSwitchGate(ctx, judge, binding, lines[0], lines[1], handles, checkProcesses)
 	managedTestOK(t, err)
 	t.Cleanup(func() { gate.Abandon() })
 	return gate, programs, kill

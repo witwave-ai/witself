@@ -340,8 +340,13 @@ func TestUpdateProcessProofFile(t *testing.T) {
 	})
 	for _, row := range []struct {
 		name    string
-		foreign bool
-	}{{"opened_program_link", false}, {"foreign_grant_on_correct_link", true}} {
+		foreign string
+	}{
+		{"opened_program_link", ""},
+		{"foreign_grant_on_correct_link", "grant"},
+		{"endpoint_with_foreign_operation", "binding"},
+		{"endpoint_for_another_program", "line"},
+	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newUpdateProcessFixture(t)
 			line, file, err := probe.NewLink()
@@ -359,12 +364,30 @@ func TestUpdateProcessProofFile(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), updateProcessTestLimit)
 			defer cancel()
 			grant := probe.Grant{Binding: binding, Expires: time.Now().Add(updateProcessTestLimit)}
-			if row.foreign {
+			switch row.foreign {
+			case "grant":
 				grant.Binding.Operation += "-foreign"
 				if err := p.sendUpdateProofGrant(ctx, line, grant); err == nil {
 					t.Fatal("proof line sent a grant for a different operation on the correct descriptor")
 				}
 				return
+			case "binding":
+				binding.Operation += "-foreign"
+				if err := p.checkUpdateProofEndpoint(ctx, line, binding); err == nil {
+					t.Fatal("endpoint check accepted a binding for a different operation")
+				}
+				return
+			case "line":
+				other, otherFile, err := probe.NewLink()
+				updateHoldCheck(t, err)
+				t.Cleanup(func() { _ = other.Close(); _ = otherFile.Close() })
+				if err := p.checkUpdateProofEndpoint(ctx, other, binding); err == nil {
+					t.Fatal("endpoint check accepted a live line the program does not hold")
+				}
+				return
+			}
+			if err := p.checkUpdateProofEndpoint(ctx, line, binding); err != nil {
+				t.Fatalf("endpoint check refused the inherited line: %v", err)
 			}
 			if err := p.sendUpdateProofGrant(ctx, line, grant); err != nil {
 				t.Fatal("opened candidate link did not retain the inherited descriptor for grant verification")

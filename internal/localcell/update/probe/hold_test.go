@@ -169,7 +169,9 @@ func TestRestrictedProbeHoldSamples(t *testing.T) {
 	f := newHoldFixture(t, row, append(steps, steps...)...)
 	var delivery context.Context
 	f.request.Channel.TakeGrant = func(ctx context.Context) (Grant, error) {
-		checkFiveSecondBudget(ctx, t)
+		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.Deadline) {
+			t.Error("waiting for the grant did not use the request deadline")
+		}
 		return Grant{Binding: f.request.Binding, Expires: time.Now().Add(400 * time.Millisecond)}, nil
 	}
 	f.request.Channel.SendAnswer = func(ctx context.Context, _ Answer) error {

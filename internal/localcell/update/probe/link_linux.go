@@ -255,6 +255,22 @@ func (l *proofLink) idle() error {
 }
 func bindingDigest(b Binding) [32]byte { return sha256.Sum256(fmt.Appendf(nil, "%#v", b)) }
 
+// VerifyEndpoint checks the peer before a grant without advancing the exchange.
+func (l *UpdateLink) VerifyEndpoint(ctx context.Context, verify func(dev, ino uint64) bool) error {
+	return l.run(ctx, func() error {
+		if l.turn != 0 {
+			return errLinkOrder
+		}
+		if err := l.idle(); err != nil {
+			return err
+		}
+		if !l.verifyEndpoint(verify) {
+			return errLinkPeer
+		}
+		return nil
+	})
+}
+
 // SendGrant checks the pair creator and then the launched child's ownership
 // of the endpoint through the launcher's verifier.
 func (l *UpdateLink) SendGrant(ctx context.Context, grant Grant, verify func(dev, ino uint64) bool) error {
@@ -279,16 +295,20 @@ func (l *UpdateLink) sendGrant(ctx context.Context, grant Grant, order *[32]byte
 		if order != nil {
 			l.migration = *order
 		}
-		raw, err := l.conn.SyscallConn()
-		if err != nil || verify == nil {
-			return false
-		}
-		var cred *unix.Ucred
-		if raw.Control(func(fd uintptr) { cred, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) }) != nil {
-			return false
-		}
-		return cred != nil && int(cred.Pid) == os.Getpid() && int(cred.Uid) == os.Geteuid() && int(cred.Gid) == os.Getegid() && verify(l.dev, l.ino)
+		return l.verifyEndpoint(verify)
 	})
+}
+
+func (l *UpdateLink) verifyEndpoint(verify func(dev, ino uint64) bool) bool {
+	raw, err := l.conn.SyscallConn()
+	if err != nil || verify == nil {
+		return false
+	}
+	var cred *unix.Ucred
+	if raw.Control(func(fd uintptr) { cred, _ = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED) }) != nil {
+		return false
+	}
+	return cred != nil && int(cred.Pid) == os.Getpid() && int(cred.Uid) == os.Geteuid() && int(cred.Gid) == os.Getegid() && verify(l.dev, l.ino)
 }
 
 // Channel provides the operations used by Run.

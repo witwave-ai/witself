@@ -190,7 +190,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
-			"update_sql_history_linux.go", "update_attempts_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go",
+			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go",
 			"update_recovery_source_linux.go", "update_context_linux.go", updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
@@ -213,7 +213,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			path, _ := strconv.Unquote(imported.Path.Value)
 			switch path {
 			case updateProbeImport:
-				if name == "update_process_linux.go" && imported.Name == nil {
+				if (name == "update_process_linux.go" || name == "update_health_linux.go") && imported.Name == nil {
 					continue
 				}
 				violations = append(violations, name+": imports the private update probe")
@@ -1153,6 +1153,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_launch", `func shipped() { _ = launchUpdateProcess }`, "", true},
 		{"shipped_update_proof_peer", `func shipped(process updateLaunchedProcess) { _ = process.verifyUpdateProofPeer }`, "", true},
 		{"shipped_update_proof_grant", `func shipped(process updateLaunchedProcess) { _ = process.sendUpdateProofGrant }`, "", true},
+		{"shipped_update_proof_endpoint", `func shipped(process updateLaunchedProcess) { _ = process.checkUpdateProofEndpoint }`, "", true},
+		{"shipped_update_health_check", `var proof = checkUpdateHealthProcesses`, "", true},
 		{"shipped_update_exit", `func shipped(s updateStore) { _ = s.proveUpdateExit }`, "", true},
 		{"shipped_update_cold_admission", `func shipped(s updateColdSource) { _ = s.admitUpdateSource }`, "", true},
 		{"shipped_restricted_exit", `func shipped(s updateStore) { _ = s.proveUpdateRestrictedExit }`, "", true},
@@ -1237,7 +1239,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 				"update_context_linux.go":  "package localcell\nfunc WithUpdateOperation() {}\n",
 				"update_log.go":            "package localcell\nfunc (c *Cell) readUpdateLog() {}\n",
 				"update_exit_linux.go":     "package localcell\nfunc (s updateStore) proveUpdateExit() {}\nfunc (s updateStore) proveUpdateRestrictedExit() {}\n",
-				"update_process_linux.go":  "package localcell\nfunc launchUpdateProcess() {}\nfunc (updateLaunchedProcess) verifyUpdateProofPeer() {}\nfunc (updateLaunchedProcess) sendUpdateProofGrant() {}\ntype updateProcessLog struct{}\nfunc (*updateProcessLog) Write(p []byte) (int, error) { return len(p), nil }\n",
+				"update_process_linux.go":  "package localcell\nfunc launchUpdateProcess() {}\nfunc (updateLaunchedProcess) verifyUpdateProofPeer() {}\nfunc (updateLaunchedProcess) sendUpdateProofGrant() {}\nfunc (updateLaunchedProcess) checkUpdateProofEndpoint() {}\ntype updateProcessLog struct{}\nfunc (*updateProcessLog) Write(p []byte) (int, error) { return len(p), nil }\n",
+				"update_health_linux.go":   "package localcell\nfunc checkUpdateHealthProcesses() {}\n",
 				"update_pgconfig.go":       "package localcell\nfunc renderUpdatePGConfig() {}\n",
 				"update_postgres_linux.go": "package localcell\nconst errUpdatePGRecoveryLayout = \"update_postgres_recovery_layout\"\nfunc (s updateStore) startUpdatePostgres() {}\nfunc (s updateStore) removeUpdatePGSettings() {}\n",
 				"update_pgstop_linux.go":   "package localcell\nfunc (s updateStore) stopUpdatePostgres() {}\nfunc (s updateStore) hardAbortUpdatePostgres() {}\n",
@@ -1439,6 +1442,7 @@ func TestUpdateFoundationGuardProbeImport(t *testing.T) {
 		{"order_writer", "shipped.go", "private ", "var launch = private.BuildProgramOrder\n"},
 		{"address_fingerprint", "shipped.go", "private ", "var fingerprint = private.AddressFingerprint\n"},
 		{"launcher_alias", "update_process_linux.go", "private ", ""},
+		{"health_alias", "update_health_linux.go", "private ", ""},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			sources := map[string]string{
@@ -2203,6 +2207,40 @@ func (index updateAbortSourceIndex) reachableObjects(root string, forbidden []st
 		walk(object)
 	}
 	return references, slices.Sorted(maps.Keys(effects)), visited
+}
+
+func TestUpdateHealthProcessReachability(t *testing.T) {
+	const file, root = "update_health_linux.go", "checkUpdateHealthProcesses"
+	const effect = "updateProcessHolds"
+	forbidden := []string{"checkUpdateStore", "checkReadUpdateStore", effect, "RevalidatePair", "RevalidateInstallation", "RevalidateHostSession"}
+	source := admissionReadSources(t)[file]
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, file, source, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, declaration := range parsed.Decls {
+		fn, ok := declaration.(*ast.FuncDecl)
+		if !ok || fn.Recv != nil || fn.Name.Name != root {
+			continue
+		}
+		at := fset.Position(fn.Body.Lbrace).Offset + 1
+		mutant := source[:at] + "\n\t_ = updateProcessHolds(ctx, updateStore{})\n" + source[at:]
+		for _, ending := range []string{"\n", "\r\n"} {
+			files, info := updateAbortTypedSources(t, ".", referencesEnding(map[string]string{file: source}, ending))
+			references, effects := indexUpdateAbortSources(files, info).reachable(root, forbidden)
+			if len(effects) != 0 || !references["processIdentity"] || !references["processWorksIn"] || !references["updateSQLLive"] {
+				t.Fatalf("health process check with %q lost a kernel check or reached forbidden authority %v", ending, effects)
+			}
+			files, info = updateAbortTypedSources(t, ".", referencesEnding(map[string]string{file: mutant}, ending))
+			_, effects = indexUpdateAbortSources(files, info).reachable(root, forbidden)
+			if !slices.Equal(effects, []string{effect}) {
+				t.Fatalf("health process check with %q reached %v, want only %s", ending, effects, effect)
+			}
+		}
+		return
+	}
+	t.Fatalf("cannot find %s in %s", root, file)
 }
 
 func TestUpdateAbortStagingReachability(t *testing.T) {

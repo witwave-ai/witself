@@ -556,6 +556,27 @@ func TestFileIdentitySourceContract(t *testing.T) {
 			t.Fatal("update grant must pass its own binding to the peer verifier")
 		}
 	})
+	t.Run("update_endpoint_forwarding", func(t *testing.T) {
+		const forwarding = `return line.VerifyEndpoint(ctx, func(dev, ino uint64) bool {
+		return p.verifyUpdateProofPeer(binding, dev, ino)
+	})`
+		check := func(source string) bool {
+			source = strings.ReplaceAll(source, "\r\n", "\n")
+			_, body, _ := strings.Cut(source, "func (p updateLaunchedProcess) checkUpdateProofEndpoint(")
+			body, _, _ = strings.Cut(body, "\n}\n")
+			return strings.Count(body, forwarding) == 1
+		}
+		source := strings.ReplaceAll(string(sources["update_process_linux.go"]), "\r\n", "\n")
+		mutant := strings.Replace(source, forwarding, strings.Replace(forwarding, "(binding,", "(p.proofBinding,", 1), 1)
+		for _, ending := range []string{"\n", "\r\n"} {
+			if !check(strings.ReplaceAll(source, "\n", ending)) {
+				t.Fatalf("update endpoint with %q must pass its own binding argument to the peer verifier", ending)
+			}
+			if check(strings.ReplaceAll(mutant, "\n", ending)) {
+				t.Fatalf("update endpoint with %q accepted forwarding the saved launch binding", ending)
+			}
+		}
+	})
 	_, inventory := fileIdentityInventory(sources, fileIdentityExpected)
 	problems := append(inventory, fileIdentityPinnedSites(sources, fileIdentitySites)...)
 	for _, problem := range problems {

@@ -166,8 +166,6 @@ func Run(ctx context.Context, declaredRole string, request Request) Outcome {
 	}
 	delivery, cancelDelivery := context.WithDeadline(ctx, request.Deadline)
 	defer cancelDelivery()
-	delivery, cancel := context.WithTimeout(delivery, updateProbeTimeout)
-	defer cancel()
 
 	grant, err := channel.TakeGrant(delivery)
 	if err != nil || delivery.Err() != nil || !time.Now().Before(grant.Expires) ||
@@ -176,6 +174,8 @@ func Run(ctx context.Context, declaredRole string, request Request) Outcome {
 	}
 	delivery, cancelGrant := context.WithDeadline(delivery, grant.Expires)
 	defer cancelGrant()
+	delivery, cancel := context.WithTimeout(delivery, updateProbeTimeout)
+	defer cancel()
 
 	return runUpdateProbe(ctx, delivery, request, grant)
 }

@@ -16,7 +16,7 @@ bytes crypto/sha256 encoding/base64 encoding/json github.com/witwave-ai/witself/
 // The switch gate is private to the coordinator's unused driver.
 var updateProbeSwitchNames = strings.Fields(`
 NewSwitchGate SwitchGate switchGate errSwitchProof SwitchPublication SwitchUnproved SwitchNotReplaced SwitchReplaced nextSwitch
-SwitchNext SwitchStopHere SwitchGiveUp SwitchCommit SwitchForward SwitchHold SwitchProof Resolve Abandon checkSwitchHolds
+SwitchNext SwitchStopHere SwitchGiveUp SwitchCommit SwitchForward SwitchHold SwitchProof Resolve Abandon Release
 `)
 
 var updateProbeSwitchLinuxImports = strings.Fields(`
@@ -76,7 +76,7 @@ syscall.Exec syscall.Syscall syscall.Syscall6 syscall.Syscall9 syscall.Syscall12
 golang.org/x/sys/unix.Syscall golang.org/x/sys/unix.Syscall6 golang.org/x/sys/unix.RawSyscall golang.org/x/sys/unix.RawSyscall6 golang.org/x/sys/unix.SyscallNoError golang.org/x/sys/unix.RawSyscallNoError
 golang.org/x/sys/unix.PidfdOpen golang.org/x/sys/unix.PidfdSendSignal golang.org/x/sys/unix.GetsockoptUcred
 golang.org/x/sys/unix.Kill syscall.Kill golang.org/x/sys/unix.Ppoll
-(*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant
+(*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).VerifyEndpoint
 net.Dial net.DialTimeout net.DialUnix (*net.Dialer).Dial (*net.Dialer).DialContext net.Listen net.ListenUnix net.ListenUnixgram net.ListenPacket (*net.ListenConfig).Listen
 net/http.ListenAndServeTLS net/http.ServeTLS (*net/http.Server).ListenAndServeTLS (*net/http.Server).ServeTLS
 golang.org/x/sys/unix.OpenTree golang.org/x/sys/unix.NameToHandleAt golang.org/x/sys/unix.OpenByHandleAt golang.org/x/sys/unix.Syscall9
@@ -1143,11 +1143,14 @@ update_helper_entry_linux.go
 	DispatchUpdateProcessHelper runUpdateProcessHelper
 update_helper_entry_other.go
 	import context
+update_health_linux.go
+	import bytes context github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os path/filepath time
 update_private_pg_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update maps os reflect slices strconv strings
 	(updateStore).updatePrivatePGOrigin (*Cell).processSurvey (*processSurvey).isUpdatePostgres (*processSurvey).look (updateStore).checkUpdateAttemptPreparation x2 (updateStore).withUpdateOperation compareUpdateExitExpectations isUpdatePGPermitRole x2 os.ReadFile readUpdatePermits updateAttemptExpectations updateOperation updatePGPermitRole updateProcessHolds x2 updateTxnScan
 update_process_linux.go
 	import context crypto/sha256 encoding/hex encoding/json github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os os/exec path/filepath runtime strconv strings syscall unicode/utf8
+	(updateLaunchedProcess).checkUpdateProofEndpoint (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).VerifyEndpoint
 	(updateLaunchedProcess).sendUpdateProofGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant
 	(updateLaunchedProcess).verifyUpdateProofPeer os.ReadFile
 	(*updateProcessLog).Write (*os.File).Write
