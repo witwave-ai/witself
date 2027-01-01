@@ -3,6 +3,7 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -94,11 +96,16 @@ type realStageTargetFixture struct {
 
 func newRealStageTargetFixture(t *testing.T) realStageTargetFixture {
 	t.Helper()
+	return realStageTargetWithRow(t, false)
+}
+
+func realStageTargetWithRow(t *testing.T, staged bool) realStageTargetFixture {
+	t.Helper()
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	c := newCommandUpdateTestCell(t, commandAuthorityFirst)
 	clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
 	input := newSignedUpdateSwitchFixture(t)
-	stageSignedUpdateSwitch(t, c.cfg.Root, clock, input, false)
+	stageSignedUpdateSwitch(t, c.cfg.Root, clock, input, staged)
 	manifest, err := trust.ParseComponentSet(input.target.Document)
 	updateHoldCheck(t, err)
 	digest := update.Digest(input.target.Document)
@@ -709,5 +716,305 @@ func TestRealStageTargetResumesCuts(t *testing.T) {
 				t.Fatal("later operation left a staging ticket or mark")
 			}
 		})
+	}
+}
+
+func TestCopyAndStageCandidate(t *testing.T) {
+	for _, name := range []string{"new-sealed", "new-unsealed", "standing", "unexplained-name", "room", "existing-room", "proved-with-error"} {
+		t.Run(name, func(t *testing.T) {
+			standing := name == "standing"
+			f := realStageTargetWithRow(t, standing)
+			prepareCopyStageColdSource(t, f.cell)
+			work, operation, _, _, _ := updateCancellationContexts(t)
+			tree := f.cell.path("payload", f.generation)
+			var oldTree os.FileInfo
+			var leftovers []string
+			var pending string
+			switch name {
+			case "new-sealed", "new-unsealed":
+				leftovers = append(leftovers, seedCopyStageIntroduction(work, operation, t, f))
+				file, err := os.Open(tree)
+				updateHoldCheck(t, err)
+				// Keep the old directory open so its inode cannot be reused.
+				t.Cleanup(func() { updateHoldCheck(t, file.Close()) })
+				oldTree, err = file.Stat()
+				updateHoldCheck(t, err)
+				if oldTree.Mode().Perm() != 0o500 {
+					t.Fatal("the earlier holder did not leave a sealed tree")
+				}
+				if name == "new-unsealed" {
+					updateHoldCheck(t, os.Chmod(tree, 0o700))
+				}
+				fallthrough
+			case "standing":
+				leftovers = append(leftovers, seedCopyStageLeftovers(operation, t, f)...)
+			case "room", "existing-room":
+				_, pending = seedCopyStageClaim(operation, t, f, "partial claim", true)
+			}
+
+			withCopiedStageTarget(work, operation, t, f, func(session trust.UpdateSession, local port.Local, req run.StageTargetRequest, copied commandCopyFixture) {
+				journal := f.cell.path("payload", "handoff.json")
+				state := f.cell.path("trust", "trust-state.json")
+				beforeJournal := updateEventTestRead(t, journal)
+				beforeTrust := updateEventTestRead(t, state)
+				anchor := req.Anchor
+				req.Anchor = trust.HandoffAnchor{}
+				req.Stage.CheckRoom = nil
+				marked := errors.New("composed stage refusal")
+				var measurements, roomCalls int
+				measure := session.MeasureUpdateStage
+				session.MeasureUpdateStage = func(ctx context.Context, observed trust.UpdateObservation, input trust.UpdateStageMeasurementRequest) (trust.UpdateStageMeasurement, error) {
+					measurements++
+					if ctx != work || !reflect.DeepEqual(observed, req.First) || input.Anchor != anchor {
+						t.Fatal("stage measurement did not use WORK, the first observation and the accepted anchor")
+					}
+					if len(input.Members) != 0 {
+						t.Fatal("stage measurement did not use the post-sweep claims census")
+					}
+					return measure(ctx, observed, input)
+				}
+				switch name {
+				case "unexplained-name":
+					updateHoldCheck(t, os.WriteFile(f.cell.path("payload", "foreign"), []byte("unexplained"), 0o600))
+				case "room", "existing-room":
+					if name == "existing-room" {
+						req.Stage.CheckRoom = func() error { return nil }
+					}
+					local.CheckSweptRoom = func(ctx context.Context, _ func(context.Context, uint64) (uint64, uint64, error)) error {
+						roomCalls++
+						if ctx != work {
+							t.Fatal("the room check did not receive WORK")
+						}
+						stageClaimTestAbsent(t, pending)
+						return marked
+					}
+				case "proved-with-error":
+					publish := session.PublishStage
+					session.PublishStage = func(observed trust.UpdateObservation, anchor trust.HandoffAnchor, read func() (map[string]update.StageMember, error)) (trust.UpdateSwitchResult, error) {
+						result, err := publish(observed, anchor, read)
+						updateHoldCheck(t, err)
+						return result, marked
+					}
+				}
+
+				result, err := run.StageCandidate(work, session, local, req)
+				log := updateLogObserve(t, f.cell)
+				switch name {
+				case "unexplained-name", "room", "existing-room":
+					if name != "unexplained-name" && (roomCalls != 1 || err != marked) {
+						t.Fatalf("stage did not stop at the swept room check: calls %d, error %v", roomCalls, err)
+					}
+					if len(log.lines) != 9 || log.tornTail {
+						t.Fatal("refused staging did not leave exactly nine complete progress lines")
+					}
+					if name == "unexplained-name" && err != trust.ReasonStateInvalid {
+						t.Fatalf("the staging census did not refuse the unexplained payload name: %v", err)
+					}
+					assertCommandCopyAbsent(t, tree)
+				case "proved-with-error":
+					if err != marked || result.Publication.Outcome != trust.UpdateSwitchReplaced || result.AlreadyStaged || result.Generation.Name != f.generation {
+						t.Fatal("stage lost the proved replacement or its error")
+					}
+					if len(log.lines) != 9 || log.tornTail {
+						t.Fatal("a proved S with an error did not stop at nine complete progress lines")
+					}
+				default:
+					updateHoldCheck(t, err)
+					if measurements != 1 || result.AlreadyStaged != standing || result.Generation.Name != f.generation ||
+						!standing && result.Publication.Outcome != trust.UpdateSwitchReplaced {
+						t.Fatal("stage did not measure once and return the expected staged generation")
+					}
+					assertCopyStageEvent(work, t, f.cell, copied, log)
+					for _, path := range leftovers {
+						assertCommandCopyAbsent(t, path)
+					}
+					tickets, err := os.ReadDir(f.cell.path("journal", "updates", "tickets"))
+					updateHoldCheck(t, err)
+					if len(tickets) != 0 {
+						t.Fatal("staging left a deletion ticket or mark")
+					}
+					info, err := os.Lstat(tree)
+					updateHoldCheck(t, err)
+					if !info.IsDir() || info.Mode().Perm() != 0o500 || oldTree != nil && os.SameFile(info, oldTree) {
+						t.Fatal("staging did not leave the expected sealed target tree")
+					}
+				}
+
+				if standing || name == "unexplained-name" || name == "room" || name == "existing-room" {
+					if !bytes.Equal(beforeJournal, updateEventTestRead(t, journal)) || !bytes.Equal(beforeTrust, updateEventTestRead(t, state)) {
+						t.Fatal("staging changed the handoff journal or trust record")
+					}
+				}
+				if err == nil || name == "proved-with-error" {
+					observed, err := session.Observe()
+					updateHoldCheck(t, err)
+					if row := observed.Journal.Generations[f.generation]; row.State != "staged" || row.StagingAnchor != anchor {
+						t.Fatal("the handoff journal did not retain S with the accepted target anchor")
+					}
+					generation, err := trust.LoadGeneration(f.cell.cfg.Root, f.generation)
+					updateHoldCheck(t, err)
+					updateHoldCheck(t, trust.RecheckGeneration(f.cell.cfg.Root, generation))
+				}
+			})
+		})
+	}
+}
+
+func prepareCopyStageColdSource(t *testing.T, c *Cell) {
+	t.Helper()
+	t.Setenv("DSH_HOME", t.TempDir())
+	updateHoldCheck(t, c.layout())
+	updateHoldCheck(t, os.Mkdir(c.path("service"), 0o700))
+	updateHoldCheck(t, writeAtomic(c.path("service", "boot.json"), serviceBootRecord{commandAuthorityFirst, updateStoppedEarlierBoot}, nil))
+	m, err := readManifest(t.Context(), c.cfg.Root)
+	updateHoldCheck(t, err)
+	m.PostgreSQLVersion = "16.7"
+	updateHoldCheck(t, c.makePassword())
+	updateHoldCheck(t, c.makePrincipalPasswords(t.Context(), m))
+	writeUpdateBarrierPG(t, c)
+	writeColdAdmissionControl(t, c, coldAdmissionBounds[:])
+	updateHoldCheck(t, writeAtomic(c.path("manifest.json"), m, nil))
+}
+
+func withCopiedStageTarget(work, operation context.Context, t *testing.T, f realStageTargetFixture,
+	use func(trust.UpdateSession, port.Local, run.StageTargetRequest, commandCopyFixture)) {
+	t.Helper()
+	c := f.cell
+	marker, err := trust.HoldInstallation(work, c.cfg.Root)
+	updateHoldCheck(t, err)
+	defer func() { updateHoldCheck(t, marker.Close()) }()
+	pair, err := c.HoldUpdate(work)
+	updateHoldCheck(t, err)
+	defer func() { updateHoldCheck(t, pair.Close()) }()
+	updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		req := readSignedUpdateStage(t, session, f.directory, f.input, f.clock, "", 0)
+		return c.withUpdateStore(operation, pair, marker, session.HostSession, "", func(scope *updateCommandScope) error {
+			copied := prepareCommandCopyFixture(t, c, scope, func(input *updatePreparationInput) {
+				input.Target, input.Generation = f.target, f.generation
+				input.plan.TargetAnchor = updatePlanAnchor(req.Anchor)
+				input.Entry = input.plan.TargetMember.EntryIdentity(input.Generation, input.plan.TargetAnchor.Document)
+			})
+			req.Stage.Operation, req.Stage.Maintenance = copied.input.OperationID, uint64(copied.input.Initial.Counter)
+			local := port.Local{
+				ReadClaims:         scope.readCommandClaims,
+				WriteStageClaim:    scope.writeCommandStageClaim,
+				IssueStageTicket:   scope.issueCommandStageTicket,
+				SettleStageTicket:  scope.settleCommandStageTicket,
+				SweepStageRecord:   scope.sweepCommandStageRecord,
+				ConsumeStageClaim:  scope.consumeCommandStageClaim,
+				AdvanceStageTicket: scope.advanceCommandStageTicket,
+				StartCopy:          scope.startCommandCopy,
+				CheckCopyRoom:      scope.checkCommandCopyRoom,
+				CopyCold:           scope.copyCommandCold,
+				CheckStageRoom:     scope.checkCommandStageRoom,
+				CheckSweptRoom:     scope.checkCommandSweptRoom,
+				FinishCopy:         scope.finishCommandCopy,
+				CheckMigrationRoom: scope.checkCommandMigrationRoom,
+				CheckColdSource:    scope.recheckCommandSource,
+			}
+			// The copy fixture binds the working reserve. StageCandidate measures the real tree after the sweep.
+			updateHoldCheck(t, run.CopySource(work, local, func(context.Context, uint64, bool) (uint64, uint64, error) {
+				return 0, 0, nil
+			}))
+			use(session, local, req, copied)
+			return nil
+		})
+	}))
+}
+
+func seedCopyStageIntroduction(work, operation context.Context, t *testing.T, f realStageTargetFixture) string {
+	t.Helper()
+	stopped := errors.New("older holder stopped before S")
+	var path string
+	err := f.withOperation(operation, t, nil, func(session trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+		session.PublishStage = func(trust.UpdateObservation, trust.HandoffAnchor, func() (map[string]update.StageMember, error)) (trust.UpdateSwitchResult, error) {
+			return trust.UpdateSwitchResult{}, stopped
+		}
+		result, err := run.StageTarget(work, session, local, req)
+		if err != stopped || result.Generation.Name != f.generation {
+			t.Fatalf("older operation did not introduce the target before the cut: %v", err)
+		}
+		path = stageClaimTestFile(*store, update.StageClaim{Operation: req.Stage.Operation, Location: update.StageIntroduced})
+		return nil
+	})
+	updateHoldCheck(t, err)
+	return path
+}
+
+func seedCopyStageClaim(operation context.Context, t *testing.T, f realStageTargetFixture, label string, partial bool) (update.StageClaim, string) {
+	t.Helper()
+	target := f.target
+	target.ManifestDigest = update.Digest([]byte(label))
+	generation := fmt.Sprintf("%s-%d-%s", target.Channel, target.Sequence, target.ManifestDigest[:16])
+	var claim update.StageClaim
+	var path string
+	updateHoldCheck(t, f.withTargetOperation(operation, t, target, generation, nil,
+		func(_ trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+			if _, exists := req.First.Journal.Generations[generation]; exists {
+				t.Fatal("the older staging fixture has a journal row")
+			}
+			claim = update.StageClaim{Installation: store.scope.InstallationID, Operation: store.operation,
+				Maintenance: uint64(store.issued), Generation: generation, Document: target.ManifestDigest, Location: update.StageBuilder}
+			path = stageClaimTestFile(*store, claim)
+			if !partial {
+				return local.WriteStageClaim(operation, claim)
+			}
+			dir := filepath.Dir(path)
+			updateHoldCheck(t, os.Mkdir(dir, 0o700))
+			file, err := createPrivateTemp(dir)
+			updateHoldCheck(t, err)
+			path = file.Name()
+			raw, err := json.Marshal(claim)
+			updateHoldCheck(t, err)
+			_, err = file.Write(raw[:len(raw)/2])
+			return errors.Join(err, file.Close())
+		}))
+	return claim, path
+}
+
+func seedCopyStageLeftovers(operation context.Context, t *testing.T, f realStageTargetFixture) []string {
+	t.Helper()
+	c := f.cell
+	builder, tree := seedRealStageTargetBuilder(operation, t, f)
+	_, empty := seedCopyStageClaim(operation, t, f, "empty claim", false)
+	_, partial := seedCopyStageClaim(operation, t, f, "partial claim", true)
+	removed := []string{tree, c.path("journal", "updates", builder.Operation, "claims", "builder.json"), empty, partial}
+	tickets := c.path("journal", "updates", "tickets")
+	updateHoldCheck(t, os.Mkdir(tickets, 0o700))
+	for i, phase := range []string{"before-consumption", "absence-marked", "consumed"} {
+		claim, claimPath := seedCopyStageClaim(operation, t, f, phase, false)
+		removed = append(removed, claimPath)
+		updateHoldCheck(t, f.withOperation(operation, t, nil,
+			func(_ trust.UpdateSession, _ *updateStore, _ port.Local, req run.StageTargetRequest) error {
+				id := "update_" + []string{"aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "cccccccccccccccc"}[i]
+				ticket := update.StageTicket{ID: id, Operation: req.Stage.Operation, Digest: update.Digest([]byte(phase)), Claims: []update.StageClaim{claim}}
+				for _, prefix := range []string{"ticket", "absent", "consumed"}[:i+1] {
+					path := filepath.Join(tickets, prefix+"-"+id+".json")
+					stageClaimTestWriteJSON(t, path, ticket)
+					removed = append(removed, path)
+				}
+				if phase == "consumed" {
+					return os.Remove(claimPath)
+				}
+				return nil
+			}))
+	}
+	return removed
+}
+
+func assertCopyStageEvent(work context.Context, t *testing.T, c *Cell, copied commandCopyFixture, log updateLog) {
+	t.Helper()
+	if len(log.lines) != 10 || log.tornTail {
+		t.Fatal("staging did not leave exactly ten complete progress lines")
+	}
+	seen, err := c.observeUpdateProgress(work, log, copied.subject)
+	updateHoldCheck(t, err)
+	var proof updateProgressProof
+	_, err = readUpdateProgressRecord(work, filepath.Join(copied.dir, updateProgressName("proof", 10)), &proof)
+	updateHoldCheck(t, err)
+	witness := updateEventTestRead(t, filepath.Join(copied.dir, "copy", "witness.json"))
+	wantBody := fmt.Sprintf(`{"version":1,"witness":"%s"}`, update.Digest(witness))
+	if seen.progress.head.revision != 10 || proof.Event != seen.progress.head.id || proof.Kind != "copy-witness" || string(proof.Body) != wantBody {
+		t.Fatal("event ten did not identify the durable copy witness")
 	}
 }
