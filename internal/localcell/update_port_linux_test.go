@@ -625,6 +625,35 @@ func TestCommandUpdateReadTargetVersions(t *testing.T) {
 	}))
 }
 
+func TestCommandUpdateReadSwitch(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		var saved port.Recovery
+		updateHoldCheck(t, c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			saved = local.Recovery
+			checkAbsentUpdateReadSwitch(ctx, t, saved)
+			return nil
+		}))
+		got, err := saved.ReadSwitch(ctx, port.Subject{})
+		switchTestRefused(t, got, err, update.ReasonLockLost, errUpdateCommandUnavailable)
+		return nil
+	}))
+}
+
+func checkAbsentUpdateReadSwitch(ctx context.Context, t *testing.T, recovery port.Recovery) {
+	t.Helper()
+	if recovery.ReadSwitch == nil {
+		t.Fatal("recovery port has no switch reader")
+	}
+	got, err := recovery.ReadSwitch(ctx, port.Subject{})
+	switchTestRefused(t, got, err, update.ReasonRecordsNotReadable, errUpdatePartialState)
+	if prefix, err := recovery.ReadPrefix(ctx); err != nil || !prefix.Absent {
+		t.Fatalf("prefix reader did not report absence after the switch refusal: %v", err)
+	}
+}
+
 func TestCommandUpdateNormalize(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	t.Setenv("DSH_HOME", t.TempDir())
@@ -651,14 +680,6 @@ func TestCommandUpdateNormalize(t *testing.T) {
 			subject := port.Subject{ID: prep.OperationID, Generation: prep.Fence.Generation}
 			if got.Subject != subject || got.Fence != update.NextFenceAbsent || got.Changed {
 				t.Fatal("command port did not read the prepared opening")
-			}
-			if local.ReadSwitch == nil {
-				t.Fatal("command port has no switch reader")
-			}
-			switchImage, err := local.ReadSwitch(ctx, port.Subject{})
-			updateHoldCheck(t, err)
-			if switchImage.Subject != subject {
-				t.Fatal("command switch reader did not report the prepared subject")
 			}
 			for range 2 {
 				got, err = local.Normalize(ctx, subject)

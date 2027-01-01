@@ -182,7 +182,6 @@ type Round struct {
 // Local provides the local observations and effects scoped to one command callback.
 type Local struct {
 	Recovery
-	ReadSwitch         func(context.Context, Subject) (Switch, error)
 	ReadFinal          func(context.Context) (Final, error)
 	ReadClaims         func(context.Context) (map[string]update.StageMember, error)
 	ReadVolume         func(context.Context) (Volume, error)

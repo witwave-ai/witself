@@ -64,7 +64,7 @@ func TestPortLocalDeclarations(t *testing.T) {
 			"Resolve func(update.SwitchMoment, Published) Direction", "Abandon func() Direction",
 			"AppendCommit func(context.Context, func(Switch) (update.HandoffSelection, error)) (Shortage, error)", "Release func(context.Context) error"},
 		"Local": {"struct", "Recovery",
-			"ReadSwitch func(context.Context, Subject) (Switch, error)", "ReadFinal func(context.Context) (Final, error)",
+			"ReadFinal func(context.Context) (Final, error)",
 			"ReadClaims func(context.Context) (map[string]update.StageMember, error)",
 			"ReadVolume func(context.Context) (Volume, error)", "ReadSource func(context.Context, Source) (Layouts, error)",
 			"WriteStageClaim func(context.Context, update.StageClaim) error",

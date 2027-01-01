@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
 
@@ -11,7 +12,7 @@ import (
 // with operation so its checks can finish after the command's work has ended.
 func Reconcile(operation context.Context, local port.Local, session trust.UpdateSession) (Reconciled, error) {
 	var targetErr error
-	calls, observeClosed := commandForwardCalls(local, session, func(ctx context.Context) (ProgramLines, error) {
+	calls, observeClosed := commandForwardCalls(local, session, update.NextCommand, func(ctx context.Context) (ProgramLines, error) {
 		lines, err := local.ReadTargetVersions(ctx)
 		return ProgramLines(lines), err
 	}, &targetErr)

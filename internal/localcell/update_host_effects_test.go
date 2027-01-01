@@ -53,10 +53,6 @@ var hostEffectRefusals = []hostEffectCheck{
 	{hostEffectName{"update_copy_port_linux.go", "copyCommandCold"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_copy_port_linux.go", "finishCommandCopy"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_copy_port_linux.go", "startCommandCopy"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
-	{hostEffectName{updateDiscardFile, "backOutCommandAbort"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
-	{hostEffectName{updateDiscardFile, "decideCommandAbort"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
-	{hostEffectName{updateDiscardFile, "readCommandSwitch"}, "s.store.heldByStartingHost()", "port.Switch{}, errUpdateStartingHost"},
-	{hostEffectName{updateDiscardFile, "releaseCommandAbort"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_health_linux.go", "withUpdateHealth"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_log.go", "acknowledgeUpdateMaintenance"}, "s.heldByStartingHost()", "updateFenceAcknowledgment{}, errUpdateStartingHost"},
 	{hostEffectName{"update_log.go", "openUpdateLog"}, "s.heldByStartingHost()", "updateLog{}, errUpdateStartingHost"},
@@ -269,7 +265,7 @@ var hostEffectOpenByFile = map[string]string{
 		removeUpdatePGSettings
 	`,
 	"update_prefix_linux.go":     "readUpdateOpening normalizeCommandOpening settleCommandOpening",
-	updateDiscardFile:            "readCommandSwitchPreparation withCommandAbortStep selectCommandSwitch",
+	updateDiscardFile:            "decideCommandAbort backOutCommandAbort releaseCommandAbort withCommandAbortStep selectCommandSwitch readCommandSwitch readCommandSwitchPreparation",
 	updateForwardSourceFile:      "forwardCommandUpdate appendCommandSwitchCommit departCommandPostgres readCommandSelection readCommandForwardRoom releaseCommandForwardRoom",
 	updateStatusSourceFile:       "readUpdateStatusRecords",
 	"update_private_pg_linux.go": "updatePrivatePGOrigin updatePrivatePGLaunchedHere",
@@ -406,11 +402,9 @@ var hostEffectProofCallers = map[hostEffectName]string{
 }
 
 var hostEffectCommandAssembly = hostEffectName{"update_port_linux.go", "WithCommandUpdate"}
-var hostEffectStartingAssembly = hostEffectName{updateStartingHoldFile, "WithStartingUpdate"}
 
 var hostEffectCommandMembers = map[string]bool{
-	"readUpdateSource": true, "admitUpdateCold": true, "reapCommandPreparations": true, "readCommandRoom": true, "readCommandSwitch": true,
-	"decideCommandAbort": true, "backOutCommandAbort": true, "releaseCommandAbort": true,
+	"readUpdateSource": true, "admitUpdateCold": true, "reapCommandPreparations": true, "readCommandRoom": true,
 	"prepareCommandUpdate": true, "openCommandUpdate": true, "beginCommandUpdate": true, "quiesceCommandUpdate": true,
 	"startCommandCopy": true, "copyCommandCold": true, "finishCommandCopy": true,
 	"startCommandCandidate": true, "migrateCommandCandidate": true, "proveCommandCandidate": true,
@@ -484,10 +478,9 @@ func hostEffectCarriers(files map[string]*ast.File) map[string]bool {
 }
 
 type hostEffectReference struct {
-	name       string
-	pos        token.Pos
-	call       *ast.CallExpr
-	portMember bool
+	name string
+	pos  token.Pos
+	call *ast.CallExpr
 }
 
 type hostEffectBody struct {
@@ -496,14 +489,14 @@ type hostEffectBody struct {
 	appends            int
 }
 
-func scanHostEffectBody(body ast.Node, tracked, carriers map[string]bool, portMembers map[*ast.Ident]bool) hostEffectBody {
+func scanHostEffectBody(body ast.Node, tracked, carriers map[string]bool) hostEffectBody {
 	var got hostEffectBody
 	calls := map[ast.Expr]*ast.CallExpr{}
 	add := func(name *ast.Ident, use ast.Expr) {
 		if !tracked[name.Name] {
 			return
 		}
-		got.refs = append(got.refs, hostEffectReference{name.Name, use.Pos(), calls[use], portMembers[name]})
+		got.refs = append(got.refs, hostEffectReference{name.Name, use.Pos(), calls[use]})
 		if name.Name == "newUpdateStore" || hostEffectJournalWriters[name.Name] || hostEffectRecordWriters[name.Name] {
 			got.store = true
 		}
@@ -637,8 +630,7 @@ func (r *hostEffectReview) checkReference(owner hostEffectName, ref hostEffectRe
 		}
 	case (target == hostEffectLimited || target == hostEffectRefused) && class == "":
 		commandMember := owner == hostEffectCommandAssembly && hostEffectCommandMembers[ref.name]
-		startingMember := owner == hostEffectStartingAssembly && ref.portMember
-		if !commandMember && !startingMember {
+		if !commandMember {
 			r.record(owner, fmt.Sprintf("unclassified use of %s", ref.name))
 		}
 	case ref.name == "heldByStartingHost" && class != hostEffectLimited && class != hostEffectRefused:
@@ -730,8 +722,7 @@ func hostEffectViolations(sources map[string]string, extraOpen hostEffectName) [
 				owner := hostEffectName{fileName, decl.Name.Name}
 				body := hostEffectBody{}
 				if decl.Body != nil {
-					portMembers := updateCommandAbortEntries("internal/localcell/"+fileName, "(*Cell)."+decl.Name.Name, decl)
-					body = scanHostEffectBody(decl.Body, tracked, carriers, portMembers)
+					body = scanHostEffectBody(decl.Body, tracked, carriers)
 				}
 				carries := hostEffectNamesCarrier(decl.Type, carriers) ||
 					decl.Recv != nil && hostEffectNamesCarrier(decl.Recv, carriers)
@@ -768,7 +759,7 @@ func hostEffectViolations(sources map[string]string, extraOpen hostEffectName) [
 				for _, raw := range decl.Specs {
 					spec := raw.(*ast.ValueSpec)
 					owner := hostEffectName{fileName, spec.Names[0].Name}
-					body := scanHostEffectBody(spec, tracked, carriers, nil)
+					body := scanHostEffectBody(spec, tracked, carriers)
 					if body.store || body.carrierFunc || spec.Type != nil && hostEffectNamesCarrier(spec.Type, carriers) {
 						review.record(owner, "package variable carries the update store")
 						continue
@@ -860,18 +851,9 @@ func (s updateStore) hostEffectProofCaller(ctx context.Context, start updatePGSt
 		{name: "migration_coordinator_check", file: "update_migrate_linux.go",
 			before:  "\tif s.heldByStartingHost() {\n\t\treturn updateMigrationProofLogin{}, errUpdateStartingHost\n\t}\n",
 			failure: "update_migrate_linux.go:runUpdateMigration: first statement must be"},
-		{name: "command_switch_check", file: updateDiscardFile,
-			before:  "\tif s.store.heldByStartingHost() {\n\t\treturn port.Switch{}, errUpdateStartingHost\n\t}\n",
-			failure: updateDiscardFile + ":readCommandSwitch: first statement must be"},
 		{name: "candidate_switch_check", file: updateSwitchPortSourceFile,
 			before:  "\tif s.store.heldByStartingHost() {\n\t\treturn errUpdateStartingHost\n\t}\n",
 			failure: updateSwitchPortSourceFile + ":proveCommandCandidate: first statement must be"},
-		{name: "starting_abort_call", file: updateStartingHoldFile, before: "\t\treturn use(port.Recovery{",
-			after:   "\t\t_ = scope.decideCommandAbort(ctx, port.Subject{}, nil)\n\t\treturn use(port.Recovery{",
-			failure: updateStartingHoldFile + ":WithStartingUpdate: unclassified use of decideCommandAbort"},
-		{name: "starting_abort_other_field", file: updateStartingHoldFile,
-			before: "DecideAbort:         scope.decideCommandAbort", after: "DecideAbort:         scope.backOutCommandAbort",
-			failure: updateStartingHoldFile + ":WithStartingUpdate: unclassified use of backOutCommandAbort"},
 		{name: "progress_any_17_or_18", file: "update_progress.go",
 			before:  "event.link.revision != 17 && event.link.revision != 18 && s.heldByStartingHost()",
 			after:   "(event.link.revision != 17 || event.link.revision != 18) && s.heldByStartingHost()",

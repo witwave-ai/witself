@@ -32,8 +32,9 @@ type Versions struct {
 	PostgreSQL, Server, Worker string
 }
 
-// Recovery provides the shared prefix reader, opening settlement, physical facts
-// and the forward, abort and closing steps for a command and for a starting host.
+// Recovery provides the readings, opening settlement, and forward, abort and
+// closing steps shared by a command and a starting host. A host may record an
+// abort and complete disposal under its starting hold.
 type Recovery struct {
 	ReadPrefix func(context.Context) (Prefix, error)
 	// Normalize reads with a zero subject or performs one due normalization
@@ -71,4 +72,6 @@ type Recovery struct {
 	DecideAbort         func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
 	BackOut             func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
 	DisposeAbortReserve func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
+	// ReadSwitch reads the saved switch image without making effects.
+	ReadSwitch func(context.Context, Subject) (Switch, error)
 }

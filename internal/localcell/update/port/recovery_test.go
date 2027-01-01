@@ -20,6 +20,7 @@ func TestPortRecoveryDeclarations(t *testing.T) {
 			"ReadTargetVersions func(context.Context) (Versions, error)", "UseTarget func(context.Context, Target) error",
 			"DecideAbort func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error",
 			"BackOut func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error",
-			"DisposeAbortReserve func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error"},
+			"DisposeAbortReserve func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error",
+			"ReadSwitch func(context.Context, Subject) (Switch, error)"},
 	})
 }

@@ -733,12 +733,14 @@ func updateStatusNameReference(path, owner, name string) bool {
 func updateDiscardRunReference(path, owner, name string) bool {
 	switch {
 	case path == updateRunForwardLinux && owner == "FinishCommitted":
-		return name == "UpdateSession"
+		return name == "UpdateSession" || name == "NextCommand"
 	case path == updateRunForwardLinux && owner == "commandForwardCalls":
 		return slices.Contains([]string{"UpdateSession", "UpdateHandoffSettlement", "SettledHandoff", "ObserveNames",
-			"ReadUpdateSelection", "ProjectEntry", "ProjectBinding", "Selection", "NextFacts", "NextOtherSelection", "NextCommit", "NextExact", "NextCommand"}, name)
+			"ReadUpdateSelection", "ProjectEntry", "ProjectBinding", "Selection", "NextAsker", "NextFacts", "NextOtherSelection", "NextCommit", "NextExact", "NextCommand"}, name)
 	case path == updateRunReconcileLinux && owner == "Reconcile":
-		return name == "UpdateSession"
+		return name == "UpdateSession" || name == "NextCommand"
+	case path == updateRunStartLinux && owner == "RecoverStart":
+		return slices.Contains([]string{"UpdateSession", "SettleHandoff", "ObserveNames", "ReadUpdateSelection", "UpdateSelectionInput"}, name)
 	case path == updateRunFinishFile && owner == "Finish":
 		return slices.Contains([]string{"UpdateSession", "LookIdleNames", "ReadUpdateSelection", "NextOperation", "NextClosedAbort", "NextClosedForward"}, name)
 	case path == updateRunResultFile && owner == "finalReadings":
@@ -867,6 +869,12 @@ func updateNextForwardReference(path, owner, name string) bool {
 			"NextUntouched", "NextPrestaged", "NextStaged", "NextDiscarded", "NextRecordAbort", "NextEndRestricted", "NextEndPrivatePG",
 			"NextPublishDisposal", "NextRemoveCandidate", "NextSyncDisposal", "NextCompleteDisposal", "NextSettleRemainder",
 			"NextDisposeReserve", "NextWriteEntry", "NextWriteBinding", "NextPublishAbortTerminal", "NextRemoveFence"}, name)
+	case path == updateRunStartFile && owner == "canContinueStart":
+		return slices.Contains([]string{"NextExact", "NextAbsent", "NextFenceAbsent", "NextNoOperation", "NextTornOpener"}, name)
+	case path == updateRunStartFile && owner == "recoveryWhileWorking":
+		return name == "NextFacts"
+	case path == updateRunStartLinux && owner == "RecoverStart":
+		return name == "NextHost"
 	default:
 		return false
 	}
@@ -1020,7 +1028,7 @@ func TestUpdateStatusNameReferenceFixtures(t *testing.T) {
 
 func TestUpdateDiscardRunReferenceRows(t *testing.T) {
 	for _, name := range []string{"UpdateSession", "UpdateHandoffSettlement", "SettledHandoff", "ObserveNames",
-		"ReadUpdateSelection", "ProjectEntry", "ProjectBinding", "Selection", "NextFacts", "NextOtherSelection", "NextCommit", "NextExact", "NextCommand"} {
+		"ReadUpdateSelection", "ProjectEntry", "ProjectBinding", "Selection", "NextAsker", "NextFacts", "NextOtherSelection", "NextCommit", "NextExact", "NextCommand"} {
 		t.Run("forward_"+name, func(t *testing.T) {
 			if !updateDiscardRunReference(updateRunForwardLinux, "commandForwardCalls", name) {
 				t.Fatalf("commandForwardCalls cannot use %s", name)
@@ -1030,6 +1038,22 @@ func TestUpdateDiscardRunReferenceRows(t *testing.T) {
 				t.Fatalf("%s is admitted for a foreign owner or file", name)
 			}
 		})
+	}
+	for _, name := range []string{"UpdateSession", "SettleHandoff", "ObserveNames", "ReadUpdateSelection", "UpdateSelectionInput"} {
+		for _, row := range []struct {
+			path, owner string
+			allowed     bool
+		}{
+			{updateRunStartLinux, "RecoverStart", true},
+			{updateRunStartLinux, "otherFunction", false},
+			{updateRunStartFile, "RecoverStart", false},
+		} {
+			t.Run(name+"/"+row.path+"/"+row.owner, func(t *testing.T) {
+				if got := updateDiscardRunReference(row.path, row.owner, name); got != row.allowed {
+					t.Fatalf("trust reference allowed = %v, want %v", got, row.allowed)
+				}
+			})
+		}
 	}
 	for _, row := range []struct {
 		path, owner, name string
@@ -1054,8 +1078,14 @@ func TestUpdateDiscardRunReferenceRows(t *testing.T) {
 		{updateDiscardRunFile, "settleDiscardHandoff", "SettledHandoff", true},
 		{updateDiscardRunFile, "switchHandoff", "DecodeSavedHandoff", true},
 		{updateRunForwardLinux, "FinishCommitted", "UpdateSession", true},
+		{updateRunForwardLinux, "FinishCommitted", "NextCommand", true},
+		{updateRunForwardLinux, "otherFunction", "NextCommand", false},
+		{updateRunForwardFile, "FinishCommitted", "NextCommand", false},
 		{updateRunForwardLinux, "FinishCommitted", "ObserveNames", false},
 		{updateRunReconcileLinux, "Reconcile", "UpdateSession", true},
+		{updateRunReconcileLinux, "Reconcile", "NextCommand", true},
+		{updateRunReconcileLinux, "otherFunction", "NextCommand", false},
+		{updateRunReconcileFile, "Reconcile", "NextCommand", false},
 		{updateRunReconcileLinux, "Reconcile", "ObserveNames", false},
 		{updateRunReconcileLinux, "otherFunction", "UpdateSession", false},
 		{updateRunReconcileFile, "Reconcile", "UpdateSession", false},
@@ -1239,6 +1269,19 @@ func TestUpdateForwardNextReferenceFixtures(t *testing.T) {
 		{updateRunReconcileFile, "reconcile", "NextUpdateStep", false},
 		{updateRunReconcileFile, "otherFunction", "NextRecordAbort", false},
 		{updateRunForwardFile, "reconcile", "NextRecordAbort", false},
+		{updateRunStartFile, "canContinueStart", "NextExact", true},
+		{updateRunStartFile, "canContinueStart", "NextAbsent", true},
+		{updateRunStartFile, "canContinueStart", "NextFenceAbsent", true},
+		{updateRunStartFile, "canContinueStart", "NextNoOperation", true},
+		{updateRunStartFile, "canContinueStart", "NextTornOpener", true},
+		{updateRunStartFile, "otherFunction", "NextTornOpener", false},
+		{updateRunStartLinux, "canContinueStart", "NextTornOpener", false},
+		{updateRunStartFile, "recoveryWhileWorking", "NextFacts", true},
+		{updateRunStartFile, "canContinueStart", "NextFacts", false},
+		{updateRunStartLinux, "recoveryWhileWorking", "NextFacts", false},
+		{updateRunStartLinux, "RecoverStart", "NextHost", true},
+		{updateRunStartLinux, "otherFunction", "NextHost", false},
+		{updateRunStartFile, "RecoverStart", "NextHost", false},
 	} {
 		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextForwardReference(row.path, row.owner, row.name); got != row.allowed {
@@ -1735,7 +1778,9 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "DecideAbort", "BackOut", "DisposeAbortReserve":
 						referenced = !abortPortEntries[id] && (path != updateRecoveryPortFile || owner != "Recovery") &&
 							(path != updateRunReconcileFile || owner != "reconcile" && owner != "reconcileCalls") &&
-							(path != updateRunReconcileLinux || owner != "Reconcile")
+							(path != updateRunReconcileLinux || owner != "Reconcile") &&
+							(path != updateRunStartFile || owner != "recoveryWhileWorking") &&
+							(path != updateRunStartLinux || owner != "RecoverStart")
 					case updateStartingEntryName:
 						referenced = path != updateStartingFile || owner != "(*Cell).WithStartingUpdate" || !isFunction || id != function.Name
 					case "WithUpdateOperation":
@@ -2433,7 +2478,7 @@ func checkUpdateSelectionReferences(report func(string, ...any), fset *token.Fil
 	const session = "internal/localcell/trust/update_session_linux.go"
 	const bridge = "internal/localcell/trust/handoff_bridge.go"
 	runSibling := filepath.ToSlash(filepath.Dir(path))+"/" == updateRunPath
-	reconcileRefs := updateNamedReferences(file, map[string]bool{"Reconcile": true, "reconcile": true}, updateRunPackage, runSibling)
+	reconcileRefs := updateNamedReferences(file, map[string]bool{"Reconcile": true, "reconcile": true, "RecoverStart": true}, updateRunPackage, runSibling)
 	for _, declaration := range file.Decls {
 		referencesDeclarations(declaration, func(owner string, node ast.Node) {
 			if path == updateSelectionFile {
@@ -2463,14 +2508,17 @@ func checkUpdateSelectionReferences(report func(string, ...any), fset *token.Fil
 					forbidden = reconcileRefs[id] && (path != updateRunReconcileLinux || owner != id.Name || !definition)
 				case "reconcile":
 					forbidden = reconcileRefs[id] && (path != updateRunReconcileFile || !definition) &&
-						(path != updateRunReconcileLinux || owner != "Reconcile")
+						(path != updateRunReconcileLinux || owner != "Reconcile") && (path != updateRunStartLinux || owner != "RecoverStart")
+				case "RecoverStart":
+					forbidden = reconcileRefs[id] && (path != updateRunStartLinux || owner != id.Name || !definition)
 				case "ReadUpdateSelection":
 					forbidden = !wiring[id] && (path != session || owner != "UpdateSession") &&
 						(path != updateStageCandidateFile || owner != "StageCandidate") &&
 						(path != updateRunAdmissionFile || owner != "admitUpdate") && !updateDiscardRunReference(path, owner, id.Name)
 				case "UpdateSelectionInput":
 					forbidden = !selectionRead && !selectionCollect && (path != session || owner != "UpdateSession") &&
-						(path != updateSelectionFile || owner != id.Name) && (path != updateRunAdmissionFile || owner != "admissionAnswer")
+						(path != updateSelectionFile || owner != id.Name) && (path != updateRunAdmissionFile || owner != "admissionAnswer") &&
+						!updateDiscardRunReference(path, owner, id.Name)
 				case "readUpdateSelection":
 					forbidden = !wiring[id] && (!selectionRead || !definition)
 				case "collectUpdateSelection":
@@ -2529,6 +2577,12 @@ func TestUpdateSelectionProductionReferenceRows(t *testing.T) {
 		{"shipped_reconcile_sibling", updateRunForwardLinux,
 			"package run; func command() { _ = reconcile }",
 			"production reference to reconcile in command"},
+		{"reconcile_start_wrong_owner", updateRunStartLinux,
+			"package run; func otherFunction() { _ = reconcile }",
+			"production reference to reconcile in otherFunction"},
+		{"shipped_recover_start_caller", updateStatusInstallFile,
+			"package install; import updateRun \"" + updateRunPackage + "\"; func start() { _ = updateRun.RecoverStart }",
+			"production reference to RecoverStart in start"},
 		{"host_method_value", "internal/localcell/trust/update_host_linux.go",
 			"//go:build plan9\n\npackage trust; func withUpdateHost(s *updateSession) { _ = s.readUpdateSelection }",
 			"production reference to readUpdateSelection in withUpdateHost"},
@@ -3728,6 +3782,10 @@ const (
 	updateRunReconcileFile  = updateRunPath + "reconcile.go"
 	updateRunReconcileLinux = updateRunPath + "reconcile_linux.go"
 	updateRunReconcileTest  = updateRunPath + "reconcile_test.go"
+	updateRunStartFile      = updateRunPath + "start.go"
+	updateRunStartTest      = updateRunPath + "start_test.go"
+	updateRunStartLinux     = updateRunPath + "start_linux.go"
+	updateRunStartLinuxTest = updateRunPath + "start_linux_test.go"
 	updateDiscardRunFile    = updateRunPath + "discard_linux.go"
 	updateDiscardRunTest    = updateRunPath + "discard_linux_test.go"
 	updateRunResultFile     = updateRunPath + "result.go"
@@ -3844,6 +3902,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateRunSettleFile || path == updateRunSettleTest ||
 		path == updateRunForwardFile || path == updateRunForwardTest || path == updateRunForwardLinux || path == updateForwardWiringTest ||
 		path == updateRunReconcileFile || path == updateRunReconcileLinux || path == updateRunReconcileTest ||
+		path == updateRunStartFile || path == updateRunStartTest || path == updateRunStartLinux || path == updateRunStartLinuxTest ||
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
 		path == updateRunQuiesceFile || path == updateRunQuiesceTest ||
@@ -4031,6 +4090,11 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"run_reconcile_linux_port_import", updateRunReconcileLinux, "import \"" + updateCommandPort + "\"", ""},
 		{"run_reconcile_test_port_import", updateRunReconcileTest, "import \"" + updateCommandPort + "\"", ""},
 		{"run_reconcile_renamed_port_import", updateRunReconcileLinux, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"run_start_port_import", updateRunStartFile, "import \"" + updateCommandPort + "\"", ""},
+		{"run_start_test_port_import", updateRunStartTest, "import \"" + updateCommandPort + "\"", ""},
+		{"run_start_linux_port_import", updateRunStartLinux, "import \"" + updateCommandPort + "\"", ""},
+		{"run_start_linux_test_port_import", updateRunStartLinuxTest, "import \"" + updateCommandPort + "\"", ""},
+		{"run_start_renamed_port_import", updateRunStartLinux, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"forward_wiring_test_port_import", updateForwardWiringTest, "import \"" + updateCommandPort + "\"", ""},
 		{"forward_wiring_renamed_port_import", updateForwardWiringTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"forward_wiring_test_run_import", updateForwardWiringTest, "import \"" + updateRunPackage + "\"", ""},

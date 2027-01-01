@@ -64,8 +64,9 @@ func (c *Cell) WithCommandUpdate(
 				DecideAbort:         scope.decideCommandAbort,
 				BackOut:             scope.backOutCommandAbort,
 				DisposeAbortReserve: scope.releaseCommandAbort,
+				// ReadSwitch makes no effect and gives the host the image that distinguishes C from X.
+				ReadSwitch: scope.readCommandSwitch,
 			},
-			ReadSwitch:         scope.readCommandSwitch,
 			ReadFinal:          scope.readCommandFinal,
 			ReadClaims:         scope.readCommandClaims,
 			ReadVolume:         scope.readCommandVolume,

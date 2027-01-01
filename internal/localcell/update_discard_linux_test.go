@@ -165,6 +165,17 @@ func TestReadCommandSwitch(t *testing.T) {
 	f := newCommandSwitchTestFixture(t)
 	binding := f.seedIntent(t)
 	ctx := t.Context()
+	readWithoutEffect := func(t *testing.T, scope *updateCommandScope, subject port.Subject) (port.Switch, error) {
+		t.Helper()
+		before := updateHoldTree(t, f.cell)
+		syncs := countUpdateRecoverySyncs(t, nil)
+		got, err := scope.readCommandSwitch(t.Context(), subject)
+		updateHoldUnchanged(t, f.cell, before)
+		if *syncs != (updateRecoverySyncCount{}) {
+			t.Errorf("switch read made file, journal or store sync calls: %d, %d, %d", syncs.file, syncs.journal, syncs.record)
+		}
+		return got, err
+	}
 	updateHoldCheck(t, trust.WithUpdateSession(ctx, f.marker, f.hold, f.marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
 		store, err := f.underUpdateColdSource(updateColdSource{
 			cell: f.cell, hold: f.hold, installationID: f.marker.ID(), hostSession: session.HostSession,
@@ -173,14 +184,7 @@ func TestReadCommandSwitch(t *testing.T) {
 		scope := updateCommandScope{store: &store, ctx: ctx}
 		read := func(t *testing.T, subject port.Subject) (port.Switch, error) {
 			t.Helper()
-			before := updateHoldTree(t, f.cell)
-			syncs := countUpdateRecoverySyncs(t, nil)
-			got, err := scope.readCommandSwitch(t.Context(), subject)
-			updateHoldUnchanged(t, f.cell, before)
-			if *syncs != (updateRecoverySyncCount{}) {
-				t.Errorf("switch read made file, journal or store sync calls: %d, %d, %d", syncs.file, syncs.journal, syncs.record)
-			}
-			return got, err
+			return readWithoutEffect(t, &scope, subject)
 		}
 		for _, count := range []int{0, 9, 15, 16, 17, 18} {
 			t.Run("count_"+strconv.Itoa(count), func(t *testing.T) {
@@ -271,6 +275,18 @@ func TestReadCommandSwitch(t *testing.T) {
 		})
 		return nil
 	}))
+	t.Run("starting_count_16", func(t *testing.T) {
+		f.seedPrefix(t, 16)
+		store, _ := startingUpdateTestStore(t, f.updateStore, nil, false)
+		scope := updateCommandScope{store: &store, ctx: t.Context()}
+		want := f.want
+		want.Count, want.Binding = 16, binding
+		got, err := readWithoutEffect(t, &scope, port.Subject{})
+		if err != nil {
+			t.Fatalf("starting switch reader refused the bound image: %v", err)
+		}
+		assertCommandSwitch(t, got, want, err)
+	})
 }
 
 func TestReadCommandSwitchClosedPair(t *testing.T) {

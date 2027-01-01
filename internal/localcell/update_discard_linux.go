@@ -13,23 +13,14 @@ import (
 )
 
 func (s *updateCommandScope) decideCommandAbort(ctx context.Context, subject port.Subject, judge func(port.Switch) (update.HandoffSelection, error)) error {
-	if s.store.heldByStartingHost() {
-		return errUpdateStartingHost
-	}
 	return s.withCommandAbortStep(ctx, subject, judge, updateStore.decideUpdateAbort)
 }
 
 func (s *updateCommandScope) backOutCommandAbort(ctx context.Context, subject port.Subject, judge func(port.Switch) (update.HandoffSelection, error)) error {
-	if s.store.heldByStartingHost() {
-		return errUpdateStartingHost
-	}
 	return s.withCommandAbortStep(ctx, subject, judge, updateStore.backOutUpdate)
 }
 
 func (s *updateCommandScope) releaseCommandAbort(ctx context.Context, subject port.Subject, judge func(port.Switch) (update.HandoffSelection, error)) error {
-	if s.store.heldByStartingHost() {
-		return errUpdateStartingHost
-	}
 	return s.withCommandAbortStep(ctx, subject, judge, updateStore.disposeUpdateAbortReserve)
 }
 
@@ -84,9 +75,6 @@ func judgeCommandSwitch(subject port.Subject, input updatePreparationInput, seen
 }
 
 func (s *updateCommandScope) readCommandSwitch(ctx context.Context, subject port.Subject) (port.Switch, error) {
-	if s.store.heldByStartingHost() {
-		return port.Switch{}, errUpdateStartingHost
-	}
 	var result port.Switch
 	err := s.withCommandRead(ctx, func() error {
 		c := s.store.cell

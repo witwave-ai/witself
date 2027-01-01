@@ -3,6 +3,7 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"maps"
@@ -11,6 +12,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/witwave-ai/witself/internal/localcell/lockfile"
+	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
@@ -725,4 +728,173 @@ func TestReconcileUsesOperationAfterWorkEnded(t *testing.T) {
 		"Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Forward", "DisposeAbortReserve",
 		"Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Forward",
 		"Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Settle")
+}
+
+func TestRecoverStartObservation(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("installation records require a non-root user")
+	}
+	for _, name := range []string{"facts", "another_release", "faulted", "second_reading", "closed_lagging_names", "stop"} {
+		t.Run(name, func(t *testing.T) {
+			image := "activated"
+			if name == "faulted" {
+				image = "faulted"
+			}
+			f := newDiscardTestFixture(t, image)
+			operation, endOperation := context.WithCancel(t.Context())
+			defer endOperation()
+			work, stop := context.WithCancel(operation)
+			defer stop()
+
+			entryPath, bindingPath := f.cell.path("witself-service-host"), f.cell.path("service", servicebinding.FileName)
+			_, source := commandSwitchTestGeneration(t, f.cell.cfg.Root, f.switchAt.Source)
+			entry := source.EntryText(f.switchAt.Source)
+			updateHoldCheck(t, os.Symlink(entry, entryPath))
+			binding, ok := servicebinding.Encode(servicebinding.Record{
+				Generation: f.switchAt.Source, ActivationRevision: f.image.Generations[f.switchAt.Source].Revision, Revision: 1,
+			})
+			if !ok {
+				t.Fatal("source binding fixture could not be encoded")
+			}
+			updateHoldCheck(t, os.MkdirAll(f.cell.path("service"), 0o700))
+			updateHoldCheck(t, os.WriteFile(bindingPath, binding, 0o600))
+
+			selected := f.switchAt.Target
+			if name == "another_release" || name == "faulted" {
+				selected = f.switchAt.Source
+			}
+			generation, err := trust.LoadGeneration(f.cell.cfg.Root, selected)
+			updateHoldCheck(t, err)
+			generation.Components = slices.Clone(generation.Components)
+			editForwardRunPostgres(&generation, func(component *trust.Component) {
+				component.Inventory = append(slices.Clone(component.Inventory), trust.InventoryEntry{
+					Path: "postgresql/bin/pg_controldata", SHA256: forwardRunControl(), Executable: true,
+				})
+			})
+			host, err := lockfile.AcquireExisting(operation, f.cell.cfg.Root, updateHoldHostFile)
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { updateHoldCheck(t, host.Close()) })
+			pair, err := f.cell.HoldUpdateForStart(operation)
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { updateHoldCheck(t, pair.Close()) })
+
+			calls := forwardRunCalls{t: t, operation: operation}
+			recovery := calls.local(f).Recovery
+			abortFailure := errors.New("fixture starting abort failed")
+			secondReadFailure := errors.New("fixture starting second read failed")
+			reads := 0
+			var settled []update.NextFacts
+			switch name {
+			case "faulted":
+				calls.take = func(port.Switch, func(port.Switch) (update.HandoffSelection, error)) (port.Forwarded, error) {
+					return port.Forwarded{Step: update.NextRecordAbort}, nil
+				}
+				recovery.DecideAbort = func(ctx context.Context, subject port.Subject, judge func(port.Switch) (update.HandoffSelection, error)) error {
+					updateHoldCheck(t, calls.portCall(ctx, "DecideAbort"))
+					if subject != f.switchAt.Subject {
+						t.Fatal("DecideAbort received a different subject")
+					}
+					selection, err := judge(f.switchAt)
+					updateHoldCheck(t, err)
+					if selection.Meaning != update.HandoffFaulted {
+						t.Fatal("starting abort did not judge the settled image as faulted")
+					}
+					return abortFailure
+				}
+			case "closed_lagging_names":
+				subject := port.Subject{ID: f.switchAt.Subject.ID}
+				f.switchAt.Subject, f.switchAt.Count, f.switchAt.Later = subject, 18, true
+				recovery.Normalize = func(ctx context.Context, got port.Subject) (port.Opening, error) {
+					if got != (port.Subject{}) && got != subject {
+						t.Fatal("Normalize received a different closed subject")
+					}
+					return port.Opening{Subject: subject, Closed: true, Mark: update.NextAbsent,
+						Prefix: update.NextExact, Fence: update.NextFenceAbsent}, calls.portCall(ctx, "Normalize")
+				}
+				recovery.ReadSwitch = func(ctx context.Context, got port.Subject) (port.Switch, error) {
+					if got != subject {
+						t.Fatal("ReadSwitch did not receive the closed subject")
+					}
+					return f.switchAt, calls.portCall(ctx, "ReadSwitch")
+				}
+				recovery.Settle = func(ctx context.Context, got port.Subject, facts update.NextFacts) (port.Settlement, error) {
+					if got != subject {
+						t.Fatal("Settle did not receive the closed subject")
+					}
+					settled = append(settled, facts)
+					return port.Settlement{Step: update.NextWriteEntry}, calls.portCall(ctx, "Settle")
+				}
+			case "stop":
+				normalize := recovery.Normalize
+				recovery.Normalize = func(ctx context.Context, subject port.Subject) (port.Opening, error) {
+					opening, err := normalize(ctx, subject)
+					if subject != (port.Subject{}) {
+						stop()
+					}
+					return opening, err
+				}
+			}
+
+			var done bool
+			var runErr error
+			updateHoldCheck(t, trust.WithUpdateHost(operation, host, pair, f.cell.cfg.Root, f.switchAt.Binding.Installation,
+				func(observation trust.UpdateObservation, revalidate func(trust.HandoffJournal) error, _ func(trust.UpdatePublicationRecord) trust.UpdatePublicationEvidence) error {
+					check := func(journal trust.HandoffJournal) error {
+						reads++
+						if name == "second_reading" && reads == 1 {
+							return secondReadFailure
+						}
+						return revalidate(journal)
+					}
+					done, runErr = run.RecoverStart(work, operation, recovery, observation, check, generation)
+					return nil
+				}))
+
+			wantFacts := update.NextFacts{Selection: update.NextCommit, Admission: update.NextExact,
+				Entry: update.NextOriginal, Binding: update.NextOriginal, Asker: update.NextHost}
+			switch name {
+			case "facts":
+				if done || runErr != nil || !slices.Equal(calls.facts, []update.NextFacts{wantFacts}) {
+					t.Fatalf("starting facts = %+v, want %+v with an unfinished run, got done=%t err=%v", calls.facts, wantFacts, done, runErr)
+				}
+				want := port.Target{Control: forwardRunControl(), PostgreSQL: forwardRunLines.PostgreSQL,
+					Server: forwardRunLines.Server, Worker: forwardRunLines.Worker}
+				if !slices.Equal(calls.targets, []port.Target{want}) {
+					t.Fatal("UseTarget did not receive the inventory digest and all three version lines")
+				}
+				calls.wantTrace("Normalize", "Normalize", "ReadSwitch", "ReadTargetVersions", "UseTarget", "Forward")
+			case "another_release":
+				if done || runErr != nil || !slices.Equal(calls.facts, []update.NextFacts{wantFacts}) || len(calls.targets) != 0 {
+					t.Fatal("another release must leave the target unbound and still reach Forward")
+				}
+				calls.wantTrace("Normalize", "Normalize", "ReadSwitch", "Forward")
+			case "faulted":
+				if done || runErr != abortFailure {
+					t.Fatalf("the faulted update lost the abort member's error, done=%t err=%v", done, runErr)
+				}
+				calls.wantTrace("Normalize", "Normalize", "ReadSwitch", "Forward", "DecideAbort")
+			case "second_reading":
+				if done || runErr != secondReadFailure || reads != 1 || len(calls.facts) != 0 {
+					t.Fatalf("the second reading must fail before Forward, done=%t err=%v", done, runErr)
+				}
+			case "closed_lagging_names":
+				if !done || runErr != nil || !slices.Equal(settled, []update.NextFacts{wantFacts}) {
+					t.Fatalf("the closed update with lagging names must let the host go on, done=%t err=%v", done, runErr)
+				}
+				gotEntry, err := os.Readlink(entryPath)
+				updateHoldCheck(t, err)
+				gotBinding, err := os.ReadFile(bindingPath)
+				updateHoldCheck(t, err)
+				if gotEntry != entry || !bytes.Equal(gotBinding, binding) {
+					t.Fatal("starting recovery changed a lagging name")
+				}
+				calls.wantTrace("Normalize", "Normalize", "ReadSwitch", "Settle")
+			case "stop":
+				if done || runErr != context.Canceled || len(calls.facts) != 0 {
+					t.Fatalf("stopping inside Normalize must prevent Forward, done=%t err=%v", done, runErr)
+				}
+				calls.wantTrace("Normalize", "Normalize", "ReadSwitch", "UseTarget")
+			}
+		})
+	}
 }

@@ -19,13 +19,13 @@ type ProgramLines struct{ PostgreSQL, Server, Worker string }
 // when the command's work ends after the commit. The caller owns the holds.
 func FinishCommitted(operation context.Context, local port.Local, session trust.UpdateSession, lines ProgramLines) (ForwardResult, error) {
 	var targetErr error
-	calls, _ := commandForwardCalls(local, session, func(context.Context) (ProgramLines, error) { return lines, nil }, &targetErr)
+	calls, _ := commandForwardCalls(local, session, update.NextCommand, func(context.Context) (ProgramLines, error) { return lines, nil }, &targetErr)
 	result, err := forward(operation, calls)
 	result.Target = targetErr
 	return result, err
 }
 
-func commandForwardCalls(local port.Local, session trust.UpdateSession, readLines func(context.Context) (ProgramLines, error),
+func commandForwardCalls(local port.Local, session trust.UpdateSession, asker update.NextAsker, readLines func(context.Context) (ProgramLines, error),
 	targetErr *error) (forwardCalls, func(context.Context, port.Subject) (update.NextFacts, error)) {
 	var observed trust.UpdateObservation
 	var settled trust.UpdateHandoffSettlement
@@ -91,7 +91,7 @@ func commandForwardCalls(local port.Local, session trust.UpdateSession, readLine
 		if err := session.Revalidate(journal); err != nil {
 			return facts, err
 		}
-		facts.Admission, facts.Asker = update.NextExact, update.NextCommand
+		facts.Admission, facts.Asker = update.NextExact, asker
 		return facts, nil
 	}
 	judge := func(given port.Switch) (update.HandoffSelection, error) {
@@ -105,21 +105,24 @@ func commandForwardCalls(local port.Local, session trust.UpdateSession, readLine
 		}
 		return compared.Projection(), nil
 	}
-	return forwardCalls{
+	calls := forwardCalls{
 		Normalize: local.Normalize, Forward: local.Forward, Judge: judge,
 		settleCalls: settleCalls{
 			Settle: local.Settle,
 			Observe: func(ctx context.Context) (update.NextFacts, error) {
 				return observe(ctx, port.Subject{})
 			},
-			Entry: func(_ context.Context, side update.ProjectionSide) error {
-				return session.ProjectEntry(journal, seen.Source, seen.Target, side, seen.Member)
-			},
-			Binding: func(_ context.Context, side update.ProjectionSide) error {
-				return session.ProjectBinding(journal, seen.Source, seen.Target, side, seen.Member)
-			},
 		},
-	}, observe
+	}
+	if asker == update.NextCommand {
+		calls.Entry = func(_ context.Context, side update.ProjectionSide) error {
+			return session.ProjectEntry(journal, seen.Source, seen.Target, side, seen.Member)
+		}
+		calls.Binding = func(_ context.Context, side update.ProjectionSide) error {
+			return session.ProjectBinding(journal, seen.Source, seen.Target, side, seen.Member)
+		}
+	}
+	return calls, observe
 }
 
 // The inventory path is the PostgreSQL program layout in hostentry/mapping.go.

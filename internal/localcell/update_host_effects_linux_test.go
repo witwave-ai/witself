@@ -241,22 +241,8 @@ func TestStartingUpdateFirstEffectChecks(t *testing.T) {
 			}
 			return err
 		}},
-		{"readCommandSwitch", func(t *testing.T) error {
-			got, err := scope.readCommandSwitch(t.Context(), updateOpeningObservation{}.Subject)
-			assertStartingUpdateZero(t, got)
-			return err
-		}},
 		{"proveCommandCandidate", func(t *testing.T) error {
 			return scope.proveCommandCandidate(t.Context(), port.Programs{}, nil)
-		}},
-		{"decideCommandAbort", func(t *testing.T) error {
-			return scope.decideCommandAbort(t.Context(), updateOpeningObservation{}.Subject, nil)
-		}},
-		{"backOutCommandAbort", func(t *testing.T) error {
-			return scope.backOutCommandAbort(t.Context(), updateOpeningObservation{}.Subject, nil)
-		}},
-		{"releaseCommandAbort", func(t *testing.T) error {
-			return scope.releaseCommandAbort(t.Context(), updateOpeningObservation{}.Subject, nil)
 		}},
 		{"finishCommandUpdate", func(t *testing.T) error {
 			got, err := scope.finishCommandUpdate(t.Context(), updateOpeningObservation{}.Subject, update.NextFacts{Asker: update.NextCommand}, nil)

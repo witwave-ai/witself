@@ -73,6 +73,20 @@ func TestStartingUpdateReadTargetVersions(t *testing.T) {
 	}))
 }
 
+func TestStartingUpdateReadSwitch(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, guard, pair := newStartingUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	var saved port.Recovery
+	updateHoldCheck(t, c.WithStartingUpdate(ctx, pair, guard, commandAuthorityFirst, func(recovery port.Recovery) error {
+		saved = recovery
+		checkAbsentUpdateReadSwitch(ctx, t, saved)
+		return nil
+	}))
+	got, err := saved.ReadSwitch(ctx, port.Subject{})
+	switchTestRefused(t, got, err, update.ReasonLockLost, errUpdateCommandUnavailable)
+}
+
 func TestStartingUpdateUseTarget(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	c, guard, pair := newStartingUpdateTestFixture(t, commandAuthorityFirst)
@@ -104,12 +118,12 @@ func TestStartingUpdateAbortMembers(t *testing.T) {
 	updateHoldCheck(t, c.WithStartingUpdate(ctx, pair, guard, commandAuthorityFirst, func(recovery port.Recovery) error {
 		saved = recovery
 		t.Run("absent", func(t *testing.T) {
-			checkAbortRecoveryMembers(ctx, t, recovery, subject, errUpdateStartingHost)
+			checkAbortRecoveryMembers(ctx, t, recovery, subject, errUpdateReserveInvalid)
 		})
 		return nil
 	}))
 	t.Run("closed_callback", func(t *testing.T) {
-		checkAbortRecoveryMembers(ctx, t, saved, subject, errUpdateStartingHost)
+		checkAbortRecoveryMembers(ctx, t, saved, subject, errUpdateCommandUnavailable)
 	})
 	updateHoldUnchanged(t, c, before)
 }
@@ -118,22 +132,87 @@ func TestStartingUpdateDecideAbort(t *testing.T) {
 	f := newCommandSwitchTestFixture(t)
 	ctx := t.Context()
 	updateHoldCheck(t, os.WriteFile(f.cell.path("journal", "maintenance.json"), updateMaintenanceBytes(f.preparation.Fence), 0o600))
+	prep, plan, err := f.readUpdatePreparationSet(ctx, f.dir)
+	updateHoldCheck(t, err)
+	evidence := updateEvidenceFixture{updateProgressFixture: f.updateProgressFixture, plan: plan}
+	selection := evidence.selection(update.HandoffPreStaged, false, updateProgressObservation{})
 	store, guard := startingUpdateTestStore(t, f.updateStore, nil, false)
-	before := updateHoldTree(t, f.cell)
 	updateHoldCheck(t, f.cell.WithStartingUpdate(ctx, store.hold, guard, store.scope.InstallationID, func(recovery port.Recovery) error {
 		if recovery.DecideAbort == nil {
 			t.Fatal("starting port has no abort decision member")
 		}
-		judge := func(port.Switch) (update.HandoffSelection, error) {
-			t.Fatal("starting abort decision asked for a selection")
-			return update.HandoffSelection{}, nil
+		judge := func(image port.Switch) (update.HandoffSelection, error) {
+			assertCommandSwitch(t, image, f.want, nil)
+			return selection, nil
 		}
-		if err := recovery.DecideAbort(ctx, f.want.Subject, judge); err != errUpdateStartingHost {
-			t.Fatalf("starting abort decision = %v, want %v", err, errUpdateStartingHost)
+		if err := recovery.DecideAbort(ctx, f.want.Subject, judge); err != nil {
+			t.Fatalf("starting abort decision refused the open update: %v", err)
 		}
 		return nil
 	}))
-	updateHoldUnchanged(t, f.cell, before)
+	want := updateAbortDecision{Operation: prep.OperationID, Generation: prep.Fence.Generation,
+		Selected: plan.SourceGeneration, Revision: prep.StopEpoch, Reason: updateAbortFailedStep}
+	var got updateAbortDecision
+	present, err := readUpdateDisposalRecord(ctx, filepath.Join(f.dir, updateAbortName), &got)
+	if !present || err != nil || got != want {
+		t.Fatal("starting abort decision did not write the expected zero-event abort record")
+	}
+}
+
+func TestStartingUpdateAbortDisposal(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	for _, name := range []string{"BackOut", "DisposeAbortReserve"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDisposalFixture(t, nil)
+			ctx, c := t.Context(), f.store.cell
+			root := filepath.Dir(f.copyDir)
+			prep, plan, err := f.store.readUpdatePreparationSet(ctx, root)
+			updateHoldCheck(t, err)
+			f.seedCopy(t)
+			writeRemainderFile(t, c.path("journal", "maintenance.json"), updateMaintenanceBytes(prep.Fence))
+			startingUpdateTestCopy(t, &f.updateCopyTestFixture)
+			if name == "DisposeAbortReserve" {
+				if _, err := updateReserveVolume(f.store.hold.directories[0]); errors.Is(err, errUpdateReserveUnsupported) {
+					t.Skip("reserve disposal needs the supported extent filesystem")
+				} else {
+					updateHoldCheck(t, err)
+				}
+				f.runToTerminal(t, true)
+			} else {
+				updateHoldCheck(t, f.apply(t, update.NextRecordAbort))
+			}
+			subject := port.Subject{ID: f.key.operation, Generation: f.key.generation}
+			judge := func(seen port.Switch) (update.HandoffSelection, error) {
+				if seen.Subject != subject || seen.Count != 0 {
+					t.Fatal("starting disposal read the wrong update")
+				}
+				return commandAbortOldProjection(plan, prep), nil
+			}
+			var syncs int
+			updateReserveTestHook(t, func(effect string) error {
+				if effect == "parent-sync" {
+					syncs++
+				}
+				return nil
+			})
+			updateHoldCheck(t, c.WithStartingUpdate(ctx, f.store.hold, f.host, f.store.scope.InstallationID, func(recovery port.Recovery) error {
+				if name == "BackOut" {
+					if err := recovery.BackOut(ctx, subject, judge); err != nil {
+						t.Fatalf("starting backout did not reach complete disposal: %v", err)
+					}
+				} else if err := recovery.DisposeAbortReserve(ctx, subject, judge); err != nil {
+					t.Fatalf("starting reserve disposal refused a completed backout: %v", err)
+				}
+				return nil
+			}))
+			if name == "DisposeAbortReserve" && syncs != 1 {
+				t.Fatalf("starting reserve disposal synced the parent %d times, want once", syncs)
+			}
+			requireRemainderComplete(t, f)
+			requireNoCommandAbortFile(t, f.copyDir)
+		})
+	}
 }
 
 func TestStartingUpdateRefusesInvalidEntrance(t *testing.T) {
