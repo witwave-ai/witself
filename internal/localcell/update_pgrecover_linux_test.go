@@ -28,6 +28,7 @@ func TestUpdatePostgresNativeRecoverySignals(t *testing.T) {
 			ctx, store, start := f.ctx, f.store, f.start
 			scope := start.intent.Scope
 			key := updateTxnKey{scope.Installation, scope.Operation, scope.Generation}
+			setupUpdateProofNativeSchema(t, f)
 			bootstrap := updateSQLNativeBootstrap(ctx, t, start, f.process, f.socketDir)
 			t.Cleanup(func() { _ = bootstrap.Close(ctx) })
 			updateSQLNativeExec(ctx, t, bootstrap, updateSQLNativeCatalog)
