@@ -704,18 +704,7 @@ func TestUpdateMoveTicketRetainedSource(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 			f.progress(t, 16)
-			source, err := openUpdateLandDir(nil, f.source())
-			updateHoldCheck(t, err)
-			t.Cleanup(func() { updateHoldCheck(t, source.Close()) })
-			candidate, err := openUpdateLandDir(nil, f.candidate())
-			updateHoldCheck(t, err)
-			t.Cleanup(func() { updateHoldCheck(t, candidate.Close()) })
-			_, err = f.store.verifyUpdateTicketTrees(t.Context(), f.key, source, candidate)
-			updateHoldCheck(t, err)
 			row.edit(t, filepath.Join(f.source(), row.member))
-			if _, err := f.store.verifyUpdateTicketTrees(t.Context(), f.key, source, candidate); err != errUpdateTicketSource {
-				t.Fatalf("before commitment the strict source proof returned %v", err)
-			}
 			if ticket, err := f.prepare(t); err == nil || ticket != (update.MoveTicket{}) {
 				t.Fatal("before commitment the source damage acquired a ticket")
 			}

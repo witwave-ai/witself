@@ -173,7 +173,7 @@ github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep
 (updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).withUpdateCopy (updateStore).withUpdateCopyReader (*updateCopySession).admitCopyEffects
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
 (updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData readUpdateLandOldControl
-(updateStore).verifyUpdateTicketTrees (*Cell).verifyUpdateTicketCold lastUpdatePostgres
+(*Cell).verifyUpdateTicketCold lastUpdatePostgres
 openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData (updateStore).updateLandingScope (updateLanding).recheckUpdateLandTrees (updateLanding).observeUpdateLand
 digestUpdateLandTree walkUpdateTree
 publishUpdateRecordTemp
@@ -1149,7 +1149,6 @@ update_witness_linux.go
 	(*updateCopySession).withCopyMember openUpdateCapacityEntry
 	(updateStore).publishUpdateCopyWitness (*updateCopySession).admitCopyEffects (updateStore).withUpdateCopyReader (updateStore).readUpdatePreparationSet
 	(updateStore).verifyWitnessedBytes (updateStore).withUpdateCopyReader
-	(updateStore).verifyUpdateTicketTrees (*Cell).verifyUpdateTicketCold (updateStore).withUpdateCopyReader
 update_mark.go
 	import context errors github.com/witwave-ai/witself/internal/localcell/update os path/filepath
 	(*Cell).readUpdateMark openPrivateReader privateDir readRegular

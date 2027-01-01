@@ -1335,7 +1335,6 @@ func TestUpdateWitnessFoundationGuard(t *testing.T) {
 		{"update_cold_linux.go", "updateStore", "checkUpdateColdBeforeSwitch"},
 		{"update_store.go", "*updateCopySession", "writeUpdateCopyWitness"},
 		{"update_ticket_linux.go", "updateStore", "prepareUpdateMoveTicket"},
-		{"update_witness_linux.go", "updateStore", "verifyUpdateTicketTrees"},
 		{"update_cold_linux.go", "*Cell", "verifyUpdateTicketCold"},
 		{"update_store.go", "updateStore", "saveUpdatePrivateRecord"},
 	} {
