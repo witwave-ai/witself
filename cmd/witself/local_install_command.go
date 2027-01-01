@@ -31,7 +31,11 @@ type localCellActions struct {
 	load            func() (*local.Config, error)
 	remove          func(context.Context, install.RemoveRequest) (install.RemoveResult, error)
 	deleteIf        func(string, func(local.Account) bool) error
+	// updateStatus is empty until the update command ships.
+	updateStatus func(ctx context.Context, root, installation string, busy bool) localStatusUpdate
 }
+
+type localStatusUpdate struct{ operation, outcome, reason, message string }
 
 type localInstallResult struct {
 	installationID, accountID, realmID, operatorID, agentID string
@@ -58,6 +62,9 @@ type localCellReceipt struct {
 	AdmittedAt      string `json:"admitted_at,omitempty"`
 	SignInExpiresAt string `json:"sign_in_expires_at,omitempty"`
 	SignIn          string `json:"sign_in,omitempty"`
+	UpdateOperation string `json:"update_operation,omitempty"`
+	UpdateOutcome   string `json:"update_outcome,omitempty"`
+	UpdateReason    string `json:"update_reason,omitempty"`
 	Message         string `json:"message,omitempty"`
 	note            string // Follows any message.
 }
@@ -408,6 +415,10 @@ func localStatusCommand(ctx context.Context, args []string, a localCellActions, 
 	}
 	r := localCellReceipt{Operation: "status"}
 	s, err := a.status(ctx, *root)
+	if a.updateStatus != nil && (err == nil || errors.Is(err, install.StatusUnreadable)) {
+		last := a.updateStatus(ctx, *root, s.InstallationID, s.State == "busy")
+		r.UpdateOperation, r.UpdateOutcome, r.UpdateReason, r.note = last.operation, last.outcome, last.reason, last.message
+	}
 	if err != nil {
 		return r.statusError(out, err)
 	}

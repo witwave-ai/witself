@@ -66,6 +66,8 @@ func newCommandSwitchTestFixture(t *testing.T) commandSwitchTestFixture {
 	plan.TargetMember, plan.TargetStaged = targetMember, true
 	plan.RevisionLimit = journal.Revision + 3
 	plan.JournalDigest = update.Digest(saved)
+	// A first update carries on from the installed data, as the evidence checks.
+	input.Initial.Lineage, input.Initial.Data = update.FirstReference(installation, source, plan.SourceReceipt)
 	input.journal = saved
 	bindUpdatePlanFixture(t, &input.updatePreparation, *plan, saved)
 	updateHoldCheck(t, store.publishUpdatePreparation(ctx, input))
@@ -1086,6 +1088,74 @@ func TestDiscardWithCommandSwitch(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+// The passive answer over signed generations, the store and sixteen events. It is
+// given beside every hold of the fixture, and it takes, syncs and changes nothing.
+func TestReadStatusWithCommandSwitch(t *testing.T) {
+	f := newCommandSwitchTestFixture(t)
+	binding := f.seedIntent(t)
+	journalPath := f.cell.path("payload", "handoff.json")
+	predecessor := trust.HandoffPredecessor{Generation: f.want.Source, Revision: f.journal.Generations[f.want.Source].Revision}
+	commitment := update.BindingCommitment(binding)
+	intent, err := trust.HandoffUpdateIntent(f.journal, predecessor, f.want.Target, commitment)
+	updateHoldCheck(t, err)
+	faulted, err := trust.HandoffUpdateFault(intent, predecessor, f.want.Target, commitment)
+	updateHoldCheck(t, err)
+	member := f.want.Member
+	host := f.cell.path("payload", f.want.Target, member.Role, filepath.FromSlash(member.Path))
+	info, err := os.Stat(host)
+	updateHoldCheck(t, err)
+	stat := info.Sys().(*syscall.Stat_t)
+	committed, err := trust.HandoffUpdateCommit(intent, predecessor, f.want.Target, commitment, f.cell.cfg.Root, trust.ActivationReceipt{
+		Version: 1, Generation: f.want.Target, Host: host, ActivatedAt: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+		Identity: trust.HostIdentity{Device: stat.Dev, Inode: stat.Ino, Size: info.Size(), Digest: member.Digest},
+	}, trust.HandoffHostMember{
+		Generation: f.want.Target, Document: f.want.Document, Path: member.Path, Role: member.Role, Size: member.Size, Digest: member.Digest,
+	})
+	updateHoldCheck(t, err)
+	installed, _ := commandSwitchTestGeneration(t, f.cell.cfg.Root, f.want.Source)
+	release, _ := commandSwitchTestGeneration(t, f.cell.cfg.Root, f.want.Target)
+	if installed.Tag == "" || release.Tag == "" || installed.Tag == release.Tag {
+		t.Fatal("the fixture needs two releases with two tags")
+	}
+	for _, row := range []struct {
+		name   string
+		image  trust.HandoffJournal
+		phase  update.StatusPhase
+		token  update.ResultToken
+		reason update.ResultReason
+	}{
+		{"activating", intent, update.StatusHeld, update.ResultHeld, update.ReasonActivationPending},
+		{"faulted", faulted, update.StatusDiscarded, update.ResultNotUpdatedNotReady, update.ReasonDiscarded},
+		{"activated", committed, update.StatusCommitted, update.ResultUpdatedNotReady, update.ReasonSettlementUnfinished},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			raw, err := trust.HandoffCanonical(row.image)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, os.WriteFile(journalPath, []byte(raw), 0o600))
+			before := updateHoldTree(t, f.cell)
+			syncs := countUpdateRecoverySyncs(t, nil)
+			got, err := run.ReadStatus(t.Context(), f.marker.ID(), false, f.cell.ReadUpdateStatus, func(ctx context.Context) (trust.UpdateObservation, error) {
+				return trust.ObserveUpdateStatus(ctx, f.cell.cfg.Root, f.marker.ID())
+			})
+			updateHoldCheck(t, err)
+			updateHoldUnchanged(t, f.cell, before)
+			if *syncs != (updateRecoverySyncCount{}) {
+				t.Error("the passive answer made a sync call")
+			}
+			want := run.Status{Token: row.token, Reason: row.reason, Reading: update.StatusReading{
+				Phase: row.phase, Installation: f.marker.ID(), Operation: update.DiscardOperation(f.want.Subject),
+				Installed: installed.Tag, Release: release.Tag,
+				Source: f.want.Source, Target: f.want.Target, Member: f.want.Member,
+			}}
+			if got != want {
+				t.Errorf("phase %d, record %q, words %q and %q, want phase %d with %q and %q and this update",
+					got.Reading.Phase, got.Reading.Record, got.Token, got.Reason, row.phase, row.token, row.reason)
+			}
+		})
+	}
+	updateHoldCheck(t, f.hold.RevalidatePair(t.Context(), f.cell.cfg.Root))
 }
 
 // The discard driver keeps its comparison private. Use the same bridge here to

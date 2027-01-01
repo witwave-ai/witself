@@ -701,6 +701,19 @@ func updateNextMarkReference(path, owner, name string) bool {
 	}
 }
 
+// The status words judge the names of a closed update as the next step does.
+// The two readings before them only carry such a name.
+func updateStatusNameReference(path, owner, name string) bool {
+	switch {
+	case path == updateStatusWordsFile && owner == "JudgeUpdateStatus":
+		return slices.Contains([]string{"NextVersion", "NextFacts", "NextFenceAbsent", "nextClosed", "NextOriginal", "NextResult", "NextDone"}, name)
+	case path == updateStatusTrustFile && owner == updateStatusObserve, path == updateStatusRunFile && owner == "readStatus":
+		return name == "NextVersion"
+	default:
+		return false
+	}
+}
+
 func updateDiscardRunReference(path, owner, name string) bool {
 	switch {
 	case path == updateRunFinishFile && owner == "Finish":
@@ -856,6 +869,37 @@ func TestUpdateMarkNextReferenceFixtures(t *testing.T) {
 		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextMarkReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("mark classifier reference allowed = %v, want %v", got, row.allowed)
+			}
+		})
+	}
+}
+
+func TestUpdateStatusNameReferenceFixtures(t *testing.T) {
+	for _, row := range []struct {
+		path, owner, name string
+		allowed           bool
+	}{
+		{updateStatusWordsFile, "JudgeUpdateStatus", "NextVersion", true},
+		{updateStatusWordsFile, "JudgeUpdateStatus", "NextFacts", true},
+		{updateStatusWordsFile, "JudgeUpdateStatus", "NextFenceAbsent", true},
+		{updateStatusWordsFile, "JudgeUpdateStatus", "nextClosed", true},
+		{updateStatusWordsFile, "JudgeUpdateStatus", "NextOriginal", true},
+		{updateStatusWordsFile, "JudgeUpdateStatus", "NextResult", true},
+		{updateStatusWordsFile, "JudgeUpdateStatus", "NextDone", true},
+		{updateStatusWordsFile, "JudgeUpdateStatus", "NextUpdateStep", false},
+		{updateStatusWordsFile, "StatusReading", "NextVersion", false},
+		{updateNextPackage + "/pair.go", "JudgeUpdateStatus", "NextVersion", false},
+		{updateStatusTrustFile, updateStatusObserve, "NextVersion", true},
+		{updateStatusTrustFile, updateStatusObserve, "NextOriginal", false},
+		{updateStatusTrustFile, "viewUpdateStatus", "NextVersion", false},
+		{updateStatusRunFile, "readStatus", "NextVersion", true},
+		{updateStatusRunFile, "readStatus", "NextDone", false},
+		{updateStatusRunFile, "ReadStatus", "NextVersion", false},
+		{updateDiscardRunFile, "readStatus", "NextVersion", false},
+	} {
+		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+			if got := updateStatusNameReference(row.path, row.owner, row.name); got != row.allowed {
+				t.Fatalf("status name reference allowed = %v, want %v", got, row.allowed)
 			}
 		})
 	}
@@ -1385,7 +1429,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case updateCommandEntryName:
 						referenced = path != updateCommandFile || owner != "(*Cell).WithCommandUpdate" || !isFunction || id != function.Name
 					case "ReadUpdateStatus":
-						referenced = path != updateStatusFile || owner != "(*Cell).ReadUpdateStatus" || !isFunction || id != function.Name
+						referenced = (path != updateStatusFile || owner != "(*Cell).ReadUpdateStatus" || !isFunction || id != function.Name) &&
+							(path != updateStatusInstallFile || owner != "UpdateStatus")
 					case "DecideAbort", "BackOut", "DisposeAbortReserve":
 						referenced = !abortPortEntries[id] && (path != updateCommandPortLocal || owner != "Local")
 					case updateStartingEntryName:
@@ -1648,7 +1693,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							!updateDiscardRunReference(path, owner, id.Name)
 					case "readUpdateTrust":
 						referenced = (path != switchStep || owner != "(*updateSession).issueSwitchObservation") && (path != host || owner != "withUpdateHost") &&
-							(path != updateSweepFile || owner != "(*updateSession).generationCapacity")
+							(path != updateSweepFile || owner != "(*updateSession).generationCapacity") && (path != updateStatusTrustFile || owner != updateStatusObserve)
 					case "revalidateUpdateJournal":
 						referenced = (path != session || owner != "(*updateSession).revalidate") &&
 							(path != host || owner != "withUpdateHost") && (path != projection || owner != "(*updateSession).projectionCheck")
@@ -1803,13 +1848,16 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = !nameRead && !idleUse && (path != projection || !slices.Contains(projectionOwners, owner))
 					case "ObserveNames":
 						referenced = (path != session || owner != "UpdateSession" && owner != "WithUpdateSession") &&
-							(path != namesReader || owner != "(UpdateObservation).ObserveNames" || !isFunction || id != function.Name)
+							(path != namesReader || owner != "(UpdateObservation).ObserveNames" || !isFunction || id != function.Name) &&
+							(path != updateStatusRunFile || owner != "ReadStatus")
 					case "observeNames":
 						referenced = (path != session || owner != "WithUpdateSession") && (path != host || owner != "withUpdateHost") &&
-							(path != reader || owner != "UpdateObservation") && (path != namesReader || owner != "(*updateSession).observeNames" && owner != "(UpdateObservation).ObserveNames")
+							(path != reader || owner != "UpdateObservation") && (path != namesReader || owner != "(*updateSession).observeNames" && owner != "(UpdateObservation).ObserveNames") &&
+							(path != updateStatusTrustFile || owner != updateStatusObserve)
 					case "readUpdateNames", "updateNameVersion":
 						referenced = (path != namesReader || !slices.Contains([]string{"(*updateSession).observeNames", "readUpdateNames", "updateNameVersion"}, owner)) &&
-							(path != host || owner != "withUpdateHost" || id.Name != "readUpdateNames")
+							(path != host || owner != "withUpdateHost" || id.Name != "readUpdateNames") &&
+							(path != updateStatusTrustFile || owner != updateStatusObserve || id.Name != "readUpdateNames")
 					case "writeInstallationEntry":
 						referenced = (path != entryWriter || owner != "publishInstallationEntry" &&
 							(owner != id.Name || !isFunction || id != function.Name)) &&
@@ -1844,7 +1892,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							path == namesReader && owner == "updateNameVersion" && slices.Contains([]string{"NextVersion", "NextOriginal", "NextResult", "NextMissingVersion", "NextNotApplicable", "NextOtherVersion"}, id.Name)
 						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) &&
 							!updateNextMarkReference(path, owner, id.Name) && !updateNextOpeningReference(path, owner, id.Name) && !updateNextPhysicalReference(path, owner, id.Name) &&
-							!updateDiscardRunReference(path, owner, id.Name) &&
+							!updateDiscardRunReference(path, owner, id.Name) && !updateStatusNameReference(path, owner, id.Name) &&
 							!updateNextPrivatePGReference(path, owner, id.Name) && !originComparisons[id] ||
 							updateSweepProductionReference(path, owner, id.Name, isFunction && id == function.Name) || updateInputProductionReference(path, owner, id.Name)
 					}
@@ -3264,6 +3312,12 @@ const (
 	updateStatusFile        = "internal/localcell/" + updateStatusSourceFile
 	updateStatusTest        = "internal/localcell/update_status_linux_test.go"
 	updateStatusLook        = "(*Cell).readUpdateStatusOnce"
+	updateStatusWordsFile   = updateNextPackage + "/status.go"
+	updateStatusTrustFile   = "internal/localcell/trust/update_status_linux.go"
+	updateStatusObserve     = "observeUpdateStatus"
+	updateStatusInstallFile = "internal/localcell/install/update_status_linux.go"
+	updateStatusRunFile     = updateRunPath + "status_linux.go"
+	updateStatusRunTest     = updateRunPath + "status_linux_test.go"
 	updateStartingEntryName = "WithStartingUpdate"
 	updateStartingFile      = "internal/localcell/update_start_hold_linux.go"
 	updateStartingTest      = "internal/localcell/update_start_hold_linux_test.go"
@@ -3390,8 +3444,9 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
 		path == updateStageCandidateFile || path == updateStageCandidateTest ||
-		path == updateRunCopyFile || path == updateRunCopyTest
-	allowedRunImport := path == updateCommandTest || path == updateStagePortTest || path == updateCommandSwitchTest
+		path == updateRunCopyFile || path == updateRunCopyTest ||
+		path == updateStatusRunFile || path == updateStatusRunTest
+	allowedRunImport := path == updateCommandTest || path == updateStagePortTest || path == updateCommandSwitchTest || path == updateStatusInstallFile
 	for _, spec := range file.Imports {
 		imported, _ := strconv.Unquote(spec.Path.Value)
 		if imported == updateCommandPort && (!allowedImport || spec.Name != nil) {
@@ -3537,6 +3592,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"result_test_port_import", updateRunResultTest, "import \"" + updateCommandPort + "\"", ""},
 		{"finish_port_import", updateRunFinishFile, "import \"" + updateCommandPort + "\"", ""},
 		{"finish_renamed_port_import", updateRunFinishFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"status_run_port_import", updateStatusRunFile, "import \"" + updateCommandPort + "\"", ""},
+		{"status_run_test_port_import", updateStatusRunTest, "import \"" + updateCommandPort + "\"", ""},
+		{"status_run_renamed_port_import", updateStatusRunFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"discard_port_import", updateDiscardRunFile, "import \"" + updateCommandPort + "\"", ""},
 		{"discard_test_port_import", updateDiscardRunTest, "import \"" + updateCommandPort + "\"", ""},
 		{"discard_renamed_port_import", updateDiscardRunFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
@@ -3563,6 +3621,10 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"stage_port_test_run_import", updateStagePortTest, "import \"" + updateRunPackage + "\"", ""},
 		{"switch_test_run_import", updateCommandSwitchTest, "import \"" + updateRunPackage + "\"", ""},
 		{"switch_production_run_import", updateCommandSwitchFile, "import \"" + updateRunPackage + "\"", "update run import"},
+		{"status_install_run_import", updateStatusInstallFile, "import \"" + updateRunPackage + "\"", ""},
+		{"status_install_renamed_run_import", updateStatusInstallFile, "import renamed \"" + updateRunPackage + "\"", "update run import"},
+		{"status_install_port_import", updateStatusInstallFile, "import \"" + updateCommandPort + "\"", "command update port import"},
+		{"other_install_run_import", "internal/localcell/install/status_linux.go", "import \"" + updateRunPackage + "\"", "update run import"},
 		{"renamed_run_import", updateStagePortTest, "import renamed \"" + updateRunPackage + "\"", "update run import"},
 		{"copy_source_import", updateRunCopyFile, "import \"" + updateCommandPort + "\"", ""},
 		{"copy_source_test_import", updateRunCopyTest, "import \"" + updateCommandPort + "\"", ""},

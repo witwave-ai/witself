@@ -32,3 +32,34 @@ type StatusReading struct {
 	Record             string // A name relative to the installation's folder.
 	Server             bool   // A private database server of this update still runs.
 }
+
+// JudgeUpdateStatus chooses the closed words for a passive reading, two empty ones if there is nothing to say.
+// entry and binding are the names of a closed update, empty when unread. busy: the operation lock was taken.
+func JudgeUpdateStatus(seen StatusReading, entry, binding NextVersion, busy bool) (ResultToken, ResultReason) {
+	names := NextFacts{Fence: NextFenceAbsent, Entry: entry, Binding: binding}
+	original, _ := names.nextClosed(NextOriginal)
+	result, _ := names.nextClosed(NextResult)
+	reason := ReasonStepFailed
+	switch {
+	case seen.Phase == StatusNone, seen.Phase == StatusRemoval:
+		return "", ""
+	case seen.Phase == StatusMoving, busy && !seen.Closed: // Another word would be about the past.
+		return ResultUnfinished, ReasonBusy
+	case seen.Phase == StatusUnclear:
+		return ResultUnfinished, ReasonStateUnclear
+	case seen.Phase == StatusHeld:
+		return ResultHeld, ReasonActivationPending
+	case seen.Phase == StatusCommitted && seen.Closed && result == NextDone:
+		return ResultUpdated, ""
+	case seen.Phase == StatusCommitted:
+		return ResultUpdatedNotReady, ReasonSettlementUnfinished
+	case seen.Phase == StatusDiscarded:
+		reason = ReasonDiscarded
+	case seen.Phase != StatusStopped:
+		return ResultUnfinished, ReasonRecordsNotReadable
+	}
+	if seen.Closed && original == NextDone {
+		return ResultNotUpdated, reason
+	}
+	return ResultNotUpdatedNotReady, reason
+}

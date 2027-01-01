@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -118,12 +119,40 @@ func localUpdateDevelopmentBuild() install.UpdateResult {
 	return install.UpdateResult{Token: update.ResultRefused, Reason: update.ReasonDevelopmentBuild}
 }
 
-// localUpdatePrint closes the answer, prints its one line and gives the exit
-// code. Only here is the pair of outcome and reason judged.
-func localUpdatePrint(r localUpdateRequest, got install.UpdateResult, out io.Writer) int {
+// localUpdateClose alone judges the pair of outcome and reason.
+func localUpdateClose(got *install.UpdateResult) {
 	if !update.ResultReasonFits(got.Token, got.Reason) || got.Token == update.ResultHeld && got.Operation == "" {
 		got.Token, got.Reason, got.Success = update.ResultUnfinished, update.ReasonStateUnclear, false
 	}
+}
+
+func localUpdateStatus(ctx context.Context, root, installation string, busy bool) localStatusUpdate {
+	return localUpdateStatusTexts(install.UpdateStatus(ctx, root, installation, busy))
+}
+
+// localUpdateStatusTexts gives a finished update no message, because its cell may run again.
+func localUpdateStatusTexts(got install.UpdateStatusResult) localStatusUpdate {
+	if got.Token == "" {
+		return localStatusUpdate{}
+	}
+	localUpdateClose(&got.UpdateResult)
+	message, next := localUpdateSentences(got.UpdateResult)
+	switch {
+	case got.Token == update.ResultUpdated, got.Token == update.ResultNotUpdated:
+		message, next = "", ""
+	case got.Token == update.ResultHeld && got.Server:
+		message += " A private database server of this update is still running. Do not stop it by hand: discarding the update ends it."
+	case got.Reason == update.ReasonRecordsNotReadable && got.Record != "":
+		message += " The record is " + got.Record + "."
+	case got.Reason == update.ReasonStateUnclear:
+		next = "" // It names local status, which has just answered.
+	}
+	return localStatusUpdate{got.Operation, string(got.Token), string(got.Reason), strings.TrimSpace(message + " " + next)}
+}
+
+// localUpdatePrint closes the answer, prints its one line and gives the exit code.
+func localUpdatePrint(r localUpdateRequest, got install.UpdateResult, out io.Writer) int {
+	localUpdateClose(&got)
 	message, next := localUpdateSentences(got)
 	if got.Stopped && got.Reason != update.ReasonStopped {
 		message += " The command was stopped while it worked."

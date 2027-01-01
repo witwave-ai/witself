@@ -748,6 +748,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const normalize = "internal/localcell/update/run/normalize.go"
 	const discardRun = "internal/localcell/update/run/discard_linux.go"
 	const status = "internal/localcell/update/status.go"
+	const statusRun = "internal/localcell/update/run/status_linux.go"
 	entries := map[string][]string{
 		"ConsentToDiscard":      {discard, normalize},
 		"AdmitDiscard":          {discard, fault, normalize, discardRun},
@@ -766,8 +767,9 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"SweepPlace":            {claim, claimStore, sweep},
 		"AtTicket":              {claim, sweep},
 		"PayloadTemporary":      {claim, sweep, stage},
-		"HostMember":            {binding, plan, session, trustProjection, localPort, prepareRun, status, "internal/localcell/trust/update_names_linux.go", "internal/localcell/trust/update_host_linux.go", "internal/localcell/trust/update_read.go"},
-		"StatusReading":         {status, "internal/localcell/update_status_linux.go"},
+		"HostMember":            {binding, plan, session, trustProjection, localPort, prepareRun, status, statusRun, "internal/localcell/trust/update_status_linux.go", "internal/localcell/trust/update_names_linux.go", "internal/localcell/trust/update_host_linux.go", "internal/localcell/trust/update_read.go"},
+		"StatusReading":         {status, statusRun, "internal/localcell/update_status_linux.go"},
+		"JudgeUpdateStatus":     {status, statusRun},
 		"EntryIdentity":         {binding, bridge, plan, trustSelection, prepare},
 		"EntryText":             {binding, plan, trustProjection},
 		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_reference.go", "internal/localcell/update_transaction.go", fault},

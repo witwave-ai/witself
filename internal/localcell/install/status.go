@@ -6,6 +6,14 @@ type StatusResult struct {
 	Ready                                      bool
 }
 
+// UpdateStatusResult says what a passive reading shows of the last update.
+// The zero value means that there is nothing to say.
+type UpdateStatusResult struct {
+	UpdateResult        // Token, Reason, InstallationID, Operation, Installed and Target.
+	Record       string // The record that gave no answer, relative to the folder.
+	Server       bool   // A private database server of this update still runs.
+}
+
 // StatusReason is a value-free refusal to inspect the installation.
 type StatusReason string
 

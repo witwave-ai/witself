@@ -229,7 +229,7 @@ func updateObservationEffect(entry, name string) string {
 	case "WithUpdateSession", "withWriterSession", "openWriterSession", "openWriterSessionWith", "openWriterSessionLooking", "openWriterSessionView", "acquireSessionFences", "acquireSessionFencesWith", "AcquireExisting", "AcquireFirstUse", "Flock":
 		return "session"
 	}
-	if entry == "observe" || entry == "readUpdateNames" || entry == "readUpdateInput" || entry == "readUpdateSelection" {
+	if entry == "observe" || entry == "ObserveUpdateStatus" || entry == "readUpdateNames" || entry == "readUpdateInput" || entry == "readUpdateSelection" {
 		switch name {
 		case "WithUpdateHost", "withUpdateHost", "openUpdateRecordTarget", "settleManagedUpdateRecord", "settleObservedUpdateRecord", "SettleHandoff", "settleHandoff", "updateSettlementProbe", "managedSettlementBeforeFileSync", "Sync", "syncDirectory":
 			return "host settlement"
@@ -307,7 +307,7 @@ func updateObservationEffects(files map[string]*ast.File, entry string) []string
 
 func TestUpdateObservationReachability(t *testing.T) {
 	files := entrySourceFiles(t)
-	for _, entry := range []string{"observe", "WithUpdateHost", "lookIdleNames", "measureUpdateStage"} {
+	for _, entry := range []string{"observe", "WithUpdateHost", "lookIdleNames", "measureUpdateStage", "ObserveUpdateStatus"} {
 		t.Run(entry, func(t *testing.T) {
 			references := updateObservationReferences(files, entry)
 			required := []string{"readUpdateTrust", "readObservedUpdateRecord", "decodeInstalledHandoff", "decodeObservedUpdateTrust",
@@ -328,6 +328,9 @@ func TestUpdateObservationReachability(t *testing.T) {
 				if got := types.ExprString(parameters[len(parameters)-1].Type); got != "func(UpdateObservation, func(HandoffJournal) error, func(UpdatePublicationRecord) UpdatePublicationEvidence) error" {
 					t.Fatalf("WithUpdateHost callback capabilities changed: %s", got)
 				}
+			}
+			if entry == "ObserveUpdateStatus" {
+				required = append(required, "observeUpdateStatus", "viewUpdateStatus", "readUpdateNames", "openInstallationView", "checkInstallationLocks")
 			}
 			if entry == "lookIdleNames" {
 				required = []string{"use", "readIdleNames", "projectionCheck", "revalidateUpdateJournal", "loadHandoff", "check",
@@ -366,7 +369,12 @@ func TestUpdateObservationReachability(t *testing.T) {
 	const journalDecode = "if handoffVersionProbe(b) {"
 	const idleLook = "func (s *updateSession) lookIdleNames(expected HandoffJournal) (exact bool, err error) {"
 	const idleRead = "func (s *updateSession) readIdleNames(expected HandoffJournal) (names idleNames, err error) {"
+	const statusView = "view, err := openInstallationView(root, lstat)"
 	for _, row := range []struct{ entry, name, file, boundary, replacement, helper string }{
+		{"ObserveUpdateStatus", "session", "update_status_linux.go", statusView, "_ = openWriterSessionView\n\t" + statusView, ""},
+		{"ObserveUpdateStatus", "host settlement", "update_status_linux.go", statusView, "_ = settleManagedUpdateRecord\n\t" + statusView, ""},
+		{"ObserveUpdateStatus", "save", "update_status_linux.go", statusView, "_ = saveHandoff\n\t" + statusView, ""},
+		{"ObserveUpdateStatus", "publication primitive", "update_status_linux.go", statusView, "_ = (*managedRecordTarget).publishRecord\n\t" + statusView, ""},
 		{"observe", "save", "update_read.go", trustRead, "_ = saveHandoff\n\t" + trustRead, ""},
 		{"observe", "save", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = saveHandoff", ""},
 		{"observe", "reconcile", "handoff.go", journalDecode, "observeReversal()\n\t" + journalDecode, "\nfunc observeReversal() { _ = reconcileHandoff }\n"},

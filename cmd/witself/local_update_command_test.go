@@ -666,6 +666,132 @@ func TestLocalUpdateAnswerDiscardLine(t *testing.T) {
 	}
 }
 
+// The pairs that a passive reading can give, with the whole message of each.
+// A finished update has none, because its cell may run again.
+func TestLocalUpdateStatusTexts(t *testing.T) {
+	const (
+		unknown = " It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/."
+		kept    = " The data is kept inside the installation's folder; do not delete journal/."
+		finish  = " Run witself local update apply without --set to finish this before you start the cell."
+		open    = "v0.0.347 is still the selected release, with its own database. Taking the update back is not finished." + kept + finish
+		older   = "The earlier release is still the selected release, with its own database. Taking the update back is not finished." + kept + finish
+		unclear = "The records of this installation do not fit together, or this command could not read all of them." + unknown
+		server  = " A private database server of this update is still running. Do not stop it by hand: discarding the update ends it."
+		line    = ", run this line with the path of this installation: witself local update discard --root=ABSOLUTE_PATH --operation=update_ponmlkjihgfedcba --confirm=discard-pending-update"
+		held    = "The update to v0.0.348 stopped between its last two steps, and the cell stays closed. v0.0.347 and its own database are still the selected ones." + kept
+		bare    = "The update to the new release stopped between its last two steps, and the cell stays closed. The earlier release and its own database are still the selected ones." + kept
+		unread  = "This program cannot read a record of this installation." + unknown
+		renew   = " Renew this program with witself update, then run witself local update apply without --set."
+	)
+	for _, row := range []struct {
+		outcome, reason  string
+		record           string
+		server           bool
+		tagged, untagged string // The whole message with both tags and with none.
+	}{
+		{"unfinished", "busy", "", false,
+			"Another command or the service host is using this cell." + unknown + " Stop it or wait until it has ended, then run this command again.",
+			"Another command or the service host is using this cell." + unknown + " Stop it or wait until it has ended, then run this command again."},
+		{"unfinished", "state_unclear", "", false, unclear, unclear},
+		{"unfinished", "records_not_readable", "", false,
+			unread + " Run witself local update apply without --set with the witself program of v0.0.348.", unread + renew},
+		{"unfinished", "records_not_readable", "manifest.json", false,
+			unread + " The record is manifest.json. Run witself local update apply without --set with the witself program of v0.0.348.",
+			unread + " The record is manifest.json." + renew},
+		{"held", "activation_pending", "", false,
+			held + " To give the update up and keep v0.0.347" + line, bare + " To give the update up and keep the earlier release" + line},
+		{"held", "activation_pending", "", true,
+			held + server + " To give the update up and keep v0.0.347" + line, bare + server + " To give the update up and keep the earlier release" + line},
+		{"updated", "", "", false, "", ""},
+		{"updated_not_ready", "settlement_unfinished", "", false,
+			"v0.0.348 is the selected release, with its new database. The last steps of the update are not finished." + kept + finish,
+			"The new release is the selected release, with its new database. The last steps of the update are not finished." + kept + finish},
+		{"not_updated", "step_failed", "", false, "", ""},
+		{"not_updated", "discarded", "", false, "", ""},
+		{"not_updated_not_ready", "step_failed", "", false,
+			"The update to v0.0.348 could not be completed. " + open, "The update to the new release could not be completed. " + older},
+		{"not_updated_not_ready", "discarded", "", false,
+			"The interrupted update was discarded. " + open, "The interrupted update was discarded. " + older},
+	} {
+		name := row.outcome + "_" + row.reason
+		if row.record != "" {
+			name += "_record"
+		}
+		if row.server {
+			name += "_server"
+		}
+		for tags, message := range map[string]string{"tagged": row.tagged, "untagged": row.untagged} {
+			t.Run(name+"/"+tags, func(t *testing.T) {
+				value := install.UpdateStatusResult{UpdateResult: install.UpdateResult{Token: update.ResultToken(row.outcome),
+					Reason: update.ResultReason(row.reason), InstallationID: liID, Operation: localUpdateTestPending}, Record: row.record, Server: row.server}
+				if tags == "tagged" {
+					value.Installed, value.Target = "v0.0.347", "v0.0.348"
+				}
+				got := localUpdateStatusTexts(value)
+				if want := (localStatusUpdate{localUpdateTestPending, row.outcome, row.reason, message}); got != want {
+					t.Errorf("texts = %+v\nwant    %+v", got, want)
+				}
+				if strings.Contains(got.message, "The cell is stopped") || strings.Contains(got.message, "local status") {
+					t.Error("the message speaks of a stopped cell or sends the person back to this command")
+				}
+			})
+		}
+	}
+}
+
+// Words that do not fit together, and a hold without its ID, close here as in
+// the update command. No words stay none, whatever stands beside them.
+func TestLocalUpdateStatusTextsClose(t *testing.T) {
+	const unclear = "The records of this installation do not fit together, or this command could not read all of them. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/."
+	for _, tc := range []struct {
+		name, outcome, reason, operation string
+		want                             localStatusUpdate
+	}{
+		{"foreign_pair", "updated", "stopped", localUpdateTestPending, localStatusUpdate{localUpdateTestPending, "unfinished", "state_unclear", unclear}},
+		{"foreign_words", "private detail", "private detail", localUpdateTestPending, localStatusUpdate{localUpdateTestPending, "unfinished", "state_unclear", unclear}},
+		{"held_without_id", "held", "activation_pending", "", localStatusUpdate{"", "unfinished", "state_unclear", unclear}},
+		{"no_words", "", "", localUpdateTestPending, localStatusUpdate{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			value := install.UpdateStatusResult{UpdateResult: localUpdateTestValue(tc.outcome, tc.reason)}
+			value.Operation = tc.operation
+			if got := localUpdateStatusTexts(value); got != tc.want {
+				t.Errorf("texts = %+v\nwant    %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A hold with a running server still ends with the line that a person copies.
+func TestLocalUpdateStatusDiscardLine(t *testing.T) {
+	forms := localUpdateTestSetup(t)
+	got := localUpdateStatusTexts(install.UpdateStatusResult{UpdateResult: localUpdateTestValue("held", "activation_pending"), Server: true})
+	words := strings.Fields(got.message[strings.LastIndex(got.message, ":")+1:])
+	if len(words) < 4 || !slices.Equal(words[:3], []string{"witself", "local", "update"}) {
+		t.Fatalf("the message ends with %q, want the discard line", words)
+	}
+	args := words[3:]
+	for i := range args {
+		args[i] = strings.Replace(args[i], "ABSOLUTE_PATH", forms.discard.want.root, 1)
+	}
+	request, err := localUpdateParse(args)
+	if err != nil || request.operation != "discard" || request.root != forms.discard.want.root {
+		t.Fatal("the printed discard line is not accepted")
+	}
+	observed := update.DiscardOperation{ID: localUpdateTestPending, Generation: 2}
+	if _, reason := update.ConsentToDiscard(request.operationID, request.confirm, observed); reason != update.DiscardConsentGranted {
+		t.Fatal("the printed discard line was refused at consent")
+	}
+}
+
+// Nothing stands at this root, so the closed answer of install has no words.
+func TestLocalUpdateStatusWithoutInstallation(t *testing.T) {
+	_, root := lcaRoot(t)
+	if got := localUpdateStatus(t.Context(), root, liID, false); got != (localStatusUpdate{}) {
+		t.Errorf("a root without an installation gave %+v", got)
+	}
+}
+
 func TestLocalUpdateAnswerDevelopmentBuild(t *testing.T) {
 	forms := localUpdateTestSetup(t)
 	for _, tc := range []struct {
@@ -776,7 +902,7 @@ func TestLocalUpdateHasNoReferencesOutsideItsFiles(t *testing.T) {
 	})
 	t.Run("imports", func(t *testing.T) {
 		allowed := []string{
-			"encoding/json", "errors", "flag", "io", "path/filepath", "slices", "strings",
+			"context", "encoding/json", "errors", "flag", "io", "path/filepath", "slices", "strings",
 			"github.com/witwave-ai/witself/internal/localcell/install",
 			"github.com/witwave-ai/witself/internal/localcell/update",
 		}

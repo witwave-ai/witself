@@ -126,7 +126,7 @@ func liReceipt(t *testing.T, code int, out, stderr string, want int) localCellRe
 	if json.Unmarshal([]byte(out), &receipt) != nil {
 		t.Fatal("invalid receipt")
 	}
-	fields := strings.Fields("operation outcome reason set_reason installation_id state ready endpoint account account_id realm realm_id operator_id agent agent_id admitted_at sign_in_expires_at sign_in message")
+	fields := strings.Fields("operation outcome reason set_reason installation_id state ready endpoint account account_id realm realm_id operator_id agent agent_id admitted_at sign_in_expires_at sign_in update_operation update_outcome update_reason message")
 	decoder := json.NewDecoder(strings.NewReader(out))
 	if _, err := decoder.Token(); err != nil {
 		t.Fatal("missing JSON object")
@@ -507,6 +507,107 @@ func TestLocalInstallReasons(t *testing.T) {
 				want.Message = localFaultAdvice(install.RepairSupported)
 			}
 			liExpect(t, r, want)
+		})
+	}
+}
+
+// liStatusLine gives the one printed line without reading it.
+func (f liFixture) liStatusLine(t *testing.T, want int) string {
+	t.Helper()
+	out, stderr, code := capturePlanCLI(t, func() int { return localStatusCommand(t.Context(), f.args("status", ""), f.a, nil, os.Stdout) })
+	if code != want || stderr != "" {
+		t.Fatalf("expected exit %d and no diagnostic, got exit %d", want, code)
+	}
+	return out
+}
+
+// No shipped program asks for the last update, so its line has the bytes that
+// it always had. An answer without words adds none either.
+func TestLocalStatusWithoutUpdate(t *testing.T) {
+	if localCellAdapter().updateStatus != nil {
+		t.Fatal("the shipped status asks for the last update")
+	}
+	for _, tc := range []struct {
+		name string
+		s    install.StatusResult
+		err  error
+		exit int
+		line string
+	}{
+		{"running", install.StatusResult{InstallationID: liID, AccountID: liAccount, State: "running", Ready: true, Endpoint: liEndpoint}, nil, 0,
+			`{"operation":"status","outcome":"succeeded","installation_id":"lc_abcdefghijklmnop","state":"running","ready":true,"endpoint":"http://127.0.0.1:23456"}`},
+		{"unreadable", install.StatusResult{}, install.StatusUnreadable, 1,
+			`{"operation":"status","outcome":"refused","reason":"unreadable"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := liSetup(t)
+			f.a.status = func(context.Context, string) (install.StatusResult, error) { return tc.s, tc.err }
+			if got := f.liStatusLine(t, tc.exit); got != tc.line+"\n" {
+				t.Errorf("without the member the line is %s", got)
+			}
+			calls := 0
+			f.a.updateStatus = func(context.Context, string, string, bool) localStatusUpdate { calls++; return localStatusUpdate{} }
+			if got := f.liStatusLine(t, tc.exit); got != tc.line+"\n" || calls != 1 {
+				t.Errorf("after %d answers without words the line is %s", calls, got)
+			}
+		})
+	}
+}
+
+func TestLocalStatusUpdate(t *testing.T) {
+	const message = "What stands. What comes next."
+	last := localStatusUpdate{operation: "update_one", outcome: "unfinished", reason: "busy", message: message}
+	for _, tc := range []struct {
+		name         string
+		s            install.StatusResult
+		err          error
+		last         localStatusUpdate
+		asked        bool // With the ID and the word of s.
+		busy         bool
+		outcome      string
+		reason, note string
+		exit         int
+	}{
+		{"stopped", install.StatusResult{InstallationID: liID, State: "stopped"}, nil, last, true, false, "succeeded", "", message, 0},
+		{"busy", install.StatusResult{InstallationID: liID, State: "busy"}, nil, last, true, true, "succeeded", "", message, 0},
+		{"unfinished", install.StatusResult{InstallationID: liID, State: "unfinished"}, nil, last, true, false, "succeeded", "", message, 0},
+		{"running", install.StatusResult{InstallationID: liID, State: "running"}, nil, localStatusUpdate{operation: "update_one", outcome: "updated"}, true, false, "succeeded", "", "", 0},
+		{"faulted", install.StatusResult{InstallationID: liID, State: "faulted"}, nil, last, true, false, "succeeded", "", localFaultAdvice(install.RepairSupported) + " " + message, 0},
+		{"unreadable", install.StatusResult{}, install.StatusUnreadable, last, true, false, "refused", "unreadable", message, 1},
+		{"not_installed", install.StatusResult{}, install.StatusNotInstalled, last, false, false, "refused", "not_installed", "", 1},
+		{"unsupported", install.StatusResult{}, install.StatusUnsupported, last, false, false, "refused", "unsupported", "", 1},
+		{"request_invalid", install.StatusResult{}, install.StatusRequestInvalid, last, false, false, "refused", "request_invalid", "", 1},
+		{"cancelled", install.StatusResult{}, install.StatusCancelled, last, false, false, "refused", "cancelled", "", 1},
+		{"foreign_error", install.StatusResult{}, errors.New("foreign"), last, false, false, "failed", "failed", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := liSetup(t)
+			f.a.status = func(context.Context, string) (install.StatusResult, error) { return tc.s, tc.err }
+			calls := 0
+			f.a.updateStatus = func(ctx context.Context, root, installation string, busy bool) localStatusUpdate {
+				calls++
+				if ctx != t.Context() || root != f.root || installation != tc.s.InstallationID || busy != tc.busy {
+					t.Errorf("asked with the ID %q and busy %t, want %q and %t and this root", installation, busy, tc.s.InstallationID, tc.busy)
+				}
+				return tc.last
+			}
+			got := f.call(t.Context(), t, "status", "", tc.exit)
+			want := localCellReceipt{Operation: "status", Outcome: tc.outcome, Reason: tc.reason, InstallationID: tc.s.InstallationID, State: tc.s.State, Message: tc.note}
+			if tc.err == nil {
+				if got.Ready == nil || *got.Ready {
+					t.Fatal("readiness missing or wrong")
+				}
+				want.Ready = got.Ready
+			}
+			wantCalls := 0
+			if tc.asked {
+				wantCalls = 1
+				want.UpdateOperation, want.UpdateOutcome, want.UpdateReason = tc.last.operation, tc.last.outcome, tc.last.reason
+			}
+			if calls != wantCalls {
+				t.Errorf("asked %d times, want %d", calls, wantCalls)
+			}
+			liExpect(t, got, want)
 		})
 	}
 }
