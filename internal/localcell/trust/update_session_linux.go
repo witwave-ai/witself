@@ -41,6 +41,7 @@ type UpdateSession struct {
 	// RestoreIdleNames settles exact names, restores eligible names, and rereads both.
 	RestoreIdleNames func(expected HandoffJournal) error
 	SettleHandoff    func(UpdateObservation) UpdateHandoffSettlement
+	SettleTrust      func(UpdateObservation) error
 	Revalidate       func(expected HandoffJournal) error
 	// Projection requires a signed member when it relies on the target entry.
 	ProjectEntry       func(expected HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error
@@ -93,7 +94,10 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 	if err != nil {
 		return err
 	}
-	s := &updateSession{ctx: ctx, writer: writer, pair: pair, checkOuter: checkOuter}
+	s := &updateSession{
+		ctx: ctx, writer: writer, pair: pair, checkOuter: checkOuter,
+		handoffPublicationRefused: pair.PublicationAttempted(),
+	}
 	defer func() {
 		if err := s.finish(); result == nil {
 			result = err
@@ -108,8 +112,8 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 		HostSession: s,
 		Observe:     s.observe, ObserveNames: s.observeNames, Revalidate: s.revalidate,
 		LookIdleNames: s.lookIdleNames, RestoreIdleNames: s.restoreIdleNames,
-		SettleHandoff: s.settleHandoff,
-		ProjectEntry:  s.projectEntry, ProjectBinding: s.projectBinding,
+		SettleHandoff: s.settleHandoff, SettleTrust: s.settleTrust,
+		ProjectEntry: s.projectEntry, ProjectBinding: s.projectBinding,
 		PublishActivationIntent: s.publishActivationIntent, PublishActivationCommit: s.publishActivationCommit,
 		ObserveStages: s.observeStages, Sweep: s.sweepStage, GenerationCapacity: s.generationCapacity,
 		ReadUpdateInput: s.readUpdateInput, ReadUpdateSelection: s.readUpdateSelection, StageUpdate: s.stageUpdate, PublishStage: s.publishStage,
@@ -153,6 +157,10 @@ type updateSession struct {
 	switchIssuer     byte
 	switchTried      [2]bool
 	intentAfter      *updateObservationSeal
+
+	settledHandoff            *updateObservedRecord
+	handoffPublicationRefused bool
+	settlementProbe           updateSettlementProbe
 }
 
 var updatePublicationAttempt atomic.Uint64
@@ -196,18 +204,6 @@ func (s *updateSession) settleUpdateRecord(record UpdatePublicationRecord, previ
 	probe.update = true
 	probe.checkHolds = s.checkPublicationEffect
 	return s.withUpdatePublication(s.use, record, previous, next, false, settleManagedUpdateRecord(nil, updateSettlementProbe{managedPublicationProbe: probe}))
-}
-
-func (s *updateSession) settleHandoff(observation UpdateObservation) UpdateHandoffSettlement {
-	evidence := UpdatePublicationEvidence{Record: UpdatePublicationHandoff}
-	evidence.FirstError = s.use(func() error {
-		if observation.switchSeal == nil || observation.switchSeal.issuer != &s.switchIssuer || s.pair.PublicationAttempted() {
-			return ReasonStateInvalid
-		}
-		probe := updateSettlementProbe{managedPublicationProbe: managedPublicationProbe{update: true, checkHolds: s.checkPublicationEffect}}
-		return settleObservedUpdateRecord(s.writer.installationView, observation.handoffRecord, probe, &evidence)
-	})
-	return sealUpdateHandoff(observation, s.writer.root, evidence, s.use, s.checkPublicationEffect)
 }
 
 func settleObservedUpdateRecord(view *installationView, observed updateObservedRecord, probe updateSettlementProbe, evidence *UpdatePublicationEvidence) (err error) {
@@ -399,7 +395,9 @@ func (s *updateSession) checkPublicationEffect() error {
 	if s.closed.Load() || s.switchBlocked.Load() || s.pair.PublicationUnproved() {
 		return ReasonInstallationInvalid
 	}
-	s.failed = s.check(s.ctx)
+	if err := s.check(s.ctx); s.failed == nil {
+		s.failed = err
+	}
 	return s.failed
 }
 

@@ -192,6 +192,8 @@ func updateObservationEffect(entry, name string) string {
 		}
 	case "settleUpdateRecord":
 		return "settle"
+	case "SettleTrust", "settleTrust":
+		return "trust settlement"
 	case "withUpdatePublication":
 		return "publication session"
 	case "checkPublicationEffect":
@@ -343,6 +345,8 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"observe", "publication primitive", "update_read.go", trustRead, "_ = (*managedRecordTarget).publishRecord\n\t" + trustRead, ""},
 		{"observe", "publication", "update_read.go", trustRead, "_ = (*updateSession).publishUpdateRecord\n\t" + trustRead, ""},
 		{"observe", "publication", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).publishUpdateRecordWith", ""},
+		{"observe", "trust settlement", "update_read.go", trustRead, "_ = (*updateSession).settleTrust\n\t" + trustRead, ""},
+		{"WithUpdateHost", "trust settlement", "update_host_linux.go", "view, err := openInstallationView(", "_ = hostTrustSettlementReversal\n\tview, err := openInstallationView(", "\nfunc hostTrustSettlementReversal(s any) { _ = s.SettleTrust }\n"},
 		{"observe", "activation intent", "update_read.go", trustRead, "_ = (*updateSession).publishActivationIntent\n\t" + trustRead, ""},
 		{"observe", "activation switch", "update_read.go", trustRead, "_ = (*updateSession).switchActivation\n\t" + trustRead, ""},
 		{"observe", "activation switch", "update_read.go", trustRead, "_ = (*updateSession).publishHandoff\n\t" + trustRead, ""},
@@ -730,7 +734,7 @@ func updateSessionCallbackCapabilities(file *ast.File) (fields, wiring []string)
 					name := field.Names[0].Name
 					if _, callable := field.Type.(*ast.FuncType); !callable || name == "PublishActivationIntent" || name == "PublishActivationCommit" || name == "StageUpdate" {
 						name += " " + types.ExprString(field.Type)
-					} else if name == "ProjectEntry" || name == "ProjectBinding" || name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" || name == "ObserveNames" || name == "SettleHandoff" || name == "ReadUpdateInput" || name == "LookIdleNames" || name == "RestoreIdleNames" || name == "ReadUpdateSelection" || name == "PublishStage" {
+					} else if name == "ProjectEntry" || name == "ProjectBinding" || name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" || name == "ObserveNames" || name == "SettleHandoff" || name == "SettleTrust" || name == "ReadUpdateInput" || name == "LookIdleNames" || name == "RestoreIdleNames" || name == "ReadUpdateSelection" || name == "PublishStage" {
 						name += " " + handoffGuardSyntax(field.Type)
 					}
 					fields = append(fields, name)
@@ -976,11 +980,14 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	const idleLookSignature = "func(expected HandoffJournal) (exact bool, err error)"
 	const idleRestoreSignature = "func(expected HandoffJournal) error"
 	const selectionSignature = "func(UpdateObservation) (UpdateSelectionInput, error)"
+	const trustSettlementSignature = "func(UpdateObservation) error"
+	const handoffField = "SettleHandoff    func(UpdateObservation) UpdateHandoffSettlement"
+	const trustField = "SettleTrust      " + trustSettlementSignature
 	const stageSignature = "func(expected UpdateObservation, anchor HandoffAnchor, read func() (map[string]update.StageMember, error)) (UpdateSwitchResult, error)"
 	wantFields := []string{"HostSession UpdateHostSession", "Observe",
 		"ObserveNames func(expected UpdateObservation, source, target string, member update.HostMember) (update.NextVersion, update.NextVersion, error)",
 		"LookIdleNames " + idleLookSignature, "RestoreIdleNames " + idleRestoreSignature,
-		"SettleHandoff func(UpdateObservation) UpdateHandoffSettlement", "Revalidate", "ProjectEntry" + projectionSignature, "ProjectBinding" + projectionSignature,
+		"SettleHandoff func(UpdateObservation) UpdateHandoffSettlement", "SettleTrust " + trustSettlementSignature, "Revalidate", "ProjectEntry" + projectionSignature, "ProjectBinding" + projectionSignature,
 		"ObserveStages func(operations []string, members map[string]update.StageMember) (map[string]update.StageObservation, error)",
 		"Sweep func(object string, read func() (update.StageMember, error), abort bool) (update.StageForm, update.StageStep, update.StageObservation, error)",
 		"GenerationCapacity func(next Generation, budget uint64) (PayloadCapacity, error)",
@@ -990,7 +997,7 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		"PublishStage " + stageSignature,
 		"PublishActivationIntent " + switchSignature, "PublishActivationCommit " + switchSignature}
 	wantWiring := []string{"HostSession=s", "Observe=s.observe", "ObserveNames=s.observeNames", "Revalidate=s.revalidate",
-		"LookIdleNames=s.lookIdleNames", "RestoreIdleNames=s.restoreIdleNames", "SettleHandoff=s.settleHandoff",
+		"LookIdleNames=s.lookIdleNames", "RestoreIdleNames=s.restoreIdleNames", "SettleHandoff=s.settleHandoff", "SettleTrust=s.settleTrust",
 		"ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding",
 		"PublishActivationIntent=s.publishActivationIntent", "PublishActivationCommit=s.publishActivationCommit",
 		"ObserveStages=s.observeStages", "Sweep=s.sweepStage", "GenerationCapacity=s.generationCapacity", "ReadUpdateInput=s.readUpdateInput",
@@ -1011,6 +1018,12 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		{"idle_look_without_result_names", idleLookSignature, "func(expected HandoffJournal) (bool, error)"},
 		{"idle_restore_without_parameter_name", idleRestoreSignature, "func(HandoffJournal) error"},
 		{"unreviewed_handoff_settlement", "s.settleHandoff", "s.uncheckedSettlement"},
+		{"changed_trust_settlement_signature", trustSettlementSignature, "func(UpdateObservation) UpdateHandoffSettlement"},
+		{"named_trust_settlement_parameter", trustSettlementSignature, "func(observed UpdateObservation) error"},
+		{"reordered_trust_settlement_field", handoffField + "\n\t" + trustField, trustField + "\n\t" + handoffField},
+		{"trust_settlement_other_receiver", "s.settleTrust", "other.settleTrust"},
+		{"substituted_trust_settlement_wiring", "s.settleTrust", "s.revalidate"},
+		{"reordered_trust_settlement_wiring", "SettleHandoff: s.settleHandoff, SettleTrust: s.settleTrust", "SettleTrust: s.settleTrust, SettleHandoff: s.settleHandoff"},
 		{"entry_wired_to_binding", "s.projectEntry", "s.projectBinding"},
 		{"binding_wired_to_entry", "s.projectBinding", "s.projectEntry"},
 		{"entry_without_member", "ProjectEntry      " + projectionSignature, "ProjectEntry func(HandoffJournal, string, string, update.ProjectionSide) error"},

@@ -43,16 +43,15 @@ func (s *updateSession) switchActivation(expected UpdateObservation, source Hand
 		result.Publication.FirstError = ReasonStateInvalid
 		return result
 	}
-	var afterReplace func(UpdateObservation) error
-	if moment == update.SwitchIntent {
-		afterReplace = func(after UpdateObservation) error {
-			s.intentAfter = after.switchSeal
-			return nil
-		}
-	}
 	result, _ := s.publishHandoff(expected, check, finalCheck, func(before UpdateObservation) (string, string, error) {
 		return s.activationSwitchImage(before, source, target, binding, moment)
-	}, afterReplace)
+	}, func(after UpdateObservation) error {
+		s.switchTried[moment-update.SwitchIntent] = true
+		if moment == update.SwitchIntent {
+			s.intentAfter = after.switchSeal
+		}
+		return nil
+	})
 	return result
 }
 
@@ -70,9 +69,15 @@ func (s *updateSession) publishHandoff(expected UpdateObservation, beforeRename,
 		return result, nil
 	}
 	defer func() {
-		if result.Outcome == UpdateSwitchUnproved {
+		switch result.Outcome {
+		case UpdateSwitchNotReplaced:
+			if result.Publication.Attempt != 0 {
+				s.handoffPublicationRefused = true
+			}
+		case UpdateSwitchUnproved:
 			s.switchBlocked.Store(true)
 			if result.Publication.Attempt != 0 {
+				s.settledHandoff = nil
 				s.pair.MarkPublicationUnproved()
 			}
 		}
@@ -91,6 +96,15 @@ func (s *updateSession) publishHandoff(expected UpdateObservation, beforeRename,
 	}
 	if expected.switchSeal == nil || *expected.switchSeal != *before.switchSeal || !reflect.DeepEqual(expected, before) {
 		result.Publication.FirstError = ReasonStateInvalid
+		return result, nil
+	}
+	if s.settledHandoff != nil && *s.settledHandoff != before.handoffRecord {
+		result.Publication.FirstError = ReasonStateInvalid
+		return result, nil
+	}
+	if s.handoffPublicationRefused {
+		result.Outcome = UpdateSwitchNotReplaced
+		result.Publication.FirstError = ReasonHandoffTransition
 		return result, nil
 	}
 
@@ -114,21 +128,35 @@ func (s *updateSession) publishHandoff(expected UpdateObservation, beforeRename,
 
 	after, err := s.issueSwitchObservation()
 	result.After = after
-	if err == nil {
-		switch {
-		case !result.Publication.Stages.RenameTried && reflect.DeepEqual(before, after):
-			result.Outcome = UpdateSwitchNotReplaced
-		case !s.closed.Load() && !s.switchBlocked.Load() && !s.pair.PublicationUnproved() &&
-			completeUpdateReplacement(result.Publication.UpdatePublicationEvidence) &&
-			after.handoffRecord.identity == result.Publication.PublishedIdentity &&
-			after.handoffRecord.bytes == next && sameUpdateSwitchContext(before, after):
-			result.Outcome = UpdateSwitchReplaced
-			if afterReplace != nil {
-				return result, afterReplace(after)
-			}
+	result.Outcome = s.classifyHandoffPublication(result, next, err)
+	if result.Outcome == UpdateSwitchReplaced {
+		if s.settledHandoff != nil {
+			record := after.handoffRecord
+			s.settledHandoff = &record
+		}
+		if afterReplace != nil {
+			return result, afterReplace(after)
 		}
 	}
 	return result, err
+}
+
+func (s *updateSession) classifyHandoffPublication(result UpdateSwitchResult, next string, readErr error) UpdateSwitchOutcome {
+	if readErr != nil {
+		return UpdateSwitchUnproved
+	}
+	pub, before, after := result.Publication, result.Before, result.After
+	switch {
+	case !pub.Stages.RenameTried && (pub.Attempt == 0 || pub.Holds) && reflect.DeepEqual(before, after):
+		return UpdateSwitchNotReplaced
+	case !s.closed.Load() && !s.switchBlocked.Load() && !s.pair.PublicationUnproved() &&
+		completeUpdateReplacement(pub.UpdatePublicationEvidence) &&
+		after.handoffRecord.identity == pub.PublishedIdentity &&
+		after.handoffRecord.bytes == next && sameUpdateSwitchContext(before, after):
+		return UpdateSwitchReplaced
+	default:
+		return UpdateSwitchUnproved
+	}
 }
 
 func (s *updateSession) activationSwitchImage(before UpdateObservation, source HandoffPredecessor, target, binding string, moment update.SwitchMoment) (string, string, error) {
@@ -136,7 +164,6 @@ func (s *updateSession) activationSwitchImage(before UpdateObservation, source H
 	if s.switchTried[step] && s.pair.PublicationAttempted() {
 		return "", "", ReasonHandoffTransition
 	}
-	s.switchTried[step] = true
 	if moment == update.SwitchCommit && (s.intentAfter == nil || *s.intentAfter != *before.switchSeal) {
 		return "", "", ReasonHandoffTransition
 	}

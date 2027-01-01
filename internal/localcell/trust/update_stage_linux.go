@@ -247,7 +247,11 @@ func (s *updateSession) advanceStageTrust(before UpdateObservation, g Generation
 	if completeUpdateReplacement(evidence) {
 		return nil
 	}
+	s.settledHandoff = nil
 	s.switchBlocked.Store(true)
+	if evidence.Attempt != 0 {
+		s.pair.MarkPublicationUnproved()
+	}
 	if evidence.FirstError != nil {
 		return evidence.FirstError
 	}
