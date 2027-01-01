@@ -148,7 +148,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["ValidSet"] = true
 	// Only the target server and the private update packages know migration execution.
 	for _, name := range []string{"BuildMigrationOrder", "MeasureMigration", "ReceiveMigrationAnswer",
-		"RunCandidateMigration", "SendMigrationGrant", "ServerProgramOrderReader"} {
+		"RunCandidateMigration", "SendMigrationGrant", "ServerProgramOrderReader",
+		"sendUpdateMigrationGrant", "waitUpdateNaturalExit", "observeUpdateMigrationExit"} {
 		helpers[name] = true
 	}
 	helpers["BindingCommitment"] = true
@@ -460,6 +461,10 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	}
 	if sources["update_selector.go"] != nil {
 		violations = append(violations, updateSwitchBindingViolations(sources)...)
+	}
+	if sources["update_exit_linux.go"] != nil && sources["update_attempts_linux.go"] != nil &&
+		sources["update_process_linux.go"] != nil {
+		violations = append(violations, updateMigrationEndViolations(sources)...)
 	}
 	sort.Strings(violations)
 	return violations
@@ -870,6 +875,140 @@ func updateStartingHoldViolations(name string, declaration ast.Decl) []string {
 			violations = append(violations, name+": "+owner+" has an unreviewed starting hold type use")
 		}
 	})
+	return violations
+}
+
+// Check the wait and receipt producers even in inventoried update functions.
+func updateMigrationEndViolations(sources map[string]*ast.File) []string {
+	const process, exit = "update_process_linux.go", "update_exit_linux.go"
+	const prove = exit + ":(updateStore).proveUpdateExitWithMode"
+	pins := map[string]map[string]string{
+		process + ":updateLaunchedProcess": {
+			"shared_completion": "completion *updateProcessCompletion",
+		},
+		process + ":launchUpdateProcess": {
+			"one_completion_after_start": `if cmd.Start() != nil {
+				closeLog()
+				return p, errUpdateProcess
+			}
+			completion := &updateProcessCompletion{done: make(chan struct{})}
+			p.completion = completion
+			p.timeout = s.cell.cfg.Timeout
+			p.PID = cmd.Process.Pid
+			go func() {
+				completion.err = cmd.Wait()
+				closeLog()
+				close(completion.done)
+			}()`,
+		},
+		process + ":(updateLaunchedProcess).waitUpdateNaturalExit": {
+			"wait_result": `select {
+			case <-waitCtx.Done():
+			case <-p.completion.done:
+			}
+			if err := waitCtx.Err(); err != nil {
+				return err
+			}
+			if p.completion.err != nil {
+				return errUpdateProcessNaturalExit
+			}
+			return nil`,
+		},
+		exit + ":validUpdateExitReason": {
+			"active_reasons": "return reason == updateExitAbort || reason == updateExitCommit",
+		},
+		exit + ":validUpdateExitMode": {
+			"active_modes": "return validUpdateExitReason(reason) && (mode <= updateExitFast || mode == updateExitHardAbort && reason == updateExitAbort)",
+		},
+		exit + ":validUpdateExitProofMode": {
+			"observing_pair": "return validUpdateExitMode(reason, mode) || reason == updateExitMigration && mode == updateExitObserve",
+		},
+		exit + ":(updateStore).stopUpdateExitProcess": {
+			"active_signal_gate": `if !validUpdateExitMode(reason, mode) {
+				return updateExitUnknown
+			}`,
+		},
+		prove: {
+			"proof_entrance": `if !validUpdateExitProofMode(reason, mode) || s.cell == nil || s.hold == nil || !updateProcessHolds(ctx, s) {
+				return updateExitResult{}
+			}`,
+			"observing_result": `firstMode := updateExitRestricted
+			if observing {
+				firstMode = mode
+			}
+			proof, ok := s.proveUpdateExitStage(ctx, attempts[:firstPG], permits, boot, reason, nil, &restricted, send, bound, firstMode)
+			if !ok {
+				return proof
+			}
+			if observing {
+				return updateExitResult{migrationGone: ctx.Err() == nil}
+			}
+			if mode == updateExitRestricted {
+				return updateExitResult{restrictedGone: true}
+			}`,
+			"active_departure": `proof, ok = s.proveUpdateExitStage(ctx, attempts[firstPG:], permits, boot, reason, final, &full, send, bound, mode)
+			proof.restrictedGone = true
+			if ok {
+				proof.allGone = &updateAllGone{scope: scope, attempts: attempts, hold: s.hold, reason: reason, permits: permits}`,
+		},
+	}
+	uses := map[string]map[string]int{
+		prove:                      {"updateAllGone": 1, "allGone": 4, "restrictedGone": 2, "migrationGone": 1},
+		exit + ":updateExitResult": {"migrationGone": 1},
+		exit + ":(updateStore).observeUpdateMigrationExit": {"restrictedGone": 0, "allGone": 0},
+		exit + ":(updateStore).proveUpdateExitStage":       {"restrictedGone": 0, "allGone": 0},
+	}
+	var violations []string
+	for name, file := range sources {
+		for _, decl := range file.Decls {
+			referencesDeclarations(decl, func(owner string, node ast.Node) {
+				site := name + ":" + owner
+				if rules := pins[site]; len(rules) != 0 {
+					body := strings.Join(strings.Fields(admissionNodeText(node)), " ")
+					for id, pin := range rules {
+						if strings.Count(body, strings.Join(strings.Fields(pin), " ")) == 1 {
+							delete(rules, id)
+						}
+					}
+				}
+				for child := range ast.Preorder(node) {
+					id, ok := child.(*ast.Ident)
+					if !ok {
+						continue
+					}
+					if _, tracked := uses[site][id.Name]; tracked {
+						uses[site][id.Name]--
+					} else if id.Name == "migrationGone" {
+						violations = append(violations, site+": observes or authors migration departure outside its producer")
+					}
+				}
+			})
+		}
+	}
+	for site, rules := range pins {
+		for id := range rules {
+			violations = append(violations, site+": "+id)
+		}
+	}
+	for site, counts := range uses {
+		for id, count := range counts {
+			if count != 0 {
+				violations = append(violations, site+": unexpected "+id+" use count")
+			}
+		}
+	}
+	if file := sources[process]; file != nil {
+		waits := 0
+		for node := range ast.Preorder(file) {
+			if sel, ok := node.(*ast.SelectorExpr); ok && sel.Sel.Name == "Wait" {
+				waits++
+			}
+		}
+		if waits != 1 {
+			violations = append(violations, process+": sole process waiter")
+		}
+	}
+	sort.Strings(violations)
 	return violations
 }
 
@@ -1622,6 +1761,54 @@ func (s updateStore) proveUpdateExitWithMode() updateExitResult { return updateE
 				violations := updateFoundationViolations(referencesEnding(sources, ending))
 				if !slices.Equal(violations, want) {
 					t.Fatalf("want departure proof guard findings %v, got %v", want, violations)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateMigrationEndFoundationContract(t *testing.T) {
+	const process, exit = "update_process_linux.go", "update_exit_linux.go"
+	const prove = exit + ":(updateStore).proveUpdateExitWithMode"
+	all := admissionReadSources(t)
+	sources := map[string]string{
+		process:                    all[process],
+		exit:                       all[exit],
+		"update_attempts_linux.go": all["update_attempts_linux.go"],
+		"update_fence.go":          all["update_fence.go"],
+		"shipped.go":               "package localcell\n",
+	}
+	sources = referencesEnding(sources, "\n")
+	for _, row := range []struct {
+		name, file, before, after string
+		want                      []string
+	}{
+		{"second_waiter", process, "\n\t_ = proofFile.Close()\n\t_ = input.Close()",
+			"\n\tgo cmd.Wait()\n\t_ = proofFile.Close()\n\t_ = input.Close()",
+			[]string{process + ": sole process waiter"}},
+		{"active_result_on_observation", exit, "return updateExitResult{migrationGone: ctx.Err() == nil}",
+			"return updateExitResult{migrationGone: ctx.Err() == nil, restrictedGone: true}",
+			[]string{prove + ": observing_result", prove + ": unexpected restrictedGone use count"}},
+		{"extra_departure_producer", exit, "", "\nfunc forgedMigrationEnd() updateExitResult { return updateExitResult{migrationGone: true} }\n",
+			[]string{exit + ":forgedMigrationEnd: observes or authors migration departure outside its producer"}},
+		{"shipped_wait_selector", "shipped.go", "", "func shipped(p any) { _ = p.waitUpdateNaturalExit }\n",
+			[]string{"shipped.go: shipped references update helper waitUpdateNaturalExit", "shipped.go: shipped selects update helper waitUpdateNaturalExit"}},
+		{"shipped_observation_selector", "shipped.go", "", "func shipped(s any) { _ = s.observeUpdateMigrationExit }\n",
+			[]string{"shipped.go: shipped references update helper observeUpdateMigrationExit", "shipped.go: shipped selects update helper observeUpdateMigrationExit"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if row.before != "" && strings.Count(sources[row.file], row.before) != 1 {
+				t.Fatal("migration end mutation anchor must match once")
+			}
+			mutant := maps.Clone(sources)
+			if row.before == "" {
+				mutant[row.file] += row.after
+			} else {
+				mutant[row.file] = strings.Replace(mutant[row.file], row.before, row.after, 1)
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(mutant, ending)); !slices.Equal(got, row.want) {
+					t.Fatalf("migration end mutation with %q reported %v, want %v", ending, got, row.want)
 				}
 			}
 		})
@@ -2583,7 +2770,8 @@ var updateAttemptObservationEffects = slices.Concat(updateProgressWriteEffects, 
 	"proveUpdateRestrictedExit", "proveUpdateExit", "proveUpdateDeparture", "proveUpdateExitWithMode", "proveUpdateExitStage",
 	"updateAllGone", "restrictedGone",
 	"beginUpdatePermit", "writeUpdatePermit", "reapUpdatePermit", "launchUpdateProcess",
-	"sendUpdateProofGrant", "SendGrant", "connectUpdatePG", "dialUpdatePG", "withUpdatePGSession",
+	"sendUpdateProofGrant", "SendGrant", "sendUpdateMigrationGrant", "SendMigrationGrant", "waitUpdateNaturalExit",
+	"observeUpdateMigrationExit", "migrationGone", "connectUpdatePG", "dialUpdatePG", "withUpdatePGSession",
 	"readUpdateFinalSQL", "observeUpdateSQL", "useUpdateSQL", "publishUpdateSQL",
 })
 

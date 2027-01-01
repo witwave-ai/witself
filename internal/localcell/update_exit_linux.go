@@ -28,8 +28,9 @@ const (
 type updateExitReason uint8
 
 const (
-	updateExitAbort  updateExitReason = iota + 1 // durable abort decision
-	updateExitCommit                             // verified commit and event 17
+	updateExitAbort     updateExitReason = iota + 1 // durable abort decision
+	updateExitCommit                                // verified commit and event 17
+	updateExitMigration                             // observation after the migrator's natural exit
 )
 
 func validUpdateExitReason(reason updateExitReason) bool {
@@ -42,6 +43,7 @@ const (
 	updateExitRestricted updateExitMode = iota
 	updateExitFast
 	updateExitHardAbort
+	updateExitObserve
 )
 
 func validUpdateExitMode(reason updateExitReason, mode updateExitMode) bool {
@@ -61,6 +63,7 @@ type updateAllGone struct {
 type updateExitResult struct {
 	restrictedGone bool
 	allGone        *updateAllGone
+	migrationGone  bool
 	attempt        string
 	state          updateExitState
 }
@@ -68,6 +71,11 @@ type updateExitResult struct {
 type updateExitExpectation struct {
 	attempt, role string
 	least         updatePermitState
+}
+
+type updateMigrationExitObservation struct {
+	original, migrator updateLaunchedProcess
+	attempts           map[string]updatePermitObservation
 }
 
 type updateExitFinalCheck func(context.Context, updatePermitIntent, updatePermitBinding) bool
@@ -231,6 +239,16 @@ func (s updateStore) proveUpdateExit(ctx context.Context, scope updatePermitScop
 	return s.proveUpdateDeparture(ctx, scope, reason, expected, final, updateExitFast)
 }
 
+func (s updateStore) observeUpdateMigrationExit(ctx context.Context, scope updatePermitScope, original, migrator updateLaunchedProcess, facts updateAttemptFacts) updateExitResult {
+	if s.cell == nil {
+		return updateExitResult{}
+	}
+	survey := s.cell.processSurvey(processCensusProc{})
+	survey.root = s.cell.path("journal", "updates", scope.Operation)
+	return s.proveUpdateExitWithMode(ctx, scope, updateExitMigration, facts.expected, nil, survey, nil, s.cell.cfg.Timeout, updateExitObserve,
+		updateMigrationExitObservation{original: original, migrator: migrator, attempts: facts.attempts})
+}
+
 func (s updateStore) proveUpdateDeparture(ctx context.Context, scope updatePermitScope, reason updateExitReason, expected []updateExitExpectation,
 	final updateExitFinalCheck, mode updateExitMode) updateExitResult {
 	if s.cell == nil {
@@ -254,9 +272,39 @@ func compareUpdateExitExpectations(permits map[string]updatePermitObservation, e
 	return updateExitResult{}, true
 }
 
+func updateMigrationExitExpectations(original, migrator updateLaunchedProcess) []updateExitExpectation {
+	return []updateExitExpectation{
+		{original.Attempt, updatePGPermitRole(false), updatePermitPermitted},
+		{migrator.Attempt, "migrator", updatePermitPermitted},
+	}
+}
+
+func compareUpdateMigrationExitLaunches(scope updatePermitScope, permits map[string]updatePermitObservation, original, migrator updateLaunchedProcess) (updateExitResult, bool) {
+	if failure, ok := compareUpdateExitExpectations(permits, updateMigrationExitExpectations(original, migrator)); !ok {
+		return failure, false
+	}
+	for _, launch := range []updateLaunchedProcess{original, migrator} {
+		p := permits[launch.Attempt]
+		if p.State == updatePermitInvalid || p.Intent.Scope != scope || p.Intent != launch.intent ||
+			p.Binding.PID != launch.PID || p.Binding.Identity != launch.Identity {
+			return updateExitResult{attempt: launch.Attempt}, false
+		}
+	}
+	return updateExitResult{}, true
+}
+
+func validUpdateExitProofMode(reason updateExitReason, mode updateExitMode) bool {
+	return validUpdateExitMode(reason, mode) || reason == updateExitMigration && mode == updateExitObserve
+}
+
 func (s updateStore) proveUpdateExitWithMode(ctx context.Context, scope updatePermitScope, reason updateExitReason, expected []updateExitExpectation,
-	final updateExitFinalCheck, survey *processSurvey, send func(int, unix.Signal, *unix.Siginfo, int) error, bound time.Duration, mode updateExitMode) updateExitResult {
-	if !validUpdateExitMode(reason, mode) || s.cell == nil || s.hold == nil || !updateProcessHolds(ctx, s) {
+	final updateExitFinalCheck, survey *processSurvey, send func(int, unix.Signal, *unix.Siginfo, int) error, bound time.Duration, mode updateExitMode,
+	migration ...updateMigrationExitObservation) updateExitResult {
+	if !validUpdateExitProofMode(reason, mode) || s.cell == nil || s.hold == nil || !updateProcessHolds(ctx, s) {
+		return updateExitResult{}
+	}
+	observing := mode == updateExitObserve
+	if observing && (len(migration) != 1 || migration[0].attempts == nil) || !observing && len(migration) != 0 {
 		return updateExitResult{}
 	}
 	root := s.cell.cfg.Root
@@ -273,6 +321,22 @@ func (s updateStore) proveUpdateExitWithMode(ctx context.Context, scope updatePe
 	if err != nil || bootErr != nil || !validUpdateBarrierBoot(boot) {
 		return updateExitResult{}
 	}
+	var original updatePermitObservation
+	if observing {
+		input := migration[0]
+		// The launches impose obligations even when progress at event 11
+		// names neither attempt and a passive reading has no record of one.
+		if failure, ok := compareUpdateMigrationExitLaunches(scope, permits, input.original, input.migrator); !ok {
+			return failure
+		}
+		original = permits[input.original.Attempt]
+		expected = slices.Clone(expected)
+		for attempt, p := range input.attempts {
+			if p.State >= updatePermitIntentOnly {
+				expected = append(expected, updateExitExpectation{attempt, p.Intent.Role, p.State})
+			}
+		}
+	}
 	if failure, ok := compareUpdateExitExpectations(permits, expected); !ok {
 		return failure
 	}
@@ -282,6 +346,10 @@ func (s updateStore) proveUpdateExitWithMode(ctx context.Context, scope updatePe
 	full.updatePostgres = nil
 	restricted := full
 	restricted.updatePostgres = make(map[int]updatePermitObservation)
+	inspect := processIdentity
+	if observing {
+		inspect = survey.proc.identity
+	}
 	for attempt, p := range permits {
 		if !validUpdatePermitAttempt(attempt) {
 			return updateExitResult{}
@@ -295,12 +363,20 @@ func (s updateStore) proveUpdateExitWithMode(ctx context.Context, scope updatePe
 			order[attempt] = 2
 		}
 		if order[attempt] == 3 {
-			state, fd := openUpdateExitProcess(p.Intent.Boot, boot, p.Binding.PID, p.Binding.Identity, processIdentity)
+			state, fd := openUpdateExitProcess(p.Intent.Boot, boot, p.Binding.PID, p.Binding.Identity, inspect)
 			if state == updateExitStillThere {
 				_ = unix.Close(fd)
+				if observing && p != original {
+					return updateExitResult{attempt: attempt, state: state}
+				}
 				restricted.updatePostgres[p.Binding.PID] = p
+			} else if observing && state != updateExitDeparted {
+				return updateExitResult{attempt: attempt, state: state}
 			}
 		}
+	}
+	if observing && len(restricted.updatePostgres) != 1 {
+		return updateExitResult{attempt: original.Intent.Attempt, state: updateExitDeparted}
 	}
 	slices.SortFunc(attempts, func(a, b string) int {
 		if position := cmp.Compare(order[a], order[b]); position != 0 {
@@ -312,9 +388,16 @@ func (s updateStore) proveUpdateExitWithMode(ctx context.Context, scope updatePe
 		return cmp.Compare(a, b)
 	})
 	firstPG, _ := slices.BinarySearchFunc(attempts, 3, func(attempt string, stage int) int { return cmp.Compare(order[attempt], stage) })
-	proof, ok := s.proveUpdateExitStage(ctx, attempts[:firstPG], permits, boot, reason, nil, &restricted, send, bound, updateExitRestricted)
+	firstMode := updateExitRestricted
+	if observing {
+		firstMode = mode
+	}
+	proof, ok := s.proveUpdateExitStage(ctx, attempts[:firstPG], permits, boot, reason, nil, &restricted, send, bound, firstMode)
 	if !ok {
 		return proof
+	}
+	if observing {
+		return updateExitResult{migrationGone: ctx.Err() == nil}
 	}
 	if mode == updateExitRestricted {
 		return updateExitResult{restrictedGone: true}
@@ -347,6 +430,18 @@ func (s updateStore) proveUpdateExitStage(ctx context.Context, attempts []string
 		}
 	}
 	census, err := survey.runUpdatePass(ctx)
+	if err == nil && census.Answer == censusEmpty && mode == updateExitObserve {
+		// The single exempted original could have exited during the census.
+		for _, original := range survey.updatePostgres {
+			state, fd := openUpdateExitProcess(original.Intent.Boot, boot, original.Binding.PID, original.Binding.Identity, survey.proc.identity)
+			if fd >= 0 {
+				_ = unix.Close(fd)
+			}
+			if state != updateExitStillThere {
+				return updateExitResult{attempt: original.Intent.Attempt, state: state}, false
+			}
+		}
+	}
 	if err != nil || !updateProcessHolds(ctx, s) {
 		return updateExitResult{}, false
 	}
@@ -373,6 +468,13 @@ func (s updateStore) observeUpdateExitAttempt(ctx context.Context, p updatePermi
 	}
 	if p.State != updatePermitBound && p.State != updatePermitPermitted {
 		return updateExitUnknown
+	}
+	if mode == updateExitObserve {
+		state, fd := openUpdateExitProcess(p.Intent.Boot, boot, p.Binding.PID, p.Binding.Identity, processIdentity)
+		if fd >= 0 {
+			_ = unix.Close(fd)
+		}
+		return state
 	}
 	return s.stopUpdateExitProcess(ctx, reason, mode, func() (updateExitState, int) {
 		return openUpdateExitProcess(p.Intent.Boot, boot, p.Binding.PID, p.Binding.Identity, processIdentity)

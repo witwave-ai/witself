@@ -545,17 +545,17 @@ func TestFileIdentitySourceContract(t *testing.T) {
 			previous = position
 		}
 	})
-	t.Run("update_grant_forwarding", func(t *testing.T) {
-		const forwarding = `return line.SendGrant(ctx, grant, func(dev, ino uint64) bool {
-		return p.verifyUpdateProofPeer(grant.Binding, dev, ino)
-	})`
-		source := strings.ReplaceAll(string(sources["update_process_linux.go"]), "\r\n", "\n")
-		_, body, _ := strings.Cut(source, "func (p updateLaunchedProcess) sendUpdateProofGrant(")
-		body, _, _ = strings.Cut(body, "\n}\n")
-		if strings.Count(body, forwarding) != 1 {
-			t.Fatal("update grant must pass its own binding to the peer verifier")
-		}
-	})
+	for _, sender := range []struct{ name, method, forwarding string }{
+		{"update_grant_forwarding", "sendUpdateProofGrant", "return line.SendGrant(ctx, grant, " + updateGrantPeerVerifier},
+		{"update_migration_grant_forwarding", "sendUpdateMigrationGrant", updateMigrationGrantForwarding},
+	} {
+		t.Run(sender.name, func(t *testing.T) {
+			source := sources["update_process_linux.go"]
+			if !updateGrantForwarded(string(source), sender.method, sender.forwarding) {
+				t.Fatal("update grant sender must forward the actual grant and verify its binding and endpoint")
+			}
+		})
+	}
 	t.Run("update_endpoint_forwarding", func(t *testing.T) {
 		const forwarding = `return line.VerifyEndpoint(ctx, func(dev, ino uint64) bool {
 		return p.verifyUpdateProofPeer(binding, dev, ino)
@@ -581,6 +581,57 @@ func TestFileIdentitySourceContract(t *testing.T) {
 	problems := append(inventory, fileIdentityPinnedSites(sources, fileIdentitySites)...)
 	for _, problem := range problems {
 		t.Errorf("%s %s: %s", problem.file, problem.check, problem.detail)
+	}
+}
+
+const updateGrantPeerVerifier = `func(dev, ino uint64) bool {
+		return p.verifyUpdateProofPeer(grant.Binding, dev, ino)
+	})`
+
+const updateMigrationGrantForwarding = "return line.SendMigrationGrant(ctx, grant, order, " + updateGrantPeerVerifier
+
+func updateGrantForwarded(source, method, forwarding string) bool {
+	source = strings.ReplaceAll(source, "\r\n", "\n")
+	declaration := "func (p updateLaunchedProcess) " + method + "("
+	if strings.Count(source, declaration) != 1 {
+		return false
+	}
+	_, tail, _ := strings.Cut(source, declaration)
+	_, tail, found := strings.Cut(tail, " error {\n")
+	body, _, closed := strings.Cut(tail, "\n}\n")
+	return found && closed && strings.TrimSpace(body) == forwarding
+}
+
+func TestFileIdentitySourceContractMigrationGrantMutations(t *testing.T) {
+	const method = "sendUpdateMigrationGrant"
+	const forwarding = updateMigrationGrantForwarding
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["update_process_linux.go"]), "\r\n", "\n")
+	if strings.Count(source, forwarding) != 1 {
+		t.Fatal("migration grant mutation anchor did not match exactly once")
+	}
+	for _, ending := range []string{"\n", "\r\n"} {
+		if !updateGrantForwarded(strings.ReplaceAll(source, "\n", ending), method, forwarding) {
+			t.Fatalf("migration grant with %q must forward directly to the verified link", ending)
+		}
+		for _, row := range []struct{ name, from, to string }{
+			{"link_receiver", "line.SendMigrationGrant", "other.SendMigrationGrant"},
+			{"grant_argument", "ctx, grant, order", "ctx, otherGrant, order"},
+			{"order_argument", "ctx, grant, order", "ctx, grant, otherOrder"},
+			{"work_context", "ctx, grant, order", "context.Background(), grant, order"},
+			{"verify_receiver", "p.verifyUpdateProofPeer", "otherLaunch.verifyUpdateProofPeer"},
+			{"verify_binding", "grant.Binding", "p.proofBinding"},
+			{"verify_endpoint", "grant.Binding, dev, ino", "grant.Binding, ino, dev"},
+			{"save_sender", "return line.SendMigrationGrant(", "send := line.SendMigrationGrant\n\treturn send("},
+			{"preempt_sender", "return line.SendMigrationGrant(", "if reject { return nil }\n\treturn line.SendMigrationGrant("},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				changed := strings.Replace(forwarding, row.from, row.to, 1)
+				mutant := strings.Replace(source, forwarding, changed, 1)
+				if mutant == source || updateGrantForwarded(strings.ReplaceAll(mutant, "\n", ending), method, forwarding) {
+					t.Fatalf("migration grant with %q accepted changed forwarding", ending)
+				}
+			})
+		}
 	}
 }
 

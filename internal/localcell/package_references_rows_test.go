@@ -154,6 +154,13 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_process_linux.go:logOutsideLaunch:openUpdateProcessLog"}},
 	{"update_process_helper_outside_dispatch", [][4]string{{"update_process_linux.go", "append", "", "\nvar runOutsideDispatch = runUpdateProcessHelper\n"}},
 		[]string{"ref:update_process_linux.go:runOutsideDispatch:runUpdateProcessHelper"}},
+	{"update_migration_grant_extra_reference", [][4]string{{"update_process_linux.go", "before", "\treturn line.SendMigrationGrant(ctx, grant, order,", "\t_ = line.SendMigrationGrant\n"}},
+		[]string{"ref:update_process_linux.go:" + updateMigrationSender + ":(*" + updateProbeImport + ".UpdateLink).SendMigrationGrant"}},
+	{"update_migration_grant_saved_method", [][4]string{{"update_process_linux.go", "append", "", "\nvar savedMigrationGrant = (*probe.UpdateLink).SendMigrationGrant\n"}},
+		[]string{"ref:update_process_linux.go:savedMigrationGrant:(*" + updateProbeImport + ".UpdateLink).SendMigrationGrant",
+			"ref:update_process_linux.go:savedMigrationGrant:" + updateProbeImport + ".UpdateLink"}},
+	{"update_migration_verifier_wrong_owner", [][4]string{{"update_process_linux.go", "append", "", "\nvar savedVerifier = (updateLaunchedProcess).verifyUpdateProofPeer\n"}},
+		[]string{"ref:update_process_linux.go:savedVerifier:(updateLaunchedProcess).verifyUpdateProofPeer"}},
 	{"update_postgres_peer_outside_dial", [][4]string{{"update_postgres_linux.go", "append", "", "\nvar peerOutsideDial = unix.GetsockoptUcred\n"}},
 		[]string{"ref:update_postgres_linux.go:peerOutsideDial:golang.org/x/sys/unix.GetsockoptUcred"}},
 	{"update_land_rename_elsewhere", [][4]string{{"update_land_linux.go", "append", "", "\nvar renameOutsideLanding = unix.Renameat2\n"}},
@@ -1036,7 +1043,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != migrationEvidence || !isFunction || function.Recv != nil || id != function.Name
 					case "BuildMigrationOrder":
 						referenced = path != updateProbeMigrate || !isFunction || id != function.Name
-					case "SendMigrationGrant", "ReceiveMigrationAnswer":
+					case "SendMigrationGrant":
+						referenced = (path != updateProbeLink || !isFunction || id != function.Name) &&
+							(path != updateProbeLauncher || owner != updateMigrationSender)
+					case "ReceiveMigrationAnswer":
 						referenced = path != updateProbeLink || !isFunction || id != function.Name
 					case "ServerProgramOrderReader":
 						referenced = (path != updateProbeOrder || !isFunction || id != function.Name) &&
@@ -1920,6 +1930,7 @@ const (
 	updateProbeGrantSender  = "(updateLaunchedProcess).sendUpdateProofGrant"
 	updateProbeEndpoint     = "(updateLaunchedProcess).checkUpdateProofEndpoint"
 	updateProbeHealth       = "internal/localcell/update_health_linux.go"
+	updateMigrationSender   = "(updateLaunchedProcess).sendUpdateMigrationGrant"
 )
 
 func checkUpdateProbeBoundary(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
@@ -2205,8 +2216,12 @@ func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token
 		}
 		id, named := expression.X.(*ast.Ident)
 		member := expression.Sel.Name
-		if member == "SendGrant" {
-			if path != updateProbeLauncher || owner != updateProbeGrantSender || !named || id.Name != "line" {
+		if member == "SendGrant" || member == "SendMigrationGrant" {
+			sender := updateProbeGrantSender
+			if member == "SendMigrationGrant" {
+				sender = updateMigrationSender
+			}
+			if path != updateProbeLauncher || owner != sender || !named || id.Name != "line" {
 				report("%s: private proof grant sent outside its launch verifier", fset.PositionFor(expression.Pos(), false))
 			}
 			return true
@@ -2230,7 +2245,7 @@ func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token
 				allowed = member == "Candidate"
 			case "(updatePermitIntent).updateProofBinding":
 				allowed = member == "Candidate" || member == "Binding" || member == "Process"
-			case updateProbeGrantSender:
+			case updateProbeGrantSender, updateMigrationSender:
 				allowed = member == "UpdateLink" || member == "Grant"
 			case updateProbeEndpoint:
 				allowed = member == "UpdateLink" || member == "Binding"
@@ -2410,6 +2425,13 @@ func TestUpdateHoldProbeReferenceFixtures(t *testing.T) {
 		{"health_second_judge", updateProbeHealth, "func buildElsewhere() { _ = probe.NewLiveJudge }\n", "private proof member NewLiveJudge outside its health proof builder"},
 		{"health_grant", updateProbeHealth, "func buildUpdateHealth(line otherLink) { _ = line.SendGrant }\n", "private proof grant sent outside its launch verifier"},
 		{"health_alias", updateProbeHealth, "import private \"" + updateProbeImport + "\"\n", "private update probe import outside its restricted entry"},
+		{"launcher_migration_grant", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateMigrationGrant(line *probe.UpdateLink, grant probe.Grant) { _ = line.SendMigrationGrant(ctx, grant, order, verify) }\n", ""},
+		{"launcher_migration_other_owner", updateProbeLauncher, "func sendElsewhere(line otherLink) { _ = line.SendMigrationGrant(ctx, grant, order, verify) }\n", "private proof grant sent outside its launch verifier"},
+		{"launcher_migration_other_receiver", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateMigrationGrant() { _ = other.SendMigrationGrant(ctx, grant, order, verify) }\n", "private proof grant sent outside its launch verifier"},
+		{"launcher_migration_link_type_elsewhere", updateProbeLauncher, "func sendElsewhere(line *probe.UpdateLink) {}\n", "private proof member UpdateLink outside its launch verifier"},
+		{"launcher_migration_grant_type_elsewhere", updateProbeLauncher, "func sendElsewhere(grant probe.Grant) {}\n", "private proof member Grant outside its launch verifier"},
+		{"launcher_proof_sender_migration_grant", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateProofGrant() { _ = line.SendMigrationGrant(ctx, grant, order, verify) }\n", "private proof grant sent outside its launch verifier"},
+		{"launcher_migration_sender_proof_grant", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateMigrationGrant() { _ = line.SendGrant(ctx, grant, verify) }\n", "private proof grant sent outside its launch verifier"},
 		{"launcher_other_api", updateProbeLauncher, "func launchUpdateProcess() { _ = probe.Dial }\n", "private proof member Dial outside its launch verifier"},
 		{"launcher_other_sender", updateProbeLauncher, "func sendElsewhere(line otherLink) { _ = line.SendGrant }\n", "private proof grant sent outside its launch verifier"},
 		{"ordinary_sender", "internal/localcell/service.go", "func sendNormally(line otherLink) { _ = line.SendGrant }\n", "private proof grant sent outside its launch verifier"},

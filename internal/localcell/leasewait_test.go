@@ -242,9 +242,9 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).checkUpdateDerived", "(*Cell).readUpdateDerivedIntent", "(updateStore).writeUpdateDerived", "(updateStore).advanceUpdateTerminal",
 	"observeUpdatePermit", "readUpdatePermit", "readUpdatePermits", "(updateStore).beginUpdatePermit", "(updateStore).reapUpdatePermit", "(updateStore).checkUpdatePermitScope", "(updateStore).writeUpdatePermit", "updateProcessHolds", "runUpdateProcessHelper",
 	"(updateStore).readUpdateAttempts", "(updateStore).readUpdateAttemptsWith", "(updateStore).checkUpdateAttemptPreparation", "(updateStore).observeUpdateAttempts",
-	"launchUpdateProcess", "(updateStore).runUpdatePostgres", "(updateStore).prepareUpdatePGProfile", "(updateStore).checkUpdatePGCopy", "(updateStore).waitUpdatePG", "connectUpdatePG", "withUpdatePGSession", "dialUpdatePG",
+	"launchUpdateProcess", "observeUpdateProcess", "(updateStore).runUpdatePostgres", "(updateStore).prepareUpdatePGProfile", "(updateStore).checkUpdatePGCopy", "(updateStore).waitUpdatePG", "connectUpdatePG", "withUpdatePGSession", "dialUpdatePG",
 	"(updateStore).withUpdateProofAdmin", "(updateStore).createUpdateProofRole", "(updateStore).removeUpdateProofRole", "removeUpdateProofSQL", "validateUpdateProofRights", "updateProofBool",
-	"(updateStore).proveUpdateRestrictedExit", "(updateStore).proveUpdateExit", "(updateStore).proveUpdateDeparture", "(updateStore).proveUpdateExitWithMode",
+	"(updateStore).proveUpdateRestrictedExit", "(updateStore).proveUpdateExit", "(updateStore).observeUpdateMigrationExit", "(updateStore).proveUpdateDeparture", "(updateStore).proveUpdateExitWithMode",
 	"(updateStore).proveUpdateExitStage", "(updateStore).observeUpdateExitAttempt", "(updateStore).stopUpdateExitProcess", "(*processSurvey).runUpdatePass",
 	"(*processSurvey).look",
 	"(updateStore).checkUpdatePGDeparture", "(updatePGDeparture).recheckUpdatePGDeparture",
@@ -428,7 +428,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_exit_linux.go:(updateStore).observeUpdateExitAttempt": "stopUpdateExitProcess",
 	"update_exit_linux.go:(updateStore).stopUpdateExitProcess":    "updateProcessHolds",
 	"update_helper_entry_linux.go:DispatchUpdateProcessHelper":    "runUpdateProcessHelper",
-	"update_process_linux.go:launchUpdateProcess":                 "beginUpdatePermit updateProcessHolds updateProcessHolds updateProcessHolds updateProcessHolds updateProcessHolds updateProcessHolds writeUpdatePermit writeUpdatePermit",
+	"update_process_linux.go:launchUpdateProcess":                 "beginUpdatePermit observeUpdateProcess updateProcessHolds updateProcessHolds updateProcessHolds updateProcessHolds updateProcessHolds updateProcessHolds writeUpdatePermit writeUpdatePermit",
 	"update_process_linux.go:runUpdateProcessHelper":              "readUpdatePermit readUpdatePermit",
 	"update_process_linux.go:updateProcessHolds":                  "checkUpdateStore",
 	"service_systemd_adapter.go:(*systemdUserAdapter).Inspect":    "ownedUnit",
@@ -446,6 +446,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_pgdepart_linux.go:(updatePGDeparture).readUpdatePGDeparture":         "readUpdateDisposalRecords readUpdatePGDepartureProgress readUpdatePermits updatePGDepartureHeld",
 	"update_pgdepart_linux.go:(updatePGDeparture).readUpdatePGDepartureProgress": "observeUpdateProgress readUpdateLog readUpdatePreparationSet readUpdateStoreBytes updatePGDepartureHeld",
 	"update_pgdepart_linux.go:(updatePGDeparture).updatePGDepartureHeld":         "updateProcessHolds",
+
+	"update_exit_linux.go:(updateStore).observeUpdateMigrationExit": "proveUpdateExitWithMode",
 
 	"update_manifest_linux.go:updateManifestBytes":                      "readManifestBy",
 	"update_manifest_linux.go:(updateStore).withUpdateLandingNames":     "readUpdateLandOldControl readUpdateStoreBytes",
@@ -1110,6 +1112,8 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		`if !s.checkUpdateAttemptPreparation(ctx, dir, info, prep, subject) || !updateProcessHolds(ctx, s) { return errUpdateStoreScope }`,
 	},
 	"update_process_linux.go:launchUpdateProcess": {
+		`launchCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+		defer cancel()`,
 		`cmd.SysProcAttr = &syscall.SysProcAttr{PidFD: &pidfd, Setpgid: true}`,
 		`binding, err := s.writeUpdatePermit(launchCtx, intent, updatePermitBinding{`,
 		`step("bound")
@@ -1129,6 +1133,10 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		packet, _ = json.Marshal(grant)
 		if !updateProcessHolds(launchCtx, s) { return p, errUpdateStoreScope }
 		if n, err := permit.Write(packet);`,
+	},
+	"update_process_linux.go:(updateLaunchedProcess).waitUpdateNaturalExit": {
+		`waitCtx, cancel := context.WithTimeout(ctx, p.timeout)
+		defer cancel()`,
 	},
 	"update_progress.go:(*Cell).settleUpdateProgress": {
 		`if err := ctx.Err(); err != nil { return updateProgressObservation{}, updateLog{}, err }
@@ -1565,6 +1573,7 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 					case "update_hold_linux.go:(*Cell).HoldUpdateForStart/holdUpdate":
 						own = leaseWaitUpdateCallbackContext(info, self, holder, call, "retryServiceContention", 2)
 					case "update_process_linux.go:launchUpdateProcess/updateProcessHolds",
+						"update_process_linux.go:launchUpdateProcess/observeUpdateProcess",
 						"update_process_linux.go:launchUpdateProcess/writeUpdatePermit":
 						own = own || leaseWaitBoundContext(info, holder, call, "launchCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
 					case "update_postgres_linux.go:(updateStore).waitUpdatePG/connectUpdatePG":
@@ -2597,6 +2606,14 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			[]string{"lease_wait_update_context:update_port_linux.go:(*Cell).withUpdateStore"}},
 		{"launch_group", "update_process_linux.go", ", Setpgid: true", "",
 			[]string{"lease_wait_update_context:update_process_linux.go:launchUpdateProcess"}},
+		{"launch_work_detached", "update_process_linux.go",
+			"launchCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)",
+			"launchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cell.cfg.Timeout)",
+			[]string{"lease_wait_update_context:update_process_linux.go:launchUpdateProcess"}},
+		{"natural_exit_wait_detached", "update_process_linux.go",
+			"waitCtx, cancel := context.WithTimeout(ctx, p.timeout)",
+			"waitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), p.timeout)",
+			[]string{"lease_wait_update_context:update_process_linux.go:(updateLaunchedProcess).waitUpdateNaturalExit"}},
 		{"pre_permission", "update_process_linux.go", "if launchCtx.Err() != nil {\n\t\treturn p, errUpdateProcessUnverified\n\t}\n\tgrant.Permission",
 			"grant.Permission", []string{"lease_wait_update_context:update_process_linux.go:launchUpdateProcess"}},
 		{"pre_grant", "update_process_linux.go", "if !updateProcessHolds(launchCtx, s) {\n\t\treturn p, errUpdateStoreScope\n\t}\n\tif n, err := permit.Write(packet)",
@@ -2814,6 +2831,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_process_intent_detached", "update_process_linux.go", "s.beginUpdatePermit(ctx, intent)", "s.beginUpdatePermit(context.Background(), intent)", "lease_wait_live:update_process_linux.go:launchUpdateProcess"},
 		{"update_process_helper_detached", "update_helper_entry_linux.go", "runUpdateProcessHelper(ctx,", "runUpdateProcessHelper(context.Background(),", "lease_wait_live:update_helper_entry_linux.go:DispatchUpdateProcessHelper"},
 		{"update_process_start_detached", "update_process_linux.go", "if !updateProcessHolds(launchCtx, s) {\n\t\tcloseLog()", "if !updateProcessHolds(context.Background(), s) {\n\t\tcloseLog()", "lease_wait_live:update_process_linux.go:launchUpdateProcess"},
+		{"update_process_observe_detached", "update_process_linux.go", "observeUpdateProcess(launchCtx, p, child)", "observeUpdateProcess(context.Background(), p, child)", "lease_wait_live:update_process_linux.go:launchUpdateProcess"},
 		{"update_postgres_ready_detached", "update_postgres_linux.go", "s.waitUpdatePG(startCtx,", "s.waitUpdatePG(context.Background(),", "lease_wait_live:update_postgres_linux.go:(updateStore).runUpdatePostgres"},
 		{"update_postgres_copy_walk_detached", "update_postgres_linux.go", "walkUpdateColdPG(ctx, filepath.Dir(dir),", "walkUpdateColdPG(context.Background(), filepath.Dir(dir),", "lease_wait_live:update_postgres_linux.go:(updateStore).checkUpdatePGCopy"},
 		{"update_postgres_session_detached", "update_postgres_linux.go", "withUpdatePGSession(ctx, dir, config, process,", "withUpdatePGSession(context.Background(), dir, config, process,", "lease_wait_live:update_postgres_linux.go:connectUpdatePG"},
@@ -2848,6 +2866,12 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_attempt_full_survey_detached", "update_attempts_linux.go", "survey.runUpdatePass(ctx)", "survey.runUpdatePass(context.Background())", "lease_wait_live:update_attempts_linux.go:(updateStore).observeUpdateAttempts"},
 		{"update_attempt_pg_explanation_detached", "update_attempts_linux.go", "restricted.look(ctx, facts.full.PID)", "restricted.look(context.Background(), facts.full.PID)", "lease_wait_live:update_attempts_linux.go:(updateStore).observeUpdateAttempts"},
 		{"update_exit_permits_detached", "update_exit_linux.go", `readUpdatePermits(ctx, root, scope)`, `readUpdatePermits(context.Background(), root, scope)`, "lease_wait_live:update_exit_linux.go:(updateStore).proveUpdateExitWithMode"},
+		{"update_migration_observation_detached", "update_exit_linux.go",
+			"s.proveUpdateExitWithMode(ctx, scope, updateExitMigration,", "s.proveUpdateExitWithMode(context.Background(), scope, updateExitMigration,",
+			"lease_wait_live:update_exit_linux.go:(updateStore).observeUpdateMigrationExit"},
+		{"update_migration_stage_detached", "update_exit_linux.go",
+			"s.proveUpdateExitStage(ctx, attempts[:firstPG],", "s.proveUpdateExitStage(context.Background(), attempts[:firstPG],",
+			"lease_wait_live:update_exit_linux.go:(updateStore).proveUpdateExitWithMode"},
 		{"update_pg_stop_detached", "update_pgstop_linux.go", `s.proveUpdateExit(ctx, scope, reason, expected, final)`, `s.proveUpdateExit(context.Background(), scope, reason, expected, final)`, "lease_wait_live:update_pgstop_linux.go:(updateStore).stopUpdatePostgres"},
 		{"update_pg_hard_abort_detached", "update_pgstop_linux.go", `s.proveUpdateDeparture(ctx, scope, updateExitAbort,`, `s.proveUpdateDeparture(context.Background(), scope, updateExitAbort,`, "lease_wait_live:update_pgstop_linux.go:(updateStore).hardAbortUpdatePostgres"},
 		{"update_pg_settings_read_detached", "update_postgres_linux.go", `readUpdateStoreFileLimited(ctx, "/proc/self/fd/"`, `readUpdateStoreFileLimited(context.Background(), "/proc/self/fd/"`, "lease_wait_live:update_postgres_linux.go:removeUpdatePGProfile"},
@@ -3098,6 +3122,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
 					strings.HasPrefix(row.name, "update_attempt_") || strings.HasPrefix(row.name, "update_ticket_") ||
+					strings.HasPrefix(row.name, "update_migration_") || row.name == "update_process_observe_detached" ||
 					row.name == "update_sql_history_read_detached" {
 					want := []string{row.want}
 					if site, live := strings.CutPrefix(row.want, "lease_wait_live:"); live {

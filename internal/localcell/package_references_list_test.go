@@ -76,7 +76,8 @@ syscall.Exec syscall.Syscall syscall.Syscall6 syscall.Syscall9 syscall.Syscall12
 golang.org/x/sys/unix.Syscall golang.org/x/sys/unix.Syscall6 golang.org/x/sys/unix.RawSyscall golang.org/x/sys/unix.RawSyscall6 golang.org/x/sys/unix.SyscallNoError golang.org/x/sys/unix.RawSyscallNoError
 golang.org/x/sys/unix.PidfdOpen golang.org/x/sys/unix.PidfdSendSignal golang.org/x/sys/unix.GetsockoptUcred
 golang.org/x/sys/unix.Kill syscall.Kill golang.org/x/sys/unix.Ppoll
-(*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).VerifyEndpoint
+(*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).VerifyEndpoint (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendMigrationGrant
+github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink github.com/witwave-ai/witself/internal/localcell/update/probe.Grant (updateLaunchedProcess).verifyUpdateProofPeer
 net.Dial net.DialTimeout net.DialUnix (*net.Dialer).Dial (*net.Dialer).DialContext net.Listen net.ListenUnix net.ListenUnixgram net.ListenPacket (*net.ListenConfig).Listen
 net/http.ListenAndServeTLS net/http.ServeTLS (*net/http.Server).ListenAndServeTLS (*net/http.Server).ServeTLS
 golang.org/x/sys/unix.OpenTree golang.org/x/sys/unix.NameToHandleAt golang.org/x/sys/unix.OpenByHandleAt golang.org/x/sys/unix.Syscall9
@@ -177,6 +178,8 @@ updatePermitNextNumber (updateStore).readUpdateFinalSQL updateSQLPrincipals
 (updateStore).updatePrivatePGOrigin
 (updateStore).checkUpdatePGDeparture (updatePGDeparture).recheckUpdatePGDeparture
 (updatePGDeparture).readUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld
+(updateLaunchedProcess).sendUpdateMigrationGrant (updateLaunchedProcess).waitUpdateNaturalExit (updateStore).observeUpdateMigrationExit
+compareUpdateMigrationExitLaunches updateMigrationExitExpectations validUpdateExitProofMode updateMigrationExitObservation updateProcessCompletion updateExitMigration updateExitObserve
 updateTxnScan updateTxnSelect updateProcessHolds validUpdatePermitAttempt updatePGPermitRole isUpdatePGPermitRole
 (*Cell).processSurvey (*processSurvey).updateNamespace (*processSurvey).runUpdatePass (*processSurvey).look (*processSurvey).isUpdatePostgres
 updateExitOrder openUpdateExitProcess (updateStore).updateExitInertHelper classifyUpdateExit
@@ -971,15 +974,19 @@ update_dispose_linux.go
 	walkUpdateDisposalChildren (*updateDisposalSession).disposalEffect statUpdateDisposal x2 walkUpdateDisposal
 update_exit_linux.go
 	import cmp context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath slices strconv strings time
-	(updateStore).observeUpdateExitAttempt openUpdateExitProcess x2
+	(updateStore).observeUpdateExitAttempt openUpdateExitProcess x3 updateExitObserve
+	(updateStore).observeUpdateMigrationExit (*Cell).processSurvey updateExitMigration updateExitObserve updateMigrationExitObservation
 	(updateStore).proveUpdateDeparture (*Cell).processSurvey golang.org/x/sys/unix.PidfdSendSignal
-	(updateStore).proveUpdateExitStage (*processSurvey).runUpdatePass classifyUpdateExit updateProcessHolds
-	(updateStore).proveUpdateExitWithMode (*processSurvey).updateNamespace (updateStore).checkUpdatePermitScope (updateStore).updateExitInertHelper compareUpdateExitExpectations openUpdateExitProcess readUpdatePermits updateExitOrder updateProcessHolds validUpdatePermitAttempt
+	(updateStore).proveUpdateExitStage (*processSurvey).runUpdatePass classifyUpdateExit openUpdateExitProcess updateExitObserve updateProcessHolds
+	(updateStore).proveUpdateExitWithMode (*processSurvey).updateNamespace (updateStore).checkUpdatePermitScope (updateStore).updateExitInertHelper compareUpdateExitExpectations compareUpdateMigrationExitLaunches openUpdateExitProcess readUpdatePermits updateExitObserve updateExitOrder updateMigrationExitObservation updateProcessHolds validUpdateExitProofMode validUpdatePermitAttempt
 	(updateStore).stopUpdateExitProcess updateProcessHolds
 	(updateStore).updateExitInertHelper openUpdateExitProcess
 	compareUpdateExitExpectations updateExitOrder validUpdatePermitAttempt
+	compareUpdateMigrationExitLaunches compareUpdateExitExpectations updateMigrationExitExpectations
 	openUpdateExitProcess golang.org/x/sys/unix.PidfdOpen
 	updateExitOrder updatePGPermitRole x2
+	updateMigrationExitExpectations updatePGPermitRole
+	validUpdateExitProofMode updateExitMigration updateExitObserve
 	waitUpdateExitProcess golang.org/x/sys/unix.Ppoll
 update_event_linux.go
 	import context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update os reflect time
@@ -1148,19 +1155,23 @@ update_helper_entry_other.go
 	import context
 update_health_linux.go
 	import bytes context github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os path/filepath time
+	updateHealthRole github.com/witwave-ai/witself/internal/localcell/update/probe.Grant github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink
 update_private_pg_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update maps os reflect slices strconv strings
 	(updateStore).updatePrivatePGOrigin (*Cell).processSurvey (*processSurvey).isUpdatePostgres (*processSurvey).look (updateStore).checkUpdateAttemptPreparation x2 (updateStore).withUpdateOperation compareUpdateExitExpectations isUpdatePGPermitRole x2 os.ReadFile readUpdatePermits updateAttemptExpectations updateOperation updatePGPermitRole updateProcessHolds x2 updateTxnScan
 update_process_linux.go
-	import context crypto/sha256 encoding/hex encoding/json github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os os/exec path/filepath runtime strconv strings syscall unicode/utf8
-	(updateLaunchedProcess).checkUpdateProofEndpoint (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).VerifyEndpoint
-	(updateLaunchedProcess).sendUpdateProofGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant
+	import context crypto/sha256 encoding/hex encoding/json github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os os/exec path/filepath runtime strconv strings syscall time unicode/utf8
+	(updateLaunchedProcess).sendUpdateMigrationGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendMigrationGrant (updateLaunchedProcess).verifyUpdateProofPeer github.com/witwave-ai/witself/internal/localcell/update/probe.Grant github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink
+	(updateLaunchedProcess).checkUpdateProofEndpoint (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).VerifyEndpoint (updateLaunchedProcess).verifyUpdateProofPeer github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink
+	(updateLaunchedProcess).sendUpdateProofGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant (updateLaunchedProcess).verifyUpdateProofPeer github.com/witwave-ai/witself/internal/localcell/update/probe.Grant github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink
 	(updateLaunchedProcess).verifyUpdateProofPeer os.ReadFile
+	(updateLaunchedProcess).waitUpdateNaturalExit updateProcessCompletion x4
 	(*updateProcessLog).Write (*os.File).Write
 	execUpdateProcess syscall.Exec
-	launchUpdateProcess (*os.File).Write (updateStore).beginUpdatePermit (updateStore).writeUpdatePermit x2 isUpdatePGPermitRole x2 openUpdateProcessLog os.NewFile updateProcessHolds x6
+	launchUpdateProcess (*os.File).Write (updateStore).beginUpdatePermit (updateStore).writeUpdatePermit x2 isUpdatePGPermitRole x2 openUpdateProcessLog os.NewFile updateProcessCompletion x2 updateProcessHolds x6
 	openUpdateProcessLog golang.org/x/sys/unix.Openat golang.org/x/sys/unix.Openat2 os.NewFile
 	runUpdateProcessHelper (*os.File).Write golang.org/x/sys/unix.Openat2 x2 os.NewFile x2 readUpdatePermit x2
+	updateLaunchedProcess updateProcessCompletion
 	updateProcessHolds (*UpdateHold).RevalidatePair (updateStore).checkUpdateStore updateOperation
 update_record.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update io os time

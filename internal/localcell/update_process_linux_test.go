@@ -466,15 +466,23 @@ func checkUpdateProcessProofPeer(t *testing.T, intent updatePermitIntent, p upda
 	updateHoldCheck(t, err)
 	other := os.NewFile(uintptr(coordinator), "coordinator handle")
 	t.Cleanup(func() { _ = other.Close() })
+	duplicate, err := unix.PidfdOpen(p.PID, 0)
+	updateHoldCheck(t, err)
+	closed := os.NewFile(uintptr(duplicate), "closed candidate handle")
+	updateHoldCheck(t, closed.Close())
+	missingHandle, foreignHandle, closedHandle, wrongBirth := p, p, p, p
+	missingHandle.Handle, foreignHandle.Handle, closedHandle.Handle = nil, other, closed
+	wrongBirth.Identity = "wrong-birth"
 	for _, row := range []struct {
 		name string
 		p    updateLaunchedProcess
 		dev  uint64
 		ino  uint64
 	}{
-		{"missing_handle", updateLaunchedProcess{nil, p.PID, p.Identity, p.Attempt, p.proofBinding}, dev, ino},
-		{"foreign_handle", updateLaunchedProcess{other, p.PID, p.Identity, p.Attempt, p.proofBinding}, dev, ino},
-		{"wrong_birth", updateLaunchedProcess{p.Handle, p.PID, "wrong-birth", p.Attempt, p.proofBinding}, dev, ino},
+		{"missing_handle", missingHandle, dev, ino},
+		{"foreign_handle", foreignHandle, dev, ino},
+		{"closed_handle", closedHandle, dev, ino},
+		{"wrong_birth", wrongBirth, dev, ino},
 		{"wrong_device", p, dev + 1, ino},
 		{"wrong_inode", p, dev, ino + 1},
 	} {

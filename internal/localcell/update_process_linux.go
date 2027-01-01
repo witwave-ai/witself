@@ -13,8 +13,10 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf8"
 
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 	"golang.org/x/sys/unix"
 )
@@ -27,6 +29,7 @@ const (
 	errUpdateProcess            fixedCause = "update_process_launch"
 	errUpdateProcessUnverified  fixedCause = "update_process_permitted_not_verified"
 	errUpdateProcessLog         fixedCause = "update_process_log"
+	errUpdateProcessNaturalExit fixedCause = "update_process_natural_exit"
 )
 
 type updateLaunchedProcess struct {
@@ -34,6 +37,15 @@ type updateLaunchedProcess struct {
 	PID               int
 	Identity, Attempt string
 	proofBinding      probe.Binding
+	intent            updatePermitIntent
+	timeout           time.Duration
+	completion        *updateProcessCompletion
+}
+
+// The sole waiter publishes err by closing done after finishing the log.
+type updateProcessCompletion struct {
+	done chan struct{}
+	err  error
 }
 
 type updateProcessProof struct {
@@ -222,8 +234,15 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 		closeLog()
 		return p, errUpdateProcess
 	}
+	completion := &updateProcessCompletion{done: make(chan struct{})}
+	p.completion = completion
+	p.timeout = s.cell.cfg.Timeout
 	p.PID = cmd.Process.Pid
-	go func() { _ = cmd.Wait(); closeLog() }()
+	go func() {
+		completion.err = cmd.Wait()
+		closeLog()
+		close(completion.done)
+	}()
 	_ = proofFile.Close()
 	_ = input.Close()
 	_ = output.Close()
@@ -277,7 +296,27 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 		return p, errUpdateProcessUnverified
 	}
 	p.proofBinding = proofBinding
+	p.intent = intent
 	return p, nil
+}
+
+func (p updateLaunchedProcess) waitUpdateNaturalExit(ctx context.Context) error {
+	if p.completion == nil || p.completion.done == nil {
+		return errUpdateProcessNaturalExit
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, p.timeout)
+	defer cancel()
+	select {
+	case <-waitCtx.Done():
+	case <-p.completion.done:
+	}
+	if err := waitCtx.Err(); err != nil {
+		return err
+	}
+	if p.completion.err != nil {
+		return errUpdateProcessNaturalExit
+	}
+	return nil
 }
 
 func observeUpdateProcess(ctx context.Context, p updateLaunchedProcess, child updateProcessReady) bool {
@@ -309,6 +348,12 @@ func (p updateLaunchedProcess) sendUpdateProofGrant(ctx context.Context, line *p
 func (p updateLaunchedProcess) checkUpdateProofEndpoint(ctx context.Context, line *probe.UpdateLink, binding probe.Binding) error {
 	return line.VerifyEndpoint(ctx, func(dev, ino uint64) bool {
 		return p.verifyUpdateProofPeer(binding, dev, ino)
+	})
+}
+
+func (p updateLaunchedProcess) sendUpdateMigrationGrant(ctx context.Context, line *probe.UpdateLink, grant probe.Grant, order update.MigrationOrder) error {
+	return line.SendMigrationGrant(ctx, grant, order, func(dev, ino uint64) bool {
+		return p.verifyUpdateProofPeer(grant.Binding, dev, ino)
 	})
 }
 

@@ -991,3 +991,501 @@ func TestUpdateExitRejectsUnheldStore(t *testing.T) {
 		t.Fatal("production departure entry admitted an operation without its hold")
 	}
 }
+
+type migrationExitFixture struct {
+	attemptProcessFixture
+	original, migrator updateExitChild
+	input              updateMigrationExitObservation
+	facts              updateAttemptFacts
+	survey             *processSurvey
+	signals            int
+}
+
+func newMigrationExitFixture(t *testing.T, migratorLive bool) *migrationExitFixture {
+	t.Helper()
+	f := &migrationExitFixture{attemptProcessFixture: newAttemptProcessFixture(t)}
+	f.survey = f.cell.processSurvey(f.fake)
+	f.survey.root = f.dir
+	f.original = startUpdateExitChild(t, "ordinary")
+	f.migrator = startUpdateExitChild(t, "ordinary")
+	original := f.record(updateAttemptFixtureExpected[0])
+	migrator := f.record(updateAttemptFixtureExpected[1])
+	permitUpdateExitChild(t, f.updateStore, original, f.original)
+	permitUpdateExitChild(t, f.updateStore, migrator, f.migrator)
+	f.expose(f.original, "postgres")
+	if migratorLive {
+		f.expose(f.migrator, "migrator")
+	} else {
+		f.migrator.end(t)
+	}
+	f.input.original = updateLaunchedProcess{Attempt: original.Attempt, PID: f.original.pid, Identity: f.original.birth, intent: original}
+	f.input.migrator = updateLaunchedProcess{Attempt: migrator.Attempt, PID: f.migrator.pid, Identity: f.migrator.birth, intent: migrator}
+	facts, err := f.read(t, f.original)
+	updateHoldCheck(t, err)
+	f.facts = facts
+	if len(f.facts.attempts) != 2 || len(f.facts.expected) != 0 {
+		t.Fatal("event 11 passive read must inventory two attempts without naming either in its event expectations")
+	}
+	f.input.attempts = f.facts.attempts
+	return f
+}
+
+func (f *migrationExitFixture) expose(child updateExitChild, program string) *censusFakeProcess {
+	p := censusFakeOwn(f.dir, "/private/"+program, program)
+	p.start, p.real, p.effective = child.birth, os.Geteuid(), os.Geteuid()
+	f.fake.processesByID[child.pid] = p
+	return p
+}
+
+func (f *migrationExitFixture) prove(ctx context.Context) updateExitResult {
+	return f.proveUpdateExitWithMode(ctx, f.intent.Scope, updateExitMigration, f.facts.expected, nil,
+		f.survey, f.send, time.Second, updateExitObserve, f.input)
+}
+
+func (f *migrationExitFixture) send(int, unix.Signal, *unix.Siginfo, int) error {
+	f.signals++
+	return unix.EPERM
+}
+
+func requireMigrationExit(t *testing.T, f *migrationExitFixture, got updateExitResult, want bool) {
+	t.Helper()
+	if f.signals != 0 {
+		t.Fatal("migration observation attempted to signal")
+	}
+	if got.restrictedGone || got.allGone != nil {
+		t.Fatal("migration observation returned active departure authority")
+	}
+	if got.migrationGone != want {
+		t.Fatalf("migration departure = %t, want %t (state %d)", got.migrationGone, want, got.state)
+	}
+}
+
+func TestMigrationExitModePairs(t *testing.T) {
+	f := newMigrationExitFixture(t, false)
+	for _, row := range []struct {
+		name     string
+		reason   updateExitReason
+		mode     updateExitMode
+		withArgs bool
+	}{
+		{"abort_observe", updateExitAbort, updateExitObserve, true},
+		{"commit_observe", updateExitCommit, updateExitObserve, true},
+		{"zero_observe", 0, updateExitObserve, true},
+		{"migration_restricted", updateExitMigration, updateExitRestricted, false},
+		{"migration_fast", updateExitMigration, updateExitFast, false},
+		{"migration_hard_abort", updateExitMigration, updateExitHardAbort, false},
+		{"observe_without_launches", updateExitMigration, updateExitObserve, false},
+		{"observe_without_passive_read", updateExitMigration, updateExitObserve, true},
+		{"active_with_launches", updateExitCommit, updateExitRestricted, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var input []updateMigrationExitObservation
+			if row.withArgs {
+				input = []updateMigrationExitObservation{f.input}
+			}
+			if row.name == "observe_without_passive_read" {
+				input[0].attempts = nil
+			}
+			got := f.proveUpdateExitWithMode(t.Context(), f.intent.Scope, row.reason, nil, nil,
+				f.survey, f.send, time.Second, row.mode, input...)
+			if got != (updateExitResult{}) {
+				t.Fatal("mixed proof authority passed the entrance")
+			}
+		})
+	}
+	if validUpdateExitReason(updateExitMigration) || validUpdateExitMode(updateExitMigration, updateExitObserve) {
+		t.Fatal("observation became an active reason or mode")
+	}
+	looked := 0
+	state := f.stopUpdateExitProcess(t.Context(), updateExitMigration, updateExitObserve, func() (updateExitState, int) {
+		looked++
+		return updateExitUnknown, -1
+	}, f.send, time.Second, nil)
+	if state != updateExitUnknown || looked != 0 || f.signals != 0 {
+		t.Fatal("observation entered the signal function")
+	}
+	requireMigrationExit(t, f, f.prove(t.Context()), true)
+}
+
+func TestMigrationExitLiveMigrator(t *testing.T) {
+	f := newMigrationExitFixture(t, true)
+	before := attemptProcessHandles(t, f.migrator.pid)
+	got := f.prove(t.Context())
+	requireMigrationExit(t, f, got, false)
+	if got.attempt != f.input.migrator.Attempt || got.state != updateExitStillThere {
+		t.Fatal("the live migrator was not the identified blocker")
+	}
+	if attemptProcessHandles(t, f.migrator.pid) != before {
+		t.Fatal("observation kept its temporary process handle")
+	}
+}
+
+func TestMigrationExitBoundHelper(t *testing.T) {
+	for _, row := range []string{"live", "departed"} {
+		t.Run(row, func(t *testing.T) {
+			f := newMigrationExitFixture(t, false)
+			helper := startUpdateExitChild(t, "ordinary")
+			dir := permitUpdateExitChild(t, f.updateStore, f.intent, helper)
+			updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePermitFiles[2])))
+			if row == "departed" {
+				helper.end(t)
+			} else {
+				f.expose(helper, "helper")
+			}
+			facts, err := f.read(t, f.original)
+			updateHoldCheck(t, err)
+			f.facts, f.input.attempts = facts, facts.attempts
+			got := f.prove(t.Context())
+			requireMigrationExit(t, f, got, row == "departed")
+			if row == "live" && (got.attempt != f.intent.Attempt || got.state != updateExitStillThere) {
+				t.Fatal("the bound helper was not the identified blocker")
+			}
+		})
+	}
+}
+
+func TestMigrationExitIndependentExpectations(t *testing.T) {
+	f := newMigrationExitFixture(t, false)
+	permits := f.facts.attempts
+	want := []updateExitExpectation{
+		{f.input.original.Attempt, "postmaster", updatePermitPermitted},
+		{f.input.migrator.Attempt, "migrator", updatePermitPermitted},
+	}
+	got := updateMigrationExitExpectations(f.input.original, f.input.migrator)
+	for _, w := range want {
+		t.Run(w.role, func(t *testing.T) {
+			if len(permits) != len(want) || permits[w.attempt].State != updatePermitPermitted {
+				t.Fatal("passive inventory must already contain both complete permits")
+			}
+			if !slices.Contains(got, w) {
+				t.Fatal("launch-derived permitted minimum is missing before the merge")
+			}
+		})
+	}
+	if len(got) != len(want) {
+		t.Fatal("launch-derived requirements include another attempt")
+	}
+}
+
+func TestMigrationExitFreshPermits(t *testing.T) {
+	for _, role := range []string{"postmaster", "migrator"} {
+		for _, damage := range []string{"missing", "bound", "damaged", "changed_launch"} {
+			t.Run(role+"/"+damage, func(t *testing.T) {
+				f := newMigrationExitFixture(t, false)
+				launch := f.input.original
+				if role == "migrator" {
+					launch = f.input.migrator
+				}
+				dir := filepath.Join(f.permits, launch.Attempt)
+				switch damage {
+				case "missing":
+					updateHoldCheck(t, os.RemoveAll(dir))
+				case "bound":
+					updateHoldCheck(t, os.Remove(filepath.Join(dir, updatePermitFiles[2])))
+				case "damaged":
+					updateHoldCheck(t, os.WriteFile(filepath.Join(dir, updatePermitFiles[2]), []byte("{}"), 0o600))
+				case "changed_launch":
+					other := startUpdateExitChild(t, "ordinary")
+					updateHoldCheck(t, os.RemoveAll(dir))
+					permitUpdateExitChild(t, f.updateStore, launch.intent, other)
+				}
+				permits, err := readUpdatePermits(t.Context(), f.scope.Root, f.intent.Scope)
+				updateHoldCheck(t, err)
+				result, ok := compareUpdateMigrationExitLaunches(f.intent.Scope, permits, f.input.original, f.input.migrator)
+				if ok || result.attempt != launch.Attempt {
+					t.Fatal("independent comparison accepted a changed launch requirement")
+				}
+				if _, ok := compareUpdateMigrationExitLaunches(f.intent.Scope, f.facts.attempts, f.input.original, f.input.migrator); !ok {
+					t.Fatal("passive reading did not retain the complete original permit")
+				}
+				requireMigrationExit(t, f, f.prove(t.Context()), false)
+			})
+		}
+	}
+}
+
+func TestMigrationExitLaunchIdentity(t *testing.T) {
+	f := newMigrationExitFixture(t, false)
+	for _, row := range []struct {
+		name   string
+		change func(*updateLaunchedProcess)
+	}{
+		{"number", func(p *updateLaunchedProcess) { p.intent.Number++ }},
+		{"role", func(p *updateLaunchedProcess) { p.intent.Role = updatePGPermitRole(true) }},
+		{"pid", func(p *updateLaunchedProcess) { p.PID++ }},
+		{"birth", func(p *updateLaunchedProcess) { p.Identity += "1" }},
+		{"scope", func(p *updateLaunchedProcess) { p.intent.Scope.Generation++ }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			original := f.input.original
+			row.change(&original)
+			permits := f.facts.attempts
+			got, ok := compareUpdateMigrationExitLaunches(f.intent.Scope, permits, original, f.input.migrator)
+			if ok || got.attempt != original.Attempt {
+				t.Fatal("independent comparison accepted a changed launch identity")
+			}
+		})
+	}
+}
+
+func TestMigrationExitSurvivingRequirements(t *testing.T) {
+	for _, source := range []string{"passive", "progress"} {
+		t.Run(source, func(t *testing.T) {
+			f := newMigrationExitFixture(t, false)
+			helper := startUpdateExitChild(t, "ordinary")
+			permitUpdateExitChild(t, f.updateStore, f.intent, helper)
+			helper.end(t)
+			facts, err := f.read(t, f.original)
+			updateHoldCheck(t, err)
+			f.facts = facts
+			f.input.attempts = f.facts.attempts
+			if f.facts.attempts[f.intent.Attempt].State != updatePermitPermitted {
+				t.Fatal("passive read missed a surviving helper permit")
+			}
+			if source == "progress" {
+				// Supply the obligation independently of the observed permits.
+				delete(f.input.attempts, f.intent.Attempt)
+				f.facts.expected = []updateExitExpectation{{f.intent.Attempt, f.intent.Role, updatePermitPermitted}}
+			}
+			requireMigrationExit(t, f, f.prove(t.Context()), true)
+			updateHoldCheck(t, os.Remove(filepath.Join(f.permits, f.intent.Attempt, updatePermitFiles[2])))
+			got := f.prove(t.Context())
+			requireMigrationExit(t, f, got, false)
+			if got.attempt != f.intent.Attempt || got.state != updateExitMissingPermit {
+				t.Fatal("the helper's retained permission minimum was not enforced")
+			}
+		})
+	}
+}
+
+func TestMigrationExitPrivateExemption(t *testing.T) {
+	for _, row := range []struct {
+		name           string
+		recovery, dead bool
+		uncertain      bool
+		wantAttempt    string
+		wantState      updateExitState
+	}{
+		{"two_live", true, false, false, "recovery", updateExitStillThere},
+		{"only_other", true, true, false, "recovery", updateExitStillThere},
+		{"uncertain_recovery", true, false, true, "recovery", updateExitUnknown},
+		{"departed_original", false, true, false, "original", updateExitDeparted},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newMigrationExitFixture(t, false)
+			wantAttempt := f.input.original.Attempt
+			if row.recovery {
+				recovery := startUpdateExitChild(t, "ordinary")
+				intent := f.input.original.intent
+				intent.Role, intent.Number, intent.Attempt = updatePGPermitRole(true), 2, "attempt_rrrrrrrrrrrrrrrr"
+				permitUpdateExitChild(t, f.updateStore, intent, recovery)
+				if row.wantAttempt == "recovery" {
+					wantAttempt = intent.Attempt
+				}
+				p := f.expose(recovery, "postgres")
+				if row.uncertain {
+					// The census sees an unrelated user, but the fresh record
+					// still requires proof of departure for this PID.
+					p.real, p.effective = p.real+1, p.effective+1
+					p.fail = map[string]error{"identity": unix.EPERM}
+				}
+			}
+			if row.dead {
+				f.original.end(t)
+				delete(f.fake.processesByID, f.original.pid)
+			}
+			got := f.prove(t.Context())
+			requireMigrationExit(t, f, got, false)
+			if got.attempt != wantAttempt || got.state != row.wantState {
+				t.Fatal("proof did not identify the private exemption failure")
+			}
+		})
+	}
+}
+
+func TestMigrationExitCensus(t *testing.T) {
+	for _, row := range []string{"postmaster_child", "remaining_process"} {
+		t.Run(row, func(t *testing.T) {
+			f := newMigrationExitFixture(t, false)
+			program := "postgres"
+			if row == "remaining_process" {
+				program = "unexplained"
+			}
+			child := f.expose(updateExitChild{pid: 1000001, birth: "child"}, program)
+			child.parent = f.original.pid
+			before := f.fake.lists
+			requireMigrationExit(t, f, f.prove(t.Context()), row == "postmaster_child")
+			if row == "postmaster_child" && f.fake.lists-before != processCensusPasses {
+				t.Fatal("postmaster and its child did not pass the full restricted census")
+			}
+		})
+	}
+}
+
+func TestMigrationExitOriginalDepartsDuringCensus(t *testing.T) {
+	f := newMigrationExitFixture(t, false)
+	reread := f.fake.lists + 1
+	f.fake.before = func(question string, lists int) {
+		if question == "list" && lists == reread {
+			f.original.end(t)
+			delete(f.fake.processesByID, f.original.pid)
+		}
+	}
+	got := f.prove(t.Context())
+	requireMigrationExit(t, f, got, false)
+	if got.attempt != f.input.original.Attempt || got.state != updateExitDeparted {
+		t.Fatal("proof missed the original's departure during the census")
+	}
+}
+
+func TestMigrationExitOperationHold(t *testing.T) {
+	for _, end := range []string{"before_entry", "final_hold", "operation"} {
+		t.Run(end, func(t *testing.T) {
+			f := newMigrationExitFixture(t, false)
+			work, operation, held, endWork, endOperation := updateCancellationContexts(t)
+			installation := f.installation
+			checks := 0
+			f.installation = updateStoreTestInstallation(func(ctx context.Context, root string) error {
+				checks++
+				if ctx != held {
+					t.Fatal("observation revalidated the hold outside OPERATION")
+				}
+				if end == "final_hold" && f.fake.lists >= processCensusPasses {
+					endWork()
+				}
+				return installation.RevalidateInstallation(ctx, root)
+			})
+			before := f.fake.lists
+			switch end {
+			case "final_hold":
+				f.fake.lists = 0
+			case "before_entry":
+				endWork()
+			case "operation":
+				endOperation()
+			}
+			got := f.prove(work)
+			requireMigrationExit(t, f, got, false)
+			if checks == 0 {
+				t.Fatal("proof did not revalidate the actual hold")
+			}
+			switch end {
+			case "final_hold":
+				if f.fake.lists != processCensusPasses || checks < 2 {
+					t.Fatal("cancellation did not land at the final hold")
+				}
+			default:
+				if f.fake.lists != before {
+					t.Fatal("ended context began the census")
+				}
+			}
+			if end != "operation" {
+				abort := f.proveUpdateExitWithMode(operation, f.intent.Scope, updateExitAbort, nil, nil,
+					f.survey, f.send, time.Second, updateExitRestricted)
+				if !abort.restrictedGone || abort.allGone != nil || f.signals != 0 {
+					t.Fatal("ended WORK invalidated a later active abort under the same OPERATION")
+				}
+			}
+		})
+	}
+}
+
+func TestMigrationExitCannotAuthorizeCleanup(t *testing.T) {
+	f := newMigrationExitFixture(t, false)
+	ctx, scope := t.Context(), f.intent.Scope
+	observed := f.prove(ctx)
+	requireMigrationExit(t, f, observed, true)
+	restricted := f.proveUpdateExitWithMode(ctx, scope, updateExitCommit, nil, nil,
+		f.survey, f.send, time.Second, updateExitRestricted)
+	if !restricted.restrictedGone || restricted.allGone != nil {
+		t.Fatal("active restricted departure did not produce its matching authority")
+	}
+	start := updatePGStart{intent: f.input.original.intent}
+	installation := f.installation
+	checks := 0
+	f.installation = updateStoreTestInstallation(func(ctx context.Context, root string) error {
+		checks++
+		return installation.RevalidateInstallation(ctx, root)
+	})
+	t.Run("remove_login", func(t *testing.T) {
+		calls := 0
+		for _, active := range []bool{false, true} {
+			proof, wantChecks := observed, 1 // the precondition itself revalidates once
+			if active {
+				proof, wantChecks = restricted, 2 // readUpdateSQL starts by revalidating again
+			}
+			checks, calls = 0, 0
+			_ = f.removeUpdateProofRole(ctx, start, f.input.original, updatePGIncarnation{}, func() bool {
+				calls++
+				return proof.restrictedGone
+			})
+			if calls != 1 || checks != wantChecks {
+				t.Fatalf("login removal crossed the proof check incorrectly (active=%t, checks=%d)", active, checks)
+			}
+		}
+	})
+	f.original.end(t)
+	delete(f.fake.processesByID, f.original.pid)
+	gone := f.proveUpdateExitWithMode(ctx, scope, updateExitCommit, nil, nil, f.survey,
+		f.send, time.Second, updateExitFast)
+	if gone.allGone == nil || gone.allGone.reason != updateExitCommit || gone.allGone.hold != f.hold {
+		t.Fatal("active full departure did not produce matching commit authority")
+	}
+	for _, row := range []struct {
+		name string
+		use  func(*updateAllGone)
+	}{
+		{"start_recovery", func(proof *updateAllGone) {
+			_, _, _ = f.recoverUpdatePostgres(ctx, start, proof)
+		}},
+		{"remove_settings", func(proof *updateAllGone) {
+			stop := updatePGStopResult{state: updatePGStopClean, allGone: proof}
+			_ = f.removeUpdatePGSettings(ctx, scope, stop, checkpointInventory{Format: 1, CheckpointID: scope.Operation})
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			checks = 0
+			row.use(observed.allGone)
+			if checks != 0 {
+				t.Fatal("observed departure crossed the proof check")
+			}
+			row.use(gone.allGone)
+			if checks == 0 {
+				t.Fatal("active commit departure never crossed the proof check")
+			}
+		})
+	}
+}
+
+func TestMigrationExitJoinedLaunches(t *testing.T) {
+	f := newAttemptProcessFixture(t)
+	f.intent.Program = "candidate"
+	f.intent.ProgramDigest = copyUpdateProcessTestImage(t, f.cell.path(f.intent.Program))
+	ctx := t.Context()
+	var launches [2]updateLaunchedProcess
+	for i, want := range updateAttemptFixtureExpected[:2] {
+		pf := updateProcessFixture{store: f.updateStore, intent: f.record(want)}
+		environment := []string{updateProcessTestMark + "=" + f.cell.path(want.role+"-effect"), updateProcessTestSecret}
+		p, err := launchUpdateProcess(ctx, f.updateStore, pf.intent, pf.args(), environment, nil, nil)
+		stopUpdateProcess(t, p)
+		updateHoldCheck(t, err)
+		if p.intent != pf.intent {
+			t.Fatal("launch did not retain its exact published intent")
+		}
+		launches[i] = p
+	}
+	original, migrator := launches[0], launches[1]
+	fd := int(migrator.Handle.Fd())
+	updateHoldCheck(t, unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0))
+	if !waitUpdateExitProcess(ctx, fd, time.Second) {
+		t.Fatal("test migrator did not leave")
+	}
+	// This proof is limited to departure. The separate wait-result check
+	// distinguishes natural success from this test's signalled child.
+	facts, err := f.readUpdateAttempts(ctx, f.events[0].subject, f.settled, false)
+	updateHoldCheck(t, err)
+	got := f.observeUpdateMigrationExit(ctx, f.intent.Scope, original, migrator, facts)
+	if !got.migrationGone || got.restrictedGone || got.allGone != nil {
+		t.Fatalf("joined launch departure did not produce observation-only proof (state %d)", got.state)
+	}
+}
