@@ -1490,7 +1490,7 @@ update_switch_port_linux.go
 	(*updateCommandScope).checkCommandSwitchSource (*updateCommandScope).keptCommandCold (updateStore).checkUpdateColdBeforeSwitch
 	(*updateCommandScope).completeCommandSwitchRound (*updateCommandScope).appendCommandSwitchCommit x2 (*updateCommandScope).checkCommandSwitchSource x2 (*updateCommandScope).permitCommandSwitchRelease x2 (updateStore).readUpdateForwardBudgetRoom x2 github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
 	(*updateCommandScope).permitCommandSwitchRelease (updateStore).readUpdateHealthProgress
-	(*updateCommandScope).proveCommandCandidate (*updateCommandScope).completeCommandSwitchRound (*updateCommandScope).permitCommandSwitchRelease (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead (updateStore).withUpdateHealth useUpdateSwitchRound
+	(*updateCommandScope).proveCommandCandidate (*Cell).readUpdateLog (*Cell).settleUpdateProgress (*updateCommandScope).completeCommandSwitchRound (*updateCommandScope).permitCommandSwitchRelease (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead (updateStore).withUpdateHealth useUpdateSwitchRound
 update_target_linux.go
 	import context crypto/sha256 encoding/hex github.com/witwave-ai/witself/internal/localcell/update/port golang.org/x/sys/unix io path/filepath
 	(*updateCommandScope).useCommandTarget (*updateCommandScope).withCommandRead (updateStore).underUpdateTarget

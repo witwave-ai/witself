@@ -15,7 +15,16 @@ func (s *updateCommandScope) proveCommandCandidate(ctx context.Context, programs
 		return errUpdateStartingHost
 	}
 	return s.withCommandRead(ctx, func() error {
-		plan, prep, subject, seen, err := s.readCommandCopyEvent(ctx, 13)
+		plan, prep, subject, _, err := s.readCommandCopyEvent(ctx, 13)
+		if err != nil {
+			return err
+		}
+		// The reading above only observes. The proof asks for a settled log.
+		log, err := s.store.cell.readUpdateLog(ctx)
+		if err != nil {
+			return err
+		}
+		seen, _, err := s.store.cell.settleUpdateProgress(ctx, s.store.hold, log, subject, s.store)
 		if err != nil {
 			return err
 		}

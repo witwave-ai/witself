@@ -734,7 +734,7 @@ var leaseWaitServiceCalls = map[string]string{
 	updateCandidateSourceFile + ":(*updateCommandScope).startCommandCandidate":    "appendUpdateProgress readCommandCopyEvent withCommandRead",
 	updateCandidateSourceFile + ":(*updateCommandScope).migrateCommandCandidate":  "readCommandCopyEvent readCommandMigrationCopy readUpdateLog runUpdateMigration settleUpdateProgress withCommandRead",
 	updateCandidateSourceFile + ":(*updateCommandScope).readCommandMigrationCopy": "withUpdateOperation",
-	leaseWaitSwitchPortSite + "proveCommandCandidate":                             "permitCommandSwitchRelease readCommandCopyEvent withCommandRead withUpdateHealth",
+	leaseWaitSwitchPortSite + "proveCommandCandidate":                             "permitCommandSwitchRelease readCommandCopyEvent readUpdateLog settleUpdateProgress withCommandRead withUpdateHealth",
 	leaseWaitSwitchPortSite + "completeCommandSwitchRound":                        "appendCommandSwitchCommit checkCommandSwitchSource",
 	leaseWaitSwitchPortSite + "checkCommandSwitchSource":                          "checkUpdateColdBeforeSwitch",
 	leaseWaitSwitchPortSite + "permitCommandSwitchRelease":                        "readUpdateHealthProgress",

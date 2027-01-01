@@ -658,6 +658,7 @@ var hostEffectScopedJournal = map[hostEffectName]bool{
 	{"update_physical_read_linux.go", "observeCommandPhysical"}:    true,
 	{"update_physical_read_linux.go", "readClosedUpdateDirection"}: true,
 	{updateCandidateSourceFile, "migrateCommandCandidate"}:         true,
+	{updateSwitchPortSourceFile, "proveCommandCandidate"}:          true,
 }
 
 func (r *hostEffectReview) checkJournalCall(owner hostEffectName, ref hostEffectReference) {
