@@ -44,6 +44,8 @@ type updateDeclarationKey struct {
 	file, receiver, name string
 }
 
+const updateStartingHoldFile = "update_start_hold_linux.go"
+
 func init() {
 	// The cold observer is allowed one read of the transition name.
 	serviceTransitionMentions["update_cold_linux.go:(*Cell).observeUpdateService"] = []string{"os.Lstat"}
@@ -176,9 +178,10 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	if err != nil {
 		violations = append(violations, "update/next.go: cannot read classifier declarations")
 	}
-	// The source's host session is a private interface, with no shipped selector.
+	// The two checks are private interfaces, with no shipped selector.
 	helpers["RevalidateHostSession"] = true
 	helpers["RevalidateInstallation"] = true
+	helpers["WithStartingUpdate"] = true
 	for _, name := range []string{"ObserveNames", "LookIdleNames", "RestoreIdleNames", "SettleHandoff", "SettledHandoff", "SettleTrust"} {
 		helpers[name] = true
 	}
@@ -188,7 +191,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			"update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go", updatePrivatePGOriginFile, "update_event_linux.go",
-			"update_recovery_source_linux.go", "update_context_linux.go", updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
+			"update_recovery_source_linux.go", "update_context_linux.go", updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
 			return false
@@ -241,7 +244,11 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 				if key == (updateDeclarationKey{"update_port_linux.go", "Cell", updateCommandEntryName}) {
 					_, commandEntry = declaration.Recv.List[0].Type.(*ast.StarExpr)
 				}
-				if declaration.Name.IsExported() && !helperEntry && !commandEntry && !contextEntry {
+				startingEntry := key.file == updateStartingHoldFile && declaration.Recv != nil &&
+					((key.name == "WithStartingUpdate" && types.ExprString(declaration.Recv.List[0].Type) == "*Cell") ||
+						((key.name == "RevalidateInstallation" || key.name == "RevalidateHostSession") &&
+							types.ExprString(declaration.Recv.List[0].Type) == "*startingUpdateHold"))
+				if declaration.Name.IsExported() && !helperEntry && !commandEntry && !contextEntry && !startingEntry {
 					violations = append(violations, name+": update helper became public")
 				}
 				if declaration.Name.Name == "init" {
@@ -383,6 +390,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			violations = append(violations, updateExitProofViolations(name, declaration)...)
 			violations = append(violations, updateLandingProofViolations(name, declaration)...)
 			violations = append(violations, updateLandingReceiptViolations(name, declaration)...)
+			violations = append(violations, updateStartingHoldViolations(name, declaration)...)
 			violations = append(violations, updateRemovalFoundationViolations(name, declaration)...)
 			switch declaration := declaration.(type) {
 			case *ast.FuncDecl:
@@ -826,6 +834,35 @@ func updatePrivatePGOriginViolations(name string, declaration ast.Decl, nextRefs
 			}
 			return true
 		})
+	})
+	return violations
+}
+
+// Count type uses in each declaration so an alias cannot introduce a maker.
+// The store only inspects the two interfaces and cannot construct this holder.
+func updateStartingHoldViolations(name string, declaration ast.Decl) []string {
+	const hold = "startingUpdateHold"
+	var violations []string
+	referencesDeclarations(declaration, func(owner string, node ast.Node) {
+		var uses int
+		for child := range ast.Preorder(node) {
+			if id, ok := child.(*ast.Ident); ok && id.Name == hold {
+				uses++
+			}
+		}
+		var allowed int
+		switch name + ":" + owner {
+		case updateStartingHoldFile + ":" + hold,
+			updateStartingHoldFile + ":(*Cell).WithStartingUpdate",
+			updateStartingHoldFile + ":(*startingUpdateHold).RevalidateInstallation",
+			updateStartingHoldFile + ":(*startingUpdateHold).RevalidateHostSession":
+			allowed = 1
+		case "update_store.go:(updateStore).checkStartingHold":
+			allowed = 2
+		}
+		if uses > allowed {
+			violations = append(violations, name+": "+owner+" has an unreviewed starting hold type use")
+		}
 	})
 	return violations
 }
@@ -1626,7 +1663,7 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_context_linux.go", "update_event_linux.go"} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_context_linux.go", "update_event_linux.go", updateStartingHoldFile} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -1722,6 +1759,51 @@ func TestUpdateCommandFoundationDeclarations(t *testing.T) {
 					continue
 				}
 				t.Fatalf("line ending %q: want only %q, got %v", ending, row.want, got)
+			}
+		})
+	}
+}
+
+func TestUpdateStartingFoundationDeclarations(t *testing.T) {
+	const holder = "type startingUpdateHold struct{}\n"
+	const entry = "func (*Cell) WithStartingUpdate() { _ = &startingUpdateHold{} }\n"
+	const installation = "func (*startingUpdateHold) RevalidateInstallation() {}\n"
+	const host = "func (*startingUpdateHold) RevalidateHostSession() {}\n"
+	const public = updateStartingHoldFile + ": update helper became public"
+	const typeUse = " has an unreviewed starting hold type use"
+	for _, row := range []struct {
+		name, declarations, shipped string
+		want                        []string
+	}{
+		{"reviewed", holder + entry + installation + host, "", nil},
+		{"value_entrance", holder + "func (Cell) WithStartingUpdate() {}", "", []string{public}},
+		{"wrong_installation_receiver", holder + "func (*Cell) RevalidateInstallation() {}", "", []string{public}},
+		{"wrong_host_receiver", holder + "func (*Cell) RevalidateHostSession() {}", "", []string{public}},
+		{"other_public_method", holder + "func (*Cell) NewStartingUpdate() {}", "", []string{public}},
+		{"second_maker", holder + entry + "func makeAnotherHold() { _ = new(startingUpdateHold) }", "",
+			[]string{updateStartingHoldFile + ": makeAnotherHold" + typeUse}},
+		{"second_maker_in_entry", holder + "func (*Cell) WithStartingUpdate() { _ = &startingUpdateHold{}; _ = new(startingUpdateHold) }", "",
+			[]string{updateStartingHoldFile + ": (*Cell).WithStartingUpdate" + typeUse}},
+		{"alias", holder + entry + "type otherHold = startingUpdateHold", "", []string{updateStartingHoldFile + ": otherHold" + typeUse}},
+		{"shipped_call", holder + entry, "func shipped(c *Cell) { c.WithStartingUpdate() }", []string{
+			"shipped.go: shipped references update helper WithStartingUpdate",
+			"shipped.go: shipped selects update helper WithStartingUpdate",
+		}},
+		{"shipped_value", holder + entry, "var startingUpdate = (*Cell).WithStartingUpdate", []string{
+			"shipped.go: package initializer references update helper WithStartingUpdate",
+			"shipped.go: package initializer selects update helper WithStartingUpdate",
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go":      "package localcell\nfunc maintenanceFixture() {}\n",
+				updateStartingHoldFile: "package localcell\n" + row.declarations + "\n",
+				"shipped.go":           "package localcell\n" + row.shipped + "\n",
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, row.want) {
+					t.Fatalf("line ending %q yielded %v, want %v", ending, got, row.want)
+				}
 			}
 		})
 	}

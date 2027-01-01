@@ -1,7 +1,11 @@
 // Package port defines values and scoped calls for the local update boundary.
 package port
 
-import "context"
+import (
+	"context"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
+)
 
 // Installation revalidates the held installation record against a physical root.
 type Installation interface {
@@ -21,5 +25,6 @@ type Volume struct {
 // Local provides the local observations scoped to one command callback.
 type Local struct {
 	Recovery
+	ReadClaims func(context.Context) (map[string]update.StageMember, error)
 	ReadVolume func(context.Context) (Volume, error)
 }

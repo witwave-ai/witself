@@ -29,6 +29,7 @@ type UpdateHold struct {
 	failure     error
 	attempted   bool
 	unproved    bool
+	starting    bool
 
 	commandReserved bool
 
@@ -50,6 +51,9 @@ func (c *Cell) HoldUpdateForStart(ctx context.Context) (*UpdateHold, error) {
 		hold, err = c.holdUpdate(ctx)
 		return err
 	})
+	if err == nil {
+		hold.starting = true
+	}
 	return hold, err
 }
 

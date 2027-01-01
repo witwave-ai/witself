@@ -49,6 +49,10 @@ func newCommandUpdateTestFixture(t *testing.T, id string) (*Cell, *trust.Install
 	return c, marker, pair
 }
 
+func startingUpdateTestCommand(ctx context.Context, c *Cell, pair *UpdateHold, installation port.Installation, host port.HostSession, use func(port.Local) error) error {
+	return c.WithCommandUpdate(ctx, pair, installation, host, use)
+}
+
 func TestCommandUpdatePrefix(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	const installation = "lc_abcdefghijklmnop"
@@ -784,12 +788,14 @@ func TestCommandUpdateLifetime(t *testing.T) {
 							go func() {
 								volume, sameErr := local.ReadVolume(member)
 								prefix, differentErr := local.ReadPrefix(member)
-								claims, copiedErr := recovery.ReadClaims(member)
+								claims, copiedErr := copied.ReadClaims(member)
+								copiedPrefix, copiedRecoveryErr := recovery.ReadPrefix(member)
 								otherVolume, copiedLocalErr := copied.ReadVolume(member)
 								savedVolume, savedErr := saved(member)
 								refused <- sameErr != nil && volume == (port.Volume{}) &&
 									differentErr != nil && reflect.DeepEqual(prefix, port.Prefix{}) &&
 									copiedErr != nil && claims == nil &&
+									copiedRecoveryErr != nil && reflect.DeepEqual(copiedPrefix, port.Prefix{}) &&
 									copiedLocalErr != nil && otherVolume == (port.Volume{}) &&
 									savedErr != nil && savedVolume == (port.Volume{})
 							}()

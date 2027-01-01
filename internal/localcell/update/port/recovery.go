@@ -27,8 +27,7 @@ type Prefix struct {
 	Fence                                                                *Fence
 }
 
-// Recovery provides the common reads of local update state.
+// Recovery provides the shared prefix reader for local update state.
 type Recovery struct {
 	ReadPrefix func(context.Context) (Prefix, error)
-	ReadClaims func(context.Context) (map[string]update.StageMember, error)
 }

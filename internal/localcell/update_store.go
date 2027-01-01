@@ -74,7 +74,24 @@ func (s updateStore) underUpdateColdSource(source updateColdSource) (updateStore
 		return updateStore{}, errUpdateStoreScope
 	}
 	s.cold = &source
+	if !s.checkStartingHold() {
+		return updateStore{}, errUpdateStoreScope
+	}
 	return s, nil
+}
+
+func (s updateStore) checkStartingHold() bool {
+	var host updateColdHostSession
+	if s.cold != nil {
+		host = s.cold.hostSession
+	}
+	installation, startingInstallation := s.installation.(*startingUpdateHold)
+	session, startingSession := host.(*startingUpdateHold)
+	if !s.hold.starting {
+		return !startingInstallation && !startingSession
+	}
+	return installation != nil && installation == session && installation.starting && installation.pair == s.hold &&
+		s.cold.cell == s.cell && s.cold.hold == s.hold && s.cold.installationID == s.scope.InstallationID
 }
 
 func (s updateStore) checkUpdateStore(ctx context.Context) bool {
@@ -82,7 +99,7 @@ func (s updateStore) checkUpdateStore(ctx context.Context) bool {
 }
 
 func (s updateStore) checkReadUpdateStore(ctx context.Context) bool {
-	if s.cell == nil || s.hold == nil {
+	if s.cell == nil || s.hold == nil || !s.checkStartingHold() {
 		return false
 	}
 	operation := updateOperation(ctx)

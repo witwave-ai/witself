@@ -28,11 +28,12 @@ func TestPortFiles(t *testing.T) {
 }
 
 func TestPortLocalDeclarations(t *testing.T) {
-	assertPortDeclarations(t, "local.go", []string{`"context"`}, map[string][]string{
+	assertPortDeclarations(t, "local.go", []string{`"context"`, `"github.com/witwave-ai/witself/internal/localcell/update"`}, map[string][]string{
 		"Installation": {"interface", "RevalidateInstallation func(context.Context, string) error"},
 		"HostSession":  {"interface", "RevalidateHostSession func(context.Context, string) error"},
 		"Volume":       {"struct", "BlockSize uint64", "AvailableBlocks uint64", "FreeInodes uint64"},
-		"Local":        {"struct", "Recovery", "ReadVolume func(context.Context) (Volume, error)"},
+		"Local": {"struct", "Recovery", "ReadClaims func(context.Context) (map[string]update.StageMember, error)",
+			"ReadVolume func(context.Context) (Volume, error)"},
 	})
 }
 

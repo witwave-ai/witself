@@ -11,7 +11,6 @@ func TestPortRecoveryDeclarations(t *testing.T) {
 			"Absent bool", "Competing bool", "CleanupOnly bool", "TornOpener bool", "TornTail bool", "UpdateComplete bool",
 			"Operation string", "Step string", "UpdateID string", "ClosureID string", "ClosureLine string", "Tail string",
 			"CompleteBytes int64", "Length int64", "Padding int64", "Digest [32]byte", "Lines []string", "Fence *Fence"},
-		"Recovery": {"struct", "ReadPrefix func(context.Context) (Prefix, error)",
-			"ReadClaims func(context.Context) (map[string]update.StageMember, error)"},
+		"Recovery": {"struct", "ReadPrefix func(context.Context) (Prefix, error)"},
 	})
 }

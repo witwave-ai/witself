@@ -131,7 +131,9 @@ drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile wr
 (*Cell).prepareDrillStartupLocked (*Cell).prepareDrillStartupWithSource (*Cell).publishDrillConfig (*Cell).stageDrillConfig (*drillPortGuard).release
 drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFile drillStartupRefusal drillLaunchArgs
 (*Cell).HoldUpdate (*Cell).HoldUpdateForStart (*Cell).holdUpdate
-(*Cell).WithCommandUpdate (*updateCommandScope).checkCommandScope (*updateCommandScope).withCommandRead
+(*Cell).WithCommandUpdate (*Cell).WithStartingUpdate (*Cell).withUpdateStore (*updateCommandScope).checkCommandScope (*updateCommandScope).withCommandRead
+(*startingUpdateHold).RevalidateInstallation (*startingUpdateHold).RevalidateHostSession (updateStore).checkStartingHold
+(*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 WithUpdateOperation updateOperation
 (*updateCommandScope).readCommandPrefix (*updateCommandScope).readCommandClaims (*updateCommandScope).readCommandVolume
 (*updateCommandScope).admitCommandCold (*updateCommandScope).recheckCommandCold
@@ -911,7 +913,7 @@ update_cold_linux.go
 	(*Cell).readUpdateColdPGTree (*Cell).readUpdatePGControl (*os.File).Write x2 os.Mkdir os.MkdirTemp os.Remove os.WriteFile x2
 	(*Cell).verifyUpdateTicketCold (*updateCopySession).readCopyMember
 	(updateColdSource).admitUpdateSource openRegularBy
-	(updateColdSource).checkUpdateColdHolds (*UpdateHold).RevalidatePair updateOperation
+	(updateColdSource).checkUpdateColdHolds (*UpdateHold).RevalidatePair (*startingUpdateHold).RevalidateHostSession updateOperation
 	(updateColdObservation).recheckUpdateCold (updateColdSource).observeUpdateColdWithPrior
 	(updateColdSource).observeUpdateCold (updateColdSource).observeUpdateColdWithPrior
 	(updateColdSource).observeUpdateColdWithPrior (updateColdSource).checkUpdateColdHolds
@@ -1056,8 +1058,9 @@ update_plan.go
 	(updatePlan).validUpdatePlan github.com/witwave-ai/witself/internal/localcell/update.ValidSet
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
-	(*Cell).WithCommandUpdate (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandVolume x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
-	(*updateCommandScope).checkCommandScope (updateStore).checkUpdateStore updateOperation x2
+	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandVolume x2
+	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
+	(*updateCommandScope).checkCommandScope (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2
 	(*updateCommandScope).readCommandPrefix (*Cell).readUpdateLog (*updateCommandScope).withCommandRead
 	(*updateCommandScope).readCommandClaims (*updateCommandScope).withCommandRead (updateStore).readUpdateStageClaims
@@ -1186,14 +1189,20 @@ update_sql_linux.go
 	(updateStore).recordUpdateSQL (updateStore).readUpdatePreparationSet openUpdatePGDir updatePGClientConfig updateProcessHolds
 	observeUpdateSQL updateSQLPrincipals
 	verifyUpdateSQLCatalog github.com/witwave-ai/witself/internal/store.VerifySyncPrincipalCatalog installerMigratorCatalogSQL installerOwnerCatalogSQL installerStartupGrantsSQL
+update_start_hold_linux.go
+	import context github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update/port
+	(*Cell).WithStartingUpdate (*Cell).withUpdateStore (*startingUpdateHold).RevalidateHostSession (*startingUpdateHold).RevalidateInstallation (*updateCommandScope).readCommandPrefix x2
+	(*startingUpdateHold).RevalidateHostSession (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
+	(*startingUpdateHold).RevalidateInstallation (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 update_store.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os path/filepath reflect strconv strings time
 	(updateStore).canInitializeUpdateCounter (updateStore).canInitializeUpdateJournalNames os.ReadDir
 	(updateStore).canInitializeUpdateJournalNames os.ReadDir
 	(updateStore).updateLandingScope (updateStore).checkUpdateStore github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket readUpdateStoreBytes x2
-	(updateStore).checkReadUpdateStore (updateColdSource).checkUpdateColdHolds (updateInstallationHold).RevalidateInstallation newUpdateStore privateDir updateOperation
+	(updateStore).checkReadUpdateStore (*startingUpdateHold).RevalidateInstallation (updateColdSource).checkUpdateColdHolds (updateInstallationHold).RevalidateInstallation (updateStore).checkStartingHold newUpdateStore privateDir updateOperation
 	(updateStore).checkUpdateSQLRecord readUpdatePermit readUpdateStoreBytes x2 updatePGPermitRole updateSQLPrincipals
 	(updateStore).checkUpdateStore (updateStore).checkReadUpdateStore
+	(updateStore).underUpdateColdSource (updateStore).checkStartingHold
 	(updateStore).landUpdateData (updateStore).updateLandingScope runUpdateLanding
 	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x3 (updateStore).readUpdatePreparationSet os.Mkdir publishUpdatePrivateRecord readUpdateStoreBytes syncDirectory x2 updateOperation
 	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory updateOperation

@@ -195,7 +195,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).openCheckpointSource", "(*Cell).repairOwnedJournal", "(*Cell).syncCheckpointJournalPrefix", "openCheckpointJournalFile", "openRegularBy", "readRegular", "openRegular", "openRegularWriter", "openServiceRecord", "checkpointComplete",
 	"readMaintenanceFenceJSON", "(*Cell).readMaintenanceFence", "acquireLock", "(*Cell).readJournal", "(*Cell).journal", "(*Cell).journalCause",
 	"(*Cell).HoldUpdate", "(*Cell).HoldUpdateForStart", "(*Cell).holdUpdate",
-	"(*Cell).WithCommandUpdate", "(*updateCommandScope).checkCommandScope", "(*updateCommandScope).withCommandRead",
+	"(*Cell).WithCommandUpdate", "(*Cell).WithStartingUpdate", "(*Cell).withUpdateStore", "(*updateCommandScope).checkCommandScope", "(*updateCommandScope).withCommandRead",
+	"(*startingUpdateHold).RevalidateInstallation", "(*startingUpdateHold).RevalidateHostSession",
 	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume",
 	"(*updateCommandScope).admitCommandCold", "(*updateCommandScope).recheckCommandCold",
 	"(*updateCommandScope).readUpdateRecoverySource",
@@ -541,7 +542,9 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_cold_linux.go:(updateColdSource).observeUpdateColdWithPrior":     "checkUpdateColdHolds observeUpdateColdData updateColdFenceMatches",
 	"update_cold_linux.go:(updateColdSource).observeUpdateDisposalSource":    "observeUpdateColdWithPrior",
 
-	"update_port_linux.go:(*Cell).WithCommandUpdate":               "checkCommandScope checkCommandScope newUpdateStore",
+	"update_port_linux.go:(*Cell).WithCommandUpdate":               "withUpdateStore",
+	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":         "withUpdateStore",
+	"update_port_linux.go:(*Cell).withUpdateStore":                 "checkCommandScope checkCommandScope newUpdateStore",
 	"update_port_linux.go:(*updateCommandScope).checkCommandScope": "checkUpdateStore",
 	"update_port_linux.go:(*updateCommandScope).withCommandRead":   "checkCommandScope checkCommandScope",
 	"update_port_linux.go:(*updateCommandScope).readCommandPrefix": "readMaintenanceFence readUpdateLog withCommandRead",
@@ -779,8 +782,8 @@ var leaseWaitUpdateContextReaders = map[string]string{
 	"update_log.go:(updateStore).settleUpdateStoreRecord":            "ctx = updateOperation(ctx)",
 	"update_owner.go:(*Cell).readUpdateStableOwner":                  "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
 	"update_permit.go:(updateStore).beginUpdatePermit":               "ctx = updateOperation(ctx)",
-	"update_port_linux.go:(*Cell).WithCommandUpdate":                 "scope.checkCommandScope(updateOperation(ctx))",
-	"update_port_linux.go:(*updateCommandScope).checkCommandScope":   "updateOperation(parent); s.store.checkUpdateStore(updateOperation(ctx))",
+	"update_port_linux.go:(*Cell).withUpdateStore":                   "scope.checkCommandScope(updateOperation(ctx))",
+	"update_port_linux.go:(*updateCommandScope).checkCommandScope":   "operation := updateOperation(ctx); operation = updateOperation(s.ctx); updateOperation(parent)",
 	"update_postgres_linux.go:(updateStore).prepareUpdatePGProfile":  "dirCtx = updateOperation(ctx)",
 	updatePrivatePGOriginSite:                                        "ctx = updateOperation(ctx)",
 	"update_process_linux.go:updateProcessHolds":                     "op := updateOperation(ctx)",
@@ -801,6 +804,11 @@ var leaseWaitUpdateContextReaders = map[string]string{
 	"update_terminal.go:(updateStore).advanceUpdateTerminal":         "ctx = updateOperation(ctx)",
 	"update_witness_linux.go:(updateStore).publishUpdateCopyWitness": "c.ctx = updateOperation(c.ctx)",
 }
+
+const leaseWaitStartingHoldCheck = `{
+	if h == nil || root != h.root { return lockfile.ErrUnsafe }
+	return h.guard.RevalidateAt(ctx, root, ".service-host.lock")
+}`
 
 // Pin each admission beside its first effect, and preserve the work context for
 // separate publications and productive steps.
@@ -897,18 +905,107 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		ctx = updateOperation(ctx)
 		if err := os.Mkdir(dir, 0o700);`,
 	},
+	"update_hold_linux.go:(*Cell).HoldUpdateForStart": {
+		`if err == nil { hold.starting = true }
+		return hold, err`,
+	},
+	"update_hold_linux.go:(*Cell).HoldUpdate": {
+		`{ return c.holdUpdate(ctx) }`,
+	},
 	"update_port_linux.go:(*Cell).WithCommandUpdate": {
+		`if hold == nil || hold.starting || use == nil || missingUpdateColdHold(installation) || missingUpdateColdHold(host) {
+			return errUpdateStoreScope
+		}`,
+		`return c.withUpdateStore(ctx, hold, installation, host, "", func(scope *updateCommandScope) error {
+			return use(port.Local{ Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix}, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, })
+		})`,
+	},
+	updateStartingHoldFile + ":(*Cell).WithStartingUpdate": {
+		`if c == nil || hold == nil || !hold.starting || guard == nil || expectedID == "" || use == nil {
+			return errUpdateStoreScope
+		}`,
+		`authority := &startingUpdateHold{root: c.cfg.Root, guard: guard, pair: hold, starting: true}
+		return c.withUpdateStore(ctx, hold, authority, authority, expectedID, func(scope *updateCommandScope) error {
+			return use(port.Recovery{ReadPrefix: scope.readCommandPrefix})
+		})`,
+	},
+	updateStartingHoldFile + ":(*startingUpdateHold).RevalidateInstallation": {leaseWaitStartingHoldCheck},
+	updateStartingHoldFile + ":(*startingUpdateHold).RevalidateHostSession":  {leaseWaitStartingHoldCheck},
+	"update_port_linux.go:(*Cell).withUpdateStore": {
+		`if c == nil || missingUpdateColdHold(ctx) { return errUpdateStoreScope }
+		if err := ctx.Err(); err != nil { return err }`,
+		`if !hold.mu.TryLock() { return errUpdateCommandUnavailable }
+		if hold.commandReserved {
+			hold.mu.Unlock()
+			return errUpdateCommandUnavailable
+		}
+		hold.commandReserved = true
+		hold.mu.Unlock()
+		defer func() {
+			hold.mu.Lock()
+			hold.commandReserved = false
+			hold.mu.Unlock()
+		}()`,
+		`if expectedID != "" && expectedID != s.scope.InstallationID { return errUpdateStoreScope }
+		s.installation = installation
+		s, err = s.underUpdateColdSource(updateColdSource{cell: c, hold: hold, installationID: s.scope.InstallationID, hostSession: host})`,
 		`scope := &updateCommandScope{store: &s, ctx: ctx}
 		if err := scope.checkCommandScope(ctx); err != nil { return err }
 		defer func() {`,
-		`if reader != nil { <-reader }
-		if err := scope.checkCommandScope(updateOperation(ctx)); result == nil {`,
+		`scope.mu.Lock()
+		scope.closed = true
+		reader := scope.reader
+		scope.mu.Unlock()
+		if reader != nil { <-reader }
+		if err := scope.checkCommandScope(updateOperation(ctx)); result == nil {
+			result = err
+			if result == nil && scope.failed { result = errUpdateStoreScope }
+		}
+		}()
+		return use(scope)`,
 	},
 	"update_port_linux.go:(*updateCommandScope).checkCommandScope": {
-		`if err := s.ctx.Err(); err != nil {
+		`if s.store.hold.PublicationUnproved() || s.store.cold == nil { return errUpdateStoreScope }
+		operation := updateOperation(ctx)
+		if s.store.hold.starting { operation = updateOperation(s.ctx) } else if err := s.ctx.Err(); err != nil {
 			parent := &struct{ context.Context }{s.ctx}
 			if updateOperation(parent) == parent { return err }
-		}`,
+		}
+		if !s.store.checkUpdateStore(operation) { return errUpdateStoreScope }
+		return ctx.Err()`,
+	},
+	"update_port_linux.go:(*updateCommandScope).withCommandRead": {
+		`if missingUpdateColdHold(ctx) { return errUpdateStoreScope }
+		s.mu.Lock()
+		if s.closed || s.failed || s.reader != nil {
+			s.mu.Unlock()
+			return errUpdateCommandUnavailable
+		}
+		reader := make(chan struct{})
+		s.reader = reader
+		s.mu.Unlock()
+		checked := false
+		defer func() {
+			s.mu.Lock()
+			s.failed = !checked
+			if s.closed && result == nil { result = errUpdateCommandUnavailable }
+			s.reader = nil
+			close(reader)
+			s.mu.Unlock()
+		}()`,
+		`if err := s.checkCommandScope(ctx); err != nil {
+			checked = err != errUpdateStoreScope
+			return err
+		}
+		defer func() {
+			if err := s.checkCommandScope(ctx); err != nil {
+				checked = err != errUpdateStoreScope
+				result = err
+				return
+			}
+			checked = true
+		}()
+		return read()`,
 	},
 	"update_postgres_linux.go:(updateStore).runUpdatePostgres": {
 		`recovering := gone != nil
@@ -1032,9 +1129,29 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		return r.syncReserveWorking(updateOperation(ctx), size, want)`,
 	},
 	"update_store.go:(updateStore).checkReadUpdateStore": {
-		`s.installation.RevalidateInstallation(operation, s.scope.Root)`,
+		`if s.cell == nil || s.hold == nil || !s.checkStartingHold() { return false }`,
+		`if !missingUpdateColdHold(s.installation) && s.installation.RevalidateInstallation(operation, s.scope.Root) != nil {
+			s.hold.failUpdatePublication(errUpdateStoreScope)
+			return false
+		}`,
 		`current, err := newUpdateStore(operation, s.cell, s.hold)`,
-		`s.cold.checkUpdateColdHolds(operation)`,
+		`if err != nil || current.scope != s.scope || current.owner != s.owner || privateDir(s.cell.path("journal"), false) != nil { return false }`,
+		`if s.cold != nil && s.cold.checkUpdateColdHolds(operation) != nil { s.hold.failUpdatePublication(errUpdateColdHold)
+			return false
+		}`,
+	},
+	"update_store.go:(updateStore).underUpdateColdSource": {
+		`s.cold = &source
+		if !s.checkStartingHold() { return updateStore{}, errUpdateStoreScope }
+		return s, nil`,
+	},
+	"update_store.go:(updateStore).checkStartingHold": {
+		`var host updateColdHostSession
+		if s.cold != nil { host = s.cold.hostSession }
+		installation, startingInstallation := s.installation.(*startingUpdateHold)
+		session, startingSession := host.(*startingUpdateHold)
+		if !s.hold.starting { return !startingInstallation && !startingSession }
+		return installation != nil && installation == session && installation.starting && installation.pair == s.hold && s.cold.cell == s.cell && s.cold.hold == s.hold && s.cold.installationID == s.scope.InstallationID`,
 	},
 	"update_store.go:(*updateStore).spendUpdateGeneration": {
 		`if err := ctx.Err(); err != nil { return 0, err }
@@ -1233,6 +1350,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 var leaseWaitValueUses = map[string]int{
 
 	"update_port_linux.go:(*Cell).WithCommandUpdate":            3,
+	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":      1,
 	"update_owner.go:openUpdateOwnerRecord":                     1,
 	"update_store.go:readUpdateStoreFileLimited":                1,
 	"update_cold_linux.go:readUpdateColdRecord":                 1,
@@ -1398,9 +1516,8 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 					case "update_postgres_linux.go:(updateStore).waitUpdatePG/connectUpdatePG":
 						own = leaseWaitUpdateBoundContext(info, holder, call, "connectCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
 					case "update_postgres_linux.go:(updateStore).prepareUpdatePGProfile/updateProcessHolds":
-						own = own || leaseWaitUpdateProfileContext(info, holder, call)
-					case "update_port_linux.go:(*Cell).WithCommandUpdate/checkCommandScope",
-						"update_port_linux.go:(*updateCommandScope).checkCommandScope/checkUpdateStore",
+						own = own || leaseWaitUpdateSelectedContext(info, holder, call, "dirCtx := ctx", "dirCtx = updateOperation(ctx)")
+					case "update_port_linux.go:(*Cell).withUpdateStore/checkCommandScope",
 						"update_reserve_linux.go:(updateStore).shrinkUpdateReserve/syncReserveWorking",
 						"update_claim.go:(updateStore).settleUpdateStageOpener/settleUpdateLog":
 						inner, _ := call.Args[0].(*ast.CallExpr)
@@ -1408,6 +1525,8 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 							helper, _ := referencesNamed(info, inner.Fun).(*types.Func)
 							own = helper != nil && helper.Pkg() == self && helper.Name() == "updateOperation" && leaseWaitOwnTyped(info, holder, inner.Args)
 						}
+					case "update_port_linux.go:(*updateCommandScope).checkCommandScope/checkUpdateStore":
+						own = leaseWaitUpdateSelectedContext(info, holder, call, "operation := updateOperation(ctx)", "operation = updateOperation(s.ctx)")
 					case "update_store.go:(updateStore).checkReadUpdateStore/RevalidateInstallation",
 						"update_store.go:(updateStore).checkReadUpdateStore/newUpdateStore",
 						"update_store.go:(updateStore).checkReadUpdateStore/checkUpdateColdHolds",
@@ -1620,7 +1739,7 @@ func leaseWaitUpdateBoundContext(info *types.Info, function *ast.FuncDecl, call 
 	return false
 }
 
-func leaseWaitUpdateProfileContext(info *types.Info, function *ast.FuncDecl, call *ast.CallExpr) bool {
+func leaseWaitUpdateSelectedContext(info *types.Info, function *ast.FuncDecl, call *ast.CallExpr, initial, selected string) bool {
 	arg, _ := call.Args[0].(*ast.Ident)
 	if arg == nil || info.Uses[arg] == nil {
 		return false
@@ -1630,8 +1749,8 @@ func leaseWaitUpdateProfileContext(info *types.Info, function *ast.FuncDecl, cal
 		switch node := node.(type) {
 		case *ast.AssignStmt:
 			id, _ := node.Lhs[0].(*ast.Ident)
-			bound = bound || info.Defs[id] == info.Uses[arg] && leaseWaitPrint(token.NewFileSet(), node) == "dirCtx := ctx"
-			admitted = admitted || info.Uses[id] == info.Uses[arg] && leaseWaitPrint(token.NewFileSet(), node) == "dirCtx = updateOperation(ctx)"
+			bound = bound || info.Defs[id] == info.Uses[arg] && leaseWaitPrint(token.NewFileSet(), node) == initial
+			admitted = admitted || info.Uses[id] == info.Uses[arg] && leaseWaitPrint(token.NewFileSet(), node) == selected
 		case *ast.Ident:
 			if info.Uses[node] == info.Uses[arg] {
 				uses++
@@ -2321,6 +2440,16 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			}
 		}
 	}
+	t.Run("checked_in_pins", func(t *testing.T) {
+		files := map[string]bool{}
+		for site := range leaseWaitUpdateContextPins {
+			name, _, _ := strings.Cut(site, ":")
+			files[name] = true
+		}
+		for _, name := range slices.Sorted(maps.Keys(files)) {
+			t.Run(name, func(t *testing.T) { check(t, name, sources[name]) })
+		}
+	})
 
 	for _, site := range slices.Sorted(maps.Keys(leaseWaitUpdateContextReaders)) {
 		name, owner, _ := strings.Cut(site, ":")
@@ -2382,7 +2511,7 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 		{"productive_operation", "update_evidence.go", "log, err := c.readUpdateLog(ctx)", "log, err := c.readUpdateLog(updateOperation(ctx))",
 			[]string{"lease_wait_update_context:update_evidence.go:(*Cell).collectUpdateEvidence"}},
 		{"command_operation_too_early", "update_port_linux.go", "if err := scope.checkCommandScope(ctx); err != nil", "if err := scope.checkCommandScope(updateOperation(ctx)); err != nil",
-			[]string{"lease_wait_update_context:update_port_linux.go:(*Cell).WithCommandUpdate"}},
+			[]string{"lease_wait_update_context:update_port_linux.go:(*Cell).withUpdateStore"}},
 		{"launch_group", "update_process_linux.go", ", Setpgid: true", "",
 			[]string{"lease_wait_update_context:update_process_linux.go:launchUpdateProcess"}},
 		{"pre_permission", "update_process_linux.go", "if launchCtx.Err() != nil {\n\t\treturn p, errUpdateProcessUnverified\n\t}\n\tgrant.Permission",
