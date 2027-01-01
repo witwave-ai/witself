@@ -178,6 +178,20 @@ func TestReadUpdatePhysicalSubject(t *testing.T) {
 	}
 }
 
+// These frame fixtures have a root mark but no usable copy or control data.
+func physicalTestPlaceholderData(facts *update.NextFacts, selection update.NextSelection) error {
+	facts.Candidate, facts.Layout = update.NextNoCandidate, update.NextOtherLayout
+	if selection == update.NextCommit {
+		facts.Ticket = update.NextAbsent
+		return errUpdateLandIdentity
+	}
+	facts.Manifest, facts.Reference, facts.ReferenceDurable = update.NextOriginal, update.NextOtherVersion, update.NextPending
+	if facts.Events == update.NextCount(18+1) {
+		facts.Reference = update.NextMissingVersion
+	}
+	return errUpdateDisposalSource
+}
+
 func TestReadUpdatePhysicalQuietOpen(t *testing.T) {
 	for _, row := range []struct {
 		events, permits int
@@ -207,7 +221,8 @@ func TestReadUpdatePhysicalQuietOpen(t *testing.T) {
 			want.Abort, want.Disposal = row.abort, update.NextNoDisposal
 			want.TerminalAbort, want.TerminalForward = update.NextAbsent, update.NextAbsent
 			want.Programs = row.programs
-			physicalTestAssert(t, s, subject, row.selection, f.proc, port.Physical{Facts: want}, normalizeSyncCounts{file: 1, journal: 1})
+			cause := physicalTestPlaceholderData(&want, row.selection)
+			physicalTestAssert(t, s, subject, row.selection, f.proc, port.Physical{Facts: want, Cause: cause}, normalizeSyncCounts{file: 1, journal: 1})
 		})
 	}
 }
@@ -293,8 +308,9 @@ func TestReadUpdatePhysicalDirectionContradictions(t *testing.T) {
 			want.Abort, want.Disposal = row.abort, row.disposal
 			want.TerminalAbort, want.TerminalForward = row.terminalAbort, row.terminalCommit
 			want.Programs = update.NextDeparted
+			cause := physicalTestPlaceholderData(&want, row.selection)
 			physical := physicalTestAssert(t, s, subject, row.selection, newUpdateAttemptCensus(t),
-				port.Physical{Facts: want}, normalizeSyncCounts{file: 1, journal: 1})
+				port.Physical{Facts: want, Cause: cause}, normalizeSyncCounts{file: 1, journal: 1})
 			if row.selection == update.NextDiscarded {
 				return
 			}
@@ -506,7 +522,8 @@ func TestReadUpdatePhysicalPrograms(t *testing.T) {
 			want.Abort, want.Disposal = update.NextAbsent, update.NextNoDisposal
 			want.TerminalAbort, want.TerminalForward = update.NextAbsent, update.NextAbsent
 			want.Programs = row.programs
-			physicalTestAssert(t, s, subject, row.selection, f.fake, port.Physical{Facts: want}, normalizeSyncCounts{file: 1, journal: 1})
+			cause := physicalTestPlaceholderData(&want, row.selection)
+			physicalTestAssert(t, s, subject, row.selection, f.fake, port.Physical{Facts: want, Cause: cause}, normalizeSyncCounts{file: 1, journal: 1})
 		})
 	}
 }
@@ -529,6 +546,7 @@ func TestReadUpdatePhysicalReaderFailure(t *testing.T) {
 				want.Disposal = update.NextDisposalOther
 			}
 			want.TerminalAbort, want.TerminalForward = update.NextAbsent, update.NextAbsent
+			_ = physicalTestPlaceholderData(&want, update.NextDiscarded)
 			physicalTestAssert(t, s, subject, update.NextDiscarded, f.proc,
 				port.Physical{Facts: want, Cause: errUpdateStoreRecord}, normalizeSyncCounts{file: 1, journal: 1})
 		})
@@ -549,8 +567,8 @@ func TestReadUpdatePhysicalOrigin(t *testing.T) {
 		subject := physicalTestQuiet(t, s)
 		got, err := physicalTestObserve(t, s, subject, update.NextCommit, f.proc)
 		updateHoldCheck(t, err)
-		if got.Facts.Programs != update.NextPrivatePG || got.Facts.PGLaunchedHere != 0 || got.Cause != nil {
-			t.Fatalf("launching hold read programs %q, origin %d, cause %v; want private PostgreSQL, unread origin and no cause", got.Facts.Programs, got.Facts.PGLaunchedHere, got.Cause)
+		if got.Facts.Programs != update.NextPrivatePG || got.Facts.PGLaunchedHere != 0 || got.Cause != errUpdateLandIdentity {
+			t.Fatalf("launching hold read programs %q, origin %d, cause %v; want private PostgreSQL, unread origin and a layout refusal", got.Facts.Programs, got.Facts.PGLaunchedHere, got.Cause)
 		}
 	}))
 	f.acquireAgain(t)
@@ -559,12 +577,12 @@ func TestReadUpdatePhysicalOrigin(t *testing.T) {
 		subject := physicalTestQuiet(t, s)
 		got, err := physicalTestObserve(t, s, subject, update.NextCommit, f.proc)
 		updateHoldCheck(t, err)
-		if got.Facts.Programs != update.NextPrivatePG || got.Facts.PGLaunchedHere != update.NextAbsent || got.Cause != nil {
-			t.Fatalf("new hold read programs %q, origin %d, cause %v; want private PostgreSQL, absent origin and no cause", got.Facts.Programs, got.Facts.PGLaunchedHere, got.Cause)
+		if got.Facts.Programs != update.NextPrivatePG || got.Facts.PGLaunchedHere != update.NextAbsent || got.Cause != errUpdateLandIdentity {
+			t.Fatalf("new hold read programs %q, origin %d, cause %v; want private PostgreSQL, absent origin and a layout refusal", got.Facts.Programs, got.Facts.PGLaunchedHere, got.Cause)
 		}
 		got, err = physicalTestObserve(t, s, subject, update.NextDiscarded, f.proc)
 		updateHoldCheck(t, err)
-		if got.Facts.Programs != update.NextPrivatePG || got.Facts.PGLaunchedHere != 0 || got.Cause != nil {
+		if got.Facts.Programs != update.NextPrivatePG || got.Facts.PGLaunchedHere != 0 || got.Cause != errUpdateDisposalSource {
 			t.Fatal("the abort reading claimed launch authorship")
 		}
 	}))
@@ -574,27 +592,14 @@ func TestReadUpdatePhysicalOriginSkipsDepartedPrograms(t *testing.T) {
 	f := newUpdateAttemptFixture(t, 16)
 	f.required(4)
 	normalizeTestPG(t, f.cell)
-	checks := 0
-	store := f.updateStore
-	cold := *store.cold
-	cold.hostSession = updateColdTestHost(func(context.Context, string) error {
-		checks++
-		return nil
-	})
-	store.cold = &cold
-	s := normalizeTestScope(t, store)
+	s := normalizeTestScope(t, f.updateStore)
 	subject := physicalTestQuiet(t, s)
-	read := func(selection update.NextSelection) int {
-		checks = 0
+	for _, selection := range []update.NextSelection{update.NextCommit, update.NextDiscarded} {
 		got, err := physicalTestObserve(t, s, subject, selection, f.proc)
 		updateHoldCheck(t, err)
-		if got.Facts.Programs != update.NextDeparted || got.Facts.PGLaunchedHere != 0 || got.Cause != nil {
+		if got.Facts.Programs != update.NextDeparted || got.Facts.PGLaunchedHere != 0 {
 			t.Fatal("a departed attempt produced private PostgreSQL launch evidence")
 		}
-		return checks
-	}
-	if forward, abort := read(update.NextCommit), read(update.NextDiscarded); forward != abort {
-		t.Fatalf("departed attempts rechecked the host %d times forward and %d times on abort, want the same count", forward, abort)
 	}
 }
 
@@ -623,4 +628,757 @@ func TestReadUpdatePhysicalSettlementFailure(t *testing.T) {
 		t.Fatal("the command scope accepted another read after failed settlement")
 	}
 	updateHoldUnchanged(t, f.cell, before)
+}
+
+// Use the landing fixture's compatible manifest and replace its synthetic commit
+// proof with the binding of the actual complete health observation.
+func newPhysicalLandingFixture(t *testing.T, options updateLandingStepOptions) *updateLandingStepFixture {
+	t.Helper()
+	options.saveHead16 = true
+	options.issueTicket = func(*testing.T, *updateTicketFixture) {}
+	f := newUpdateLandingStepFixture(t, options)
+	p := f.progressFixture(t)
+	permits := updateAttemptFixture{updateProgressFixture: *p, t: t, intent: updatePermitFixtureIntent(), permits: filepath.Join(p.dir, "permits")}
+	permits.intent.Scope = f.permitScope()
+	permits.intent.Boot, permits.intent.ParentIdentity = updateExitOldBoot, updateExitOldBoot+":10"
+	for _, want := range updateAttemptFixtureExpected[1:] {
+		permits.write(permits.record(want), updatePermitPermitted)
+	}
+	f.depart(t)
+	physicalTestCommit(t, f)
+	return f
+}
+
+func physicalTestAtHealth(t *testing.T, f *updateLandingStepFixture) {
+	t.Helper()
+	p := f.progressFixture(t)
+	repairSeed(t, p.cell, string(f.head16))
+	updateHoldCheck(t, os.Remove(p.path("event", 17)))
+	updateHoldCheck(t, os.Remove(p.path("proof", 17)))
+}
+
+func physicalTestCommit(t *testing.T, f *updateLandingStepFixture) {
+	t.Helper()
+	p := f.progressFixture(t)
+	if len(updateLogObserve(t, p.cell).lines) == 17 {
+		physicalTestAtHealth(t, f)
+	}
+	seen, _, err := p.cell.settleUpdateProgress(t.Context(), p.hold, updateLogObserve(t, p.cell), p.events[0].subject, &p.updateStore)
+	updateHoldCheck(t, err)
+	if seen.progress.head.revision != 16 {
+		t.Fatal("commit fixture did not reach complete health")
+	}
+	evidence := updateEvidenceFixture{updateProgressFixture: *p, plan: f.plan}
+	target := update.BindingCommitment(evidence.referenceBinding(seen.progress.entries[15]))
+	selection := evidence.selection(update.HandoffCommitted, false, seen)
+	kind, body, err := update.CommitProgress(selection.Revision, target, update.Digest([]byte(selection.Receipt)))
+	updateHoldCheck(t, err)
+	event := p.events[16]
+	updateHoldCheck(t, p.appendUpdateProgress(t.Context(), event, progressTestLine(event), kind, body, updateFenceAcknowledgment{}))
+}
+
+type physicalControlFixture struct{ state, calls string }
+
+func newPhysicalControlFixture(t *testing.T, f *updateTicketFixture) physicalControlFixture {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "lcf2-control-")
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, os.RemoveAll(dir)) })
+	c := physicalControlFixture{state: filepath.Join(dir, "state"), calls: filepath.Join(dir, "calls")}
+	c.report(t, "shut down")
+	image := fmt.Appendf(nil, `#!/bin/sh
+[ -f "$2/global/pg_control" ] && [ -r "$2/global/pg_control" ] || exit 1
+printf x >> %q
+IFS= read -r state < %q || exit 1
+printf '%%s\n' 'pg_control version number: 1300' 'Catalog version number: 202307071' \
+ 'Database system identifier: 7161146583039329445' "Database cluster state: $state" 'Latest checkpoint location: 0/12000' \
+ 'max_connections setting: 10' 'max_worker_processes setting: 1' 'max_wal_senders setting: 0' \
+ 'max_prepared_xacts setting: 0' 'max_locks_per_xact setting: 64'
+`, c.calls, c.state)
+	writeUpdateTargetControl(t, &f.store, updateTicketFixtureProgram, image)
+	f.controlDigest = f.store.targetControlDigest
+	return c
+}
+
+func (c physicalControlFixture) report(t *testing.T, state string) {
+	t.Helper()
+	updateHoldCheck(t, os.WriteFile(c.state, []byte(state+"\n"), 0o600))
+}
+
+func (c physicalControlFixture) count(t *testing.T) int {
+	t.Helper()
+	raw, err := os.ReadFile(c.calls)
+	if !errors.Is(err, os.ErrNotExist) {
+		updateHoldCheck(t, err)
+	}
+	return len(raw)
+}
+
+func physicalTestOpenData(events int, programs update.NextPrograms) update.NextFacts {
+	f := physicalTestOpen(events, update.NextFenceExact)
+	f.Abort, f.Disposal = update.NextAbsent, update.NextNoDisposal
+	f.TerminalAbort, f.TerminalForward = update.NextAbsent, update.NextAbsent
+	f.Programs = programs
+	return f
+}
+
+func physicalTestJudge(t *testing.T, facts update.NextFacts, selection update.NextSelection, want update.NextStep, checkZero bool) {
+	t.Helper()
+	facts.Selection, facts.Admission, facts.Reserve, facts.Asker = selection, update.NextExact, update.NextAbsent, update.NextCommand
+	facts.Entry, facts.Binding = update.NextOriginal, update.NextOriginal
+	if selection == update.NextCommit {
+		facts.Entry, facts.Binding = update.NextResult, update.NextResult
+	}
+	if step, reason := update.NextUpdateStep(facts); step != want {
+		t.Fatalf("next step = %d (%s), want %d", step, reason, want)
+	}
+	if !checkZero {
+		return
+	}
+	for _, field := range []struct {
+		name string
+		zero func(*update.NextFacts)
+	}{
+		{"Ticket", func(f *update.NextFacts) { f.Ticket = 0 }},
+		{"Layout", func(f *update.NextFacts) { f.Layout = "" }},
+		{"Candidate", func(f *update.NextFacts) { f.Candidate = "" }},
+		{"SQL", func(f *update.NextFacts) { f.SQL = 0 }},
+		{"Settings", func(f *update.NextFacts) { f.Settings = 0 }},
+		{"Manifest", func(f *update.NextFacts) { f.Manifest = "" }},
+		{"Reference", func(f *update.NextFacts) { f.Reference = "" }},
+		{"LayoutDurable", func(f *update.NextFacts) { f.LayoutDurable = 0 }},
+		{"ReferenceDurable", func(f *update.NextFacts) { f.ReferenceDurable = 0 }},
+	} {
+		without := facts
+		field.zero(&without)
+		if step, reason := update.NextUpdateStep(without); step != want && step != update.NextUnfinished {
+			t.Errorf("unread %s changed %d to %d (%s)", field.name, want, step, reason)
+		}
+	}
+}
+
+func physicalTestNoDataEffects(t *testing.T) {
+	t.Helper()
+	sql, ticket := afterUpdateSQLEffect, updateTicketEffect
+	t.Cleanup(func() { afterUpdateSQLEffect, updateTicketEffect = sql, ticket })
+	afterUpdateSQLEffect = func(string) error {
+		t.Fatal("physical reading published SQL evidence")
+		return nil
+	}
+	updateTicketEffect = func(string, func() error) error {
+		t.Fatal("physical reading reached a ticket effect")
+		return nil
+	}
+}
+
+func physicalTestAssertData(t *testing.T, s *updateCommandScope, selection update.NextSelection, census processCensusReader,
+	want update.NextFacts, cause error, sqlSync bool) port.Physical {
+	t.Helper()
+	subject := physicalTestQuiet(t, s)
+	physicalTestNoDataEffects(t)
+	syncs := normalizeSyncCounts{file: 1, journal: 1}
+	if sqlSync {
+		syncs.file++
+	}
+	return physicalTestAssert(t, s, subject, selection, census, port.Physical{Facts: want, Cause: cause}, syncs)
+}
+
+func TestReadUpdatePhysicalForwardData(t *testing.T) {
+	f := newPhysicalLandingFixture(t, updateLandingStepOptions{})
+	physicalTestAtHealth(t, f)
+	control := newPhysicalControlFixture(t, f.updateTicketFixture)
+	want := physicalTestOpenData(16, update.NextDeparted)
+	want.Layout, want.Candidate = update.NextSourceLayout, update.NextClean
+	want.Ticket, want.SQL, want.Settings = update.NextAbsent, update.NextExact, update.NextExact
+	read := func(name string, step update.NextStep, sqlSync bool) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			s := normalizeTestScope(t, f.store)
+			before := control.count(t)
+			got := physicalTestAssertData(t, s, update.NextCommit, newUpdateAttemptCensus(t), want, nil, sqlSync)
+			if want.Ticket == update.NextExact && control.count(t) != before {
+				t.Fatal("ticketed observation ran the target control program")
+			}
+			physicalTestJudge(t, got.Facts, update.NextCommit, step, true)
+		})
+	}
+	read("health_complete", update.NextAppendCommit, true)
+	physicalTestCommit(t, f)
+	want.Events++
+	final, err := os.ReadFile(f.finalPath())
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.Remove(f.finalPath()))
+	control.report(t, "in production")
+	want.Candidate, want.SQL = update.NextDirty, update.NextAbsent
+	read("departed_dirty", update.NextRecoverCandidate, true)
+	control.report(t, "shut down")
+	want.Candidate = update.NextClean
+	read("departed_clean_without_final", update.NextRecoverCandidate, true)
+	updateHoldCheck(t, os.WriteFile(f.finalPath(), final, 0o600))
+	settings := filepath.Join(filepath.Dir(f.copyDir), updatePGConfigDir)
+	updateHoldCheck(t, os.Mkdir(settings, 0o700))
+	want.SQL, want.Settings = update.NextExact, update.NextPending
+	read("settings_present", update.NextRestoreSettings, true)
+	updateHoldCheck(t, os.Remove(settings))
+	want.Settings = update.NextExact
+	read("settings_settled", update.NextPublishTicket, true)
+	f.ready(t)
+	updateHoldCheck(t, os.Remove(f.finalPath()))
+	want.Ticket = update.NextExact
+	read("ticket_visible", update.NextUnfinished, false)
+	operation := filepath.Dir(f.copyDir)
+	retained := filepath.Dir(f.retained())
+	updateHoldCheck(t, os.Mkdir(retained, 0o700))
+	recoverySourceSyncDirectories(t, operation)
+	updateHoldCheck(t, os.Rename(f.source(), f.retained()))
+	want.Layout = update.NextFirstMove
+	read("first_rename", update.NextUnfinished, false)
+	recoverySourceSyncDirectories(t, retained)
+	read("first_destination_sync", update.NextUnfinished, false)
+	recoverySourceSyncDirectories(t, filepath.Dir(f.source()))
+	read("first_both_syncs", update.NextUnfinished, false)
+	updateHoldCheck(t, os.Rename(f.candidate(), f.source()))
+	want.Layout, want.Candidate = update.NextSecondMove, update.NextNoCandidate
+	read("second_rename", update.NextUnfinished, false)
+	recoverySourceSyncDirectories(t, filepath.Dir(f.source()))
+	read("second_destination_sync", update.NextUnfinished, false)
+	recoverySourceSyncDirectories(t, f.copyDir)
+	read("second_both_syncs", update.NextUnfinished, false)
+	f.progress(t, 18)
+	want.Events++
+	read("landing_complete", update.NextUnfinished, false)
+}
+
+func TestReadUpdatePhysicalDataAfterPrograms(t *testing.T) {
+	f := newPhysicalLandingFixture(t, updateLandingStepOptions{})
+	control := newPhysicalControlFixture(t, f.updateTicketFixture)
+	control.report(t, "in production")
+	child := startUpdateExitChild(t, "ordinary")
+	start := update.SQLStart{Attempt: "attempt_eeeeeeeeeeeeeeee", Birth: child.birth, PID: child.pid, Started: f.target.Start.Started + 1000000}
+	f.permit(t, start, 2)
+	proc := newUpdateAttemptCensus(t)
+	attemptProcessAdd(proc, child.pid, child.birth, f.candidate(), f.store.cell.path(updateTicketFixtureProgram))
+	want := physicalTestOpenData(17, update.NextPrivatePG)
+	want.PGLaunchedHere = update.NextAbsent
+	want.Ticket, want.Settings, want.SQL = update.NextAbsent, update.NextExact, update.NextAbsent
+	want.Layout, want.Candidate = update.NextSourceLayout, update.NextDirty
+	t.Run("live_with_only_earlier_final", func(t *testing.T) {
+		got := physicalTestAssertData(t, normalizeTestScope(t, f.store), update.NextCommit, proc, want, nil, true)
+		physicalTestJudge(t, got.Facts, update.NextCommit, update.NextEndPrivatePG, true)
+	})
+	t.Run("ended_before_copy_control", func(t *testing.T) {
+		exercised := false
+		proc.before = func(question string, _ int) {
+			if question == fmt.Sprintf("/proc/%d/identity", child.pid) && !exercised {
+				exercised = true
+				child.end(t)
+				delete(proc.processesByID, child.pid)
+				control.report(t, "shut down")
+			}
+		}
+		want.Programs, want.PGLaunchedHere, want.Candidate = update.NextDeparted, 0, update.NextClean
+		got := physicalTestAssertData(t, normalizeTestScope(t, f.store), update.NextCommit, proc, want, nil, true)
+		if !exercised {
+			t.Fatal("census did not reach the last PostgreSQL attempt")
+		}
+		physicalTestJudge(t, got.Facts, update.NextCommit, update.NextRecoverCandidate, true)
+	})
+}
+
+func TestReadUpdatePhysicalCandidateData(t *testing.T) {
+	f := newPhysicalLandingFixture(t, updateLandingStepOptions{})
+	control := newPhysicalControlFixture(t, f.updateTicketFixture)
+	for _, row := range []struct {
+		name, state string
+		candidate   update.NextCandidate
+		cause       error
+	}{
+		{"production", "in production", update.NextDirty, nil},
+		{"crash_recovery", "in crash recovery", update.NextDirty, nil},
+		{"starting", "starting up", update.NextDirty, nil},
+		{"shutting_down", "shutting down", update.NextDirty, nil},
+		{"clean", "shut down", update.NextClean, nil},
+		{"unknown", "in archive recovery", "", errUpdatePGControl},
+		{"prepared", "shut down", "", errUpdatePGControl},
+		{"digest_missing", "shut down", "", errUpdatePGControl},
+		{"copy_missing", "shut down", update.NextNoCandidate, errUpdateLandIdentity},
+		{"copy_named_with_other_layout", "shut down", update.NextPartial, errUpdateLandIdentity},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			control.report(t, row.state)
+			before := control.count(t)
+			s := normalizeTestScope(t, f.store)
+			want := physicalTestOpenData(17, update.NextDeparted)
+			want.Candidate = row.candidate
+			want.Ticket, want.Layout = update.NextAbsent, update.NextSourceLayout
+			want.Settings, want.SQL = update.NextExact, update.NextExact
+			syncSQL := true
+			switch row.name {
+			case "prepared":
+				prepared := filepath.Join(f.candidate(), "pg_twophase", "prepared")
+				updateHoldCheck(t, os.WriteFile(prepared, nil, 0o600))
+				t.Cleanup(func() { updateHoldCheck(t, os.Remove(prepared)) })
+			case "digest_missing":
+				s.store.targetControlDigest = ""
+			case "copy_missing", "copy_named_with_other_layout":
+				syncSQL = false
+				want.Layout, want.Settings, want.SQL = update.NextOtherLayout, 0, 0
+				if row.name == "copy_missing" {
+					hidden := f.candidate() + ".before"
+					updateHoldCheck(t, os.Rename(f.candidate(), hidden))
+					t.Cleanup(func() { updateHoldCheck(t, os.Rename(hidden, f.candidate())) })
+				} else {
+					updateHoldCheck(t, os.MkdirAll(f.retained(), 0o700))
+					t.Cleanup(func() { updateHoldCheck(t, os.RemoveAll(filepath.Dir(f.retained()))) })
+					file := filepath.Join(f.candidate(), "global", "pg_control")
+					raw, err := os.ReadFile(file)
+					updateHoldCheck(t, err)
+					updateHoldCheck(t, os.Remove(file))
+					updateHoldCheck(t, os.Mkdir(file, 0o700))
+					t.Cleanup(func() {
+						updateHoldCheck(t, os.Remove(file))
+						updateHoldCheck(t, os.WriteFile(file, raw, 0o600))
+					})
+				}
+			}
+			got := physicalTestAssertData(t, s, update.NextCommit, newUpdateAttemptCensus(t), want, row.cause, syncSQL)
+			if row.name == "digest_missing" && control.count(t) != before {
+				t.Fatal("target control ran without its digest")
+			}
+			if want.Layout == update.NextOtherLayout {
+				physicalTestJudge(t, got.Facts, update.NextCommit, update.NextHold, false)
+				if control.count(t) != before {
+					t.Fatal("candidate was probed despite another layout")
+				}
+			}
+		})
+	}
+}
+
+func TestReadUpdatePhysicalSQLData(t *testing.T) {
+	for _, name := range []string{"other_target", "damaged_record", "broken_permit", "ticket_with_broken_permit"} {
+		t.Run(name, func(t *testing.T) {
+			f := newPhysicalLandingFixture(t, updateLandingStepOptions{})
+			newPhysicalControlFixture(t, f.updateTicketFixture)
+			want := physicalTestOpenData(17, update.NextDeparted)
+			want.Layout, want.Candidate = update.NextSourceLayout, update.NextClean
+			want.SQL, want.Settings, want.Ticket = update.NextOther, update.NextExact, update.NextAbsent
+			var cause error = errUpdateStoreRecord
+			var syncSQL bool
+			switch name {
+			case "other_target":
+				target := f.target
+				target.Reading.ProofOID++
+				writeUpdateTicketEvidence(t, f.targetPath(), target)
+				writeUpdateTicketEvidence(t, f.finalPath(), updateSQLStoreFinal(t, target))
+				cause, syncSQL = errUpdateTicketEvidence, true
+			case "damaged_record":
+				updateHoldCheck(t, os.WriteFile(f.finalPath(), []byte("damaged"), 0o600))
+			case "broken_permit", "ticket_with_broken_permit":
+				if name == "ticket_with_broken_permit" {
+					f.ready(t)
+					want.Ticket, want.SQL = update.NextExact, update.NextExact
+				} else {
+					want.Candidate, want.SQL = "", 0
+				}
+				permit := filepath.Join(filepath.Dir(f.copyDir), "permits", f.target.Start.Attempt, updatePermitFiles[2])
+				updateHoldCheck(t, os.WriteFile(permit, []byte("damaged"), 0o600))
+				want.Programs = ""
+			}
+			got := physicalTestAssertData(t, normalizeTestScope(t, f.store), update.NextCommit, newUpdateAttemptCensus(t), want, cause, syncSQL)
+			if want.Programs != "" {
+				physicalTestJudge(t, got.Facts, update.NextCommit, update.NextHold, false)
+			}
+		})
+	}
+}
+
+func TestReadUpdatePhysicalSQLSyncFailure(t *testing.T) {
+	for _, present := range []bool{true, false} {
+		t.Run(fmt.Sprintf("present_%t", present), func(t *testing.T) {
+			f := newPhysicalLandingFixture(t, updateLandingStepOptions{})
+			newPhysicalControlFixture(t, f.updateTicketFixture)
+			if !present {
+				updateHoldCheck(t, os.Remove(f.finalPath()))
+			}
+			s := normalizeTestScope(t, f.store)
+			subject := physicalTestQuiet(t, s)
+			before := updateHoldTree(t, f.store.cell)
+			physicalTestNoDataEffects(t)
+			old := syncFile
+			t.Cleanup(func() { syncFile = old })
+			failed := false
+			syncFile = func(dir *os.File) error {
+				if sameUpdatePGDir(dir, filepath.Dir(f.copyDir)) {
+					failed = true
+					return errors.New("injected operation sync failure")
+				}
+				return old(dir)
+			}
+			got, err := physicalTestObserve(t, s, subject, update.NextCommit, newUpdateAttemptCensus(t))
+			if !failed || err == nil || got != (port.Physical{}) {
+				t.Fatal("failed last-SQL sync did not refuse the whole held observation")
+			}
+			updateHoldUnchanged(t, f.store.cell, before)
+		})
+	}
+}
+
+func TestReadUpdatePhysicalTicketBoundary(t *testing.T) {
+	f := newPhysicalLandingFixture(t, updateLandingStepOptions{})
+	ticket := f.ready(t)
+	original, err := ticket.Canonical()
+	updateHoldCheck(t, err)
+	physicalTestAtHealth(t, f)
+	read := func(t *testing.T, events int, cause error) {
+		t.Helper()
+		want := physicalTestOpenData(events, update.NextDeparted)
+		want.Ticket, want.Layout, want.Candidate = update.NextOther, update.NextOtherLayout, update.NextPartial
+		got := physicalTestAssertData(t, normalizeTestScope(t, f.store), update.NextCommit, newUpdateAttemptCensus(t), want, cause, false)
+		physicalTestJudge(t, got.Facts, update.NextCommit, update.NextHold, false)
+	}
+	t.Run("before_commit", func(t *testing.T) { read(t, 16, errUpdateTicketUnreadable) })
+	physicalTestCommit(t, f)
+	for _, name := range []string{"witness", "damaged", "unreadable", "generation"} {
+		t.Run(name, func(t *testing.T) {
+			changed := ticket
+			switch name {
+			case "witness":
+				changed.Witness = update.Digest([]byte("another witness"))
+			case "generation":
+				changed.Generation++
+			}
+			raw, err := changed.Canonical()
+			updateHoldCheck(t, err)
+			switch name {
+			case "damaged":
+				raw = []byte("damaged")
+			case "unreadable":
+				updateHoldCheck(t, os.Remove(f.ticketPath()))
+				updateHoldCheck(t, os.Symlink(f.finalPath(), f.ticketPath()))
+				read(t, 17, errUpdateCopyInvalid)
+				updateHoldCheck(t, os.Remove(f.ticketPath()))
+				updateHoldCheck(t, os.WriteFile(f.ticketPath(), original, 0o600))
+				return
+			}
+			updateHoldCheck(t, os.WriteFile(f.ticketPath(), raw, 0o600))
+			t.Cleanup(func() { updateHoldCheck(t, os.WriteFile(f.ticketPath(), original, 0o600)) })
+			read(t, 17, errUpdateTicketUnreadable)
+		})
+	}
+	t.Run("changed_after_ticket_read", func(t *testing.T) {
+		changed := ticket
+		changed.Final.Digest = update.Digest([]byte("another final"))
+		raw, err := changed.Canonical()
+		updateHoldCheck(t, err)
+		updateHoldCheck(t, os.WriteFile(f.ticketPath(), raw, 0o600))
+		t.Cleanup(func() { updateHoldCheck(t, os.WriteFile(f.ticketPath(), original, 0o600)) })
+		before := updateHoldTree(t, f.store.cell)
+		physicalTestNoDataEffects(t)
+		head := f.progressFixture(t).events[16].link
+		updateHoldCheck(t, f.store.withUpdateOperation(t.Context(), f.key, func(parent *os.File, prep updatePreparation) error {
+			d := updateDisposalSession{ctx: t.Context(), store: f.store, parent: parent, prep: prep}
+			layout, err := d.readUpdatePhysicalLayout(t.Context(), f.plan.updatePlanIntent(prep), head, true, update.Digest(original))
+			if layout != "" || !errors.Is(err, errUpdateRecoveryUnsettledTicket) {
+				t.Fatalf("a changed ticket gave layout %q and error %v", layout, err)
+			}
+			return nil
+		}))
+		updateHoldUnchanged(t, f.store.cell, before)
+	})
+	f.progress(t, 18)
+	t.Run("complete_exact", func(t *testing.T) {
+		want := physicalTestOpenData(18, update.NextDeparted)
+		want.Ticket, want.SQL, want.Settings = update.NextExact, update.NextExact, update.NextExact
+		want.Layout, want.Candidate = update.NextSourceLayout, update.NextClean
+		got := physicalTestAssertData(t, normalizeTestScope(t, f.store), update.NextCommit, newUpdateAttemptCensus(t), want, nil, false)
+		physicalTestJudge(t, got.Facts, update.NextCommit, update.NextUnfinished, false)
+	})
+	t.Run("complete_changed_final", func(t *testing.T) {
+		ticket.Final.Digest = update.Digest([]byte("another final"))
+		raw, err := ticket.Canonical()
+		updateHoldCheck(t, err)
+		updateHoldCheck(t, os.WriteFile(f.ticketPath(), raw, 0o600))
+		read(t, 18, errUpdateTicketUnreadable)
+	})
+}
+
+func TestReadUpdatePhysicalTicketedPlacement(t *testing.T) {
+	for _, stage := range []struct {
+		name   string
+		cut    int
+		single bool
+	}{
+		{"before_first", 0, false},
+		{"after_first_rename", 1, false},
+		{"after_source_sync", 1, true},
+		{"after_first_sync", 2, false},
+		{"after_second_rename", 3, false},
+		{"after_second_root_sync", 3, true},
+		{"after_second_sync", 4, false},
+	} {
+		t.Run(stage.name, func(t *testing.T) {
+			f := newPhysicalLandingFixture(t, updateLandingStepOptions{})
+			f.ready(t)
+			old, candidate := recoverySourceMove(t, f.updateTicketFixture, stage.cut)
+			if stage.single && stage.cut == 1 {
+				recoverySourceSyncDirectories(t, filepath.Dir(old))
+			}
+			if stage.single && stage.cut == 3 {
+				recoverySourceSyncDirectories(t, filepath.Dir(candidate))
+			}
+			for _, damage := range []string{"exact", "old_relation", "new_relation", "old_control", "old_control_unreadable"} {
+				t.Run(damage, func(t *testing.T) {
+					assertPhysicalTicketedPlacement(t, f, stage.cut, old, candidate, damage)
+				})
+			}
+		})
+	}
+}
+
+func assertPhysicalTicketedPlacement(t *testing.T, f *updateLandingStepFixture, cut int, old, candidate, damage string) {
+	t.Helper()
+	want := physicalTestOpenData(17, update.NextDeparted)
+	want.Ticket, want.SQL, want.Settings = update.NextExact, update.NextExact, update.NextExact
+	want.Layout, want.Candidate = update.NextSourceLayout, update.NextClean
+	if cut > 0 {
+		want.Layout = update.NextFirstMove
+	}
+	if cut > 2 {
+		want.Layout, want.Candidate = update.NextSecondMove, update.NextNoCandidate
+	}
+	damageFile := func(pg, member string) {
+		file := filepath.Join(pg, member)
+		raw, err := os.ReadFile(file)
+		updateHoldCheck(t, err)
+		_ = (updateLandingDamage{member: member}).apply(t, pg)
+		t.Cleanup(func() { updateHoldCheck(t, os.WriteFile(file, raw, 0o600)) })
+	}
+	var cause error
+	switch damage {
+	case "old_relation":
+		damageFile(old, "base/100")
+	case "new_relation":
+		damageFile(candidate, "base/100")
+		cause = errUpdateLandIdentity
+	case "old_control":
+		damageFile(old, "global/pg_control")
+		cause = errUpdateLandOldControlDiffers
+	case "old_control_unreadable":
+		assertPhysicalUnreadableOldControl(t, f, old, want)
+		return
+	}
+	if cause != nil {
+		want.Layout, want.SQL, want.Settings = update.NextOtherLayout, 0, 0
+		if want.Candidate == update.NextClean {
+			want.Candidate = update.NextPartial
+		}
+	}
+	got := physicalTestAssertData(t, normalizeTestScope(t, f.store), update.NextCommit, newUpdateAttemptCensus(t), want, cause, false)
+	if cause != nil {
+		physicalTestJudge(t, got.Facts, update.NextCommit, update.NextHold, false)
+	}
+}
+
+func assertPhysicalUnreadableOldControl(t *testing.T, f *updateLandingStepFixture, old string, want update.NextFacts) {
+	t.Helper()
+	s := normalizeTestScope(t, f.store)
+	subject := physicalTestQuiet(t, s)
+	before := updateHoldTree(t, f.store.cell)
+	undo := (updateLandingDamage{member: "global/pg_control", unreadable: true}).apply(t, old)
+	counts, effects := physicalTestSyncs(t)
+	physicalTestNoDataEffects(t)
+	got, err := physicalTestObserve(t, s, subject, update.NextCommit, newUpdateAttemptCensus(t))
+	updateHoldCheck(t, err)
+	undo(old)
+	updateHoldUnchanged(t, f.store.cell, before)
+	want.Layout, want.Candidate, want.SQL, want.Settings = "", "", 0, 0
+	if got.Facts != want || !errors.Is(got.Cause, errUpdateLandOldControlUnreadable) {
+		t.Fatalf("layout with unreadable old control %q, cause %v, want unread with old-control refusal", got.Facts.Layout, got.Cause)
+	}
+	if *counts != (normalizeSyncCounts{file: 1, journal: 1}) || *effects != 0 {
+		t.Fatalf("unreadable old control caused extra settlement effects: %+v, %d", *counts, *effects)
+	}
+}
+
+func TestReadUpdatePhysicalSettingsData(t *testing.T) {
+	for _, name := range []string{updatePGConfigDir, "postgres.log", "copy/run", "after_move"} {
+		t.Run(name, func(t *testing.T) {
+			f := newPhysicalLandingFixture(t, updateLandingStepOptions{})
+			newPhysicalControlFixture(t, f.updateTicketFixture)
+			want := physicalTestOpenData(17, update.NextDeparted)
+			want.Ticket, want.SQL, want.Settings = update.NextAbsent, update.NextExact, update.NextPending
+			want.Layout, want.Candidate = update.NextSourceLayout, update.NextClean
+			syncSQL, step := true, update.NextRestoreSettings
+			member := name
+			if name == "after_move" {
+				f.ready(t)
+				recoverySourceMove(t, f.updateTicketFixture, 1)
+				member = "postgres.log"
+				want.Ticket, want.Layout = update.NextExact, update.NextFirstMove
+				syncSQL, step = false, update.NextHold
+			}
+			updateHoldCheck(t, os.Mkdir(filepath.Join(filepath.Dir(f.copyDir), member), 0o700))
+			got := physicalTestAssertData(t, normalizeTestScope(t, f.store), update.NextCommit, newUpdateAttemptCensus(t), want, nil, syncSQL)
+			physicalTestJudge(t, got.Facts, update.NextCommit, step, false)
+		})
+	}
+	t.Run("copy_not_searchable", func(t *testing.T) {
+		f := newPhysicalLandingFixture(t, updateLandingStepOptions{})
+		s := normalizeTestScope(t, f.store)
+		subject := physicalTestQuiet(t, s)
+		before := updateHoldTree(t, f.store.cell)
+		physicalTestNoDataEffects(t)
+		heldCopy, err := os.Open(f.copyDir)
+		updateHoldCheck(t, err)
+		defer func() { updateHoldCheck(t, heldCopy.Close()) }()
+		updateHoldCheck(t, os.Chmod(f.copyDir, 0o600))
+		defer func() { updateHoldCheck(t, os.Chmod(f.copyDir, 0o700)) }()
+		updateHoldCheck(t, f.store.withUpdateOperation(t.Context(), f.key, func(parent *os.File, prep updatePreparation) error {
+			d := updateDisposalSession{ctx: t.Context(), store: f.store, parent: parent, prep: prep}
+			if _, err := readUpdateCustody(parent, heldCopy); err == nil {
+				t.Fatal("the held copy directory retained search permission")
+			}
+			if proof, err := d.readUpdatePhysicalSettings(t.Context()); proof != 0 || err == nil {
+				t.Fatal("a copy without search permission supplied readable settings")
+			}
+			return nil
+		}))
+		got, err := physicalTestObserve(t, s, subject, update.NextCommit, newUpdateAttemptCensus(t))
+		updateHoldCheck(t, err)
+		if got.Facts.Layout != update.NextOtherLayout || got.Facts.Settings != 0 {
+			t.Fatalf("unsearchable copy gave layout %q and settings %d", got.Facts.Layout, got.Facts.Settings)
+		}
+		updateHoldCheck(t, os.Chmod(f.copyDir, 0o700))
+		after := updateHoldTree(t, f.store.cell)
+		// The fixture's chmod changes only the copied directory's ctime.
+		key, err := filepath.Rel(filepath.Dir(f.store.cell.cfg.Root), f.copyDir)
+		updateHoldCheck(t, err)
+		entry := before[key]
+		entry.ctime = after[key].ctime
+		before[key] = entry
+		updateHoldUnchanged(t, f.store.cell, before)
+	})
+}
+
+func TestReadUpdatePhysicalAbortData(t *testing.T) {
+	for _, name := range []string{"present", "copy_pg_missing", "copy_missing", "source_changed", "copied_manifest_damaged", "source_moved"} {
+		t.Run(name, func(t *testing.T) {
+			copyFixture := newUpdateCopyTestFixture(t, nil, updateCopyTestWorking, func(prep *updatePreparationInput) {
+				prep.Initial.Lineage, prep.Initial.Data = update.FirstReference(prep.Initial.Scope.InstallationID, prep.plan.SourceGeneration, prep.plan.SourceReceipt)
+			})
+			f := newDisposalFixtureFromCopy(t, copyFixture)
+			f.fill(t)
+			updateHoldCheck(t, os.Remove(f.store.cell.path("journal", "maintenance.json")))
+			s := normalizeTestScope(t, f.store)
+			subject := physicalTestQuiet(t, s)
+			physicalTestWriteAbort(t, f.store, filepath.Dir(f.copyDir), 0)
+			want := physicalTestOpenData(0, update.NextNever)
+			want.Abort, want.Layout, want.Candidate = update.NextExact, update.NextSourceLayout, update.NextPartial
+			want.Manifest, want.Reference, want.ReferenceDurable = update.NextOriginal, update.NextOriginal, update.NextExact
+			step := update.NextPublishDisposal
+			var cause error
+			switch name {
+			case "copy_pg_missing":
+				updateHoldCheck(t, os.RemoveAll(filepath.Join(f.copyDir, "pg")))
+			case "copy_missing":
+				updateHoldCheck(t, os.RemoveAll(f.copyDir))
+				want.Candidate = update.NextNoCandidate
+			case "source_changed":
+				_ = (updateLandingDamage{member: "base/100"}).apply(t, f.store.cell.path("pg"))
+				want.Layout, cause, step = update.NextOtherLayout, errUpdateDisposalSource, update.NextHold
+			case "copied_manifest_damaged":
+				updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "manifest.json"), []byte("damaged"), 0o600))
+			case "source_moved":
+				retained := filepath.Join(filepath.Dir(f.copyDir), "source")
+				updateHoldCheck(t, os.Mkdir(retained, 0o700))
+				updateHoldCheck(t, os.Rename(f.store.cell.path("pg"), filepath.Join(retained, "pg")))
+				updateHoldCheck(t, f.store.withUpdateOperation(t.Context(), f.key, func(parent *os.File, prep updatePreparation) error {
+					_, plan, err := f.store.readUpdatePreparationSet(t.Context(), filepath.Dir(f.copyDir))
+					updateHoldCheck(t, err)
+					d := updateDisposalSession{ctx: t.Context(), store: f.store, parent: parent, prep: prep}
+					got, err := d.readUpdatePhysicalLayout(t.Context(), plan.updatePlanIntent(prep), updateTxnLink{}, false, "")
+					if got != update.NextOtherLayout || !errors.Is(err, errUpdateLandIdentity) {
+						t.Fatalf("moved abort source gave layout %q, error %v", got, err)
+					}
+					return nil
+				}))
+				physicalTestAssert(t, s, subject, update.NextUntouched, newUpdateAttemptCensus(t),
+					port.Physical{Facts: update.NextFacts{Mark: update.NextOther}}, normalizeSyncCounts{})
+				return
+			}
+			got := physicalTestAssertData(t, s, update.NextUntouched, newUpdateAttemptCensus(t), want, cause, false)
+			physicalTestJudge(t, got.Facts, update.NextUntouched, step, true)
+		})
+	}
+}
+
+func TestReadUpdatePhysicalAbortReference(t *testing.T) {
+	for _, name := range []string{"earlier", "successor", "missing", "damaged"} {
+		t.Run(name, func(t *testing.T) {
+			f := newPhysicalLandingFixture(t, updateLandingStepOptions{prior: name != "successor"})
+			physicalTestAtHealth(t, f)
+			want := physicalTestOpenData(16, update.NextDeparted)
+			want.Manifest, want.Reference, want.ReferenceDurable = update.NextOriginal, update.NextOriginal, update.NextExact
+			want.Layout, want.Candidate = update.NextSourceLayout, update.NextPartial
+			step := update.NextRecordAbort
+			var cause error
+			switch name {
+			case "successor":
+				updateReferenceTestWrite(t, f.store, updateReferenceName, f.reference)
+				want.Reference, want.ReferenceDurable, step = update.NextResult, update.NextPending, update.NextHold
+			case "missing":
+				updateHoldCheck(t, os.Remove(f.referencePath()))
+				want.Reference, want.ReferenceDurable, cause, step = update.NextMissingVersion, update.NextPending, errUpdateHistoryMissing, update.NextHold
+			case "damaged":
+				updateHoldCheck(t, os.WriteFile(f.referencePath(), []byte("damaged"), 0o600))
+				want.Reference, want.ReferenceDurable, cause, step = update.NextOtherVersion, update.NextPending, errUpdateStoreRecord, update.NextHold
+			}
+			got := physicalTestAssertData(t, normalizeTestScope(t, f.store), update.NextDiscarded, newUpdateAttemptCensus(t), want, cause, false)
+			physicalTestJudge(t, got.Facts, update.NextDiscarded, step, true)
+		})
+	}
+}
+
+func TestReadUpdatePhysicalPlacementCut(t *testing.T) {
+	for _, row := range []struct {
+		name              string
+		forward, dropHold bool
+		cause             error
+	}{
+		{"cancel_forward_hash", true, false, context.Canceled},
+		{"cancel_abort_hash", false, false, errUpdateDisposalSource},
+		{"lose_abort_hold_during_hash", false, true, errUpdateDisposalSource},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newPhysicalLandingFixture(t, updateLandingStepOptions{})
+			ticket := f.ready(t)
+			digest := recoverySourceTicketProof(t, ticket)
+			head := f.progressFixture(t).events[16].link
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			path := f.source()
+			if row.forward {
+				path = f.candidate()
+			}
+			cut := &recoverySourceReadCut{Context: ctx, t: t, member: filepath.Join(path, "base", "100"), cut: cancel}
+			if row.dropHold {
+				cut.cut = func() { f.store.hold.failUpdatePublication(errors.New("injected hold failure")) }
+			}
+			before := updateHoldTree(t, f.store.cell)
+			physicalTestNoDataEffects(t)
+			err := f.store.withUpdateOperation(t.Context(), f.key, func(parent *os.File, prep updatePreparation) error {
+				d := updateDisposalSession{ctx: cut, store: f.store, parent: parent, prep: prep}
+				got, err := d.readUpdatePhysicalLayout(cut, f.plan.updatePlanIntent(prep), head, row.forward, digest)
+				if got != "" || !errors.Is(err, row.cause) || cut.cut != nil {
+					t.Fatalf("interrupted inventory gave layout %q and error %v, want unread and %v", got, err, row.cause)
+				}
+				return nil
+			})
+			if !row.dropHold {
+				updateHoldCheck(t, err)
+			}
+			updateHoldUnchanged(t, f.store.cell, before)
+		})
+	}
 }

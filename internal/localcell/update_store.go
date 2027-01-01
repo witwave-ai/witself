@@ -647,6 +647,13 @@ func (s updateStore) useUpdateSQL(ctx context.Context, key updateTxnKey, start u
 		check := func() bool {
 			return (live == nil || live()) && updateProcessHolds(ctx, s) && sameUpdatePGDir(parent, dir)
 		}
+		syncParent := func() bool {
+			if syncFile(parent) == nil {
+				return true
+			}
+			s.hold.failUpdatePublication(errUpdateStoreRecord)
+			return false
+		}
 		prior, readErr := readUpdateStoreBytes(ctx, path)
 		raw := prior
 		e, err := update.ReadSQLEvidence(prior)
@@ -659,7 +666,7 @@ func (s updateStore) useUpdateSQL(ctx context.Context, key updateTxnKey, start u
 				permit := readUpdatePermit(ctx, s.scope.Root, scope, historicalAttempt)
 				var stat unix.Stat_t
 				if permit.State != updatePermitPermitted || !isUpdatePGPermitRole(permit.Intent.Role) || !check() ||
-					parent.Sync() != nil || !errors.Is(unix.Fstatat(int(parent.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW), os.ErrNotExist) || !check() {
+					!syncParent() || !errors.Is(unix.Fstatat(int(parent.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW), os.ErrNotExist) || !check() {
 					return errUpdateStoreRecord
 				}
 			}
@@ -700,7 +707,7 @@ func (s updateStore) useUpdateSQL(ctx context.Context, key updateTxnKey, start u
 			if err != nil {
 				return err
 			}
-		} else if readErr != nil || !bytes.Equal(prior, raw) || parent.Sync() != nil {
+		} else if readErr != nil || !bytes.Equal(prior, raw) || !syncParent() {
 			return errUpdateStoreRecord
 		}
 		if got, err := readUpdateStoreBytes(ctx, path); err != nil || !bytes.Equal(got, raw) || !check() {

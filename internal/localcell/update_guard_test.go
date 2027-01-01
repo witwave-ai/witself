@@ -2572,7 +2572,9 @@ func updateProgressObservationReferences(t *testing.T, sources map[string]string
 	var row sourceParses
 	defer row.close()
 	bodies := map[string][]ast.Node{}
-	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go", updateDiscardFile} {
+	// readUpdateFinalSQL admits no new record. Leave its file out of this
+	// bare-name walk, which would otherwise follow the writing branch of useUpdateSQL.
+	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go", updateDiscardFile, "update_ticket_linux.go", "update_pgstop_linux.go", "update_recovery_source_linux.go", "update_custody_linux.go", "update_land_linux.go", "update_target_linux.go", "update_witness_linux.go", "update_postgres_linux.go", "update_cold_linux.go", "update_process_linux.go"} {
 		if _, ok := sources[name]; !ok {
 			continue
 		}
@@ -3305,7 +3307,7 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 }
 
 func TestUpdatePhysicalObservationReachability(t *testing.T) {
-	const root, settlement, writer = "observeCommandPhysical", "settleUpdateProgress", "writeUpdateStoreRecord"
+	const root, settlement = "observeCommandPhysical", "settleUpdateProgress"
 	sources := admissionReadSources(t)
 	source := strings.ReplaceAll(sources[updatePhysicalSourceFile], "\r\n", "\n")
 	var parses sourceParses
@@ -3314,28 +3316,42 @@ func TestUpdatePhysicalObservationReachability(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var boundary int
+	boundaries := map[string]int{}
 	for _, declaration := range parsed.Decls {
-		if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Name.Name == root {
-			boundary = sourceFileSet.Position(fn.Body.Lbrace).Offset + 1
-			break
+		if fn, ok := declaration.(*ast.FuncDecl); ok {
+			boundaries[fn.Name.Name] = sourceFileSet.Position(fn.Body.Lbrace).Offset + 1
 		}
 	}
-	if boundary == 0 {
-		t.Fatalf("missing observation %s", root)
-	}
-	mutated := source[:boundary] + "\n\t_ = (updateStore)." + writer + "\n" + source[boundary:]
 	for _, row := range []struct{ name, ending string }{{"LF", "\n"}, {"CRLF", "\r\n"}} {
 		t.Run(row.name, func(t *testing.T) {
 			ended := referencesEnding(sources, row.ending)
 			references, effects := updateProgressObservationReferences(t, ended, root)
-			if !references["projectUpdateDisposal"] || !slices.Equal(effects, []string{settlement}) {
-				t.Fatalf("want passive disposal and only %s, got effects %v", settlement, effects)
+			for _, reader := range []string{"projectUpdateDisposal", "readPhysicalUpdateMoveTicket", "observeUpdateRecoverySource", "readUpdatePostgresStopState", "readUpdateFinalSQL", "readUpdateCustody", "currentUpdateReference"} {
+				if !references[reader] {
+					t.Errorf("physical observation must reach %s", reader)
+				}
 			}
-			ended[updatePhysicalSourceFile] = strings.ReplaceAll(mutated, "\n", row.ending)
-			_, effects = updateProgressObservationReferences(t, ended, root)
-			if !slices.Equal(effects, []string{settlement, writer}) {
-				t.Fatalf("writer mutant reached %v, want %s and %s", effects, settlement, writer)
+			if !slices.Equal(effects, []string{settlement}) {
+				t.Fatalf("want only %s, got effects %v", settlement, effects)
+			}
+			for _, probe := range []struct{ owner, writer, effect string }{
+				{root, "writeUpdateStoreRecord", "writeUpdateStoreRecord"},
+				{"readUpdatePhysicalLayout", "saveUpdatePrivateRecord", "publishUpdatePrivateRecord"},
+			} {
+				t.Run(probe.writer, func(t *testing.T) {
+					boundary := boundaries[probe.owner]
+					if boundary == 0 {
+						t.Fatalf("missing observation %s", probe.owner)
+					}
+					mutated := source[:boundary] + "\n\t_ = (updateStore)." + probe.writer + "\n" + source[boundary:]
+					ended[updatePhysicalSourceFile] = strings.ReplaceAll(mutated, "\n", row.ending)
+					_, effects := updateProgressObservationReferences(t, ended, root)
+					want := []string{probe.effect, settlement}
+					slices.Sort(want)
+					if !slices.Equal(effects, want) {
+						t.Fatalf("writer mutant reached %v, want %v", effects, want)
+					}
+				})
 			}
 		})
 	}

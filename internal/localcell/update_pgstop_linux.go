@@ -86,17 +86,21 @@ func (s updateStore) readStoppedUpdatePostgres(ctx context.Context, scope update
 	if !s.reapUpdatePGStopEntries(ctx, data, dataPath, pid) {
 		return updateExitUnknown
 	}
-	var control pgControlData
-	err = s.withUpdateTargetPostgres(ctx, permits[len(permits)-1].Intent, false, func(target *Cell) error {
-		var err error
-		control, _, err = target.readUpdatePGControl(ctx, "/proc/"+strconv.Itoa(os.Getpid())+"/fd/"+strconv.Itoa(int(data.Fd())))
+	return s.readUpdatePostgresStopState(ctx, permits[len(permits)-1].Intent, data, dataPath)
+}
+
+func (s updateStore) readUpdatePostgresStopState(ctx context.Context, intent updatePermitIntent, data *os.File, dataPath string) updateExitState {
+	var state string
+	err := s.withUpdateTargetPostgres(ctx, intent, false, func(target *Cell) error {
+		control, _, err := target.readUpdatePGControl(ctx, "/proc/"+strconv.Itoa(os.Getpid())+"/fd/"+strconv.Itoa(int(data.Fd())))
+		state = control.State
 		return err
 	})
 	if err != nil || !sameUpdatePGDir(data, dataPath) || !updateProcessHolds(ctx, s) {
 		return updateExitUnknown
 	}
-	if control.State != "shut down" {
-		return classifyUpdatePGStop(control.State, false)
+	if state != "shut down" {
+		return classifyUpdatePGStop(state, false)
 	}
 	twoPhase, err := openUpdatePGDir(int(data.Fd()), "pg_twophase")
 	if err != nil {
@@ -104,7 +108,7 @@ func (s updateStore) readStoppedUpdatePostgres(ctx context.Context, scope update
 	}
 	defer func() { _ = twoPhase.Close() }()
 	names, err := twoPhase.Readdirnames(1)
-	return classifyUpdatePGStop(control.State, len(names) == 0 && errors.Is(err, io.EOF))
+	return classifyUpdatePGStop(state, len(names) == 0 && errors.Is(err, io.EOF))
 }
 
 func classifyUpdatePGStop(control string, noPrepared bool) updateExitState {

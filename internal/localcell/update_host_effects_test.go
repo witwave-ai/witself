@@ -221,6 +221,7 @@ var hostEffectOpenByFile = map[string]string{
 		hardAbortUpdatePostgres
 		finishUpdatePGStop
 		readStoppedUpdatePostgres
+		readUpdatePostgresStopState
 		reapUpdatePGStopEntries
 	`,
 	"update_plan.go": "updatePreparationRecords updatePreparationRecordBytes",
@@ -238,6 +239,12 @@ var hostEffectOpenByFile = map[string]string{
 		observeCommandPhysical
 		readClosedUpdateDirection
 		readUpdatePhysicalTerminal
+		readUpdatePhysicalData
+		readUpdatePhysicalLayout
+		readUpdatePhysicalCandidate
+		readUpdatePhysicalSQL
+		readUpdatePhysicalSettings
+		readUpdatePhysicalReference
 	`,
 	"update_postgres_linux.go": `
 		startUpdatePostgres
@@ -318,6 +325,7 @@ var hostEffectOpenByFile = map[string]string{
 	"update_ticket_linux.go": `
 		prepareUpdateMoveTicket
 		prepareUpdateMoveTicketAt
+		readPhysicalUpdateMoveTicket
 		proveUpdateTicket
 		checkExistingUpdateMoveTicket
 		readUpdateTicketProgress

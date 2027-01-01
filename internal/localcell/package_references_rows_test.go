@@ -174,6 +174,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_selector.go:ordinaryLandingBody:github.com/witwave-ai/witself/internal/localcell/update.LandedProgress"}},
 	{"update_continuation_ticket_reader_escape", [][4]string{{"update_event_linux.go", "append", "", "\nvar ordinaryTicketReader = update.ReadMoveTicket\n"}},
 		[]string{"ref:update_event_linux.go:ordinaryTicketReader:github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket"}},
+	{"update_physical_ticket_reader_escape", [][4]string{{"update_ticket_linux.go", "append", "", "\nvar ordinaryTicketReader = update.ReadMoveTicket\n"}},
+		[]string{"ref:update_ticket_linux.go:ordinaryTicketReader:github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket"}},
 	{"update_custody_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryCustody() { _ = update.CustodyIdentifier }\n"}},
 		[]string{"ref:update_selector.go:ordinaryCustody:github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier"}},
 	{"update_set_ordinary_reference", [][4]string{{"update_record.go", "append", "", "\nfunc ordinarySet() { _ = update.ValidSet }\n"}},
@@ -729,6 +731,18 @@ func updateNextPhysicalReference(path, owner, name string) bool {
 		return slices.Contains([]string{"NextOperation", "NextClosedAbort", "NextClosedForward"}, name)
 	case path == updatePhysicalFile && owner == "(*updateDisposalSession).readUpdatePhysicalTerminal":
 		return slices.Contains([]string{"NextProof", "NextAbsent", "NextExact"}, name)
+	case path == updatePhysicalFile && owner == "(*updateDisposalSession).readUpdatePhysicalData":
+		return slices.Contains([]string{"NextExact", "NextAbsent", "NextOther", "NextOtherLayout", "NextOriginal"}, name)
+	case path == updatePhysicalFile && owner == "(*updateDisposalSession).readUpdatePhysicalLayout":
+		return slices.Contains([]string{"NextLayout", "NextOtherLayout", "NextSourceLayout", "NextFirstMove", "NextSecondMove"}, name)
+	case path == updatePhysicalFile && owner == "(*updateDisposalSession).readUpdatePhysicalCandidate":
+		return slices.Contains([]string{"NextLayout", "NextCandidate", "NextOtherLayout", "NextNoCandidate", "NextPartial", "NextSecondMove", "NextClean", "NextDirty"}, name)
+	case path == updatePhysicalFile && owner == "(*updateDisposalSession).readUpdatePhysicalSQL":
+		return slices.Contains([]string{"NextProof", "NextExact", "NextAbsent", "NextOther"}, name)
+	case path == updatePhysicalFile && owner == "(*updateDisposalSession).readUpdatePhysicalSettings":
+		return slices.Contains([]string{"NextProof", "NextExact", "NextPending"}, name)
+	case path == updatePhysicalFile && owner == "(*updateDisposalSession).readUpdatePhysicalReference":
+		return slices.Contains([]string{"NextVersion", "NextProof", "NextResult", "NextOriginal", "NextMissingVersion", "NextOtherVersion", "NextPending", "NextExact"}, name)
 	case path == updatePhysicalFile && owner == "updatePhysicalPrograms":
 		return slices.Contains([]string{"NextPrograms", "NextNever", "NextRecoveryPending", "NextRestricted", "NextPrivatePG", "NextDeparted", "NextDepartureUnproved"}, name)
 	default:
@@ -875,6 +889,18 @@ func TestUpdatePhysicalNextReferenceFixtures(t *testing.T) {
 		{updatePhysicalFile, "(*updateCommandScope).readClosedUpdateDirection", "NextAbsent", false},
 		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalTerminal", "NextProof", true},
 		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalTerminal", "NextOther", false},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalData", "NextOriginal", true},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalData", "NextSourceLayout", false},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalLayout", "NextSourceLayout", true},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalLayout", "NextPartial", false},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalCandidate", "NextPartial", true},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalCandidate", "NextWhole", false},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalSQL", "NextAbsent", true},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalSQL", "NextPending", false},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalSettings", "NextPending", true},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalSettings", "NextAbsent", false},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalReference", "NextMissingVersion", true},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalReference", "NextEqual", false},
 		{updatePhysicalFile, "updatePhysicalPrograms", "NextDepartureUnproved", true},
 		{updatePhysicalFile, "updatePhysicalPrograms", "NextCommit", false},
 		{updateRunFactsFile, "readPhysical", "NextFacts", true},
@@ -1283,7 +1309,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != store || owner != "(updateStore).updateLandingScope") &&
 							(path != markReader || owner != "(*Cell).readUpdateMark") &&
 							(path != recoverySource || owner != "(*updateDisposalSession).observeUpdateRecoveryTicket") &&
-							(path != "internal/localcell/update_ticket_linux.go" || owner != "(updateStore).prepareUpdateMoveTicketAt")
+							(path != "internal/localcell/update_ticket_linux.go" || owner != "(updateStore).prepareUpdateMoveTicketAt" && owner != "(updateStore).readPhysicalUpdateMoveTicket")
 					case "CommitProgress", "LandedProgress", "CopyProgress":
 						declaration := path == progressEvidence && owner == id.Name && isFunction && function.Recv == nil && id == function.Name
 						consumer := path == progressEvent && (id.Name == "CommitProgress" && owner == "(updateStore).continueUpdateProgress" ||

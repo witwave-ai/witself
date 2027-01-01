@@ -225,6 +225,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).readUpdateOpening", "(*updateCommandScope).normalizeCommandOpening", "(*updateCommandScope).settleCommandOpening",
 	"(*updateCommandScope).readCommandPhysical", "(*updateCommandScope).observeCommandPhysical", "(*updateCommandScope).readClosedUpdateDirection", "(*updateDisposalSession).readUpdatePhysicalTerminal",
 	"(*updateCommandScope).readCommandSwitch", "(updateStore).readCommandSwitchPreparation",
+	"(*updateDisposalSession).readUpdatePhysicalData", "(*updateDisposalSession).readUpdatePhysicalLayout", "(*updateDisposalSession).readUpdatePhysicalCandidate",
+	"(*updateDisposalSession).readUpdatePhysicalSQL", "(*updateDisposalSession).readUpdatePhysicalSettings", "(*updateDisposalSession).readUpdatePhysicalReference",
 	"(*startingUpdateHold).RevalidateInstallation", "(*startingUpdateHold).RevalidateHostSession",
 	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume", "(*updateCommandScope).readCommandTargetVersions", "(*updateCommandScope).useCommandTarget",
 	"(*updateCommandScope).readUpdateSource",
@@ -249,6 +251,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).writeUpdateStoreRecord", "(updateStore).ensureUpdateStoreRecord", "(updateStore).readUpdatePreparationSet", "(updateStore).observeUpdatePreparation", "(*updateStore).publishUpdatePreparation",
 	"(updateStore).prepareUpdateMoveTicket", "(updateStore).prepareUpdateMoveTicketAt", "(updateStore).proveUpdateTicket", "(updateStore).proveUpdateTicketData",
 	"(updateStore).checkExistingUpdateMoveTicket", "(updateStore).readUpdateTicketProgress", "(updateStore).readUpdateTargetVersions", "(updateStore).measureTargetVersions",
+	"(updateStore).readPhysicalUpdateMoveTicket", "(updateStore).readUpdatePostgresStopState",
 	"(updateStore).settleUpdateCustody", "(*updateCopySession).settleUpdateCopyCustody",
 	"(updateStore).withUpdateTargetPostgres",
 	"(*Cell).verifyUpdateTicketCold",
@@ -537,17 +540,18 @@ var leaseWaitServiceCalls = map[string]string{
 
 	leaseWaitLandStepSite: "digestUpdateLandTree landUpdateData prepareUpdateMoveTicketAt publishUpdateManifest publishUpdateReference readUpdateMark readUpdateStoreBytes readUpdateTicketProgress updateLandingReference withUpdateOperation",
 
-	"update_cold_linux.go:(*Cell).observeUpdateStopped":              "observeUpdateService observeUpdateStoppedProcesses",
-	"update_cold_linux.go:(*Cell).observeUpdateStoppedProcesses":     "readUpdateColdRecord readUpdateColdRecord",
-	"update_cold_linux.go:(updateColdSource).observeUpdateColdData":  "checkUpdateColdHolds observeUpdateService observeUpdateStoppedProcesses readUpdateColdPG readUpdateColdPGTree",
-	"update_cold_linux.go:(updateColdSource).updateColdFenceMatches": "readUpdateColdRecord",
-	"update_pgstop_linux.go:(updateStore).stopUpdatePostgres":        "finishUpdatePGStop proveUpdateExit",
-	"update_pgstop_linux.go:(updateStore).hardAbortUpdatePostgres":   "finishUpdatePGStop proveUpdateDeparture",
-	"update_pgstop_linux.go:(updateStore).finishUpdatePGStop":        "readStoppedUpdatePostgres updateProcessHolds",
-	"update_pgstop_linux.go:(updateStore).readStoppedUpdatePostgres": "readUpdatePGControl reapUpdatePGStopEntries reapUpdatePGStopEntries updateProcessHolds withUpdateTargetPostgres",
-	"update_pgstop_linux.go:(updateStore).reapUpdatePGStopEntries":   "updateProcessHolds updateProcessHolds",
-	"update_postgres_linux.go:(updateStore).removeUpdatePGSettings":  "removeUpdatePGProfile updateProcessHolds withUpdateOperation",
-	"update_postgres_linux.go:removeUpdatePGProfile":                 "readUpdateStoreFileLimited",
+	"update_cold_linux.go:(*Cell).observeUpdateStopped":                "observeUpdateService observeUpdateStoppedProcesses",
+	"update_cold_linux.go:(*Cell).observeUpdateStoppedProcesses":       "readUpdateColdRecord readUpdateColdRecord",
+	"update_cold_linux.go:(updateColdSource).observeUpdateColdData":    "checkUpdateColdHolds observeUpdateService observeUpdateStoppedProcesses readUpdateColdPG readUpdateColdPGTree",
+	"update_cold_linux.go:(updateColdSource).updateColdFenceMatches":   "readUpdateColdRecord",
+	"update_pgstop_linux.go:(updateStore).stopUpdatePostgres":          "finishUpdatePGStop proveUpdateExit",
+	"update_pgstop_linux.go:(updateStore).hardAbortUpdatePostgres":     "finishUpdatePGStop proveUpdateDeparture",
+	"update_pgstop_linux.go:(updateStore).finishUpdatePGStop":          "readStoppedUpdatePostgres updateProcessHolds",
+	"update_pgstop_linux.go:(updateStore).readStoppedUpdatePostgres":   "readUpdatePostgresStopState reapUpdatePGStopEntries reapUpdatePGStopEntries",
+	"update_pgstop_linux.go:(updateStore).readUpdatePostgresStopState": "readUpdatePGControl updateProcessHolds withUpdateTargetPostgres",
+	"update_pgstop_linux.go:(updateStore).reapUpdatePGStopEntries":     "updateProcessHolds updateProcessHolds",
+	"update_postgres_linux.go:(updateStore).removeUpdatePGSettings":    "removeUpdatePGProfile updateProcessHolds withUpdateOperation",
+	"update_postgres_linux.go:removeUpdatePGProfile":                   "readUpdateStoreFileLimited",
 
 	"checkpoint.go:(*Cell).checkpointCustody":                         "password validatePrincipalPasswords",
 	"checkpoint.go:(*Cell).checkpointRoom":                            "listCheckpoints",
@@ -697,10 +701,14 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_copy_port_linux.go:(*updateCommandScope).recheckCommandSource":       "checkUpdateColdBeforeActivation readCommandCopyEvent withCommandRead",
 	"update_copy_port_linux.go:(*updateCommandScope).startCommandCopy":           "appendUpdateProgress readCommandCopyEvent withCommandRead",
 
-	leaseWaitPhysicalFile + ":(*updateCommandScope).readCommandPhysical":           "observeCommandPhysical withCommandRead",
-	leaseWaitPhysicalFile + ":(*updateCommandScope).observeCommandPhysical":        "readClosedUpdateDirection readUpdateAttemptsWith readUpdateOpening readUpdateOpening readUpdatePhysicalTerminal settleUpdateProgress updatePrivatePGOrigin withUpdateOperation",
-	leaseWaitPhysicalFile + ":(*updateCommandScope).readClosedUpdateDirection":     "readUpdatePreparationSet readUpdateTerminal settleUpdateProgress",
-	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalTerminal": "readUpdateTerminal",
+	leaseWaitPhysicalFile + ":(*updateCommandScope).readCommandPhysical":            "observeCommandPhysical withCommandRead",
+	leaseWaitPhysicalFile + ":(*updateCommandScope).observeCommandPhysical":         "readClosedUpdateDirection readUpdateAttemptsWith readUpdateOpening readUpdateOpening readUpdatePhysicalData readUpdatePhysicalTerminal settleUpdateProgress updatePrivatePGOrigin withUpdateOperation",
+	leaseWaitPhysicalFile + ":(*updateCommandScope).readClosedUpdateDirection":      "readUpdatePreparationSet readUpdateTerminal settleUpdateProgress",
+	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalTerminal":  "readUpdateTerminal",
+	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalData":      "readPhysicalUpdateMoveTicket readUpdatePhysicalCandidate readUpdatePhysicalLayout readUpdatePhysicalReference readUpdatePhysicalSQL readUpdatePhysicalSettings readUpdatePreparationSet",
+	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalCandidate": "readUpdatePostgresStopState",
+	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalSQL":       "readUpdateFinalSQL",
+	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalReference": "currentUpdateReference",
 
 	"update_recovery_source_linux.go:(*updateCommandScope).readUpdateRecoverySource":          "withCommandRead withUpdateOperation",
 	"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource":    "observeUpdateStoppedProcesses readMaintenanceFence readUpdatePreparationSet readUpdateTerminal",
@@ -910,6 +918,7 @@ var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\
 const leaseWaitUpdateContextFile = "update_context_linux.go"
 const leaseWaitPhysicalFile = "update_physical_read_linux.go"
 const leaseWaitPhysicalSession = "disposal := updateDisposalSession{ctx: ctx, store: *store, parent: parent, prep: prep}"
+const leaseWaitPhysicalTicketReader = "(&updateCopySession{ctx: ctx, dir: parent}).readCopyMember(updateMoveTicketName, updateStoreMaxBytes, nil)"
 const updatePrivatePGOriginSite = updatePrivatePGOriginFile + ":" + updatePrivatePGOriginOwner
 const updateMigrationAttemptSite = updateMigrationAttemptFile + ":" + updateMigrationAttemptOwner
 const updateMigrationReadSite = updateMigrationAttemptFile + ":(updateStore).checkUpdateMigrationStart"
@@ -2747,6 +2756,7 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		"update_target_linux.go:withUpdateTargetPostgres:reader":                  "checkpointContextReader{ctx: ctx, reader: f}",
 		"update_recovery_source_linux.go:readUpdateRecoverySource:held":           "d := updateDisposalSession{ctx: ctx, store: *s.store, parent: parent, prep: prep}",
 		leaseWaitPhysicalFile + ":observeCommandPhysical:held":                    leaseWaitPhysicalSession,
+		"update_ticket_linux.go:readPhysicalUpdateMoveTicket:reader":              leaseWaitPhysicalTicketReader,
 		"update_recovery_source_linux.go:observeUpdateRecoveryCommitted:ticket":   "c := updateCopySession{ctx: d.ctx, dir: d.parent}",
 		"update_recovery_source_linux.go:compareUpdateRecoveryWitness:reader":     "c := updateCopySession{ctx: ctx, store: d.store, dir: copyDir, key: updateTxnKey{operation: p.OperationID}}",
 		"update_recovery_source_linux.go:compareUpdateRecoveryWitness:comparison": "c.compareCopyTree(inventory, true)",
@@ -3963,6 +3973,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_disposal_records_detached", "update_store.go", "readUpdateDisposalRecord(ctx, filepath.Join(pinned,", "readUpdateDisposalRecord(context.Background(), filepath.Join(pinned,", "lease_wait_live:update_store.go:(updateStore).readUpdateDisposalRecords"},
 		{"update_disposal_context_detached", "update_dispose_linux.go", "updateDisposalSession{ctx: ctx,", "updateDisposalSession{ctx: context.Background(),", "lease_wait_carry"},
 		{"update_physical_session_detached", leaseWaitPhysicalFile, leaseWaitPhysicalSession, strings.Replace(leaseWaitPhysicalSession, "ctx: ctx", "ctx: context.Background()", 1), "lease_wait_scope:" + leaseWaitPhysicalFile + ":observeCommandPhysical:held"},
+		{"update_physical_ticket_reader_detached", "update_ticket_linux.go", leaseWaitPhysicalTicketReader, strings.Replace(leaseWaitPhysicalTicketReader, "ctx: ctx", "ctx: context.Background()", 1), "lease_wait_scope:update_ticket_linux.go:readPhysicalUpdateMoveTicket:reader"},
 		{"update_disposal_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).proveDisposalSource"},
 		{"update_disposal_ticket_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{control: source.control})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{control: source.control})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).recheckDisposalSource"},
 		{"update_remainder_socket_detached", leaseWaitRemainderFile, "reapUpdatePGStopEntries(d.ctx,", "reapUpdatePGStopEntries(nil,", "lease_wait_live:" + leaseWaitRemainderSite},
@@ -4029,7 +4040,10 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_ticket_custody_final_sql_detached", "update_custody_linux.go", "s.readUpdateFinalSQL(ctx, key,", "s.readUpdateFinalSQL(context.Background(), key,", "lease_wait_live:update_custody_linux.go:(updateStore).settleUpdateCustody"},
 		{"update_ticket_custody_settlement_detached", "update_custody_linux.go", "s.readUpdateTicketProgress(ctx, prep)", "s.readUpdateTicketProgress(context.Background(), prep)", "lease_wait_live:update_custody_linux.go:(updateStore).settleUpdateCustody"},
 		{"update_target_start_detached", "update_postgres_linux.go", "s.withUpdateTargetPostgres(ctx, start.intent", "s.withUpdateTargetPostgres(context.Background(), start.intent", "lease_wait_live:update_postgres_linux.go:(updateStore).checkUpdatePGCopy"},
-		{"update_target_stop_detached", "update_pgstop_linux.go", "s.withUpdateTargetPostgres(ctx, permits[", "s.withUpdateTargetPostgres(context.Background(), permits[", "lease_wait_live:update_pgstop_linux.go:(updateStore).readStoppedUpdatePostgres"},
+		{"update_target_stop_state_detached", "update_pgstop_linux.go", "s.readUpdatePostgresStopState(ctx, permits[", "s.readUpdatePostgresStopState(context.Background(), permits[", "lease_wait_live:update_pgstop_linux.go:(updateStore).readStoppedUpdatePostgres"},
+		{"update_target_stop_detached", "update_pgstop_linux.go", "s.withUpdateTargetPostgres(ctx, intent, false,", "s.withUpdateTargetPostgres(context.Background(), intent, false,", "lease_wait_live:update_pgstop_linux.go:(updateStore).readUpdatePostgresStopState"},
+		{"update_target_stop_control_detached", "update_pgstop_linux.go", "target.readUpdatePGControl(ctx,", "target.readUpdatePGControl(context.Background(),", "lease_wait_live:update_pgstop_linux.go:(updateStore).readUpdatePostgresStopState"},
+		{"update_target_stop_hold_detached", "update_pgstop_linux.go", "!sameUpdatePGDir(data, dataPath) || !updateProcessHolds(ctx, s)", "!sameUpdatePGDir(data, dataPath) || !updateProcessHolds(context.Background(), s)", "lease_wait_live:update_pgstop_linux.go:(updateStore).readUpdatePostgresStopState"},
 		{"update_target_ticket_detached", "update_ticket_linux.go", "s.withUpdateTargetPostgres(ctx, intent", "s.withUpdateTargetPostgres(context.Background(), intent", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicketData"},
 		{"update_target_digest_detached", "update_target_linux.go", "checkpointContextReader{ctx: ctx, reader: f}", "checkpointContextReader{ctx: context.Background(), reader: f}", "lease_wait_scope:update_target_linux.go:withUpdateTargetPostgres:reader"},
 		{"update_target_command_detached", "update_target_linux.go", "s.withCommandRead(ctx,", "s.withCommandRead(context.Background(),", "lease_wait_live:update_target_linux.go:(*updateCommandScope).useCommandTarget"},

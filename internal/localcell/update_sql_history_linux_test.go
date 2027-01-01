@@ -190,6 +190,40 @@ func TestUpdateFinalSQLRereadsSettledLeaf(t *testing.T) {
 	}
 }
 
+func TestUpdateFinalSQLDirectorySyncEndsHold(t *testing.T) {
+	for _, presence := range []string{"absent", "present"} {
+		t.Run(presence, func(t *testing.T) {
+			s, _, key, target := updateSQLStoreFixture(t)
+			live := func() bool { return true }
+			updateHoldCheck(t, s.publishUpdateSQL(t.Context(), key, target, live))
+			final := updateSQLStoreFinal(t, target)
+			if presence == "present" {
+				updateHoldCheck(t, s.publishUpdateSQL(t.Context(), key, final, live))
+			}
+			dir := filepath.Dir(updateSQLHistoryPath(s, key, final.Start.Attempt))
+			before := updateHoldTree(t, s.cell)
+			original := syncFile
+			t.Cleanup(func() { syncFile = original })
+			syncs := 0
+			syncFile = func(f *os.File) error {
+				if !sameUpdatePGDir(f, dir) {
+					return original(f)
+				}
+				syncs++
+				return errors.New("operation directory sync failed")
+			}
+			if got, err := s.readUpdateFinalSQL(t.Context(), key, final.Start.Attempt); err != errUpdateStoreRecord || got != (update.SQLEvidence{}) || syncs != 1 {
+				t.Fatal("historical reader accepted an unsettled operation directory")
+			}
+			syncFile = original
+			if s.checkUpdateStore(t.Context()) {
+				t.Fatal("failed operation directory sync left the hold usable")
+			}
+			updateHoldUnchanged(t, s.cell, before)
+		})
+	}
+}
+
 func TestUpdateSQLRecordMarkerAndPrincipals(t *testing.T) {
 	type evidenceMember struct {
 		name string

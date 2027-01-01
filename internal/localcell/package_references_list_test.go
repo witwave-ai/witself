@@ -139,6 +139,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*Cell).readUpdateOpening (*updateCommandScope).normalizeCommandOpening (*updateCommandScope).settleCommandOpening updateOpeningObservation updateOpeningReceipts
 (*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical
 (*updateCommandScope).readCommandSwitch (updateStore).readCommandSwitchPreparation commandSwitch updateSwitchLater
+(updateStore).readPhysicalUpdateMoveTicket (updateStore).readUpdatePostgresStopState
 (*startingUpdateHold).RevalidateInstallation (*startingUpdateHold).RevalidateHostSession (updateStore).checkStartingHold
 (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 WithUpdateOperation updateOperation
@@ -1171,11 +1172,17 @@ update_plan.go
 	(updateStore).updatePreparationRecordBytes (updateStore).updatePreparationRecords
 	decodeUpdatePlan (updatePlan).updatePlanBytes
 update_physical_read_linux.go
-	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os
-	(*updateCommandScope).observeCommandPhysical (*Cell).readUpdateOpening x2 (*Cell).settleUpdateProgress (*updateDisposalSession).projectUpdateDisposal (updateStore).readUpdateAttemptsWith (updateStore).updatePrivatePGOrigin (updateStore).withUpdateOperation updateTxnScan
+	import context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os
+	(*updateCommandScope).observeCommandPhysical (*Cell).readUpdateOpening x2 (*Cell).settleUpdateProgress (*updateDisposalSession).disposalHeld (*updateDisposalSession).projectUpdateDisposal (updateStore).readUpdateAttemptsWith (updateStore).updatePrivatePGOrigin (updateStore).withUpdateOperation updateTxnScan
 	(*updateCommandScope).readClosedUpdateDirection (*Cell).settleUpdateProgress (updateStore).readUpdatePreparationSet readUpdateTerminal updateOpeningObservation
 	(*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical (*updateCommandScope).withCommandRead
 	(*updateDisposalSession).readUpdatePhysicalTerminal readUpdateTerminal statUpdateDisposal
+	(*updateDisposalSession).readUpdatePhysicalData (*updateDisposalSession).disposalHeld (updateStore).readPhysicalUpdateMoveTicket (updateStore).readUpdatePreparationSet
+	(*updateDisposalSession).readUpdatePhysicalLayout (*updateDisposalSession).disposalHeld (*updateDisposalSession).observeUpdateRecoverySource
+	(*updateDisposalSession).readUpdatePhysicalCandidate (updateStore).readUpdatePostgresStopState openUpdatePGDir statUpdateDisposal
+	(*updateDisposalSession).readUpdatePhysicalSQL (*updateDisposalSession).disposalHeld (updateStore).readUpdateFinalSQL updateTicketSQLTargetMatches
+	(*updateDisposalSession).readUpdatePhysicalSettings openUpdateLandDir readUpdateCustody
+	(*updateDisposalSession).readUpdatePhysicalReference (*updateDisposalSession).disposalHeld (updateStore).currentUpdateReference
 	updatePhysicalPrograms updatePGPermitRole
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
@@ -1220,7 +1227,8 @@ update_pgstop_linux.go
 	import context errors golang.org/x/sys/unix io os path/filepath slices strconv strings
 	(updateStore).finishUpdatePGStop (updatePGDeparture).checkUpdatePGDepartureFinal updateProcessHolds
 	(updateStore).stopUpdatePostgres updateExitFinalCheck
-	(updateStore).readStoppedUpdatePostgres (*Cell).readUpdatePGControl (updateStore).withUpdateTargetPostgres openUpdatePGDir x4 updatePGStopEntry x3 updateProcessHolds
+	(updateStore).readStoppedUpdatePostgres (updateStore).readUpdatePostgresStopState openUpdatePGDir x3 updatePGStopEntry x3
+	(updateStore).readUpdatePostgresStopState (*Cell).readUpdatePGControl (updateStore).withUpdateTargetPostgres openUpdatePGDir updateProcessHolds
 	(updateStore).reapUpdatePGStopEntries golang.org/x/sys/unix.Unlinkat updateProcessHolds x2
 	updatePGStopEntry golang.org/x/sys/unix.Openat
 update_prefix_linux.go
@@ -1434,12 +1442,14 @@ update_ticket_linux.go
 	import context encoding/hex errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path/filepath reflect slices strconv
 	(updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).withUpdateOperation updateProcessHolds x2
 	(updateStore).prepareUpdateMoveTicketAt (*Cell).updateProgressFenceAllows (updateLanding).observeUpdateLand (updateStore).checkExistingUpdateMoveTicket (updateStore).proveUpdateTicket (updateStore).saveUpdatePrivateRecord digestUpdateLandTree x3 github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket openUpdateLandDir x2 openUpdateLandParents readUpdateLandOldControl readUpdateStoreBytes updateProcessHolds
-	(updateStore).checkExistingUpdateMoveTicket (updateStore).readUpdateTicketProgress updateTicketWitnessMatches
+	(updateStore).checkExistingUpdateMoveTicket (updateStore).readUpdateTicketProgress
+	(updateStore).readPhysicalUpdateMoveTicket (*updateCopySession).readCopyMember github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket
 	(updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData (updateStore).readUpdateFinalSQL (updateStore).readUpdateTicketProgress readUpdateCustody readUpdatePermits updateProcessHolds updateTicketSQLTargetMatches x2 walkUpdateTree
 	(updateStore).readUpdateTicketProgress (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).readUpdatePreparationSet checkUpdateTicketProgress
 	checkUpdateTicketProgress updateTxnScan
 	(*updateCopySession).readUpdateTicketInventory (*updateCopySession).readCopyInventory updateTicketWitnessMatches
 	(updateStore).proveUpdateTicketData (*Cell).verifyUpdateTicketCold (*updateCopySession).compareCopyTree (*updateCopySession).readUpdateTicketInventory (updateStore).withUpdateTargetPostgres digestUpdateLandTree os.MkdirAll os.MkdirTemp os.Remove os.WriteFile readUpdateLandOldControl
+	checkUpdateMoveTicketEvidence updateTicketWitnessMatches
 	readUpdateLandOldControl (*updateCopySession).readCopyMember
 update_terminal.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update os time

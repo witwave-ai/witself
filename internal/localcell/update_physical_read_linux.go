@@ -2,6 +2,7 @@ package localcell
 
 import (
 	"context"
+	"errors"
 	"os"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
@@ -70,15 +71,17 @@ func (s *updateCommandScope) observeCommandPhysical(ctx context.Context, subject
 			}
 			forward := selection == update.NextCommit
 			attempts, err := store.readUpdateAttemptsWith(ctx, opening.subject, progress, forward, census)
-			if err != nil {
-				if physical.Cause == nil {
-					physical.Cause = err
+			if err == nil {
+				facts.Programs = updatePhysicalPrograms(attempts)
+				if forward && facts.Programs == update.NextPrivatePG {
+					facts.PGLaunchedHere, _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, nil)
 				}
-				return nil
+			} else if physical.Cause == nil {
+				physical.Cause = err
 			}
-			facts.Programs = updatePhysicalPrograms(attempts)
-			if forward && facts.Programs == update.NextPrivatePG {
-				facts.PGLaunchedHere, _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, nil)
+			disposal.readUpdatePhysicalData(ctx, progress, scan, forward, attempts.lastPG.Intent, &physical)
+			if !disposal.disposalHeld() {
+				return errUpdateStoreScope
 			}
 			return nil
 		})
@@ -94,6 +97,183 @@ func (s *updateCommandScope) observeCommandPhysical(ctx context.Context, subject
 		return port.Physical{}, errUpdatePartialState
 	}
 	return physical, nil
+}
+
+func (d *updateDisposalSession) readUpdatePhysicalData(ctx context.Context, seen updateProgressObservation, scan updateTxnScanResult, forward bool, lastPG updatePermitIntent, physical *port.Physical) {
+	f := &physical.Facts
+	cause := func(err error) {
+		if physical.Cause == nil {
+			physical.Cause = err
+		}
+	}
+	var ticket updatePhysicalTicket
+	var plan updatePlan
+	var err error
+	if forward {
+		ticket, err = d.store.readPhysicalUpdateMoveTicket(ctx, d.parent, seen, scan.head)
+		switch {
+		case err == nil:
+			f.Ticket = update.NextExact
+		case errors.Is(err, os.ErrNotExist):
+			f.Ticket = update.NextAbsent
+		default:
+			cause(err)
+			if !d.disposalHeld() || ctx.Err() != nil {
+				return
+			}
+			f.Ticket, f.Layout = update.NextOther, update.NextOtherLayout
+		}
+	}
+	if f.Layout == "" {
+		_, plan, err = d.store.readUpdatePreparationSet(ctx, d.store.cell.path("journal", "updates", d.prep.OperationID))
+		if err == nil {
+			f.Layout, err = d.readUpdatePhysicalLayout(ctx, plan.updatePlanIntent(d.prep), scan.head, forward, ticket.digest)
+			if f.Layout == update.NextOtherLayout && err == errUpdateTicketUnreadable && f.Ticket == update.NextExact {
+				f.Ticket = update.NextOther
+			}
+		}
+		cause(err)
+	}
+	if f.Layout == "" {
+		return
+	}
+	exact := f.Ticket == update.NextExact
+	f.Candidate, err = d.readUpdatePhysicalCandidate(ctx, f.Layout, forward, exact, lastPG)
+	cause(err)
+	switch {
+	case !forward:
+		// This update publishes no manifest before landing. Held store
+		// checks read the manifest as the current image of the same owner.
+		f.Manifest = update.NextOriginal
+		f.Reference, f.ReferenceDurable, err = d.readUpdatePhysicalReference(ctx, plan, scan.head.revision == 18)
+		cause(err)
+	case f.Layout != update.NextOtherLayout:
+		f.SQL, err = d.readUpdatePhysicalSQL(ctx, seen, lastPG, exact)
+		cause(err)
+		f.Settings, err = d.readUpdatePhysicalSettings(ctx)
+		cause(err)
+	}
+}
+
+func (d *updateDisposalSession) readUpdatePhysicalLayout(ctx context.Context, intent updateTxnIntent, head updateTxnLink, forward bool, digest string) (update.NextLayout, error) {
+	selection := updateTxnSourceSelected
+	if forward {
+		selection = updateTxnCommitSelected
+	}
+	op := updateRecoveryOperation{prep: d.prep, intent: intent, head: head, selection: selection}
+	seen, err := d.observeUpdateRecoverySource(op, "", digest, false)
+	switch err {
+	case errUpdateLandIdentity, errUpdateDisposalSource, errUpdateLandOldControlDiffers, errUpdateTicketUnreadable:
+		if d.disposalHeld() && ctx.Err() == nil {
+			return update.NextOtherLayout, err
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case !forward && seen.location == updateRecoveryAtRoot, seen.location == updateRecoveryAtRoot && seen.candidate == updateRecoveryAtCopy:
+		return update.NextSourceLayout, nil
+	case seen.location == updateRecoveryAtSource && seen.candidate == updateRecoveryAtCopy:
+		return update.NextFirstMove, nil
+	case seen.location == updateRecoveryAtSource && seen.candidate == updateRecoveryAtRoot:
+		return update.NextSecondMove, nil
+	}
+	return "", errUpdateLandIdentity
+}
+
+func (d *updateDisposalSession) readUpdatePhysicalCandidate(ctx context.Context, layout update.NextLayout, forward, exact bool, lastPG updatePermitIntent) (update.NextCandidate, error) {
+	switch {
+	case !forward || layout == update.NextOtherLayout:
+		name := "copy/pg"
+		if !forward {
+			name = "copy"
+		}
+		st, err := statUpdateDisposal(d.parent, name)
+		if err != nil {
+			return "", err
+		}
+		if st.Ino == 0 {
+			return update.NextNoCandidate, nil
+		}
+		return update.NextPartial, nil
+	case layout == update.NextSecondMove:
+		return update.NextNoCandidate, nil
+	case exact:
+		return update.NextClean, nil
+	case lastPG.Attempt == "":
+		return "", nil
+	}
+	data, err := openUpdatePGDir(int(d.parent.Fd()), "copy/pg")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = data.Close() }()
+	path := d.store.cell.path("journal", "updates", d.prep.OperationID, "copy", "pg")
+	switch d.store.readUpdatePostgresStopState(ctx, lastPG, data, path) {
+	case updatePGStopClean:
+		return update.NextClean, nil
+	case updatePGStopDirty:
+		return update.NextDirty, nil
+	}
+	return "", errUpdatePGControl
+}
+
+func (d *updateDisposalSession) readUpdatePhysicalSQL(ctx context.Context, seen updateProgressObservation, lastPG updatePermitIntent, exact bool) (update.NextProof, error) {
+	switch {
+	case exact:
+		return update.NextExact, nil
+	case lastPG.Attempt == "":
+		return 0, nil
+	}
+	key := updateTxnKey{d.store.scope.InstallationID, d.prep.OperationID, d.prep.Initial.Counter}
+	record, err := d.store.readUpdateFinalSQL(ctx, key, lastPG.Attempt)
+	switch {
+	case err == nil && updateTicketSQLTargetMatches(seen, record.Previous):
+		return update.NextExact, nil
+	case errors.Is(err, os.ErrNotExist):
+		return update.NextAbsent, nil
+	case !d.disposalHeld() || ctx.Err() != nil:
+		return 0, err
+	case err == nil:
+		err = errUpdateTicketEvidence
+	}
+	return update.NextOther, err
+}
+
+func (d *updateDisposalSession) readUpdatePhysicalSettings(ctx context.Context) (update.NextProof, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	copyDir, err := openUpdateLandDir(d.parent, "copy")
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = copyDir.Close() }()
+	if absent, err := readUpdateCustody(d.parent, copyDir); err != nil {
+		return 0, err
+	} else if absent {
+		return update.NextExact, nil
+	}
+	return update.NextPending, nil
+}
+
+func (d *updateDisposalSession) readUpdatePhysicalReference(ctx context.Context, plan updatePlan, required bool) (update.NextVersion, update.NextProof, error) {
+	ref, err := d.store.currentUpdateReference(ctx, plan.updateReferenceSource(), &d.prep, required)
+	switch err {
+	case nil:
+		if ref.Data == d.prep.Data {
+			return update.NextResult, update.NextPending, nil
+		}
+		return update.NextOriginal, update.NextExact, nil
+	case errUpdateHistoryMissing:
+		return update.NextMissingVersion, update.NextPending, err
+	case errUpdateReferenceImage, errUpdateStoreRecord:
+		if d.disposalHeld() && ctx.Err() == nil {
+			return update.NextOtherVersion, update.NextPending, err
+		}
+	}
+	return "", 0, err
 }
 
 func (s *updateCommandScope) readClosedUpdateDirection(ctx context.Context, opening updateOpeningObservation) (update.NextOperation, error) {

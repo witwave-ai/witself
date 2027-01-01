@@ -218,10 +218,33 @@ func (s updateStore) proveUpdateTicket(ctx context.Context, parent *os.File, pre
 
 func (s updateStore) checkExistingUpdateMoveTicket(ctx context.Context, prep updatePreparation, ticket update.MoveTicket, raw []byte) error {
 	_, seen, err := s.readUpdateTicketProgress(ctx, prep)
-	if err != nil || seen.progress.head.revision < 17 || !updateTicketWitnessMatches(seen, ticket.Witness) {
+	if err != nil {
 		return errUpdateTicketUnreadable
 	}
-	if seen.progress.head.revision == 18 && (seen.evidence[17].Landing == nil || seen.evidence[17].Landing.Ticket != update.Digest(raw)) {
+	return checkUpdateMoveTicketEvidence(seen, seen.progress.head, ticket, update.Digest(raw))
+}
+
+type updatePhysicalTicket struct {
+	ticket update.MoveTicket
+	digest string
+}
+
+func (s updateStore) readPhysicalUpdateMoveTicket(ctx context.Context, parent *os.File, seen updateProgressObservation, head updateTxnLink) (updatePhysicalTicket, error) {
+	raw, err := (&updateCopySession{ctx: ctx, dir: parent}).readCopyMember(updateMoveTicketName, updateStoreMaxBytes, nil)
+	if err != nil {
+		return updatePhysicalTicket{}, err
+	}
+	ticket, err := update.ReadMoveTicket(raw)
+	digest := update.Digest(raw)
+	if err != nil || checkUpdateMoveTicketEvidence(seen, head, ticket, digest) != nil {
+		return updatePhysicalTicket{}, errUpdateTicketUnreadable
+	}
+	return updatePhysicalTicket{ticket: ticket, digest: digest}, nil
+}
+
+func checkUpdateMoveTicketEvidence(seen updateProgressObservation, head updateTxnLink, ticket update.MoveTicket, digest string) error {
+	if head.revision < 17 || !updateTicketWitnessMatches(seen, ticket.Witness) ||
+		head.revision == 18 && (seen.evidence[17].Landing == nil || seen.evidence[17].Landing.Ticket != digest) {
 		return errUpdateTicketUnreadable
 	}
 	return nil

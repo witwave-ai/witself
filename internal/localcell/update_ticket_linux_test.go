@@ -1032,6 +1032,95 @@ func TestUpdateMoveTicketForeignRecord(t *testing.T) {
 	}
 }
 
+func TestUpdatePhysicalMoveTicketReadsCompleteEvidence(t *testing.T) {
+	f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+	f.progress(t, 16)
+	p := f.progressFixture(t)
+	seen16, err := p.observe(t)
+	updateHoldCheck(t, err)
+	f.progress(t, 17)
+	prior := f.ready(t)
+	seen17, err := p.observe(t)
+	updateHoldCheck(t, err)
+	original, err := prior.Canonical()
+	updateHoldCheck(t, err)
+	altered := prior
+	altered.Final.Digest = update.Digest([]byte("another final record"))
+	final, err := altered.Canonical()
+	updateHoldCheck(t, err)
+	altered = prior
+	altered.Witness = update.Digest([]byte("another copy witness"))
+	witness, err := altered.Canonical()
+	updateHoldCheck(t, err)
+	if seen16.progress.head.revision != 16 || seen17.progress.head.revision != 17 || !updateTicketWitnessMatches(seen16, prior.Witness) {
+		t.Fatal("fixture did not isolate the completed commitment bound")
+	}
+	read := func(t *testing.T, seen updateProgressObservation, raw []byte, want error) {
+		t.Helper()
+		before := updateHoldTree(t, f.store.cell)
+		afterUpdateTicketTestEffect(t, func(string) error {
+			t.Fatal("passive ticket reader attempted an effect")
+			return errUpdateTicketUnreadable
+		})
+		var got updatePhysicalTicket
+		err := f.store.withUpdateOperation(t.Context(), f.key, func(parent *os.File, _ updatePreparation) error {
+			var err error
+			got, err = f.store.readPhysicalUpdateMoveTicket(t.Context(), parent, seen, seen.progress.head)
+			return err
+		})
+		if want != nil {
+			if !errors.Is(err, want) || got != (updatePhysicalTicket{}) {
+				t.Fatalf("passive ticket reader returned usable evidence or the wrong error: %v", err)
+			}
+		} else if parsed, decodeErr := update.ReadMoveTicket(raw); err != nil || decodeErr != nil || got.ticket != parsed || got.digest != update.Digest(raw) {
+			t.Fatalf("passive ticket reader did not return the chosen bytes and their digest: %v", err)
+		}
+		updateHoldUnchanged(t, f.store.cell, before)
+	}
+	for _, row := range []struct {
+		name string
+		seen updateProgressObservation
+		raw  []byte
+		want error
+	}{
+		{"complete_16", seen16, original, errUpdateTicketUnreadable},
+		{"exact", seen17, original, nil},
+		{"different_final_before_18", seen17, final, nil},
+		{"witness", seen17, witness, errUpdateTicketUnreadable},
+		{"damaged", seen17, []byte("damaged"), errUpdateTicketUnreadable},
+		{"absent", seen17, nil, os.ErrNotExist},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if row.raw == nil {
+				updateHoldCheck(t, os.Remove(f.ticketPath()))
+			} else {
+				updateHoldCheck(t, os.WriteFile(f.ticketPath(), row.raw, 0o600))
+			}
+			read(t, row.seen, row.raw, row.want)
+		})
+	}
+	t.Run("unreadable", func(t *testing.T) {
+		updateHoldCheck(t, os.Symlink("missing", f.ticketPath()))
+		read(t, seen17, nil, errUpdateCopyInvalid)
+		updateHoldCheck(t, os.Remove(f.ticketPath()))
+	})
+	updateHoldCheck(t, os.WriteFile(f.ticketPath(), original, 0o600))
+	updateHoldCheck(t, f.land(t, prior, updateLandHooks{}))
+	f.progress(t, 18)
+	seen18, err := p.observe(t)
+	updateHoldCheck(t, err)
+	if seen18.progress.head.revision != 18 || seen18.evidence[17].Landing == nil {
+		t.Fatal("fixture did not complete landing evidence")
+	}
+	t.Run("complete_18", func(t *testing.T) {
+		read(t, seen18, original, nil)
+	})
+	t.Run("changed_after_18", func(t *testing.T) {
+		updateHoldCheck(t, os.WriteFile(f.ticketPath(), final, 0o600))
+		read(t, seen18, final, errUpdateTicketUnreadable)
+	})
+}
+
 func TestUpdateMoveTicketKeepsSyncedFile(t *testing.T) {
 	for _, row := range []struct {
 		name, effect, leaf string
