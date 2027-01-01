@@ -1628,6 +1628,31 @@ func TestUpdateWitnessFoundationGuard(t *testing.T) {
 	}
 }
 
+func TestUpdateTicketEvidenceFoundationGuard(t *testing.T) {
+	for _, row := range []struct{ name, receiver, reference string }{
+		{"readUpdateTicketProgress", "(updateStore) ", "s.readUpdateTicketProgress"},
+		{"checkUpdateTicketProgress", "", "checkUpdateTicketProgress"},
+		{"updateTicketSQLTargetMatches", "", "updateTicketSQLTargetMatches"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go":        "package localcell\nfunc maintenanceFixture() {}\n",
+				"update_ticket_linux.go": "package localcell\nfunc " + row.receiver + row.name + "() {}\n",
+				"shipped.go":             "package localcell\nfunc Start(s updateStore) { _ = " + row.reference + " }\n",
+			}
+			want := []string{"shipped.go: Start references update helper " + row.name}
+			if row.receiver != "" {
+				want = append(want, "shipped.go: Start selects update helper "+row.name)
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+					t.Fatalf("line ending %q: ticket evidence references = %v, want %v", ending, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateLandTreeFoundationGuard(t *testing.T) {
 	for _, name := range []string{"digestUpdateLandTree", "walkUpdateTree"} {
 		t.Run(name, func(t *testing.T) {

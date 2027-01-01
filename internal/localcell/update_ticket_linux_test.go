@@ -20,10 +20,11 @@ import (
 
 type updateTicketFixture struct {
 	updateCopyTestFixture
-	preparation updatePreparation
-	plan        updatePlan
-	target      update.SQLEvidence
-	gone        *updateAllGone
+	preparation                 updatePreparation
+	plan                        updatePlan
+	target                      update.SQLEvidence
+	witnessDigest, targetDigest string
+	gone                        *updateAllGone
 }
 
 func newUpdateTicketFixture(t *testing.T, cell *Cell, working uint64, version int) *updateTicketFixture {
@@ -35,10 +36,10 @@ func newUpdateTicketFixture(t *testing.T, cell *Cell, working uint64, version in
 		prep.Initial.Lineage, prep.Initial.Data = update.FirstReference(prep.Initial.Scope.InstallationID, prep.plan.SourceGeneration, prep.plan.SourceReceipt)
 	})
 	updateHoldCheck(t, copyFixture.store.copyUpdateCold(t.Context(), copyFixture.key, copyFixture.witness))
-	publishUpdateWitnessFixture(t, copyFixture)
+	witness := publishUpdateWitnessFixture(t, copyFixture)
 	prep, plan, err := copyFixture.store.readUpdatePreparationSet(t.Context(), filepath.Dir(copyFixture.copyDir))
 	updateHoldCheck(t, err)
-	f := &updateTicketFixture{updateCopyTestFixture: copyFixture, preparation: prep, plan: plan}
+	f := &updateTicketFixture{updateCopyTestFixture: copyFixture, preparation: prep, plan: plan, witnessDigest: update.Digest(witness)}
 	f.bind(t)
 	if cell == nil {
 		path := filepath.Join(f.candidate(), "base", "100")
@@ -65,6 +66,9 @@ func (f *updateTicketFixture) seedSQL(t *testing.T, start update.SQLStart, backe
 	}
 	f.permit(t, start, 1)
 	updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, f.target, func() bool { return true }))
+	raw, err := os.ReadFile(f.targetPath())
+	updateHoldCheck(t, err)
+	f.targetDigest = update.Digest(raw)
 	final := updateSQLStoreFinal(t, f.target)
 	updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, final, func() bool { return true }))
 }
@@ -123,7 +127,7 @@ func updateTicketTestNamespace(t *testing.T) string {
 	return namespace
 }
 
-func (f *updateTicketFixture) progress(t *testing.T, count int) {
+func (f *updateTicketFixture) progressFixture(t *testing.T) *updateProgressFixture {
 	t.Helper()
 	p := &updateProgressFixture{
 		updateStore: f.store, dir: filepath.Dir(f.copyDir), preparation: f.preparation,
@@ -134,12 +138,52 @@ func (f *updateTicketFixture) progress(t *testing.T, count int) {
 		p.events[i].subject = updateTxnSubject{f.plan.IntentID, f.key, f.preparation.updateTxnOwner()}
 		p.events[i].proof = ""
 	}
-	if len(updateLogObserve(t, p.cell).lines) == 0 {
+	return p
+}
+
+func (f *updateTicketFixture) progress(t *testing.T, count int) {
+	t.Helper()
+	f.progressWithDigest(t, count, 0, "")
+}
+
+func (f *updateTicketFixture) progressWithDigest(t *testing.T, count, override int, digest string) {
+	t.Helper()
+	p := f.progressFixture(t)
+	start := len(updateLogObserve(t, p.cell).lines)
+	if start == 0 {
 		updateHoldCheck(t, os.Remove(p.cell.path("journal", "maintenance.json")))
 	}
-	for event := len(updateLogObserve(t, p.cell).lines); event < count; event++ {
-		updateHoldCheck(t, p.append(t, p.events[event], progressTestLine(p.events[event])))
+	for i := start; i < count; i++ {
+		event := p.events[i]
+		line := progressTestLine(event)
+		var proofDigest string
+		switch i + 1 {
+		case override:
+			proofDigest = digest
+		case 10:
+			proofDigest = f.witnessDigest
+		case 16:
+			proofDigest = f.targetDigest
+		case 18:
+			raw, err := os.ReadFile(f.ticketPath())
+			updateHoldCheck(t, err)
+			proofDigest = update.Digest(raw)
+		default:
+			updateHoldCheck(t, p.append(t, event, line))
+			continue
+		}
+		if !update.ValidDigest(proofDigest) {
+			t.Fatalf("fixture evidence for event %d has no valid digest", i+1)
+		}
+		kind, body := updateTicketProgressBody(event.link.revision, proofDigest)
+		updateHoldCheck(t, p.appendUpdateProgress(t.Context(), event, line, kind, body, updateFenceAcknowledgment{}))
 	}
+}
+
+func updateTicketProgressBody(revision uint64, digest string) (string, []byte) {
+	kind, body := progressTestBody(revision)
+	placeholder := map[uint64]string{10: "a", 16: "d", 18: "b"}[revision]
+	return kind, bytes.Replace(body, []byte(strings.Repeat(placeholder, 64)), []byte(digest), 1)
 }
 
 func (f *updateTicketFixture) candidate() string { return filepath.Join(f.copyDir, "pg") }
@@ -152,6 +196,10 @@ func (f *updateTicketFixture) ticketPath() string {
 
 func (f *updateTicketFixture) finalPath() string {
 	return filepath.Join(filepath.Dir(f.copyDir), "sql-final-"+f.target.Start.Attempt+".json")
+}
+
+func (f *updateTicketFixture) targetPath() string {
+	return filepath.Join(filepath.Dir(f.copyDir), updateSQLTargetName)
 }
 
 func (f *updateTicketFixture) missing(t *testing.T) {
@@ -202,10 +250,7 @@ func TestUpdateMoveTicketProofs(t *testing.T) {
 	t.Run("committed_event", func(t *testing.T) {
 		f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 		f.progress(t, 16)
-		if ticket, err := f.prepare(t); err == nil || ticket != (update.MoveTicket{}) {
-			t.Fatal("an intent without durable event 17 acquired a move ticket")
-		}
-		f.missing(t)
+		f.refuseProof(t, errUpdateTicketUnreadable)
 		f.progress(t, 17)
 		f.ready(t)
 	})
@@ -213,10 +258,20 @@ func TestUpdateMoveTicketProofs(t *testing.T) {
 		f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 		f.progress(t, 17)
 		updateHoldCheck(t, os.Remove(filepath.Join(filepath.Dir(f.copyDir), updateProgressName("proof", 17))))
-		if ticket, err := f.prepare(t); !errors.Is(err, errUpdateTicketUnreadable) || ticket != (update.MoveTicket{}) {
-			t.Fatalf("commit journal bytes without their proof acquired a move ticket: %v", err)
+		f.refuseProof(t, errUpdateTicketUnreadable)
+	})
+	t.Run("wrong_system", func(t *testing.T) {
+		f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+		target := f.target
+		target.Reading.System = "9876"
+		final := updateSQLStoreFinal(t, target)
+		writeUpdateTicketEvidence(t, f.targetPath(), target)
+		writeUpdateTicketEvidence(t, f.finalPath(), final)
+		f.progressWithDigest(t, 17, 16, final.Previous)
+		if got, err := f.store.readUpdateFinalSQL(t.Context(), f.key, f.target.Start.Attempt); err != nil || got != final {
+			t.Fatalf("wrong-system fixture did not establish its exact final: %v", err)
 		}
-		f.missing(t)
+		f.refuseProof(t, errUpdateTicketUnreadable)
 	})
 	for _, row := range []struct {
 		name string
@@ -245,18 +300,12 @@ func TestUpdateMoveTicketProofs(t *testing.T) {
 			final.Previous = strings.Repeat("d", 64)
 			writeUpdateTicketEvidence(t, f.finalPath(), final)
 		}},
-		{"wrong_system", errUpdateTicketUnreadable, func(t *testing.T, f *updateTicketFixture) {
-			target := f.target
-			target.Reading.System = "9876"
-			writeUpdateTicketEvidence(t, filepath.Join(filepath.Dir(f.copyDir), updateSQLTargetName), target)
-			writeUpdateTicketEvidence(t, f.finalPath(), updateSQLStoreFinal(t, target))
-		}},
 		{"wrong_marker", errUpdateTicketUnreadable, func(t *testing.T, f *updateTicketFixture) {
 			foreign := f.permitScope()
 			foreign.Generation++
 			target := f.target
 			target.Reading.Marker = updateSQLMarker(foreign)
-			writeUpdateTicketEvidence(t, filepath.Join(filepath.Dir(f.copyDir), updateSQLTargetName), target)
+			writeUpdateTicketEvidence(t, f.targetPath(), target)
 			writeUpdateTicketEvidence(t, f.finalPath(), updateSQLStoreFinal(t, target))
 		}},
 		{"different_candidate", errUpdateTicketUnreadable, func(t *testing.T, f *updateTicketFixture) {
@@ -282,12 +331,118 @@ func TestUpdateMoveTicketProofs(t *testing.T) {
 			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 			f.progress(t, 17)
 			row.edit(t, f)
-			ticket, err := f.prepare(t)
-			if !errors.Is(err, row.want) || ticket != (update.MoveTicket{}) {
-				t.Fatalf("ticket proof returned %v, want %v", err, row.want)
-			}
-			f.missing(t)
+			f.refuseProof(t, row.want)
 		})
+	}
+}
+
+func (f *updateTicketFixture) refuseProof(t *testing.T, want error) {
+	t.Helper()
+	before := updateHoldTree(t, f.store.cell)
+	ticket, err := f.prepare(t)
+	if err != want || ticket != (update.MoveTicket{}) {
+		t.Fatalf("ticket proof returned %v, want %v", err, want)
+	}
+	f.missing(t)
+	updateHoldUnchanged(t, f.store.cell, before)
+}
+
+func TestUpdateMoveTicketSQLPredecessor(t *testing.T) {
+	for _, name := range []string{"different_target_with_final", "different_target_without_final", "missing_target_without_final", "unproved_target_without_final"} {
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			if name != "different_target_with_final" {
+				updateHoldCheck(t, os.Remove(f.finalPath()))
+				if _, err := f.store.readUpdateFinalSQL(t.Context(), f.key, f.target.Start.Attempt); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("fixture did not establish absent last final: %v", err)
+				}
+			}
+			switch name {
+			case "missing_target_without_final":
+				updateHoldCheck(t, os.Remove(f.targetPath()))
+			case "unproved_target_without_final":
+				target := f.target
+				foreign := f.permitScope()
+				foreign.Generation++
+				target.Reading.Marker = updateSQLMarker(foreign)
+				writeUpdateTicketEvidence(t, f.targetPath(), target)
+				if _, err := f.store.readUpdateSQL(t.Context(), f.key, update.SQLStart{}, false); err != errUpdateStoreRecord {
+					t.Fatalf("fixture did not establish unproved target: %v", err)
+				}
+			default:
+				target := f.target
+				target.Reading.ProofOID++
+				writeUpdateTicketEvidence(t, f.targetPath(), target)
+				if name == "different_target_with_final" {
+					final := updateSQLStoreFinal(t, target)
+					writeUpdateTicketEvidence(t, f.finalPath(), final)
+					if got, err := f.store.readUpdateFinalSQL(t.Context(), f.key, f.target.Start.Attempt); err != nil || got != final {
+						t.Fatalf("ordinary reader refused the internally consistent substituted pair: %v", err)
+					}
+				} else if got, err := f.store.readUpdateSQL(t.Context(), f.key, update.SQLStart{}, false); err != nil || got != target {
+					t.Fatalf("ordinary reader refused the substituted target: %v", err)
+				}
+			}
+			f.refuseProof(t, errUpdateTicketUnreadable)
+		})
+	}
+}
+
+func TestUpdateMoveTicketSQLTargetComparison(t *testing.T) {
+	f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+	f.progress(t, 17)
+	seen, err := f.progressFixture(t).observe(t)
+	updateHoldCheck(t, err)
+	raw, err := os.ReadFile(f.targetPath())
+	updateHoldCheck(t, err)
+	digest := update.Digest(raw)
+	if !updateTicketSQLTargetMatches(seen, digest) {
+		t.Fatal("ticket comparison refused the target digest from complete 16")
+	}
+	t.Run("different_digest", func(t *testing.T) {
+		if updateTicketSQLTargetMatches(seen, update.Digest([]byte("another target"))) {
+			t.Fatal("ticket comparison accepted a target digest different from complete 16")
+		}
+	})
+	t.Run("missing_body", func(t *testing.T) {
+		withoutBody := seen
+		bodies := *seen.evidence
+		bodies[15].Health = nil
+		withoutBody.evidence = &bodies
+		if updateTicketSQLTargetMatches(withoutBody, digest) {
+			t.Fatal("ticket comparison accepted a target digest without the health body")
+		}
+	})
+}
+
+func TestUpdateMoveTicketReadsSQLTargetOnce(t *testing.T) {
+	f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+	f.progress(t, 17)
+	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, unix.Close(fd)) })
+	// Close events keep successive opens from coalescing in the queue.
+	_, err = unix.InotifyAddWatch(fd, f.targetPath(), unix.IN_OPEN|unix.IN_CLOSE_NOWRITE)
+	updateHoldCheck(t, err)
+	f.ready(t)
+	var opens int
+	var events [1024]byte
+	for {
+		n, err := unix.Read(fd, events[:])
+		if errors.Is(err, unix.EAGAIN) {
+			break
+		}
+		updateHoldCheck(t, err)
+		for at := 0; at+unix.SizeofInotifyEvent <= n; {
+			if binary.NativeEndian.Uint32(events[at+4:])&unix.IN_OPEN != 0 {
+				opens++
+			}
+			at += unix.SizeofInotifyEvent + int(binary.NativeEndian.Uint32(events[at+12:]))
+		}
+	}
+	if opens != 1 {
+		t.Fatalf("ticket proof opened the SQL target %d times, want exactly once", opens)
 	}
 }
 
@@ -337,10 +492,7 @@ func TestUpdateMoveTicketLatestAttempt(t *testing.T) {
 			_, err = f.store.writeUpdatePermit(t.Context(), intent, updatePermitBinding{updateProgressDigest(updatePermitTestJSON(t, intent)), 60, boot + ":22"})
 			updateHoldCheck(t, err)
 			f.depart(t)
-			if ticket, err := f.prepare(t); !errors.Is(err, errUpdateTicketEvidence) || ticket != (update.MoveTicket{}) {
-				t.Fatalf("earlier final evidence substituted for the last launch: %v", err)
-			}
-			f.missing(t)
+			f.refuseProof(t, errUpdateTicketEvidence)
 			updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, late, func() bool { return true }))
 			updateHoldCheck(t, os.WriteFile(filepath.Join(filepath.Dir(f.copyDir), "sql-final-"+earlier.Start.Attempt+".json"), []byte("{}"), 0o600))
 			f.ready(t)

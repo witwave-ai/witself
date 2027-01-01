@@ -225,6 +225,7 @@ func TestRemoveDuringUpdateMove(t *testing.T) {
 					Version: 1, Generation: 2, Root: r.Root, InstallationID: r.InstallationID, OperationID: "update-1", Lineage: "lineage",
 					OldMove: update.DataMove{From: "pg", To: "source/pg"}, NewMove: update.DataMove{From: "copy/pg", To: "pg"},
 					OldData: "old", NewData: "new", OldInventory: strings.Repeat("a", 64), NewInventory: strings.Repeat("b", 64),
+					OldControl: strings.Repeat("c", 64), OldState: update.MoveSourceExact,
 					Target: update.ManifestTuple{PostgreSQLVersion: "16.1", ServerVersion: "1.2.3", WorkerVersion: "1.2.3"},
 				}
 				raw, err := ticket.Canonical()

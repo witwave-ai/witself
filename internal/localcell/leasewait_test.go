@@ -206,6 +206,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).publishUpdateManifest", "(updateStore).publishUpdateReference", "(updateStore).readUpdateLandingNames",
 	"(updateStore).writeUpdateStoreRecord", "(updateStore).ensureUpdateStoreRecord", "(updateStore).readUpdatePreparationSet", "(updateStore).observeUpdatePreparation", "(*updateStore).publishUpdatePreparation",
 	"(updateStore).prepareUpdateMoveTicket", "(updateStore).prepareUpdateMoveTicketAt", "(updateStore).proveUpdateTicket", "(updateStore).proveUpdateTicketData",
+	"(updateStore).readUpdateTicketProgress",
 	"(*Cell).verifyUpdateTicketCold",
 	"(updateStore).recordUpdateAbort", "(updateStore).readUpdateDisposalProgress", "(updateStore).readUpdateDisposalRecords", "(updateStore).writeUpdateDisposalRecord", "(updateStore).syncUpdateDisposalRecord", "(updateStore).saveUpdatePrivateRecord", "readUpdateDisposalRecord",
 	"(updateStore).checkUpdateSQLRecord", "(updateStore).readUpdateSQL", "(updateStore).publishUpdateSQL", "(updateStore).useUpdateSQL",
@@ -507,7 +508,8 @@ var leaseWaitServiceCalls = map[string]string{
 
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicket":           "prepareUpdateMoveTicketAt updateProcessHolds updateProcessHolds withUpdateOperation",
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicketAt":         "digestUpdateLandTree digestUpdateLandTree proveUpdateTicket readUpdateLandOldControl readUpdateStoreBytes saveUpdatePrivateRecord updateProcessHolds updateProgressFenceAllows",
-	"update_ticket_linux.go:(updateStore).proveUpdateTicket":                 "proveUpdateTicketData readUpdateFinalSQL readUpdateLog readUpdatePermits readUpdatePreparationSet settleUpdateProgress updateProcessHolds walkUpdateTree",
+	"update_ticket_linux.go:(updateStore).proveUpdateTicket":                 "proveUpdateTicketData readUpdateFinalSQL readUpdatePermits readUpdateSQL readUpdateTicketProgress updateProcessHolds walkUpdateTree",
+	"update_ticket_linux.go:(updateStore).readUpdateTicketProgress":          "readUpdateLog readUpdatePreparationSet settleUpdateProgress",
 	"update_ticket_linux.go:(updateStore).proveUpdateTicketData":             "digestUpdateLandTree readUpdateLandOldControl verifyUpdateTicketCold",
 	"update_cold_linux.go:(*Cell).verifyUpdateTicketCold":                    "readUpdateColdPG",
 	"update_store.go:(updateStore).recordUpdateAbort":                        "readUpdateDisposalProgress withUpdateOperation writeUpdateDisposalRecord",
@@ -2556,6 +2558,9 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 			"lease_wait_live:update_manifest_linux.go:(updateStore).withUpdateLandingNames"},
 		{"update_landing_digest_detached", "update_land_linux.go", "walkUpdateTree(ctx, dir,", "walkUpdateTree(context.Background(), dir,", "lease_wait_live:update_land_linux.go:digestUpdateLandTree"},
 		{"update_ticket_evidence_detached", "update_ticket_linux.go", "s.readUpdateFinalSQL(ctx, key, gone.lastPG.Intent.Attempt)", "s.readUpdateFinalSQL(context.Background(), key, gone.lastPG.Intent.Attempt)", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicket"},
+		{"update_ticket_target_detached", "update_ticket_linux.go", "s.readUpdateSQL(ctx, key, update.SQLStart{}, false)", "s.readUpdateSQL(context.Background(), key, update.SQLStart{}, false)", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicket"},
+		{"update_ticket_progress_detached", "update_ticket_linux.go", "s.readUpdateTicketProgress(ctx, prep)", "s.readUpdateTicketProgress(context.Background(), prep)", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicket"},
+		{"update_ticket_settlement_detached", "update_ticket_linux.go", "s.cell.settleUpdateProgress(ctx, s.hold, log, subject, &s)", "s.cell.settleUpdateProgress(context.Background(), s.hold, log, subject, &s)", "lease_wait_live:update_ticket_linux.go:(updateStore).readUpdateTicketProgress"},
 		{"update_manifest_readback_detached", "update_manifest_linux.go", "readManifest(ctx, s.scope.Root)",
 			"readManifest(context.Background(), s.scope.Root)", "lease_wait_live:update_manifest_linux.go:(updateStore).publishUpdateManifest"},
 		{"update_reference_readback_detached", "update_reference.go", "got, err := s.updateLandingReference(ctx,",
@@ -2738,8 +2743,8 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 				if row.name == "command_prefix_detached" || row.name == "update_switch_plan_detached" ||
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
-					strings.HasPrefix(row.name, "update_attempt_") ||
-					row.name == "update_sql_history_read_detached" || row.name == "update_ticket_evidence_detached" {
+					strings.HasPrefix(row.name, "update_attempt_") || strings.HasPrefix(row.name, "update_ticket_") ||
+					row.name == "update_sql_history_read_detached" {
 					want := []string{row.want}
 					if site, live := strings.CutPrefix(row.want, "lease_wait_live:"); live {
 						want = append(want, "lease_wait_placeholder:"+site)

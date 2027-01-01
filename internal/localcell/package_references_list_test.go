@@ -194,6 +194,7 @@ installerOwnerCatalogSQL installerMigratorCatalogSQL installerStartupGrantsSQL i
 (*updateCopySession).readCopyInventory (*updateCopySession).compareCopyTree
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
 (updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData readUpdateLandOldControl
+(updateStore).readUpdateTicketProgress checkUpdateTicketProgress updateTicketSQLTargetMatches
 (*Cell).verifyUpdateTicketCold
 openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData (updateStore).updateLandingScope (updateLanding).recheckUpdateLandTrees (updateLanding).observeUpdateLand
 (updateLanding).recheckUpdateLandParents
@@ -1206,10 +1207,12 @@ update_store.go
 	readUpdateStoreFileLimited openPrivateReader openRegularBy
 	readUpdateDisposalRecord readUpdateStoreBytes
 update_ticket_linux.go
-	import context crypto/sha256 errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path/filepath slices strconv
+	import context encoding/hex errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path/filepath reflect slices strconv
 	(updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).withUpdateOperation updateProcessHolds x2
 	(updateStore).prepareUpdateMoveTicketAt (*Cell).updateProgressFenceAllows (updateLanding).observeUpdateLand (updateStore).proveUpdateTicket (updateStore).saveUpdatePrivateRecord digestUpdateLandTree x3 openUpdateLandDir x2 openUpdateLandParents readUpdateLandOldControl readUpdateStoreBytes updateProcessHolds
-	(updateStore).proveUpdateTicket (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).proveUpdateTicketData (updateStore).readUpdateFinalSQL (updateStore).readUpdatePreparationSet readUpdatePermits updateProcessHolds walkUpdateTree
+	(updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData (updateStore).readUpdateFinalSQL (updateStore).readUpdateTicketProgress readUpdatePermits updateProcessHolds updateTicketSQLTargetMatches x2 walkUpdateTree
+	(updateStore).readUpdateTicketProgress (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).readUpdatePreparationSet checkUpdateTicketProgress
+	checkUpdateTicketProgress updateTxnScan
 	(updateStore).proveUpdateTicketData (*Cell).verifyUpdateTicketCold (*updateCopySession).compareCopyTree (*updateCopySession).readCopyInventory digestUpdateLandTree os.MkdirAll os.MkdirTemp os.Remove os.WriteFile readUpdateLandOldControl
 	readUpdateLandOldControl (*updateCopySession).readCopyMember
 update_terminal.go

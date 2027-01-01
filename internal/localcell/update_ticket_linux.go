@@ -2,11 +2,12 @@ package localcell
 
 import (
 	"context"
-	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 
@@ -152,13 +153,8 @@ func (s updateStore) proveUpdateTicket(ctx context.Context, parent *os.File, pre
 	if err != nil || !maps.Equal(permits, gone.permits) {
 		return 0, errUpdateTicketCandidate
 	}
-	_, plan, prepErr := s.readUpdatePreparationSet(ctx, s.cell.path("journal", "updates", key.operation))
-	log, logErr := s.cell.readUpdateLog(ctx)
-	if prepErr != nil || logErr != nil || log.tornTail || len(log.lines) != 17 {
-		return 0, errUpdateTicketUnreadable
-	}
-	intent := plan.updatePlanIntent(prep)
-	if _, _, err := s.cell.settleUpdateProgress(ctx, s.hold, log, updateTxnSubject{intent.id, intent.key, prep.updateTxnOwner()}, &s); err != nil {
+	plan, seen, err := s.readUpdateTicketProgress(ctx, prep)
+	if err != nil || seen.progress.head.revision != 17 {
 		return 0, errUpdateTicketUnreadable
 	}
 	flush := func(site string, f *os.File) error {
@@ -175,18 +171,53 @@ func (s updateStore) proveUpdateTicket(ctx context.Context, parent *os.File, pre
 	if !updateProcessHolds(ctx, s) {
 		return 0, errUpdateTicketHeld
 	}
-	system, err := s.proveUpdateTicketData(ctx, prep, key, source, candidate, copyDir, ticket)
+	system, err := s.proveUpdateTicketData(ctx, prep, key, seen, source, candidate, copyDir, ticket)
 	if err != nil {
 		return 0, err
 	}
 	evidence, err := s.readUpdateFinalSQL(ctx, key, gone.lastPG.Intent.Attempt)
 	if errors.Is(err, os.ErrNotExist) {
+		target, err := s.readUpdateSQL(ctx, key, update.SQLStart{}, false)
+		raw, bytesErr := target.Bytes()
+		if err != nil || bytesErr != nil || !updateTicketSQLTargetMatches(seen, update.Digest(raw)) {
+			return 0, errUpdateTicketUnreadable
+		}
 		return 0, errUpdateTicketEvidence
 	}
-	if err != nil || evidence.Reading.System != system || evidence.Reading.Schemas != plan.SchemaTo || evidence.Reading.Marker != updateSQLMarker(scope) {
+	// The final reader has already proved Previous against the exact target bytes.
+	if err != nil || !updateTicketSQLTargetMatches(seen, evidence.Previous) ||
+		evidence.Reading.System != system || evidence.Reading.Schemas != plan.SchemaTo || evidence.Reading.Marker != updateSQLMarker(scope) {
 		return 0, errUpdateTicketUnreadable
 	}
 	return evidence.Reading.Schemas.Core, nil
+}
+
+func (s updateStore) readUpdateTicketProgress(ctx context.Context, prep updatePreparation) (updatePlan, updateProgressObservation, error) {
+	opened, plan, err := s.readUpdatePreparationSet(ctx, s.cell.path("journal", "updates", prep.OperationID))
+	if err != nil || !reflect.DeepEqual(opened, prep) {
+		return updatePlan{}, updateProgressObservation{}, errUpdateTicketUnreadable
+	}
+	log, err := s.cell.readUpdateLog(ctx)
+	// Ticket admission can settle a clean prefix, but must leave a torn proposal alone.
+	if err != nil || log.pending == nil || log.tornTail {
+		return updatePlan{}, updateProgressObservation{}, errUpdateTicketUnreadable
+	}
+	intent := plan.updatePlanIntent(prep)
+	subject := updateTxnSubject{intent.id, intent.key, prep.updateTxnOwner()}
+	seen, _, err := s.cell.settleUpdateProgress(ctx, s.hold, log, subject, &s)
+	if err != nil || !checkUpdateTicketProgress(subject, prep, seen) {
+		return updatePlan{}, updateProgressObservation{}, errUpdateTicketUnreadable
+	}
+	return plan, seen, nil
+}
+
+func checkUpdateTicketProgress(subject updateTxnSubject, prep updatePreparation, seen updateProgressObservation) bool {
+	_, ok := updateTxnScan(subject, seen.progress)
+	return ok && seen.preparation != nil && reflect.DeepEqual(*seen.preparation, prep)
+}
+
+func updateTicketSQLTargetMatches(seen updateProgressObservation, digest string) bool {
+	return seen.evidence != nil && seen.evidence[15].Health != nil && seen.evidence[15].Health.SQLTarget == digest
 }
 
 func readUpdateLandOldControl(ctx context.Context, dir *os.File, want string) ([]byte, error) {
@@ -200,20 +231,29 @@ func readUpdateLandOldControl(ctx context.Context, dir *os.File, want string) ([
 	return data, nil
 }
 
-func (s updateStore) proveUpdateTicketData(ctx context.Context, prep updatePreparation, key updateTxnKey, source, candidate, copyDir *os.File, ticket *update.MoveTicket) (string, error) {
+func (s updateStore) proveUpdateTicketData(ctx context.Context, prep updatePreparation, key updateTxnKey, seen updateProgressObservation, source, candidate, copyDir *os.File, ticket *update.MoveTicket) (string, error) {
 	c := updateCopySession{ctx: ctx, store: s, key: key, prep: prep, dir: copyDir}
 	inventory, raw, total, err := c.readCopyInventory()
 	i := slices.IndexFunc(inventory.Entries, func(e checkpointInventoryEntry) bool { return e.Path == "pg/global/pg_control" })
 	if err != nil || i < 0 {
 		return "", errUpdateTicketUnreadable
 	}
-	ticket.OldControl = inventory.Entries[i].SHA256
+	oldControl := inventory.Entries[i].SHA256
+	controlDigest, err := hex.DecodeString(oldControl)
+	if err != nil || len(controlDigest) != len(c.witness.initial.pg.controlDigest) {
+		return "", errUpdateTicketUnreadable
+	}
+	copy(c.witness.initial.pg.controlDigest[:], controlDigest)
+	state, witness, err := c.readCopyWitness(raw, total)
+	if err != nil || state != updateTxnPresent || seen.evidence == nil || seen.evidence[9].Copy == nil || seen.evidence[9].Copy.Witness != witness {
+		return "", errUpdateTicketUnreadable
+	}
+	ticket.OldControl = oldControl
 	control, err := readUpdateLandOldControl(ctx, source, ticket.OldControl)
 	if err != nil {
 		return "", err
 	}
-	c.witness.initial.pg.controlDigest = sha256.Sum256(control)
-	if state, _, err := c.readCopyWitness(raw, total); err != nil || state != updateTxnPresent || len(control) != 8192 {
+	if len(control) != 8192 {
 		return "", errUpdateTicketUnreadable
 	}
 	// Read the witnessed control's system identifier without touching the old database.
