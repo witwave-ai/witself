@@ -13,3 +13,6 @@ func Status(context.Context, string) (StatusResult, error) {
 func UpdateStatus(context.Context, string, string, bool) UpdateStatusResult {
 	return UpdateStatusResult{}
 }
+
+// RegisteredCells finds nothing: only Linux keeps a cell as a systemd unit.
+func RegisteredCells(context.Context) []RegisteredCell { return nil }

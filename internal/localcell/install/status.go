@@ -14,6 +14,12 @@ type UpdateStatusResult struct {
 	Server       bool   // A private database server of this update still runs.
 }
 
+// RegisteredCell is a cell that has a unit in this login's systemd folder.
+type RegisteredCell struct {
+	Root string
+	Open bool // An update of it runs now, or is held until a person decides.
+}
+
 // StatusReason is a value-free refusal to inspect the installation.
 type StatusReason string
 

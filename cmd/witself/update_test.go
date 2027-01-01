@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"testing"
 
 	witself "github.com/witwave-ai/witself"
+	"github.com/witwave-ai/witself/internal/localcell/install"
 )
 
 func updateTestDirectory(t *testing.T) string {
@@ -81,7 +83,8 @@ func TestUpdateCommand(t *testing.T) {
 					targets = append(targets, dir+" "+tag)
 					return row.installErr
 				},
-				out: &out, errOut: &errOut,
+				cells: func(context.Context) []install.RegisteredCell { return nil },
+				out:   &out, errOut: &errOut,
 			}.run(t.Context(), row.args)
 			if code != row.code {
 				t.Fatalf("exit code %d, want %d", code, row.code)
@@ -101,6 +104,86 @@ func TestUpdateCommand(t *testing.T) {
 			}
 			if !strings.Contains(errOut.String(), row.errOut) || (row.errOut == "" && errOut.Len() != 0) {
 				t.Fatalf("error output %q, want %q", errOut.String(), row.errOut)
+			}
+		})
+	}
+}
+
+func TestUpdateLocalCells(t *testing.T) {
+	const (
+		updated = "Updated Witself from 0.0.8 to 0.0.10.\nA dashboard or AI tool that is running now uses the new version after its next start.\n"
+		kept    = " keeps the release that is installed there. This command did not change it.\n"
+		refused = "witself: an update of the local cell at /srv/b is running or waits for your decision. Nothing was changed.\n" +
+			"Run witself local status with --root and this path, and do what it says. Then run this command again.\n"
+	)
+	installed := updateTestInstallation(t, updateTestDirectory(t))
+	brewed := updateTestFile(t, filepath.Join(updateTestDirectory(t), "Cellar", "witself", "0.0.8", "bin", filepath.Base(installed)))
+	alone := updateTestFile(t, filepath.Join(updateTestDirectory(t), filepath.Base(installed)))
+	none := []install.RegisteredCell{}
+	closed := []install.RegisteredCell{{Root: "/srv/a"}}
+	two := []install.RegisteredCell{{Root: "/srv/a"}, {Root: "/srv/c d%s"}}
+	open := []install.RegisteredCell{{Root: "/srv/a"}, {Root: "/srv/b", Open: true}}
+	outage := errors.New("synthetic outage")
+	for _, row := range []struct {
+		name, path, version, newest string
+		args                        []string
+		cells                       []install.RegisteredCell
+		newestErr, installErr       error
+		code                        int
+		calls, out, errOut          string
+	}{
+		{name: "no_cell", path: installed, cells: none, calls: "cells install", out: updated},
+		{name: "one_closed_cell", path: installed, cells: closed, calls: "cells install", out: updated + "The local cell at /srv/a" + kept},
+		{name: "two_closed_cells", path: installed, cells: two, calls: "cells install", out: updated + "The local cell at /srv/a" + kept + "The local cell at /srv/c d%s" + kept},
+		{name: "second_cell_open", path: installed, cells: open, code: 1, calls: "cells", errOut: refused},
+		{name: "open_cell_and_Homebrew", path: brewed, cells: open, code: 1, calls: "cells", errOut: refused},
+		{name: "open_cell_and_other_copy", path: alone, cells: open, code: 1, calls: "cells", errOut: refused},
+		{name: "closed_cell_and_Homebrew", path: brewed, cells: closed, code: 1, calls: "cells",
+			errOut: "witself: 0.0.10 is available, but Homebrew installed this copy (0.0.8). Nothing was changed.\nUpdate it with: brew upgrade witself\n"},
+		{name: "installer_failed", path: installed, cells: closed, installErr: errors.New("exit status 1"), code: 1, calls: "cells install",
+			errOut: "witself: the update to 0.0.10 did not succeed: exit status 1\n"},
+		// Nobody asks for cells here.
+		{name: "check", args: []string{"--check"}, path: installed, cells: open, out: "Witself 0.0.10 is available. This is 0.0.8.\nUpdate it with: witself update\n"},
+		{name: "up_to_date", path: installed, newest: "v0.0.8", cells: open, out: "Witself 0.0.8 is up to date.\n"},
+		{name: "development_build", path: installed, version: "dev", cells: open, code: 1,
+			errOut: "witself: this is a development build (dev); only a released version can be updated\n"},
+		{name: "no_answer", path: installed, newestErr: outage, cells: open, code: 1,
+			errOut: "witself: could not find out the newest version: synthetic outage\n"},
+		{name: "missing_program", cells: open, code: 1, errOut: "witself: could not find the installed program: synthetic outage\n"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			var calls []string
+			code := programUpdater{
+				version: cmp.Or(row.version, "0.0.8"),
+				executable: func() (string, error) {
+					if row.path == "" {
+						return "", outage
+					}
+					return row.path, nil
+				},
+				newest: func(context.Context) (string, error) { return cmp.Or(row.newest, "v0.0.10"), row.newestErr },
+				install: func(context.Context, string, string, io.Writer) error {
+					calls = append(calls, "install")
+					return row.installErr
+				},
+				cells: func(context.Context) []install.RegisteredCell {
+					calls = append(calls, "cells")
+					return row.cells
+				},
+				out: &out, errOut: &errOut,
+			}.run(t.Context(), row.args)
+			if code != row.code {
+				t.Errorf("exit code %d, want %d", code, row.code)
+			}
+			if got := strings.Join(calls, " "); got != row.calls {
+				t.Errorf("calls %q, want %q", got, row.calls)
+			}
+			if out.String() != row.out {
+				t.Errorf("output %q, want %q", out.String(), row.out)
+			}
+			if errOut.String() != row.errOut {
+				t.Errorf("error output %q, want %q", errOut.String(), row.errOut)
 			}
 		})
 	}

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/witwave-ai/witself/internal/localcell/install"
 	"github.com/witwave-ai/witself/internal/version"
 )
 
@@ -38,6 +39,7 @@ type programUpdater struct {
 	executable func() (string, error)
 	newest     func(context.Context) (string, error)
 	install    func(ctx context.Context, dir, tag string, progress io.Writer) error
+	cells      func(context.Context) []install.RegisteredCell
 	out        io.Writer
 	errOut     io.Writer
 }
@@ -56,6 +58,7 @@ func newProgramUpdater() programUpdater {
 		install: func(ctx context.Context, dir, tag string, progress io.Writer) error {
 			return runInstaller(ctx, dir, tag, progress, os.Environ())
 		},
+		cells:  install.RegisteredCells,
 		out:    os.Stdout,
 		errOut: os.Stderr,
 	}
@@ -121,6 +124,14 @@ func (u programUpdater) run(ctx context.Context, args []string) int {
 		}
 		return 0
 	}
+	cells := u.cells(ctx)
+	for _, cell := range cells {
+		if cell.Open {
+			u.say(u.errOut, "witself: an update of the local cell at %s is running or waits for your decision. Nothing was changed.", cell.Root)
+			u.say(u.errOut, "Run witself local status with --root and this path, and do what it says. Then run this command again.")
+			return 1
+		}
+	}
 	switch origin {
 	case updateOriginInstaller:
 	case updateOriginHomebrew:
@@ -138,6 +149,9 @@ func (u programUpdater) run(ctx context.Context, args []string) int {
 	}
 	u.say(u.out, "Updated Witself from %s to %s.", have, newest)
 	u.say(u.out, "A dashboard or AI tool that is running now uses the new version after its next start.")
+	for _, cell := range cells {
+		u.say(u.out, "The local cell at %s keeps the release that is installed there. This command did not change it.", cell.Root)
+	}
 	return 0
 }
 

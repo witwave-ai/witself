@@ -846,6 +846,13 @@ removes. If it could not be renamed either, the command names the file to delete
 `witself-admin` and `witself-infra` are separate programs; this command does not
 update them.
 
+The command never changes a local cell. A cell runs its own programs, which are
+installed under its root, and keeps its release. On Linux the command names each
+cell that is registered for your login after it has updated the program. It does
+not see a cell that is not registered or that belongs to another login. Homebrew
+and other program managers do not look for cells. A newer program still works
+with an older cell.
+
 The command ends with code 0 when the program was updated, when it is up to
 date, and after a finished `--check`.
 
