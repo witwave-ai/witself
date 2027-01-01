@@ -213,14 +213,16 @@ func TestUpdateColdAdmission(t *testing.T) {
 			checkpointWrite(t, c, "recovery", "synthetic file at the recovery name")
 		}},
 		{"checkpoint_incomplete", "local_checkpoint_incomplete", func(t *testing.T, c *Cell, _ *Manifest) {
-			checkpointPlant(t, c, locklessTarget, "")
+			checkpointPlant(t, c, locklessTarget, locklessTarget)
+			checkpointPlant(t, c, locklessAbsent, "")
 		}},
 		{"checkpoint_unknown", "local_checkpoint_state_unsupported", func(t *testing.T, c *Cell, _ *Manifest) {
 			checkpointPlant(t, c, "unknown", "")
 		}},
 		{"checkpoint_limit", "local_checkpoint_limit_reached", func(t *testing.T, c *Cell, _ *Manifest) {
-			checkpointPlant(t, c, locklessTarget, locklessTarget)
-			checkpointPlant(t, c, locklessAbsent, locklessAbsent)
+			created := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+			checkpointPlantAt(t, c, locklessTarget, created.Add(time.Hour))
+			checkpointPlantAt(t, c, locklessAbsent, created)
 		}},
 		{"one_checkpoint", "", func(t *testing.T, c *Cell, _ *Manifest) {
 			checkpointPlant(t, c, locklessTarget, locklessTarget)
@@ -263,6 +265,52 @@ func TestUpdateColdAdmission(t *testing.T) {
 			reasons := map[string]string{"recovery_boundary": "boundary_not_private", "checkpoint_unknown": "unknown_entries"}
 			if reason := reasons[row.name]; reason != "" && ClassifyCheckpointFailure(err).Reason != reason {
 				t.Fatal("admission did not identify the expected recovery refusal")
+			}
+			object := map[string]string{"checkpoint_incomplete": locklessAbsent, "checkpoint_limit": locklessAbsent}[row.name]
+			var refusal *update.Refusal
+			if errors.As(err, &refusal) != (object != "") || refusal != nil &&
+				(refusal.Token != update.ResultRefused || refusal.Reason != update.ReasonCellDiffers || refusal.Object != object) {
+				t.Fatalf("admission gave the refusal %#v, want the checkpoint %q named", refusal, object)
+			}
+		})
+	}
+}
+
+// checkpointPlantAt plants a complete checkpoint whose witness has this time.
+func checkpointPlantAt(t *testing.T, c *Cell, checkpointID string, created time.Time) {
+	t.Helper()
+	witness := checkpointWitness{Format: 1, CheckpointID: checkpointID, InstallationID: "lc_test", CreatedAt: created, Bytes: 26}
+	updateHoldCheck(t, writeAtomic(filepath.Join(checkpointPlant(t, c, checkpointID, ""), checkpointWitnessName), witness, nil))
+}
+
+// The second listing only gives the name. Without it the first refusal stays.
+func TestUpdateColdAdmissionSecondListing(t *testing.T) {
+	for _, name := range []string{"fails", "completed"} {
+		t.Run(name, func(t *testing.T) {
+			c, m := unitCell(t)
+			m.AccountID, m.LastVerifiedSchemaVersion = "acc_aaaaaaaaaaaaaaaa", 100
+			m.PrincipalLayoutVersion, m.PrincipalRoles = PrincipalLayoutVersion, installerRoleNames()
+			updateHoldCheck(t, writeAtomic(c.path("manifest.json"), m, nil))
+			updateHoldCheck(t, c.makePassword())
+			updateHoldCheck(t, c.makePrincipalPasswords(t.Context(), m))
+			dir, listings := checkpointPlant(t, c, locklessTarget, ""), 0
+			c.checkpointTest = &checkpointOperations{beforeStep: func(step, _ string) {
+				if step != "listed" {
+					return
+				}
+				if listings++; listings != 2 {
+					return
+				}
+				if name == "fails" {
+					updateHoldCheck(t, os.Rename(dir, c.path("moved")))
+				} else {
+					checkpointPlant(t, c, locklessTarget, locklessTarget)
+				}
+			}}
+			err := updateColdSource{cell: c}.admitUpdateSource(t.Context())
+			var refusal *update.Refusal
+			if !checkpointSameError(err, "local_checkpoint_incomplete") || errors.As(err, &refusal) || listings != 2 {
+				t.Fatalf("admission gave %v after %d listings, want the first refusal without a name after two", err, listings)
 			}
 		})
 	}

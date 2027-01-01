@@ -152,7 +152,7 @@ func TestReadUpdateFinalClosedByThisScope(t *testing.T) {
 }
 
 func TestReadUpdateFinalPrograms(t *testing.T) {
-	for _, row := range []string{"living_program", "damaged_record", "stale_lease"} {
+	for _, row := range []string{"living_program", "living_host", "damaged_record", "stale_lease"} {
 		t.Run(row, func(t *testing.T) {
 			f := newReadPhysicalClosed(t, updateTerminalAborted, 5)
 			s := normalizeTestScope(t, f.updateStore)
@@ -167,6 +167,8 @@ func TestReadUpdateFinalPrograms(t *testing.T) {
 				}
 				updateHoldCheck(t, writeAtomic(path, ProcessRecord{Root: f.cell.cfg.Root, Component: "postgres",
 					InstallationID: f.scope.InstallationID, PID: os.Getpid(), StartTime: birth}, nil))
+			case "living_host":
+				writeLiveHostLease(t, f.cell, f.scope.InstallationID)
 			case "damaged_record":
 				updateHoldCheck(t, os.WriteFile(path, []byte("damaged"), 0o600))
 			case "stale_lease":
@@ -189,7 +191,7 @@ func TestReadUpdateFinalPrograms(t *testing.T) {
 			var refusal *update.Refusal
 			alive := errors.As(stopped, &refusal) && refusal.Token == update.ResultUnfinished && refusal.Reason == update.ReasonProcessAlive
 			switch row {
-			case "living_program":
+			case "living_program", "living_host":
 				if !alive || !errors.Is(stopped, errUpdateProcessAlive) {
 					t.Fatalf("stopped = %v, want the reason process_alive and its cause", stopped)
 				}

@@ -491,6 +491,7 @@ func TestLocalUpdateAnswerParts(t *testing.T) {
 		nameless = begin + "A name in journal/updates belongs to no update that this command knows, and it was not deleted. Keep the installation's folder as it is, and do not delete journal/."
 		held     = "v0.0.348 and its new database are the selected ones, but this command could not finish the update. The data is kept inside the installation's folder; do not delete journal/. "
 		noUnit   = "No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."
+		differs  = begin + "The cell is not in a state from which an update can begin. Run witself local repair with the same --root. If it finds no fault, start the cell once, stop it, and run this command again."
 	)
 	registration := func(state install.RepairRegistration, desired string) func(*install.UpdateResult) {
 		return func(r *install.UpdateResult) {
@@ -552,6 +553,15 @@ func TestLocalUpdateAnswerParts(t *testing.T) {
 		{"object_unread", "refused", "leftover_unexplained", object(""), nameless},
 		{"object_line_feed", "refused", "leftover_unexplained", object("journal/updates/x\n.json"), nameless},
 		{"object_blank", "refused", "leftover_unexplained", object("journal/updates/x .json"), nameless},
+		{"checkpoint", "refused", "cell_differs", object("ckpt_abcdefghijklmnop"),
+			begin + "The checkpoint ckpt_abcdefghijklmnop stands in the way. Either it is incomplete or in a form that this program cannot read, for example from another release, or it is the older of two, and an update begins with one checkpoint at most. " +
+				"If you may still need it, first copy recovery/ckpt_abcdefghijklmnop from the installation's folder to a private place outside of it. Then delete it and run this command again. " +
+				"To delete it, run this line with the path of this installation: witself local checkpoint delete --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH --checkpoint-id=ckpt_abcdefghijklmnop"},
+		{"checkpoint_unread", "refused", "cell_differs", object(""), differs},
+		{"checkpoint_folder", "refused", "cell_differs", object("recovery/ckpt_abcdefghijklmnop"), differs},
+		{"checkpoint_line_feed", "refused", "cell_differs", object("ckpt_abcdefghijklmnop\n"), differs},
+		{"checkpoint_long", "refused", "cell_differs", object("ckpt_abcdefghijklmnopq"), differs},
+		{"checkpoint_digits", "refused", "cell_differs", object("ckpt_abcdefghijklmn01"), differs},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			value := localUpdateTestValue(tc.outcome, tc.reason)
@@ -563,6 +573,9 @@ func TestLocalUpdateAnswerParts(t *testing.T) {
 				code = 0
 			}
 			localUpdateTestLine(t, forms.continuing, value, localUpdateTestJSON("update_apply", tc.outcome, tc.reason, tc.message), code)
+			if tc.reason == "cell_differs" && localUpdateCheckpoint(value.Object) != localCheckpointID.MatchString(value.Object) {
+				t.Error("the update and the checkpoint command do not agree on the form of a checkpoint ID")
+			}
 		})
 	}
 }
@@ -663,6 +676,38 @@ func TestLocalUpdateAnswerDiscardLine(t *testing.T) {
 	observed := update.DiscardOperation{ID: localUpdateTestPending, Generation: 2}
 	if _, reason := update.ConsentToDiscard(request.operationID, request.confirm, observed); reason != update.DiscardConsentGranted {
 		t.Fatal("the printed discard line was refused at consent")
+	}
+}
+
+// The same for the line that deletes the checkpoint in the way.
+func TestLocalUpdateAnswerDeleteLine(t *testing.T) {
+	const id = "ckpt_abcdefghijklmnop"
+	forms := localUpdateTestSetup(t)
+	value := localUpdateTestValue("refused", "cell_differs")
+	value.Object = id
+	line, _, _ := localUpdateTestPrinted(t, forms.continuing, value)
+	var got struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal([]byte(line), &got); err != nil {
+		t.Fatal(err)
+	}
+	words := strings.Fields(got.Message[strings.LastIndex(got.Message, ":")+1:])
+	verb := slices.Index(words, "delete")
+	if verb < 0 {
+		t.Fatal("the printed line has no delete")
+	}
+	root := forms.continuing.want.root
+	args := words[verb:]
+	for i := range args {
+		args[i] = strings.Replace(args[i], "ABSOLUTE_PATH", root, 1)
+	}
+	request, refusal := localCheckpointParse(args)
+	if refusal != "" {
+		t.Fatalf("the printed delete line is refused with %s", refusal)
+	}
+	if request.operation != "delete" || request.root != root || request.checkpointID != id {
+		t.Fatal("the printed delete line lost its operation, its root or its checkpoint")
 	}
 }
 

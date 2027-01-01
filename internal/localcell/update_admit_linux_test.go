@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
@@ -678,10 +679,14 @@ func TestAdmitUpdateColdRefusals(t *testing.T) {
 		token  update.ResultToken
 		reason update.ResultReason
 		cause  error
+		object string
 	}{
-		{"service_transition", update.ResultRefused, "cell_differs", errUpdateServiceTransition},
-		{"live_postgres", update.ResultRefused, "busy", errUpdateProcessAlive},
-		{"maintenance_fence", update.ResultUnfinished, "state_unclear", errUpdateColdMaintenance},
+		{"service_transition", update.ResultRefused, "cell_differs", errUpdateServiceTransition, ""},
+		{"live_postgres", update.ResultRefused, "busy", errUpdateProcessAlive, ""},
+		{"live_host", update.ResultRefused, "busy", errUpdateProcessAlive, ""},
+		{"maintenance_fence", update.ResultUnfinished, "state_unclear", errUpdateColdMaintenance, ""},
+		{"kept_incomplete", update.ResultRefused, "cell_differs", errCheckpointIncomplete, locklessAbsent},
+		{"kept_two", update.ResultRefused, "cell_differs", errCheckpointLimit, locklessTarget},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			withColdAdmissionScope(t, seedUpdateColdAdmissionJournal(t), func(c *Cell, scope *updateCommandScope) {
@@ -700,14 +705,30 @@ func TestAdmitUpdateColdRefusals(t *testing.T) {
 					}
 					record := ProcessRecord{Root: c.cfg.Root, Component: "postgres", InstallationID: coldAdmissionInstallation, PID: pid, StartTime: birth}
 					updateHoldCheck(t, writeAtomic(c.path("run", "postgres.json"), record, nil))
+				case "live_host":
+					writeLiveHostLease(t, c, coldAdmissionInstallation)
 				case "maintenance_fence":
 					coldAdmissionFence(t, c)
+				case "kept_incomplete":
+					checkpointPlant(t, c, locklessTarget, locklessTarget)
+					checkpointPlant(t, c, locklessAbsent, "")
+				case "kept_two": // Of two equal times the first of the listing is named.
+					created := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+					checkpointPlantAt(t, c, locklessTarget, created)
+					checkpointPlantAt(t, c, locklessAbsent, created)
 				}
 
 				adapter, _, _ := systemdFixture(t)
 				before := updateHoldTree(t, c)
 				err = scope.admitUpdateCold(ctx, adapter, absentUpdateColdRegistration)
 				updateHoldUnchanged(t, c, before)
+				if row.object != "" {
+					refusal, ok := err.(*update.Refusal)
+					if !ok || refusal.Token != row.token || refusal.Reason != row.reason || refusal.Object != row.object || !errors.Is(err, row.cause) {
+						t.Fatalf("AdmitCold returned %#v, want (%s, %s) with the object %s and its cause", err, row.token, row.reason, row.object)
+					}
+					return
+				}
 				checkAdmitUpdateColdRefusal(t, err, row.token, row.reason, row.cause)
 			})
 		})

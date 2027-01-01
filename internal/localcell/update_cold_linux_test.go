@@ -293,7 +293,8 @@ func TestUpdateStoppedHostLease(t *testing.T) {
 	}{
 		{name: "absent", host: updateHostLeaseAbsent, inspect: gone},
 		{name: "stale", edit: func(*serviceLeaseIdentity) {}, host: updateHostLeaseStale, inspect: gone},
-		{name: "active", edit: func(*serviceLeaseIdentity) {}, inspect: func(int) (string, bool, error) { return start, true, nil }, want: errUpdateHostUnproven},
+		{name: "active", edit: func(*serviceLeaseIdentity) {}, inspect: func(int) (string, bool, error) { return start, true, nil }, want: errUpdateProcessAlive},
+		{name: "active_wrong_installation", edit: func(l *serviceLeaseIdentity) { l.InstallationID = "other" }, inspect: func(int) (string, bool, error) { return start, true, nil }, want: errUpdateHostUnproven},
 		{name: "unreadable", edit: func(*serviceLeaseIdentity) {}, inspect: func(int) (string, bool, error) { return "", false, os.ErrPermission }, want: errUpdateHostUnproven},
 		{name: "wrong_installation", edit: func(l *serviceLeaseIdentity) { l.InstallationID = "other" }, inspect: gone, want: errUpdateHostUnproven},
 		{name: "wrong_owner", edit: func(l *serviceLeaseIdentity) { l.Owner = "other" }, inspect: gone, want: errUpdateHostUnproven},
@@ -317,6 +318,21 @@ func TestUpdateStoppedHostLease(t *testing.T) {
 			assertUpdateStoppedObservation(t, c, row.inspect, row.host, row.want, paths...)
 		})
 	}
+}
+
+// writeLiveHostLease records the test process as the living service host.
+func writeLiveHostLease(t *testing.T, c *Cell, installation string) {
+	t.Helper()
+	birth, live, err := updateColdProcessIdentity(os.Getpid())
+	updateHoldCheck(t, err)
+	if !live {
+		t.Fatal("test process has no live identity")
+	}
+	updateHoldCheck(t, os.MkdirAll(c.path("service"), 0o700))
+	updateHoldCheck(t, writeAtomic(c.path("service", "lease.json"), serviceLeaseIdentity{
+		Version: 1, BootID: linuxRecordBoot(birth), StartIdentity: birth, PID: os.Getpid(),
+		Owner: strconv.Itoa(os.Geteuid()), InstallationID: installation,
+	}, nil))
 }
 
 func TestUpdateStoppedServiceState(t *testing.T) {

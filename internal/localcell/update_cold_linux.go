@@ -194,7 +194,24 @@ func (s updateColdSource) admitUpdateSource(ctx context.Context) error {
 	if err := s.cell.checkpointCustody(ctx, &m); err != nil {
 		return err
 	}
-	return s.cell.checkpointRoom(ctx)
+	room := s.cell.checkpointRoom(ctx)
+	incomplete := errors.Is(room, errCheckpointIncomplete)
+	if !incomplete && !errors.Is(room, errCheckpointLimit) {
+		return room
+	}
+	// Name what stands in the way: the first incomplete checkpoint, or the
+	// oldest of too many complete ones. Without a name the refusal stays.
+	summaries, _, err := s.cell.listCheckpoints(ctx)
+	blocking := -1
+	for i, summary := range summaries {
+		if summary.Complete != incomplete && (blocking < 0 || summary.CreatedAt.Before(summaries[blocking].CreatedAt)) {
+			blocking = i
+		}
+	}
+	if err != nil || blocking < 0 {
+		return room
+	}
+	return &update.Refusal{Token: update.ResultRefused, Reason: update.ReasonCellDiffers, Object: summaries[blocking].ID, Cause: room}
 }
 
 func (o updateColdObservation) recheckUpdateCold(ctx context.Context, fence *maintenanceFence, checkService bool) error {
@@ -308,7 +325,7 @@ const (
 )
 
 const (
-	errUpdateHostUnproven      fixedCause = "localcell: update host is live or unverified"
+	errUpdateHostUnproven      fixedCause = "localcell: update host is unverified"
 	errUpdateProcessUnproven   fixedCause = "localcell: update component identity is unverified"
 	errUpdateProcessAlive      fixedCause = "localcell: update component is still live"
 	errUpdateProcessPending    fixedCause = "localcell: update component launch is pending"
@@ -355,9 +372,14 @@ func (c *Cell) observeUpdateStoppedProcesses(ctx context.Context, installationID
 	switch err := readUpdateColdRecord(ctx, c.path("service", "lease.json"), &lease); {
 	case errors.Is(err, os.ErrNotExist):
 		host = updateHostLeaseAbsent
-	case err != nil || lease.Version != 1 || lease.InstallationID != installationID || lease.Owner != strconv.Itoa(os.Geteuid()) ||
-		lease.BootID == "" || updateProcessDeparture(lease.PID, lease.StartIdentity, lease.BootID, inspect) != nil:
+	case err != nil || lease.Version != 1 || lease.InstallationID != installationID || lease.Owner != strconv.Itoa(os.Geteuid()) || lease.BootID == "":
 		return updateHostLeaseUnproven, errUpdateHostUnproven
+	default: // Only this installation's own lease says whether its host lives.
+		if err := updateProcessDeparture(lease.PID, lease.StartIdentity, lease.BootID, inspect); errors.Is(err, errUpdateProcessAlive) {
+			return updateHostLeaseUnproven, err
+		} else if err != nil {
+			return updateHostLeaseUnproven, errUpdateHostUnproven
+		}
 	}
 	run, err := updateLockDirectory(c.path("run"))
 	if err != nil {

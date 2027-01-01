@@ -591,13 +591,20 @@ func TestCommandColdAdmissionCustody(t *testing.T) {
 					reads++
 					return coldAdmissionNoService(ctx, scope)
 				}
+				wanted := func(err error) bool { return err != nil && err.Error() == row.want }
+				if row.name == "checkpoint_incomplete" || row.name == "checkpoint_two" {
+					wanted = func(err error) bool { // The refusal names the checkpoint, its cause keeps the text.
+						var refusal *update.Refusal
+						return checkpointSameError(err, row.want) && errors.As(err, &refusal) && refusal.Object == locklessTarget
+					}
+				}
 				got, err := scope.admitCommandCold(t.Context(), true, service)
 				if row.want == "" {
 					updateHoldCheck(t, err)
 					if reads != 1 || row.name == "recorded_postgres_missing" && got.postgresVersion != "" {
 						t.Fatal("eligible admission did not preserve its recorded state")
 					}
-				} else if err == nil || err.Error() != row.want || !reflect.DeepEqual(got, updateColdAdmission{}) || reads != 0 {
+				} else if !wanted(err) || !reflect.DeepEqual(got, updateColdAdmission{}) || reads != 0 {
 					t.Fatalf("custody returned %v, want %s before the service read and with zero result", err, row.want)
 				}
 				updateHoldUnchanged(t, c, before)

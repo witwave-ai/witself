@@ -566,7 +566,7 @@ var leaseWaitServiceCalls = map[string]string{
 
 	"checkpoint.go:(*Cell).checkpointCustody":                         "password validatePrincipalPasswords",
 	"checkpoint.go:(*Cell).checkpointRoom":                            "listCheckpoints",
-	"update_cold_linux.go:(updateColdSource).admitUpdateSource":       "checkpointCustody checkpointRoom openRegularBy",
+	"update_cold_linux.go:(updateColdSource).admitUpdateSource":       "checkpointCustody checkpointRoom listCheckpoints openRegularBy",
 	"update_cold_linux.go:(updateColdObservation).syncUpdateColdWith": "admitUpdateSource planUpdateCopy proveUpdateBarrier recheckUpdateCold syncUpdateColdPG",
 	"update_cold_linux.go:(updateStore).rebuildUpdateCopyPlan":        "checkUpdateStore observeUpdateColdWithPrior planUpdateCopy recheckUpdateCold withUpdateOperation",
 	"update_cold_linux.go:(updateStore).checkUpdateColdBeforeSwitch":  "checkUpdateStore observeUpdateColdData observeUpdateService readUpdatePreparationSet updateColdFenceMatches withUpdateOperation",

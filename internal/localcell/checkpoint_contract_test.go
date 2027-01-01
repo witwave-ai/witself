@@ -2127,6 +2127,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 		// Only fresh admission shares the public checkpoint's custody and room checks.
 		"update_cold_linux.go:admitUpdateSource:checkpointCustody": 1,
 		"update_cold_linux.go:admitUpdateSource:checkpointRoom":    1,
+		"update_cold_linux.go:admitUpdateSource:listCheckpoints":   1,
 
 		// The private copy shares the plan and inventory format.
 		"update_copy_linux.go:planUpdateCopy:planCheckpointWith":                             1,

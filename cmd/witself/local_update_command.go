@@ -176,6 +176,13 @@ func localUpdatePrint(r localUpdateRequest, got install.UpdateResult, out io.Wri
 	return 0
 }
 
+// localUpdateCheckpoint asks for the exact form of a checkpoint ID. No other
+// value gets into the line that deletes one.
+func localUpdateCheckpoint(object string) bool {
+	digits, ok := strings.CutPrefix(object, "ckpt_")
+	return ok && len(digits) == 16 && strings.Trim(digits, "abcdefghijklmnopqrstuvwxyz234567") == ""
+}
+
 // localUpdateSentences says what stands now and the one next step. Both are
 // empty for a pair that has no row here. A refusal can follow the correction
 // of an earlier update's name, so no row says that nothing was changed there.
@@ -212,6 +219,12 @@ func localUpdateSentences(got install.UpdateResult) (now, next string) {
 	if got.Object == "" || len(got.Object) > 200 || strings.Trim(got.Object, plain) != "" {
 		leftover, move = "A name in journal/updates", folder
 	}
+	differs, settle := "The cell is not in a state from which an update can begin.", "Run witself local repair with the same --root. If it finds no fault, start the cell once, stop it, and run this command again."
+	if localUpdateCheckpoint(got.Object) {
+		differs = "The checkpoint " + got.Object + " stands in the way. Either it is incomplete or in a form that this program cannot read, for example from another release, or it is the older of two, and an update begins with one checkpoint at most."
+		settle = "If you may still need it, first copy recovery/" + got.Object + " from the installation's folder to a private place outside of it. Then delete it and run this command again. " +
+			"To delete it, run this line with the path of this installation: witself local checkpoint delete --checkpoint-mode=cold-v1 --root=ABSOLUTE_PATH --checkpoint-id=" + got.Object
+	}
 	again := "Run witself local update apply without --set once more. If it says the same, keep the installation's folder as it is."
 	if got.NoSpace {
 		again = "Free some space on its file system, then run witself local update apply without --set."
@@ -225,7 +238,7 @@ func localUpdateSentences(got install.UpdateResult) (now, next string) {
 			update.ReasonReleasePairNotSupported: {begin + "This program cannot update " + installed + " to " + target + ". A release whose update was discarded once cannot be installed by a second update either.", renew},
 			update.ReasonSetNotAccepted:          {begin + "The component set given with --set is incomplete, damaged, or not the set of this program's release for this system.", "Get the component set of this program's release again, then run this command again."},
 			update.ReasonCellNeverStarted:        {begin + "No finished start is recorded for this cell, so there is no database to carry over.", start + " Stop it when it is ready, then run this command again."},
-			update.ReasonCellDiffers:             {begin + "The cell is not in a state from which an update can begin.", "Run witself local repair with the same --root. If it finds no fault, start the cell once, stop it, and run this command again."},
+			update.ReasonCellDiffers:             {begin + differs, settle},
 			update.ReasonHistoryMissing:          {begin + "The records of earlier updates in journal/ are missing or do not belong to the installed release, and no command of this release restores them.", folder},
 			update.ReasonNamesNotOurs:            {begin + "The name witself-service-host or the record service/binding.json is not this installation's own.", "Run witself local repair with the same --root; it checks both."},
 			update.ReasonLeftoverUnexplained:     {begin + leftover + " belongs to no update that this command knows, and it was not deleted.", move},

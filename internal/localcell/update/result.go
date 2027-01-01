@@ -152,7 +152,8 @@ func ResultReasonFits(token ResultToken, reason ResultReason) bool {
 }
 
 // Refusal carries the closed answer and its private cause. Object, when set,
-// is a name relative to the installation.
+// is a name relative to the installation or, for cell_differs, the ID of the
+// checkpoint that stands in the way.
 type Refusal struct {
 	Token  ResultToken
 	Reason ResultReason

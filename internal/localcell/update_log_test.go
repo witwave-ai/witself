@@ -1039,6 +1039,7 @@ func TestUpdateMaintenanceAcknowledgment(t *testing.T) {
 				if !live {
 					t.Fatal("fixture process was not live")
 				}
+				want = errUpdateProcessAlive
 				lease := serviceLeaseIdentity{Version: 1, BootID: linuxRecordBoot(start), StartIdentity: start, PID: pid,
 					Owner: strconv.Itoa(os.Geteuid()), InstallationID: s.scope.InstallationID}
 				if row == "stale_lease" {
