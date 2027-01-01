@@ -744,10 +744,10 @@ GITHUB_REF_TYPE=branch GITHUB_REF_NAME=topic GITHUB_REF=refs/heads/topic GITHUB_
 [[ $(wc -l < "$work/proofs") -eq 1 ]] || fail 'need one branch release proof'
 sums "$pack" > /dev/null
 rm -rf "$pack" "$records"
-grep -Fxq "  Before dispatch, check that the stable tag's host can hand over when the" \
-  "$root/docs/release-and-build.md" &&
-  grep -Fxq '  entry and binding both still name the previous generation.' \
-    "$root/docs/release-and-build.md" || fail 'missing rehearsal tag floor'
+for line in "  Before dispatch, check that the stable tag's host can hand over when the" \
+  '  entry and binding both still name the previous generation.'; do
+  grep -Fxq "$line" "$root/docs/release-and-build.md" || fail 'missing rehearsal tag floor'
+done
 grep -Fxq "Before the first public upload, run the systemd handover on a rehearsal's pack." \
   "$root/docs/release-and-build.md" || fail 'missing owner handover'
 : > "$work/proofs"
