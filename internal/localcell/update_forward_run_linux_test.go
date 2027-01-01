@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
@@ -734,10 +735,12 @@ func TestRecoverStartObservation(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("installation records require a non-root user")
 	}
-	for _, name := range []string{"facts", "another_release", "faulted", "second_reading", "closed_lagging_names", "stop"} {
+	for _, name := range []string{"facts", "another_release", "faulted", "abort", "stop_before_DecideAbort", "stop_before_BackOut",
+		"stop_before_DisposeAbortReserve", "second_reading", "closed_lagging_names", "closed_second_reading", "stop"} {
 		t.Run(name, func(t *testing.T) {
+			stopBefore, stopsAbort := strings.CutPrefix(name, "stop_before_")
 			image := "activated"
-			if name == "faulted" {
+			if name == "faulted" || name == "abort" || stopsAbort {
 				image = "faulted"
 			}
 			f := newDiscardTestFixture(t, image)
@@ -760,7 +763,7 @@ func TestRecoverStartObservation(t *testing.T) {
 			updateHoldCheck(t, os.WriteFile(bindingPath, binding, 0o600))
 
 			selected := f.switchAt.Target
-			if name == "another_release" || name == "faulted" {
+			if name == "another_release" || image == "faulted" {
 				selected = f.switchAt.Source
 			}
 			generation, err := trust.LoadGeneration(f.cell.cfg.Root, selected)
@@ -801,7 +804,34 @@ func TestRecoverStartObservation(t *testing.T) {
 					}
 					return abortFailure
 				}
-			case "closed_lagging_names":
+			case "abort", "stop_before_DecideAbort", "stop_before_BackOut", "stop_before_DisposeAbortReserve":
+				rounds := []struct {
+					step   update.NextStep
+					member string
+				}{{update.NextRecordAbort, "DecideAbort"}, {update.NextEndRestricted, "BackOut"},
+					{update.NextDisposeReserve, "DisposeAbortReserve"}, {update.NextRemoveFence, "Settle"}}
+				calls.take = func(port.Switch, func(port.Switch) (update.HandoffSelection, error)) (port.Forwarded, error) {
+					if len(calls.facts) > len(rounds) {
+						t.Fatal("the starting run continued past the closing step")
+					}
+					round := rounds[len(calls.facts)-1]
+					if round.member == stopBefore {
+						stop()
+					}
+					return port.Forwarded{Step: round.step}, nil
+				}
+				abort := func(name string) func(context.Context, port.Subject, func(port.Switch) (update.HandoffSelection, error)) error {
+					return func(ctx context.Context, _ port.Subject, _ func(port.Switch) (update.HandoffSelection, error)) error {
+						return calls.portCall(ctx, name)
+					}
+				}
+				recovery.DecideAbort = abort("DecideAbort")
+				recovery.BackOut = abort("BackOut")
+				recovery.DisposeAbortReserve = abort("DisposeAbortReserve")
+				recovery.Settle = func(ctx context.Context, _ port.Subject, _ update.NextFacts) (port.Settlement, error) {
+					return port.Settlement{Step: update.NextRemoveFence, Closed: true}, calls.portCall(ctx, "Settle")
+				}
+			case "closed_lagging_names", "closed_second_reading":
 				subject := port.Subject{ID: f.switchAt.Subject.ID}
 				f.switchAt.Subject, f.switchAt.Count, f.switchAt.Later = subject, 18, true
 				recovery.Normalize = func(ctx context.Context, got port.Subject) (port.Opening, error) {
@@ -841,7 +871,7 @@ func TestRecoverStartObservation(t *testing.T) {
 				func(observation trust.UpdateObservation, revalidate func(trust.HandoffJournal) error, _ func(trust.UpdatePublicationRecord) trust.UpdatePublicationEvidence) error {
 					check := func(journal trust.HandoffJournal) error {
 						reads++
-						if name == "second_reading" && reads == 1 {
+						if (name == "second_reading" || name == "closed_second_reading") && reads == 1 {
 							return secondReadFailure
 						}
 						return revalidate(journal)
@@ -873,6 +903,22 @@ func TestRecoverStartObservation(t *testing.T) {
 					t.Fatalf("the faulted update lost the abort member's error, done=%t err=%v", done, runErr)
 				}
 				calls.wantTrace("Normalize", "Normalize", "ReadSwitch", "Forward", "DecideAbort")
+			case "abort":
+				if !done || runErr != nil {
+					t.Fatalf("the completed abort must let the host go on, done=%t err=%v", done, runErr)
+				}
+				calls.wantTrace(
+					"Normalize", "Normalize", "ReadSwitch", "Forward", "DecideAbort",
+					"Normalize", "Normalize", "ReadSwitch", "Forward", "BackOut",
+					"Normalize", "Normalize", "ReadSwitch", "Forward", "DisposeAbortReserve",
+					"Normalize", "Normalize", "ReadSwitch", "Forward", "ReadSwitch", "Settle")
+			case "stop_before_DecideAbort", "stop_before_BackOut", "stop_before_DisposeAbortReserve":
+				if done || runErr != context.Canceled {
+					t.Fatalf("stopping inside Forward must end the abort, done=%t err=%v", done, runErr)
+				}
+				if slices.Contains(calls.trace, stopBefore) {
+					t.Fatalf("the stopped host began %s: %v", stopBefore, calls.trace)
+				}
 			case "second_reading":
 				if done || runErr != secondReadFailure || reads != 1 || len(calls.facts) != 0 {
 					t.Fatalf("the second reading must fail before Forward, done=%t err=%v", done, runErr)
@@ -889,6 +935,11 @@ func TestRecoverStartObservation(t *testing.T) {
 					t.Fatal("starting recovery changed a lagging name")
 				}
 				calls.wantTrace("Normalize", "Normalize", "ReadSwitch", "Settle")
+			case "closed_second_reading":
+				if done || runErr != secondReadFailure {
+					t.Fatalf("a failed second reading of the closed update must not let the host go on, done=%t err=%v", done, runErr)
+				}
+				calls.wantTrace("Normalize", "Normalize", "ReadSwitch")
 			case "stop":
 				if done || runErr != context.Canceled || len(calls.facts) != 0 {
 					t.Fatalf("stopping inside Normalize must prevent Forward, done=%t err=%v", done, runErr)

@@ -171,14 +171,21 @@ func TestStartingUpdateAbortDisposal(t *testing.T) {
 			updateHoldCheck(t, err)
 			f.seedCopy(t)
 			writeRemainderFile(t, c.path("journal", "maintenance.json"), updateMaintenanceBytes(prep.Fence))
+			reserve := filepath.Join(root, "reserve")
+			if name == "DisposeAbortReserve" {
+				block, err := updateReserveVolume(f.store.hold.directories[0])
+				if errors.Is(err, errUpdateReserveUnsupported) {
+					t.Skip("reserve disposal needs the supported extent filesystem")
+				}
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, f.store.createUpdateReserve(ctx, f.key, block, plan.ReservedBytes, plan.SettlementBytes))
+			}
 			startingUpdateTestCopy(t, &f.updateCopyTestFixture)
 			if name == "DisposeAbortReserve" {
-				if _, err := updateReserveVolume(f.store.hold.directories[0]); errors.Is(err, errUpdateReserveUnsupported) {
-					t.Skip("reserve disposal needs the supported extent filesystem")
-				} else {
-					updateHoldCheck(t, err)
-				}
 				f.runToTerminal(t, true)
+				if info, err := os.Lstat(reserve); err != nil || !info.IsDir() {
+					t.Fatalf("the completed backout did not keep the reserve: %v", err)
+				}
 			} else {
 				updateHoldCheck(t, f.apply(t, update.NextRecordAbort))
 			}
@@ -206,8 +213,11 @@ func TestStartingUpdateAbortDisposal(t *testing.T) {
 				}
 				return nil
 			}))
-			if name == "DisposeAbortReserve" && syncs != 1 {
-				t.Fatalf("starting reserve disposal synced the parent %d times, want once", syncs)
+			if name == "DisposeAbortReserve" {
+				if syncs != 1 {
+					t.Fatalf("starting reserve disposal synced the parent %d times, want once", syncs)
+				}
+				requireNoCommandAbortFile(t, reserve)
 			}
 			requireRemainderComplete(t, f)
 			requireNoCommandAbortFile(t, f.copyDir)

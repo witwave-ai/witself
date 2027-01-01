@@ -153,19 +153,32 @@ func TestRecoveryWhileWorkingMembers(t *testing.T) {
 			if !nilCopy.Field(i).IsNil() {
 				t.Fatalf("nil recovery member %s was changed", name)
 			}
-			field.Set(reflect.MakeFunc(field.Type(), func([]reflect.Value) []reflect.Value {
-				t.Fatal("unexpected call to handed-through member")
-				return nil
-			}))
 		}
+		field.Set(reflect.MakeFunc(field.Type(), func([]reflect.Value) []reflect.Value {
+			t.Fatalf("recovery member %s was called", name)
+			return nil
+		}))
 	}
 	if len(check) != 0 {
 		t.Fatalf("classifications for missing recovery members: %v", check)
 	}
-	copied := reflect.ValueOf(recoveryWhileWorking(t.Context(), original))
+	work, stop := context.WithCancel(t.Context())
+	stop()
+	copied := reflect.ValueOf(recoveryWhileWorking(work, original))
 	for _, name := range handedThrough {
 		if copied.FieldByName(name).IsNil() {
 			t.Fatalf("non-nil recovery member %s was cleared", name)
+		}
+	}
+	for _, name := range asks {
+		member := copied.FieldByName(name)
+		arguments := make([]reflect.Value, member.Type().NumIn())
+		for i := range arguments {
+			arguments[i] = reflect.Zero(member.Type().In(i))
+		}
+		results := member.Call(arguments)
+		if got := results[len(results)-1].Interface(); got != context.Canceled {
+			t.Fatalf("stopped recovery member %s returned %v, want context.Canceled", name, got)
 		}
 	}
 }
