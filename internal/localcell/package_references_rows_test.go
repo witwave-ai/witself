@@ -747,6 +747,9 @@ func updateNextPhysicalReference(path, owner, name string) bool {
 		return slices.Contains([]string{"NextProof", "NextExact", "NextPending"}, name)
 	case path == updatePhysicalFile && owner == "(*updateDisposalSession).readUpdatePhysicalReference":
 		return slices.Contains([]string{"NextVersion", "NextProof", "NextResult", "NextOriginal", "NextMissingVersion", "NextOtherVersion", "NextPending", "NextExact"}, name)
+	case path == updatePhysicalFile && owner == "(*updateDisposalSession).readUpdatePhysicalNames":
+		return slices.Contains([]string{"NextLayout", "NextVersion", "NextProof", "NextSourceLayout", "NextSecondMove",
+			"NextOriginal", "NextResult", "NextEqual", "NextOtherVersion", "NextPending", "NextExact"}, name)
 	case path == updatePhysicalFile && owner == "(updateStore).readUpdatePhysicalReserve":
 		return slices.Contains([]string{"NextProof", "NextAbsent", "NextExact", "NextOther", "NextPending"}, name)
 	case path == updatePhysicalFile && owner == "updatePhysicalPrograms":
@@ -907,6 +910,8 @@ func TestUpdatePhysicalNextReferenceFixtures(t *testing.T) {
 		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalSettings", "NextAbsent", false},
 		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalReference", "NextMissingVersion", true},
 		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalReference", "NextEqual", false},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalNames", "NextEqual", true},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalNames", "NextMissingVersion", false},
 		{updatePhysicalFile, "(updateStore).readUpdatePhysicalReserve", "NextPending", true},
 		{updatePhysicalFile, "(updateStore).readUpdatePhysicalReserve", "NextOther", true},
 		{updatePhysicalFile, "(updateStore).readUpdatePhysicalReserve", "NextReleaseReserve", false},

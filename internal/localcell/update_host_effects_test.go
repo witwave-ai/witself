@@ -236,6 +236,7 @@ var hostEffectOpenByFile = map[string]string{
 		withUpdateStore
 		checkCommandScope
 		withCommandRead
+		landedUpdateTicket
 		readCommandPrefix
 		readCommandTargetVersions
 		readCommandClaims
@@ -252,6 +253,7 @@ var hostEffectOpenByFile = map[string]string{
 		readUpdatePhysicalSQL
 		readUpdatePhysicalSettings
 		readUpdatePhysicalReference
+		readUpdatePhysicalNames
 		readUpdatePhysicalReserve
 	`,
 	"update_postgres_linux.go": `

@@ -1181,7 +1181,8 @@ func updateLandingProofViolations(name string, declaration ast.Decl) []string {
 	return violations
 }
 
-// The landing step authors the receipt. The continuation borrows it.
+// The landing step authors the receipt. The continuation borrows it, and the
+// command scope keeps it in one member.
 func updateLandingReceiptViolations(name string, declaration ast.Decl) []string {
 	const file, receipt = "update_event_linux.go", "updateLandingPublicationReceipt"
 	var violations []string
@@ -1190,6 +1191,15 @@ func updateLandingReceiptViolations(name string, declaration ast.Decl) []string 
 			return
 		}
 		var allowed ast.Node
+		if scope, ok := node.(*ast.TypeSpec); ok && name == "update_port_linux.go" && owner == "updateCommandScope" {
+			if record, ok := scope.Type.(*ast.StructType); ok {
+				for _, field := range record.Fields.List {
+					if pointer, ok := field.Type.(*ast.StarExpr); ok && len(field.Names) == 1 && field.Names[0].Name == "landing" {
+						allowed = pointer.X
+					}
+				}
+			}
+		}
 		if name == file {
 			switch node := node.(type) {
 			case *ast.TypeSpec:
@@ -2154,7 +2164,7 @@ func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
 }
 
 func TestUpdateContinuationFoundationGuard(t *testing.T) {
-	const event = "update_event_linux.go"
+	const event, port = "update_event_linux.go", "update_port_linux.go"
 	for _, row := range []struct{ name, file, change, want string }{
 		{"shipped_reference", "commands.go", "func shipped(s updateStore) { _ = s.continueUpdateProgress }", "commands.go: shipped selects update helper continueUpdateProgress"},
 		{"receipt_maker", event, "func makeReceipt() { _ = &updateLandingPublicationReceipt{} }", event + ": makeReceipt can author an update landing publication receipt"},
@@ -2162,6 +2172,14 @@ func TestUpdateContinuationFoundationGuard(t *testing.T) {
 		{"receipt_forge_in_reference", "update_reference.go", "func (updateStore) publishUpdateReference(proof *updateLandingProof) { _ = &updateLandingPublicationReceipt{} }", "update_reference.go: (updateStore).publishUpdateReference can author an update landing publication receipt"},
 		{"receipt_forge_in_landing", "update_store.go", "func (updateStore) landUpdateData() { _ = &updateLandingPublicationReceipt{} }", "update_store.go: (updateStore).landUpdateData can author an update landing publication receipt"},
 		{"receipt_forge_beside_step", updateLandStepFile, "func makeReceipt() { _ = &updateLandingPublicationReceipt{} }", updateLandStepFile + ": makeReceipt can author an update landing publication receipt"},
+		{"receipt_member", port, "type updateCommandScope struct { landing *updateLandingPublicationReceipt }", ""},
+		{"receipt_second_member", port, "type updateCommandScope struct { landing, spare *updateLandingPublicationReceipt }", port + ": updateCommandScope can author an update landing publication receipt"},
+		{"receipt_member_beside", port, "type updateCommandScope struct { landing *updateLandingPublicationReceipt; spare *updateLandingPublicationReceipt }", port + ": updateCommandScope can author an update landing publication receipt"},
+		{"receipt_member_by_value", port, "type updateCommandScope struct { landing updateLandingPublicationReceipt }", port + ": updateCommandScope can author an update landing publication receipt"},
+		{"receipt_other_member", port, "type updateCommandScope struct { spare *updateLandingPublicationReceipt }", port + ": updateCommandScope can author an update landing publication receipt"},
+		{"receipt_other_struct", port, "type otherScope struct { landing *updateLandingPublicationReceipt }", port + ": otherScope can author an update landing publication receipt"},
+		{"receipt_other_file", updatePhysicalSourceFile, "type updateCommandScope struct { landing *updateLandingPublicationReceipt }", updatePhysicalSourceFile + ": updateCommandScope can author an update landing publication receipt"},
+		{"receipt_forge_in_physical", updatePhysicalSourceFile, "func makeReceipt() { _ = &updateLandingPublicationReceipt{} }", updatePhysicalSourceFile + ": makeReceipt can author an update landing publication receipt"},
 		{"landing_proof_forged_in_receipt", event, "func makeProof() { _ = &updateLandingProof{} }", event + ": makeProof can author an update landing proof"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -2183,6 +2201,9 @@ func TestUpdateContinuationFoundationGuard(t *testing.T) {
 				sources[row.file] += row.change + "\n"
 				got := updateFoundationViolations(referencesEnding(sources, ending))
 				want := []string{row.want}
+				if row.want == "" {
+					want = nil
+				}
 				if row.name == "shipped_reference" {
 					want = []string{strings.Replace(row.want, " selects ", " references ", 1), row.want}
 				}
@@ -2586,7 +2607,7 @@ func updateProgressObservationReferences(t *testing.T, sources map[string]string
 	bodies := map[string][]ast.Node{}
 	// readUpdateFinalSQL admits no new record. Leave its file out of this
 	// bare-name walk, which would otherwise follow the writing branch of useUpdateSQL.
-	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePreparationSourceFile, "update_budget_linux.go", updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go", updateDiscardFile, updateCandidateSourceFile, "update_ticket_linux.go", "update_pgstop_linux.go", "update_recovery_source_linux.go", "update_custody_linux.go", "update_land_linux.go", "update_target_linux.go", "update_witness_linux.go", "update_postgres_linux.go", "update_cold_linux.go", "update_process_linux.go", "update_reserve_linux.go"} {
+	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePreparationSourceFile, "update_budget_linux.go", updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go", updateDiscardFile, updateCandidateSourceFile, "update_ticket_linux.go", "update_pgstop_linux.go", "update_recovery_source_linux.go", "update_custody_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_target_linux.go", "update_witness_linux.go", "update_postgres_linux.go", "update_cold_linux.go", "update_process_linux.go", "update_reserve_linux.go"} {
 		if _, ok := sources[name]; !ok {
 			continue
 		}
@@ -3332,26 +3353,27 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 }
 
 func TestUpdatePhysicalObservationReachability(t *testing.T) {
-	const root, settlement = "observeCommandPhysical", "settleUpdateProgress"
+	const root, settlement, names = "observeCommandPhysical", "settleUpdateProgress", "update_manifest_linux.go"
 	sources := admissionReadSources(t)
-	source := strings.ReplaceAll(sources[updatePhysicalSourceFile], "\r\n", "\n")
 	var parses sourceParses
 	defer parses.close()
-	parsed, err := parses.parse(updatePhysicalSourceFile, source, parser.SkipObjectResolution)
-	if err != nil {
-		t.Fatal(err)
-	}
 	boundaries := map[string]int{}
-	for _, declaration := range parsed.Decls {
-		if fn, ok := declaration.(*ast.FuncDecl); ok {
-			boundaries[fn.Name.Name] = sourceFileSet.Position(fn.Body.Lbrace).Offset + 1
+	for _, file := range []string{updatePhysicalSourceFile, names} {
+		parsed, err := parses.parse(file, strings.ReplaceAll(sources[file], "\r\n", "\n"), parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, declaration := range parsed.Decls {
+			if fn, ok := declaration.(*ast.FuncDecl); ok {
+				boundaries[fn.Name.Name] = sourceFileSet.Position(fn.Body.Lbrace).Offset + 1
+			}
 		}
 	}
 	for _, row := range []struct{ name, ending string }{{"LF", "\n"}, {"CRLF", "\r\n"}} {
 		t.Run(row.name, func(t *testing.T) {
 			ended := referencesEnding(sources, row.ending)
 			references, effects := updateProgressObservationReferences(t, ended, root)
-			for _, reader := range []string{"projectUpdateDisposal", "readPhysicalUpdateMoveTicket", "observeUpdateRecoverySource", "readUpdatePostgresStopState", "readUpdateFinalSQL", "readUpdateCustody", "currentUpdateReference", "readUpdatePhysicalReserve", "observeReserve"} {
+			for _, reader := range []string{"projectUpdateDisposal", "readPhysicalUpdateMoveTicket", "observeUpdateRecoverySource", "readUpdatePostgresStopState", "readUpdateFinalSQL", "readUpdateCustody", "currentUpdateReference", "readUpdateLandingNames", "withUpdateLandingNames", "readUpdatePhysicalReserve", "observeReserve"} {
 				if !references[reader] {
 					t.Errorf("physical observation must reach %s", reader)
 				}
@@ -3359,18 +3381,20 @@ func TestUpdatePhysicalObservationReachability(t *testing.T) {
 			if !slices.Equal(effects, []string{settlement}) {
 				t.Fatalf("want only %s, got effects %v", settlement, effects)
 			}
-			for _, probe := range []struct{ owner, writer, effect string }{
-				{root, "writeUpdateStoreRecord", "writeUpdateStoreRecord"},
-				{"readUpdatePhysicalLayout", "saveUpdatePrivateRecord", "publishUpdatePrivateRecord"},
+			for _, probe := range []struct{ file, owner, writer, effect string }{
+				{updatePhysicalSourceFile, root, "writeUpdateStoreRecord", "writeUpdateStoreRecord"},
+				{updatePhysicalSourceFile, "readUpdatePhysicalLayout", "saveUpdatePrivateRecord", "publishUpdatePrivateRecord"},
+				{names, "withUpdateLandingNames", "writeUpdateStoreRecord", "writeUpdateStoreRecord"},
 			} {
-				t.Run(probe.writer, func(t *testing.T) {
+				t.Run(probe.owner+"/"+probe.writer, func(t *testing.T) {
 					boundary := boundaries[probe.owner]
 					if boundary == 0 {
 						t.Fatalf("missing observation %s", probe.owner)
 					}
+					source, planted := strings.ReplaceAll(sources[probe.file], "\r\n", "\n"), maps.Clone(ended)
 					mutated := source[:boundary] + "\n\t_ = (updateStore)." + probe.writer + "\n" + source[boundary:]
-					ended[updatePhysicalSourceFile] = strings.ReplaceAll(mutated, "\n", row.ending)
-					_, effects := updateProgressObservationReferences(t, ended, root)
+					planted[probe.file] = strings.ReplaceAll(mutated, "\n", row.ending)
+					_, effects := updateProgressObservationReferences(t, planted, root)
 					want := []string{probe.effect, settlement}
 					slices.Sort(want)
 					if !slices.Equal(effects, want) {

@@ -231,6 +231,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*updateCommandScope).readCommandSwitch", "(updateStore).readCommandSwitchPreparation",
 	"(*updateDisposalSession).readUpdatePhysicalData", "(*updateDisposalSession).readUpdatePhysicalLayout", "(*updateDisposalSession).readUpdatePhysicalCandidate",
 	"(*updateDisposalSession).readUpdatePhysicalSQL", "(*updateDisposalSession).readUpdatePhysicalSettings", "(*updateDisposalSession).readUpdatePhysicalReference",
+	"(*updateDisposalSession).readUpdatePhysicalNames",
 	"(updateStore).readUpdatePhysicalReserve",
 	"(*updateCommandScope).decideCommandAbort", "(*updateCommandScope).backOutCommandAbort", "(*updateCommandScope).releaseCommandAbort", "(*updateCommandScope).withCommandAbortStep",
 	"(*startingUpdateHold).RevalidateInstallation", "(*startingUpdateHold).RevalidateHostSession",
@@ -724,10 +725,11 @@ var leaseWaitServiceCalls = map[string]string{
 	leaseWaitPhysicalFile + ":(*updateCommandScope).observeCommandPhysical":         "readClosedUpdateDirection readUpdateAttemptsWith readUpdateOpening readUpdateOpening readUpdatePhysicalData readUpdatePhysicalReserve readUpdatePhysicalTerminal settleUpdateProgress updatePrivatePGOrigin withUpdateOperation",
 	leaseWaitPhysicalFile + ":(*updateCommandScope).readClosedUpdateDirection":      "readUpdatePreparationSet readUpdateTerminal settleUpdateProgress",
 	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalTerminal":  "readUpdateTerminal",
-	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalData":      "readPhysicalUpdateMoveTicket readUpdatePhysicalCandidate readUpdatePhysicalLayout readUpdatePhysicalReference readUpdatePhysicalSQL readUpdatePhysicalSettings readUpdatePreparationSet",
+	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalData":      "readPhysicalUpdateMoveTicket readUpdatePhysicalCandidate readUpdatePhysicalLayout readUpdatePhysicalNames readUpdatePhysicalReference readUpdatePhysicalSQL readUpdatePhysicalSettings readUpdatePreparationSet",
 	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalCandidate": "readUpdatePostgresStopState",
 	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalSQL":       "readUpdateFinalSQL",
 	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalReference": "currentUpdateReference",
+	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalNames":     "readUpdateLandingNames readUpdatePhysicalReference readUpdateStoreBytes",
 	leaseWaitPhysicalFile + ":(updateStore).readUpdatePhysicalReserve":              "checkUpdateStore useUpdateReserve",
 
 	"update_recovery_source_linux.go:(*updateCommandScope).readUpdateRecoverySource":          "withCommandRead withUpdateOperation",
@@ -1358,6 +1360,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		scope.sourceAdmission = nil
 		scope.preparation = nil
 		scope.quietProfile = nil
+		scope.landing = nil
 		reader := scope.reader
 		scope.mu.Unlock()
 		if reader != nil { <-reader }
@@ -2796,6 +2799,7 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		"update_recovery_source_linux.go:observeUpdateRecoveryTicket:layout":      "l.observeUpdateLand(ctx, 0)",
 		"update_recovery_source_linux.go:observeUpdateRecoveryTicket:hold":        "check: s.updateLandingScope(ticket, true)",
 		updateLandStepFile + ":landUpdateOperation:reader":                        leaseWaitLandStepReader,
+		leaseWaitPhysicalFile + ":readUpdatePhysicalNames:reader":                 leaseWaitLandStepReader,
 		leaseWaitForwardPGScope: leaseWaitForwardPGReader,
 	} {
 		file, _, _ := strings.Cut(site, ":")
@@ -4010,6 +4014,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_disposal_records_detached", "update_store.go", "readUpdateDisposalRecord(ctx, filepath.Join(pinned,", "readUpdateDisposalRecord(context.Background(), filepath.Join(pinned,", "lease_wait_live:update_store.go:(updateStore).readUpdateDisposalRecords"},
 		{"update_disposal_context_detached", "update_dispose_linux.go", "updateDisposalSession{ctx: ctx,", "updateDisposalSession{ctx: context.Background(),", "lease_wait_carry"},
 		{"update_physical_session_detached", leaseWaitPhysicalFile, leaseWaitPhysicalSession, strings.Replace(leaseWaitPhysicalSession, "ctx: ctx", "ctx: context.Background()", 1), "lease_wait_scope:" + leaseWaitPhysicalFile + ":observeCommandPhysical:held"},
+		{"update_physical_original_detached", leaseWaitPhysicalFile, leaseWaitLandStepReader, "&updateCopySession{ctx: context.Background(), dir: copyDir}", "lease_wait_scope:" + leaseWaitPhysicalFile + ":readUpdatePhysicalNames:reader"},
 		{"update_physical_ticket_reader_detached", "update_ticket_linux.go", leaseWaitPhysicalTicketReader, strings.Replace(leaseWaitPhysicalTicketReader, "ctx: ctx", "ctx: context.Background()", 1), "lease_wait_scope:update_ticket_linux.go:readPhysicalUpdateMoveTicket:reader"},
 		{"update_disposal_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).proveDisposalSource"},
 		{"update_disposal_ticket_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{control: source.control})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{control: source.control})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).recheckDisposalSource"},

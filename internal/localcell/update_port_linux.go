@@ -31,6 +31,7 @@ type updateCommandScope struct {
 	eventHead         updateTxnLink
 	quietProfile      *updatePGConfig
 	candidate         updateCommandCandidate
+	landing           *updateLandingPublicationReceipt
 }
 
 // WithCommandUpdate borrows the caller's installation, operation and writer
@@ -138,6 +139,7 @@ func (c *Cell) withUpdateStore(ctx context.Context, hold *UpdateHold, installati
 		scope.sourceAdmission = nil
 		scope.preparation = nil
 		scope.quietProfile = nil
+		scope.landing = nil
 		reader := scope.reader
 		scope.mu.Unlock()
 		if reader != nil {
@@ -211,6 +213,17 @@ func (s *updateCommandScope) withCommandRead(ctx context.Context, read func() er
 		checked = true
 	}()
 	return read()
+}
+
+// landedUpdateTicket returns the digest of the ticket for which this very hold
+// has landed, or the empty word.
+func (s *updateCommandScope) landedUpdateTicket() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.landing == nil || s.landing.hold != s.store.hold {
+		return ""
+	}
+	return s.landing.ticket
 }
 
 func (s *updateCommandScope) readCommandPrefix(ctx context.Context) (port.Prefix, error) {

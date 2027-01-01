@@ -1,6 +1,7 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -79,7 +80,7 @@ func (s *updateCommandScope) observeCommandPhysical(ctx context.Context, subject
 			} else if physical.Cause == nil {
 				physical.Cause = err
 			}
-			disposal.readUpdatePhysicalData(ctx, progress, scan, forward, attempts.lastPG.Intent, &physical)
+			disposal.readUpdatePhysicalData(ctx, progress, scan, forward, attempts.lastPG.Intent, s.landedUpdateTicket(), &physical)
 			facts.Reserve, physical.Short, err = store.readUpdatePhysicalReserve(ctx, opening.subject.key, parent, prep, shortage)
 			if physical.Cause == nil {
 				physical.Cause = err
@@ -103,7 +104,7 @@ func (s *updateCommandScope) observeCommandPhysical(ctx context.Context, subject
 	return physical, nil
 }
 
-func (d *updateDisposalSession) readUpdatePhysicalData(ctx context.Context, seen updateProgressObservation, scan updateTxnScanResult, forward bool, lastPG updatePermitIntent, physical *port.Physical) {
+func (d *updateDisposalSession) readUpdatePhysicalData(ctx context.Context, seen updateProgressObservation, scan updateTxnScanResult, forward bool, lastPG updatePermitIntent, landed string, physical *port.Physical) {
 	f := &physical.Facts
 	cause := func(err error) {
 		if physical.Cause == nil {
@@ -156,6 +157,10 @@ func (d *updateDisposalSession) readUpdatePhysicalData(ctx context.Context, seen
 		cause(err)
 		f.Settings, err = d.readUpdatePhysicalSettings(ctx)
 		cause(err)
+		if exact {
+			f.Manifest, f.Reference, f.ReferenceDurable, f.LayoutDurable, err = d.readUpdatePhysicalNames(ctx, plan, scan, seen, ticket, f.Layout, landed)
+			cause(err)
+		}
 	}
 }
 
@@ -278,6 +283,88 @@ func (d *updateDisposalSession) readUpdatePhysicalReference(ctx context.Context,
 		}
 	}
 	return "", 0, err
+}
+
+// readUpdatePhysicalNames says where the manifest and the reference stand beside
+// an exact ticket, and what of the landing is durable. landed is the digest of
+// the ticket for which this very hold has landed, or empty.
+func (d *updateDisposalSession) readUpdatePhysicalNames(ctx context.Context, plan updatePlan, scan updateTxnScanResult, seen updateProgressObservation, ticket updatePhysicalTicket, layout update.NextLayout, landed string) (manifest, reference update.NextVersion, referenceDurable, layoutDurable update.NextProof, err error) {
+	complete := scan.head.revision == 18
+	// A name that stands is not proved to be synced. That takes this hold's own
+	// landing or complete event 18, whose digest the exact ticket has matched.
+	// Both speak for the whole landing and for nothing before the second move.
+	durable := update.NextPending
+	if layout == update.NextSecondMove && (complete || landed == ticket.digest) {
+		durable = update.NextExact
+	}
+	if layout != update.NextSourceLayout {
+		layoutDurable = durable
+	}
+	var original, result []byte
+	copyDir, err := openUpdateLandDir(d.parent, "copy")
+	if err == nil {
+		defer func() { _ = copyDir.Close() }()
+		original, err = (&updateCopySession{ctx: ctx, dir: copyDir}).readCopyMember("manifest.json", updateStoreMaxBytes, nil)
+	}
+	if err == nil {
+		result, err = updateManifestBytes(original, ticket.ticket.Target)
+	}
+	if layout != update.NextSecondMove {
+		var installed []byte
+		if err == nil {
+			installed, err = readUpdateStoreBytes(ctx, d.store.cell.path("manifest.json"))
+		}
+		switch {
+		case err != nil:
+		case !d.disposalHeld() || ctx.Err() != nil:
+			err = errUpdateStoreScope
+		case bytes.Equal(installed, original) && bytes.Equal(installed, result):
+			manifest = update.NextEqual
+		case bytes.Equal(installed, original):
+			manifest = update.NextOriginal
+		case bytes.Equal(installed, result):
+			manifest = update.NextResult
+		default:
+			manifest, err = update.NextOtherVersion, errUpdateStoreRecord
+		}
+		var referenceErr error
+		reference, referenceDurable, referenceErr = d.readUpdatePhysicalReference(ctx, plan, complete)
+		if err == nil {
+			err = referenceErr
+		}
+		return manifest, reference, referenceDurable, layoutDurable, err
+	}
+	if err != nil {
+		return "", "", 0, layoutDurable, err
+	}
+	// The target comes from event 17. Taken from the binding built here, it
+	// would be compared with itself.
+	commit := seen.evidence[16].Commit
+	if commit == nil {
+		return "", "", 0, layoutDurable, errUpdateProgress
+	}
+	landing := updateLandingBinding{binding: updateTxnSwitchBinding(plan.updatePlanIntent(d.prep), scan), target: commit.Binding}
+	names, err := d.store.readUpdateLandingNames(ctx, ticket.ticket, original, plan.updateReferenceSource(), d.prep, landing)
+	if err != nil {
+		if err == errUpdateStoreRecord && d.disposalHeld() && ctx.Err() == nil {
+			return update.NextOtherVersion, update.NextOtherVersion, update.NextPending, layoutDurable, err
+		}
+		return "", "", 0, layoutDurable, err
+	}
+	// Nothing of this operation has written the original reference.
+	manifest, reference, referenceDurable = update.NextOriginal, update.NextOriginal, update.NextExact
+	if names != updateNamesNeither {
+		manifest = update.NextResult
+	}
+	if names == updateNamesComplete {
+		reference, referenceDurable = update.NextResult, durable
+	}
+	// Equal images always count as advanced, so they never stand beside
+	// updateNamesNeither.
+	if bytes.Equal(original, result) {
+		manifest = update.NextEqual
+	}
+	return manifest, reference, referenceDurable, layoutDurable, nil
 }
 
 func (s updateStore) readUpdatePhysicalReserve(ctx context.Context, key updateTxnKey, parent *os.File, prep updatePreparation, shortage port.Shortage) (update.NextProof, bool, error) {

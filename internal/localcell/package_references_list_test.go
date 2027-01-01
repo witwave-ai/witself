@@ -245,7 +245,7 @@ installerOwnerCatalogSQL installerMigratorCatalogSQL installerStartupGrantsSQL i
 (updateStore).settleUpdateCustody (*updateCopySession).settleUpdateCopyCustody (updateStore).removeUpdatePGSettings readUpdateCustody updateCustodyAbsent
 (*Cell).verifyUpdateTicketCold
 openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData (updateStore).updateLandingScope (updateLanding).recheckUpdateLandTrees (updateLanding).observeUpdateLand
-(updateStore).landUpdateOperation
+(updateStore).landUpdateOperation (*updateCommandScope).landedUpdateTicket (*updateDisposalSession).readUpdatePhysicalNames
 (updateLanding).recheckUpdateLandParents
 digestUpdateLandTree walkUpdateTree
 publishUpdateRecordTemp
@@ -1184,17 +1184,18 @@ update_plan.go
 	(updateStore).updatePreparationRecordBytes (updateStore).updatePreparationRecords
 	decodeUpdatePlan (updatePlan).updatePlanBytes
 update_physical_read_linux.go
-	import context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os
-	(*updateCommandScope).observeCommandPhysical (*Cell).readUpdateOpening x2 (*Cell).settleUpdateProgress (*updateDisposalSession).disposalHeld (*updateDisposalSession).projectUpdateDisposal (updateStore).readUpdateAttemptsWith (updateStore).readUpdatePhysicalReserve (updateStore).updatePrivatePGOrigin (updateStore).withUpdateOperation updateTxnScan
+	import bytes context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os
+	(*updateCommandScope).observeCommandPhysical (*Cell).readUpdateOpening x2 (*Cell).settleUpdateProgress (*updateCommandScope).landedUpdateTicket (*updateDisposalSession).disposalHeld (*updateDisposalSession).projectUpdateDisposal (updateStore).readUpdateAttemptsWith (updateStore).readUpdatePhysicalReserve (updateStore).updatePrivatePGOrigin (updateStore).withUpdateOperation updateTxnScan
 	(*updateCommandScope).readClosedUpdateDirection (*Cell).settleUpdateProgress (updateStore).readUpdatePreparationSet readUpdateTerminal updateOpeningObservation
 	(*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical (*updateCommandScope).withCommandRead
 	(*updateDisposalSession).readUpdatePhysicalTerminal readUpdateTerminal statUpdateDisposal
-	(*updateDisposalSession).readUpdatePhysicalData (*updateDisposalSession).disposalHeld (updateStore).readPhysicalUpdateMoveTicket (updateStore).readUpdatePreparationSet
+	(*updateDisposalSession).readUpdatePhysicalData (*updateDisposalSession).disposalHeld (*updateDisposalSession).readUpdatePhysicalNames (updateStore).readPhysicalUpdateMoveTicket (updateStore).readUpdatePreparationSet
 	(*updateDisposalSession).readUpdatePhysicalLayout (*updateDisposalSession).disposalHeld (*updateDisposalSession).observeUpdateRecoverySource
 	(*updateDisposalSession).readUpdatePhysicalCandidate (updateStore).readUpdatePostgresStopState openUpdatePGDir statUpdateDisposal
 	(*updateDisposalSession).readUpdatePhysicalSQL (*updateDisposalSession).disposalHeld (updateStore).readUpdateFinalSQL updateTicketSQLTargetMatches
 	(*updateDisposalSession).readUpdatePhysicalSettings openUpdateLandDir readUpdateCustody
 	(*updateDisposalSession).readUpdatePhysicalReference (*updateDisposalSession).disposalHeld (updateStore).currentUpdateReference
+	(*updateDisposalSession).readUpdatePhysicalNames (*updateCopySession).readCopyMember (*updateDisposalSession).disposalHeld x2 (updateStore).readUpdateLandingNames openUpdateLandDir readUpdateStoreBytes updateTxnSwitchBinding
 	(updateStore).readUpdatePhysicalReserve (updateStore).checkUpdateStore (updateStore).useUpdateReserve
 	updatePhysicalPrograms updatePGPermitRole
 update_port_linux.go
@@ -1207,7 +1208,7 @@ update_port_linux.go
 	(*updateCommandScope).readCommandClaims (*updateCommandScope).withCommandRead (updateStore).readUpdateStageClaims
 	(*updateCommandScope).readCommandVolume (*updateCommandScope).withCommandRead observeUpdateCapacityVolume
 	(*updateCommandScope).readCommandTargetVersions (*updateCommandScope).withCommandRead (updateStore).readUpdateTargetVersions
-	updateCommandScope updateOpeningReceipts
+	updateCommandScope updateLandingPublicationReceipt updateOpeningReceipts
 update_postgres_linux.go
 	import bytes context errors github.com/jackc/pgx/v5/pgconn golang.org/x/sys/unix io net os path/filepath slices strconv strings sync/atomic syscall time
 	(updateStore).checkUpdatePGCopy (*Cell).readUpdatePGControl (updateStore).withUpdateTargetPostgres readUpdatePermits readUpdateStoreBytes x3 updatePGPermitRole updatePermitNextNumber
