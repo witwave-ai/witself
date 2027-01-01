@@ -458,23 +458,169 @@ func TestUpdateDisposalRejectsForeignMember(t *testing.T) {
 }
 
 func TestUpdateDisposalReaderContradictions(t *testing.T) {
-	f := newDisposalFixture(t, nil)
+	f := newDisposalProjectionFixture(t)
 	f.runToTerminal(t, false)
 	root := filepath.Dir(f.copyDir)
-	assertOther := func() {
-		t.Helper()
-		updateHoldCheck(t, f.store.withUpdateDisposal(t.Context(), f.key, func(d *updateDisposalSession) error {
-			if abort, proof := d.readUpdateDisposal(); abort != update.NextExact || proof != update.NextDisposalOther {
-				t.Fatalf("contradictory disposal read as %d, %q", abort, proof)
-			}
-			return nil
-		}))
-	}
 	f.seedCopy(t)
-	assertOther()
+	t.Run("completed_with_copy", func(t *testing.T) {
+		checkUpdateDisposalProjection(t, f, update.NextExact, update.NextDisposalOther)
+	})
 	updateHoldCheck(t, os.Rename(f.copyDir, filepath.Join(root, "late-copy")))
 	updateHoldCheck(t, os.Rename(filepath.Join(root, updateDisposalName), filepath.Join(root, "saved-ticket")))
-	assertOther()
+	t.Run("completion_without_ticket", func(t *testing.T) {
+		checkUpdateDisposalProjection(t, f, update.NextExact, update.NextDisposalOther)
+	})
+}
+
+func newDisposalProjectionFixture(t *testing.T) disposalFixture {
+	t.Helper()
+	f := newDisposalFixture(t, nil)
+	updateHoldCheck(t, os.Remove(f.store.cell.path("journal", "maintenance.json")))
+	physicalTestQuiet(t, normalizeTestScope(t, f.store))
+	return f
+}
+
+func TestUpdateDisposalPassiveProjection(t *testing.T) {
+	for _, row := range []struct {
+		name, remainder string
+		steps           int
+		copy            bool
+		wantAbort       update.NextProof
+		wantDisposal    update.NextDisposal
+	}{
+		{name: "none", wantAbort: update.NextAbsent, wantDisposal: update.NextNoDisposal},
+		{name: "abort", steps: 1, wantAbort: update.NextExact, wantDisposal: update.NextNoDisposal},
+		{name: "ticket_with_copy", steps: 2, copy: true, wantAbort: update.NextExact, wantDisposal: update.NextDisposalTicket},
+		{name: "ticket_without_copy", steps: 2, wantAbort: update.NextExact, wantDisposal: update.NextDisposalRemoved},
+		{name: "removed", steps: 3, copy: true, wantAbort: update.NextExact, wantDisposal: update.NextDisposalRemoved},
+		{name: "complete_with_postgres", steps: 4, remainder: updatePGConfigDir, wantAbort: update.NextExact, wantDisposal: update.NextDisposalRemainder},
+		{name: "complete_with_postgres_log", steps: 4, remainder: updateProcessLogName, wantAbort: update.NextExact, wantDisposal: update.NextDisposalRemainder},
+		{name: "complete", steps: 4, wantAbort: update.NextExact, wantDisposal: update.NextDisposalComplete},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newDisposalProjectionFixture(t)
+			if row.copy {
+				f.seedCopy(t)
+			}
+			steps := []update.NextStep{update.NextRecordAbort, update.NextPublishDisposal, update.NextRemoveCandidate}
+			for _, step := range steps[:min(row.steps, len(steps))] {
+				updateHoldCheck(t, f.apply(t, step))
+			}
+			if row.steps > len(steps) {
+				updateHoldCheck(t, f.store.withUpdateDisposal(t.Context(), f.key, func(d *updateDisposalSession) error {
+					updateHoldCheck(t, d.settleUpdateDisposal(update.NextSyncDisposal))
+					return d.settleUpdateDisposal(update.NextCompleteDisposal)
+				}))
+			}
+			remainder := filepath.Join(filepath.Dir(f.copyDir), row.remainder)
+			switch row.remainder {
+			case updatePGConfigDir:
+				updateHoldCheck(t, os.Mkdir(remainder, 0o700))
+			case updateProcessLogName:
+				updateHoldCheck(t, os.WriteFile(remainder, nil, 0o600))
+			}
+			checkUpdateDisposalProjection(t, f, row.wantAbort, row.wantDisposal)
+		})
+	}
+}
+
+func checkUpdateDisposalProjection(t *testing.T, f disposalFixture, wantAbort update.NextProof, wantDisposal update.NextDisposal) {
+	t.Helper()
+	var effects int
+	prior := afterUpdateDisposalRecordEffect
+	afterUpdateDisposalRecordEffect = func(string, string) error {
+		effects++
+		return nil
+	}
+	defer func() { afterUpdateDisposalRecordEffect = prior }()
+	updateHoldCheck(t, f.store.withUpdateDisposal(t.Context(), f.key, func(d *updateDisposalSession) error {
+		abort, disposal, err := d.projectUpdateDisposal(nil)
+		if abort != wantAbort || disposal != wantDisposal || err != nil {
+			t.Fatalf("passive projection = (%d, %q, %v), want (%d, %q, nil)", abort, disposal, err, wantAbort, wantDisposal)
+		}
+		return nil
+	}))
+	if effects != 0 {
+		t.Fatalf("passive projection made %d record effects", effects)
+	}
+	updateHoldCheck(t, f.store.withUpdateDisposal(t.Context(), f.key, func(d *updateDisposalSession) error {
+		abort, disposal := d.readUpdateDisposal()
+		if abort != wantAbort || disposal != wantDisposal {
+			t.Fatalf("settling projection = (%d, %q), want (%d, %q)", abort, disposal, wantAbort, wantDisposal)
+		}
+		return nil
+	}))
+}
+
+func TestUpdateDisposalPassiveRequiresOwnAbsenceReceipt(t *testing.T) {
+	f := newDisposalProjectionFixture(t)
+	f.ticket(t)
+	updateHoldCheck(t, f.store.withUpdateDisposal(t.Context(), f.key, func(d *updateDisposalSession) error {
+		updateHoldCheck(t, d.settleUpdateDisposal(update.NextSyncDisposal))
+		if abort, disposal := d.readUpdateDisposal(); abort != update.NextExact || disposal != update.NextDisposalDurable {
+			t.Fatalf("settling projection after its own sync = (%d, %q), want durable absence", abort, disposal)
+		}
+		return nil
+	}))
+	checkUpdateDisposalProjection(t, f, update.NextExact, update.NextDisposalRemoved)
+}
+
+func TestUpdateDisposalProjectionLostHold(t *testing.T) {
+	for _, row := range []string{"passive", "settling", "canceled"} {
+		t.Run(row, func(t *testing.T) {
+			f := newDisposalProjectionFixture(t)
+			updateHoldCheck(t, f.store.withUpdateDisposal(t.Context(), f.key, func(d *updateDisposalSession) error {
+				if row == "canceled" {
+					ctx, cancel := context.WithCancel(d.ctx)
+					cancel()
+					d.ctx = ctx
+				} else {
+					source := *d.store.cold
+					source.hostSession = updateColdTestHost(func(context.Context, string) error { return os.ErrPermission })
+					d.store.cold = &source
+				}
+				if row == "settling" {
+					if abort, disposal := d.readUpdateDisposal(); abort != update.NextOther || disposal != update.NextDisposalOther {
+						t.Fatalf("settling projection with lost hold = (%d, %q), want other", abort, disposal)
+					}
+				} else if abort, disposal, err := d.projectUpdateDisposal(nil); abort != 0 || disposal != "" || err == nil {
+					t.Fatalf("passive projection without authority = (%d, %q, %v), want unread with an error", abort, disposal, err)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestUpdateDisposalSettlingReadSyncFailure(t *testing.T) {
+	for _, row := range []struct {
+		name      string
+		wantAbort update.NextProof
+	}{
+		{updateAbortName, update.NextOther},
+		{updateDisposedName, update.NextExact},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newDisposalProjectionFixture(t)
+			f.runToTerminal(t, false)
+			t.Cleanup(func() { afterUpdateDisposalRecordEffect = nil })
+			var failed bool
+			afterUpdateDisposalRecordEffect = func(name, site string) error {
+				if name != row.name || site != "directory-sync" {
+					return nil
+				}
+				failed = true
+				return os.ErrPermission
+			}
+			updateHoldCheck(t, f.store.withUpdateDisposal(t.Context(), f.key, func(d *updateDisposalSession) error {
+				abort, disposal := d.readUpdateDisposal()
+				if !failed || abort != row.wantAbort || disposal != update.NextDisposalOther {
+					t.Fatalf("settling projection after sync failure = (%d, %q), want (%d, %q)", abort, disposal, row.wantAbort, update.NextDisposalOther)
+				}
+				return nil
+			}))
+		})
+	}
 }
 
 func TestUpdateDisposalSourceChangeAfterLastUnlink(t *testing.T) {

@@ -56,12 +56,21 @@ type Opening struct {
 	Closed, Changed      bool
 }
 
+// Physical is the held reading of the update's local facts.
+type Physical struct {
+	Facts update.NextFacts
+	Cause error // The first error from a single reader, for reporting only.
+}
+
 // Local provides the local observations and effects scoped to one command callback.
 type Local struct {
 	Recovery
 	// Normalize reads with a zero subject or performs one due normalization
 	// effect for the observed subject. It accepts no caller-supplied step or choice.
-	Normalize          func(context.Context, Subject) (Opening, error)
+	Normalize func(context.Context, Subject) (Opening, error)
+	// An error of the call means that the whole reading failed and there are no facts.
+	// A single fact that could not be read is no error of the call.
+	ReadPhysical       func(context.Context, Subject, update.NextSelection) (Physical, error)
 	ReadClaims         func(context.Context) (map[string]update.StageMember, error)
 	ReadVolume         func(context.Context) (Volume, error)
 	ReadSource         func(context.Context, Source) (Layouts, error)

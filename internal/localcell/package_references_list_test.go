@@ -137,6 +137,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*Cell).HoldUpdate (*Cell).HoldUpdateForStart (*Cell).holdUpdate
 (*Cell).WithCommandUpdate (*Cell).WithStartingUpdate (*Cell).withUpdateStore (*updateCommandScope).checkCommandScope (*updateCommandScope).withCommandRead
 (*Cell).readUpdateOpening (*updateCommandScope).normalizeCommandOpening (*updateCommandScope).settleCommandOpening updateOpeningObservation updateOpeningReceipts
+(*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical
 (*startingUpdateHold).RevalidateInstallation (*startingUpdateHold).RevalidateHostSession (updateStore).checkStartingHold
 (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 WithUpdateOperation updateOperation
@@ -165,7 +166,7 @@ updateDisposalRecordBytes updateMaintenanceBytes updateTerminalLine github.com/w
 (updateStore).recordUpdateAbort (updateStore).readUpdateDisposalProgress (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord (updateStore).syncUpdateDisposalRecord (updateStore).saveUpdatePrivateRecord readUpdateDisposalRecord
 (updateStore).decideUpdateAbort (updateStore).settleUpdateAbortFacts updateAbortFor updateEvidenceObserver
 (updateStore).withUpdateDisposal (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalAbsent (*updateDisposalSession).syncDisposalRecord
-(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).settleUpdateRemainder
+(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).projectUpdateDisposal (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).settleUpdateRemainder
 readUpdateRemainderSocket readUpdateRemainderSocketEntry updateRemainderProfileMember
 (*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalSourceInPlace walkUpdateDisposal statUpdateDisposal
 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource
@@ -1046,7 +1047,8 @@ update_dispose_linux.go
 	(*updateDisposalSession).disposalHeld updateProcessHolds
 	(*updateDisposalSession).proveDisposalSource (*updateCopySession).compareCopyTree (*updateCopySession).readCopyInventory (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalSourceInPlace (updateColdSource).observeUpdateDisposalSource statUpdateDisposal
 	(*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).readUpdatePreparationSet (updateStore).writeUpdateDisposalRecord statUpdateDisposal x4 walkUpdateDisposal x2
-	(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).syncUpdateDisposalRecord statUpdateDisposal x2 updateDisposalRecordBytes
+	(*updateDisposalSession).projectUpdateDisposal (*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld x2 (updateStore).readUpdateDisposalRecords statUpdateDisposal x2 updateDisposalRecordBytes
+	(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).projectUpdateDisposal (updateStore).syncUpdateDisposalRecord
 	(*updateDisposalSession).recheckDisposalSource (updateColdSource).observeUpdateDisposalSource
 	(*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).disposalAbsent x2 (*updateDisposalSession).disposalEffect x6 (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).disposalSourceInPlace x2 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord golang.org/x/sys/unix.Unlinkat x2 statUpdateDisposal x2 updateDisposalRecordBytes updateRemainderProfileMember walkUpdateDisposal x2
 	(*updateDisposalSession).syncDisposalRecord (*updateDisposalSession).disposalHeld (updateStore).syncUpdateDisposalRecord
@@ -1157,9 +1159,16 @@ update_plan.go
 	(updateStore).updatePreparationRecords (updatePlan).updatePlanBytes
 	(updateStore).updatePreparationRecordBytes (updateStore).updatePreparationRecords
 	decodeUpdatePlan (updatePlan).updatePlanBytes
+update_physical_read_linux.go
+	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os
+	(*updateCommandScope).observeCommandPhysical (*Cell).readUpdateOpening x2 (*Cell).settleUpdateProgress (*updateDisposalSession).projectUpdateDisposal (updateStore).readUpdateAttemptsWith (updateStore).updatePrivatePGOrigin (updateStore).withUpdateOperation updateTxnScan
+	(*updateCommandScope).readClosedUpdateDirection (*Cell).settleUpdateProgress (updateStore).readUpdatePreparationSet readUpdateTerminal updateOpeningObservation
+	(*updateCommandScope).readCommandPhysical (*updateCommandScope).observeCommandPhysical (*updateCommandScope).withCommandRead
+	(*updateDisposalSession).readUpdatePhysicalTerminal readUpdateTerminal statUpdateDisposal
+	updatePhysicalPrograms updatePGPermitRole
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
-	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).checkCommandCopyRoom x2 (*updateCommandScope).checkCommandMigrationRoom x2 (*updateCommandScope).checkCommandStageRoom x2 (*updateCommandScope).checkCommandSweptRoom x2 (*updateCommandScope).copyCommandCold x2 (*updateCommandScope).finishCommandCopy x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).recheckCommandSource x2 (*updateCommandScope).reapCommandPreparations x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).startCommandCopy x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
+	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).checkCommandCopyRoom x2 (*updateCommandScope).checkCommandMigrationRoom x2 (*updateCommandScope).checkCommandStageRoom x2 (*updateCommandScope).checkCommandSweptRoom x2 (*updateCommandScope).copyCommandCold x2 (*updateCommandScope).finishCommandCopy x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPhysical x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).recheckCommandSource x2 (*updateCommandScope).reapCommandPreparations x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).startCommandCopy x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
 	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
 	(*updateCommandScope).checkCommandScope (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2

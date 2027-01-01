@@ -73,47 +73,57 @@ func (d *updateDisposalSession) disposalAbsent() bool {
 }
 
 func (d *updateDisposalSession) readUpdateDisposal() (update.NextProof, update.NextDisposal) {
+	abort, disposal, err := d.projectUpdateDisposal(func(name string, value any, check func() bool) error {
+		return d.store.syncUpdateDisposalRecord(d.ctx, d.parent, name, value, check)
+	})
+	if err != nil {
+		return update.NextOther, update.NextDisposalOther
+	}
+	return abort, disposal
+}
+
+func (d *updateDisposalSession) projectUpdateDisposal(settle func(name string, value any, check func() bool) error) (update.NextProof, update.NextDisposal, error) {
 	abort, ticket, done, err := d.store.readUpdateDisposalRecords(d.ctx, d.parent, d.prep)
 	st, statErr := statUpdateDisposal(d.parent, updateCopyDirectory)
 	if !d.disposalHeld() {
-		return update.NextOther, update.NextDisposalOther
+		return 0, "", errUpdateDisposalBoundary
 	}
 	if abort.Operation == "" {
 		if err != nil || statErr != nil {
-			return update.NextOther, update.NextDisposalOther
+			return update.NextOther, update.NextDisposalOther, nil
 		}
-		return update.NextAbsent, update.NextNoDisposal
+		return update.NextAbsent, update.NextNoDisposal, nil
 	}
-	if d.syncDisposalRecord(updateAbortName, abort) != nil {
-		return update.NextOther, update.NextDisposalOther
+	if settle != nil && settle(updateAbortName, abort, d.disposalHeld) != nil {
+		return update.NextOther, update.NextDisposalOther, nil
 	}
 	if err != nil || statErr != nil || st.Ino != 0 && (done || ticket.Operation != "" && ticket.Copy.Inode == 0) {
-		return update.NextExact, update.NextDisposalOther
+		return update.NextExact, update.NextDisposalOther, nil
 	}
 	switch {
 	case done:
-		if d.store.syncUpdateDisposalRecord(d.ctx, d.parent, updateDisposedName,
+		if settle != nil && settle(updateDisposedName,
 			updateDisposalCompletion{Ticket: update.Digest(updateDisposalRecordBytes(ticket))}, d.disposalAbsent) != nil {
-			return update.NextExact, update.NextDisposalOther
+			return update.NextExact, update.NextDisposalOther, nil
 		}
 		for _, name := range []string{updatePGConfigDir, updateProcessLogName} {
 			member, err := statUpdateDisposal(d.parent, name)
 			if err != nil {
-				return update.NextExact, update.NextDisposalOther
+				return update.NextExact, update.NextDisposalOther, nil
 			}
 			if member.Ino != 0 {
-				return update.NextExact, update.NextDisposalRemainder
+				return update.NextExact, update.NextDisposalRemainder, nil
 			}
 		}
-		return update.NextExact, update.NextDisposalComplete
+		return update.NextExact, update.NextDisposalComplete, nil
 	case ticket.Operation == "":
-		return update.NextExact, update.NextNoDisposal
+		return update.NextExact, update.NextNoDisposal, nil
 	case st.Ino != 0:
-		return update.NextExact, update.NextDisposalTicket
+		return update.NextExact, update.NextDisposalTicket, nil
 	case d.absent == ticket:
-		return update.NextExact, update.NextDisposalDurable
+		return update.NextExact, update.NextDisposalDurable, nil
 	default:
-		return update.NextExact, update.NextDisposalRemoved
+		return update.NextExact, update.NextDisposalRemoved, nil
 	}
 }
 

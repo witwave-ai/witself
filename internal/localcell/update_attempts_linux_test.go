@@ -46,6 +46,11 @@ func newUpdateAttemptFixture(t *testing.T, head int) updateAttemptFixture {
 	intent := updatePermitFixtureIntent()
 	intent.Scope = updatePermitScope{f.scope.InstallationID, f.preparation.OperationID, f.preparation.Initial.Counter, f.preparation.Data}
 	intent.Boot, intent.ParentIdentity = updateExitOldBoot, updateExitOldBoot+":10"
+	return updateAttemptFixture{f, t, intent, filepath.Join(f.dir, "permits"), newUpdateAttemptCensus(t)}
+}
+
+func newUpdateAttemptCensus(t *testing.T) *censusFake {
+	t.Helper()
 	proc := newCensusFake()
 	if self := os.Getpid(); self != censusFakeSelf {
 		proc.processesByID[self] = proc.processesByID[censusFakeSelf]
@@ -60,7 +65,7 @@ func newUpdateAttemptFixture(t *testing.T, head int) updateAttemptFixture {
 	var err error
 	proc.namespace, err = os.Readlink("/proc/self/ns/pid")
 	updateHoldCheck(t, err)
-	return updateAttemptFixture{f, t, intent, filepath.Join(f.dir, "permits"), proc}
+	return proc
 }
 
 func (f updateAttemptFixture) settle() updateProgressObservation {

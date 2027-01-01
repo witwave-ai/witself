@@ -45,6 +45,7 @@ func (c *Cell) WithCommandUpdate(
 		return use(port.Local{
 			Recovery:           port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadTargetVersions: scope.readCommandTargetVersions},
 			Normalize:          scope.normalizeCommandOpening,
+			ReadPhysical:       scope.readCommandPhysical,
 			ReadClaims:         scope.readCommandClaims,
 			ReadVolume:         scope.readCommandVolume,
 			ReadSource:         scope.readUpdateSource,

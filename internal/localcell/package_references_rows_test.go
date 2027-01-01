@@ -639,6 +639,8 @@ func updateNextDisposalReference(path, owner, name string) bool {
 	}
 	switch owner {
 	case "(*updateDisposalSession).readUpdateDisposal":
+		return slices.Contains([]string{"NextProof", "NextDisposal", "NextOther", "NextDisposalOther"}, name)
+	case "(*updateDisposalSession).projectUpdateDisposal":
 		switch name {
 		case "NextProof", "NextDisposal", "NextExact", "NextAbsent", "NextOther", "NextNoDisposal", "NextDisposalTicket",
 			"NextDisposalRemoved", "NextDisposalDurable", "NextDisposalRemainder", "NextDisposalComplete", "NextDisposalOther":
@@ -661,6 +663,30 @@ func updateNextMarkReference(path, owner, name string) bool {
 		return name == "NextExact"
 	case path == updateLandStepPath && owner == updateLandStepOwner:
 		return name == "NextAbsent"
+	default:
+		return false
+	}
+}
+
+func updateNextPhysicalReference(path, owner, name string) bool {
+	switch {
+	case path == updateCommandPortLocal && owner == "Physical":
+		return name == "NextFacts"
+	case path == updateCommandPortLocal && owner == "Local":
+		return name == "NextSelection"
+	case path == updateRunFactsFile && owner == "readPhysical":
+		return name == "NextFacts" || name == "NextSelection"
+	case path == updatePhysicalFile && owner == "(*updateCommandScope).readCommandPhysical":
+		return name == "NextSelection"
+	case path == updatePhysicalFile && owner == updatePhysicalObserveOwner:
+		return slices.Contains([]string{"NextSelection", "NextFacts", "NextAbsent", "NextExact", "NextFenceExact",
+			"NextCommit", "NextUntouched", "NextPrestaged", "NextStaged", "NextDiscarded", "NextPrivatePG"}, name)
+	case path == updatePhysicalFile && owner == "(*updateCommandScope).readClosedUpdateDirection":
+		return slices.Contains([]string{"NextOperation", "NextClosedAbort", "NextClosedForward"}, name)
+	case path == updatePhysicalFile && owner == "(*updateDisposalSession).readUpdatePhysicalTerminal":
+		return slices.Contains([]string{"NextProof", "NextAbsent", "NextExact"}, name)
+	case path == updatePhysicalFile && owner == "updatePhysicalPrograms":
+		return slices.Contains([]string{"NextPrograms", "NextNever", "NextRecoveryPending", "NextRestricted", "NextPrivatePG", "NextDeparted", "NextDepartureUnproved"}, name)
 	default:
 		return false
 	}
@@ -737,6 +763,40 @@ func TestUpdateMarkNextReferenceFixtures(t *testing.T) {
 		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
 			if got := updateNextMarkReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("mark classifier reference allowed = %v, want %v", got, row.allowed)
+			}
+		})
+	}
+}
+
+func TestUpdatePhysicalNextReferenceFixtures(t *testing.T) {
+	for _, row := range []struct {
+		path, owner, name string
+		allowed           bool
+	}{
+		{updateCommandPortLocal, "Physical", "NextFacts", true},
+		{updateCommandPortLocal, "Physical", "NextSelection", false},
+		{updateCommandPortLocal, "Local", "NextSelection", true},
+		{updateCommandPortLocal, "Local", "NextFacts", false},
+		{updatePhysicalFile, "(*updateCommandScope).readCommandPhysical", "NextSelection", true},
+		{updatePhysicalFile, "(*updateCommandScope).readCommandPhysical", "NextFacts", false},
+		{updatePhysicalFile, updatePhysicalObserveOwner, "NextFacts", true},
+		{updatePhysicalFile, updatePhysicalObserveOwner, "NextCommit", true},
+		{updatePhysicalFile, updatePhysicalObserveOwner, "NextUpdateStep", false},
+		{updateCommandFile, updatePhysicalObserveOwner, "NextFacts", false},
+		{updatePhysicalFile, "(*updateCommandScope).readClosedUpdateDirection", "NextClosedAbort", true},
+		{updatePhysicalFile, "(*updateCommandScope).readClosedUpdateDirection", "NextAbsent", false},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalTerminal", "NextProof", true},
+		{updatePhysicalFile, "(*updateDisposalSession).readUpdatePhysicalTerminal", "NextOther", false},
+		{updatePhysicalFile, "updatePhysicalPrograms", "NextDepartureUnproved", true},
+		{updatePhysicalFile, "updatePhysicalPrograms", "NextCommit", false},
+		{updateRunFactsFile, "readPhysical", "NextFacts", true},
+		{updateRunFactsFile, "readPhysical", "NextSelection", true},
+		{updateRunFactsFile, "readPhysical", "NextCommit", false},
+		{updateRunFactsFile, "otherReader", "NextFacts", false},
+	} {
+		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+			if got := updateNextPhysicalReference(row.path, row.owner, row.name); got != row.allowed {
+				t.Fatalf("physical classifier reference allowed = %v, want %v", got, row.allowed)
 			}
 		})
 	}
@@ -825,12 +885,16 @@ func TestUpdatePrivatePGNextReferenceFixtures(t *testing.T) {
 func TestUpdateDisposalNextReferenceFixtures(t *testing.T) {
 	const file = "internal/localcell/update_dispose_linux.go"
 	const read = "(*updateDisposalSession).readUpdateDisposal"
+	const project = "(*updateDisposalSession).projectUpdateDisposal"
 	const settle = "(*updateDisposalSession).settleUpdateDisposal"
 	for _, row := range []struct {
 		path, owner, name string
 		allowed           bool
 	}{
-		{file, read, "NextDisposalComplete", true},
+		{file, project, "NextDisposalComplete", true},
+		{file, read, "NextDisposalComplete", false},
+		{file, read, "NextDisposalOther", true},
+		{file, project, "NextRemoveCandidate", false},
 		{file, settle, "NextRemoveCandidate", true},
 		{file, settle, "NextUpdateStep", false},
 		{file, read, "NextRemoveCandidate", false},
@@ -1584,7 +1648,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 								path == reader && owner == "UpdateObservation" || path == namesReader && slices.Contains([]string{"(UpdateObservation).ObserveNames", "(*updateSession).observeNames", "readUpdateNames"}, owner)) ||
 							path == namesReader && owner == "updateNameVersion" && slices.Contains([]string{"NextVersion", "NextOriginal", "NextResult", "NextMissingVersion", "NextNotApplicable", "NextOtherVersion"}, id.Name)
 						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) &&
-							!updateNextMarkReference(path, owner, id.Name) && !updateNextOpeningReference(path, owner, id.Name) &&
+							!updateNextMarkReference(path, owner, id.Name) && !updateNextOpeningReference(path, owner, id.Name) && !updateNextPhysicalReference(path, owner, id.Name) &&
 							!updateNextPrivatePGReference(path, owner, id.Name) && !originComparisons[id] ||
 							updateSweepProductionReference(path, owner, id.Name, isFunction && id == function.Name) || updateInputProductionReference(path, owner, id.Name)
 					}
@@ -2981,6 +3045,8 @@ const (
 	updateAdmissionTest     = "internal/localcell/update_admit_linux_test.go"
 	updateOpeningFile       = "internal/localcell/" + updatePrefixFile
 	updateOpeningTest       = "internal/localcell/update_prefix_linux_test.go"
+	updatePhysicalFile      = "internal/localcell/" + updatePhysicalSourceFile
+	updatePhysicalTest      = "internal/localcell/update_physical_read_linux_test.go"
 	updateStartingEntryName = "WithStartingUpdate"
 	updateStartingFile      = "internal/localcell/update_start_hold_linux.go"
 	updateStartingTest      = "internal/localcell/update_start_hold_linux_test.go"
@@ -2993,6 +3059,8 @@ const (
 	updateNormalizeTest     = updateRunPath + "normalize_test.go"
 	updateRunAdmissionFile  = updateRunPath + "admission_linux.go"
 	updateRunAdmissionTest  = updateRunPath + "admission_linux_amd64_test.go"
+	updateRunFactsFile      = updateRunPath + "facts.go"
+	updateRunFactsTest      = updateRunPath + "facts_test.go"
 	updateStageRecordsFile  = updateRunPath + "stage_records.go"
 	updateStageRecordsTest  = updateRunPath + "stage_records_test.go"
 	updateStageRunFile      = updateRunPath + "stage_run_linux.go"
@@ -3053,6 +3121,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" || path == updateOpeningFile || path == updateOpeningTest ||
 		path == updateNormalizeFile || path == updateNormalizeTest ||
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
+		path == updatePhysicalFile || path == updatePhysicalTest || path == updateRunFactsFile || path == updateRunFactsTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
 		path == updateStageCandidateFile || path == updateStageCandidateTest ||
@@ -3177,6 +3246,11 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"opening_import", updateOpeningFile, "import \"" + updateCommandPort + "\"", ""},
 		{"opening_test_import", updateOpeningTest, "import \"" + updateCommandPort + "\"", ""},
 		{"opening_renamed_import", updateOpeningFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"physical_port_import", updatePhysicalFile, "import \"" + updateCommandPort + "\"", ""},
+		{"physical_test_port_import", updatePhysicalTest, "import \"" + updateCommandPort + "\"", ""},
+		{"physical_renamed_port_import", updatePhysicalFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"run_facts_port_import", updateRunFactsFile, "import \"" + updateCommandPort + "\"", ""},
+		{"run_facts_test_port_import", updateRunFactsTest, "import \"" + updateCommandPort + "\"", ""},
 		{"normalize_port_import", updateNormalizeFile, "import \"" + updateCommandPort + "\"", ""},
 		{"normalize_test_port_import", updateNormalizeTest, "import \"" + updateCommandPort + "\"", ""},
 		{"normalize_renamed_port_import", updateNormalizeFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},

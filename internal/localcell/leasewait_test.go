@@ -210,6 +210,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).HoldUpdate", "(*Cell).HoldUpdateForStart", "(*Cell).holdUpdate",
 	"(*Cell).WithCommandUpdate", "(*Cell).WithStartingUpdate", "(*Cell).withUpdateStore", "(*updateCommandScope).checkCommandScope", "(*updateCommandScope).withCommandRead",
 	"(*Cell).readUpdateOpening", "(*updateCommandScope).normalizeCommandOpening", "(*updateCommandScope).settleCommandOpening",
+	"(*updateCommandScope).readCommandPhysical", "(*updateCommandScope).observeCommandPhysical", "(*updateCommandScope).readClosedUpdateDirection", "(*updateDisposalSession).readUpdatePhysicalTerminal",
 	"(*startingUpdateHold).RevalidateInstallation", "(*startingUpdateHold).RevalidateHostSession",
 	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume", "(*updateCommandScope).readCommandTargetVersions", "(*updateCommandScope).useCommandTarget",
 	"(*updateCommandScope).readUpdateSource",
@@ -627,7 +628,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_dispose_linux.go:(*updateDisposalSession).recheckDisposalSource": "observeUpdateDisposalSource",
 	"update_dispose_linux.go:(*updateDisposalSession).disposalSourceInPlace": "updateColdFenceMatches",
 	"update_dispose_linux.go:(*updateDisposalSession).syncDisposalRecord":    "syncUpdateDisposalRecord",
-	"update_dispose_linux.go:(*updateDisposalSession).readUpdateDisposal":    "readUpdateDisposalRecords syncUpdateDisposalRecord",
+	"update_dispose_linux.go:(*updateDisposalSession).readUpdateDisposal":    "syncUpdateDisposalRecord",
+	"update_dispose_linux.go:(*updateDisposalSession).projectUpdateDisposal": "readUpdateDisposalRecords",
 	"update_dispose_linux.go:(*updateDisposalSession).publishUpdateDisposal": "readUpdateDisposalRecords readUpdatePreparationSet writeUpdateDisposalRecord",
 	"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal":  "readUpdateDisposalRecords writeUpdateDisposalRecord",
 	"update_cold_linux.go:(updateColdSource).observeUpdateCold":              "observeUpdateColdWithPrior",
@@ -663,6 +665,11 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_copy_port_linux.go:(*updateCommandScope).readCommandCopyEvent":       "observeUpdateProgress readUpdateEventStart withUpdateOperation",
 	"update_copy_port_linux.go:(*updateCommandScope).recheckCommandSource":       "checkUpdateColdBeforeActivation readCommandCopyEvent withCommandRead",
 	"update_copy_port_linux.go:(*updateCommandScope).startCommandCopy":           "appendUpdateProgress readCommandCopyEvent withCommandRead",
+
+	leaseWaitPhysicalFile + ":(*updateCommandScope).readCommandPhysical":           "observeCommandPhysical withCommandRead",
+	leaseWaitPhysicalFile + ":(*updateCommandScope).observeCommandPhysical":        "readClosedUpdateDirection readUpdateAttemptsWith readUpdateOpening readUpdateOpening readUpdatePhysicalTerminal settleUpdateProgress updatePrivatePGOrigin withUpdateOperation",
+	leaseWaitPhysicalFile + ":(*updateCommandScope).readClosedUpdateDirection":     "readUpdatePreparationSet readUpdateTerminal settleUpdateProgress",
+	leaseWaitPhysicalFile + ":(*updateDisposalSession).readUpdatePhysicalTerminal": "readUpdateTerminal",
 
 	"update_recovery_source_linux.go:(*updateCommandScope).readUpdateRecoverySource":          "withCommandRead withUpdateOperation",
 	"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource":    "observeUpdateStoppedProcesses readMaintenanceFence readUpdatePreparationSet readUpdateTerminal",
@@ -870,6 +877,8 @@ var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\
 		"\tif operation, ok := ctx.Value(bindOperationKey{}).(context.Context); ok {\n\t\treturn operation\n\t}\n\treturn ctx\n}\n"}
 
 const leaseWaitUpdateContextFile = "update_context_linux.go"
+const leaseWaitPhysicalFile = "update_physical_read_linux.go"
+const leaseWaitPhysicalSession = "disposal := updateDisposalSession{ctx: ctx, store: *store, parent: parent, prep: prep}"
 const updatePrivatePGOriginSite = updatePrivatePGOriginFile + ":" + updatePrivatePGOriginOwner
 const updateMigrationAttemptSite = updateMigrationAttemptFile + ":" + updateMigrationAttemptOwner
 const updateMigrationReadSite = updateMigrationAttemptFile + ":(updateStore).checkUpdateMigrationStart"
@@ -1226,7 +1235,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 			return errUpdateStoreScope
 		}`,
 		`return c.withUpdateStore(ctx, hold, installation, host, "", func(scope *updateCommandScope) error {
-			return use(port.Local{ Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadTargetVersions: scope.readCommandTargetVersions}, Normalize: scope.normalizeCommandOpening, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, ReadSource: scope.readUpdateSource,
+			return use(port.Local{ Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadTargetVersions: scope.readCommandTargetVersions}, Normalize: scope.normalizeCommandOpening, ReadPhysical: scope.readCommandPhysical, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, ReadSource: scope.readUpdateSource,
 				WriteStageClaim: scope.writeCommandStageClaim, IssueStageTicket: scope.issueCommandStageTicket, SettleStageTicket: scope.settleCommandStageTicket,
 				SweepStageRecord: scope.sweepCommandStageRecord, ConsumeStageClaim: scope.consumeCommandStageClaim, AdvanceStageTicket: scope.advanceCommandStageTicket,
 				UseTarget: scope.useCommandTarget,
@@ -1784,7 +1793,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
-	"update_port_linux.go:(*Cell).WithCommandUpdate":            22,
+	"update_port_linux.go:(*Cell).WithCommandUpdate":            23,
 	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":      2,
 	leaseWaitUpdateAdmissionSource:                              1,
 	"update_owner.go:openUpdateOwnerRecord":                     1,
@@ -2200,7 +2209,7 @@ func leaseWaitTyped(index int, sources map[string]string, row *sourceParses) (ca
 						own = leaseWaitBoundContext(info, holder, call, "ctx := c.ctx")
 					case "update_dispose_linux.go:(*updateDisposalSession).disposalHeld/updateProcessHolds",
 						"update_dispose_linux.go:(*updateDisposalSession).syncDisposalRecord/syncUpdateDisposalRecord",
-						"update_dispose_linux.go:(*updateDisposalSession).readUpdateDisposal/readUpdateDisposalRecords",
+						"update_dispose_linux.go:(*updateDisposalSession).projectUpdateDisposal/readUpdateDisposalRecords",
 						"update_dispose_linux.go:(*updateDisposalSession).readUpdateDisposal/syncUpdateDisposalRecord",
 						"update_dispose_linux.go:(*updateDisposalSession).proveDisposalSource/observeUpdateDisposalSource",
 						"update_dispose_linux.go:(*updateDisposalSession).recheckDisposalSource/observeUpdateDisposalSource",
@@ -2678,6 +2687,7 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		"update_witness_linux.go:withCopyMember":                                  "read(io.LimitReader(checkpointContextReader{c.ctx, f}, before.Size+1))",
 		"update_target_linux.go:withUpdateTargetPostgres:reader":                  "checkpointContextReader{ctx: ctx, reader: f}",
 		"update_recovery_source_linux.go:readUpdateRecoverySource:held":           "d := updateDisposalSession{ctx: ctx, store: *s.store, parent: parent, prep: prep}",
+		leaseWaitPhysicalFile + ":observeCommandPhysical:held":                    leaseWaitPhysicalSession,
 		"update_recovery_source_linux.go:observeUpdateRecoveryCommitted:ticket":   "c := updateCopySession{ctx: d.ctx, dir: d.parent}",
 		"update_recovery_source_linux.go:compareUpdateRecoveryWitness:reader":     "c := updateCopySession{ctx: ctx, store: d.store, dir: copyDir, key: updateTxnKey{operation: p.OperationID}}",
 		"update_recovery_source_linux.go:compareUpdateRecoveryWitness:comparison": "c.compareCopyTree(inventory, true)",
@@ -3702,6 +3712,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	t.Run("update_abort", func(t *testing.T) { checkDetached(t, "update_abort_linux.go") })
 	t.Run("update_opening", func(t *testing.T) { checkDetached(t, updatePrefixFile) })
 	t.Run("update_command_copy", func(t *testing.T) { checkDetached(t, "update_copy_port_linux.go") })
+	t.Run("update_physical", func(t *testing.T) { checkDetached(t, leaseWaitPhysicalFile) })
 	const reader, writer = "os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)", "os.OpenFile(path, flags|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, mode)"
 	const tree = "\treturn waitOutLease(ctx, label, func(string) (fs.FileInfo, error) { return privateBeneathLstat(t.recovery, t.name(name), t.want) },\n" +
 		"\t\tfunc() (*os.File, error) { return privateBeneathOpen(t.recovery, t.name(name), t.want, label) })"
@@ -3875,6 +3886,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_abort_writer_detached", "update_store.go", "s.writeUpdateDisposalRecord(ctx, parent, updateAbortName", "s.writeUpdateDisposalRecord(context.Background(), parent, updateAbortName", "lease_wait_live:update_store.go:(updateStore).recordUpdateAbort"},
 		{"update_disposal_records_detached", "update_store.go", "readUpdateDisposalRecord(ctx, filepath.Join(pinned,", "readUpdateDisposalRecord(context.Background(), filepath.Join(pinned,", "lease_wait_live:update_store.go:(updateStore).readUpdateDisposalRecords"},
 		{"update_disposal_context_detached", "update_dispose_linux.go", "updateDisposalSession{ctx: ctx,", "updateDisposalSession{ctx: context.Background(),", "lease_wait_carry"},
+		{"update_physical_session_detached", leaseWaitPhysicalFile, leaseWaitPhysicalSession, strings.Replace(leaseWaitPhysicalSession, "ctx: ctx", "ctx: context.Background()", 1), "lease_wait_scope:" + leaseWaitPhysicalFile + ":observeCommandPhysical:held"},
 		{"update_disposal_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).proveDisposalSource"},
 		{"update_disposal_ticket_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{control: source.control})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{control: source.control})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).recheckDisposalSource"},
 		{"update_remainder_socket_detached", leaseWaitRemainderFile, "reapUpdatePGStopEntries(d.ctx,", "reapUpdatePGStopEntries(nil,", "lease_wait_live:" + leaseWaitRemainderSite},

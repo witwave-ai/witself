@@ -355,6 +355,16 @@ func TestCommandUpdateNormalize(t *testing.T) {
 			if string(raw) != string(updateMaintenanceBytes(prep.Fence)) {
 				t.Fatal("command port replayed different fence bytes")
 			}
+			if local.ReadPhysical == nil {
+				t.Fatal("command port has no physical reader")
+			}
+			physical, err := local.ReadPhysical(ctx, subject, update.NextIntent)
+			updateHoldCheck(t, err)
+			want := port.Physical{Facts: update.NextFacts{Mark: update.NextAbsent, Prefix: update.NextExact,
+				Suffix: update.NextAbsent, Operation: update.NextOpen, Fence: update.NextFenceExact, Events: 1}}
+			if physical != want {
+				t.Fatalf("command physical reading = %+v, want %+v", physical, want)
+			}
 			return nil
 		})
 	}))

@@ -203,7 +203,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			"update_admit_cold_linux.go", updateAdmissionSourceFile, "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go", "update_target_linux.go", "update_forward_pg_linux.go",
-			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", "update_copy_port_linux.go", "update_abort_linux.go", "update_remainder_linux.go", updateStartingHoldFile, updatePrefixFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile, "update_versions_linux.go":
+			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", "update_copy_port_linux.go", "update_abort_linux.go", "update_remainder_linux.go", updateStartingHoldFile, updatePrefixFile, updatePhysicalSourceFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile, "update_versions_linux.go":
 			return true
 		default:
 			return false
@@ -574,12 +574,14 @@ func updateSwitchBindingViolations(sources map[string]*ast.File) []string {
 }
 
 const (
-	updateWriterFile    = "update_writer.go"
-	updateLandStepFile  = "update_land_step_linux.go"
-	updateLandStepOwner = "(updateStore).landUpdateOperation"
-	updateLandStepMark  = "s.cell.readUpdateMark(ctx)"
-	updatePrefixFile    = "update_prefix_linux.go"
-	updateOpeningMark   = "c.readUpdateMark(ctx)"
+	updateWriterFile           = "update_writer.go"
+	updateLandStepFile         = "update_land_step_linux.go"
+	updateLandStepOwner        = "(updateStore).landUpdateOperation"
+	updateLandStepMark         = "s.cell.readUpdateMark(ctx)"
+	updatePrefixFile           = "update_prefix_linux.go"
+	updateOpeningMark          = "c.readUpdateMark(ctx)"
+	updatePhysicalSourceFile   = "update_physical_read_linux.go"
+	updatePhysicalObserveOwner = "(*updateCommandScope).observeCommandPhysical"
 )
 
 var updateRemovalNames = map[string]bool{
@@ -825,9 +827,10 @@ func updatePrivatePGOriginViolations(name string, declaration ast.Decl, nextRefs
 	referencesDeclarations(declaration, func(owner string, node ast.Node) {
 		_, function := node.(*ast.FuncDecl)
 		origin := function && name == updatePrivatePGOriginFile && owner == updatePrivatePGOriginOwner
+		physical := function && name == updatePhysicalSourceFile && owner == updatePhysicalObserveOwner
 		setter := function && name == "update_process_linux.go" && owner == "launchUpdateProcess"
 		originComparisons := updatePGDepartureOriginComparisons("internal/localcell/"+name, owner, node)
-		var stampAccess *ast.Ident
+		var stampAccess, physicalFact *ast.Ident
 		if spec, ok := node.(*ast.TypeSpec); ok && name == "update_hold_linux.go" && owner == "UpdateHold" {
 			if fields, ok := spec.Type.(*ast.StructType); ok {
 				for _, field := range fields.Fields.List {
@@ -856,11 +859,17 @@ func updatePrivatePGOriginViolations(name string, declaration ast.Decl, nextRefs
 					stampAccess = referencesIdentifier(stamp)
 				}
 			}
+			if assignment, ok := child.(*ast.AssignStmt); ok && physical && physicalFact == nil && assignment.Tok == token.ASSIGN &&
+				len(assignment.Lhs) == 2 && len(assignment.Rhs) == 1 &&
+				types.ExprString(assignment.Lhs[0]) == "facts.PGLaunchedHere" && types.ExprString(assignment.Lhs[1]) == "_" &&
+				types.ExprString(assignment.Rhs[0]) == "store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, nil)" {
+				physicalFact = referencesIdentifier(assignment.Lhs[0])
+			}
 			if identifier, ok := child.(*ast.Ident); ok {
 				switch {
 				case identifier.Name == "privatePGPermission" && identifier != stampAccess:
 					violations = append(violations, name+": "+owner+" uses the private PostgreSQL permission stamp outside its approved access")
-				case identifier.Name == "PGLaunchedHere" && !origin:
+				case identifier.Name == "PGLaunchedHere" && !origin && identifier != physicalFact:
 					violations = append(violations, name+": "+owner+" uses the private PostgreSQL origin fact")
 				case name == updatePrivatePGOriginFile && nextRefs[identifier] &&
 					!updateNextPrivatePGReference("internal/localcell/"+name, owner, identifier.Name):
@@ -1787,6 +1796,11 @@ func (d updatePGDeparture) otherCheck() bool {
 	return origin == update.NextAbsent
 }
 `
+	const physical = `package localcell
+func (s *updateCommandScope) observeCommandPhysical() {
+	facts.PGLaunchedHere, _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, nil)
+}
+`
 	for _, row := range []struct{ name, file, source, want string }{
 		{"admitted", updatePrivatePGOriginFile, reader, ""},
 		{"departure_compares_origin", updatePGDepartureFile, departure, ""},
@@ -1808,6 +1822,11 @@ func (d updatePGDeparture) otherCheck() bool {
 			"update_permit.go: forgedHold initializes an update hold positionally"},
 		{"second_fact_producer", "update_permit.go", `package localcell; func (updateStore) writeUpdatePermit() { facts.PGLaunchedHere = proof }`,
 			"update_permit.go: (updateStore).writeUpdatePermit" + factViolation},
+		{"physical_forwards_origin", updatePhysicalSourceFile, physical, ""},
+		{"physical_manufactures_origin", updatePhysicalSourceFile, strings.Replace(physical, ", _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, nil)", " = proof", 1),
+			updatePhysicalSourceFile + ": " + updatePhysicalObserveOwner + factViolation},
+		{"physical_uses_origin_twice", updatePhysicalSourceFile, strings.Replace(physical, "\n}", "\n\tfacts.PGLaunchedHere, _ = store.updatePrivatePGOrigin(ctx, opening.subject, progress, attempts, nil)\n}", 1),
+			updatePhysicalSourceFile + ": " + updatePhysicalObserveOwner + factViolation},
 		{"fact_literal", "update_permit.go", `package localcell; func (updateStore) writeUpdatePermit() { _ = update.NextFacts{PGLaunchedHere: proof} }`,
 			"update_permit.go: (updateStore).writeUpdatePermit" + factViolation},
 		{"another_reader_in_the_same_file", updatePrivatePGOriginFile, reader + "\nfunc (s updateStore) otherOrigin() update.NextProof { return 0 }\n",
@@ -2069,6 +2088,7 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 		{"update_dispose_linux.go", "*updateDisposalSession", "settleUpdateDisposal"},
 		{"update_remainder_linux.go", "*updateDisposalSession", "settleUpdateRemainder"},
 		{"update_dispose_linux.go", "*updateDisposalSession", "readUpdateDisposal"},
+		{"update_dispose_linux.go", "*updateDisposalSession", "projectUpdateDisposal"},
 		{"update_dispose_linux.go", "*updateDisposalSession", "proveDisposalSource"},
 		{"update_dispose_linux.go", "*updateDisposalSession", "recheckDisposalSource"},
 		{"update_dispose_linux.go", "", "walkUpdateDisposalChildren"},
@@ -2098,7 +2118,7 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_stage_port_linux.go", "update_copy_port_linux.go", "update_context_linux.go", "update_event_linux.go", updateStartingHoldFile, updateLandStepFile, updatePrefixFile} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_stage_port_linux.go", "update_copy_port_linux.go", "update_context_linux.go", "update_event_linux.go", updateStartingHoldFile, updateLandStepFile, updatePrefixFile, updatePhysicalSourceFile} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -2527,7 +2547,7 @@ func updateProgressObservationReferences(t *testing.T, sources map[string]string
 	var row sourceParses
 	defer row.close()
 	bodies := map[string][]ast.Node{}
-	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePrefixFile} {
+	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go"} {
 		if _, ok := sources[name]; !ok {
 			continue
 		}
@@ -2886,7 +2906,7 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 		{"store", ".", storeForbidden, [][]string{
 			{"decideUpdateAbort", "settleUpdateProgress", "recordUpdateAbort"},
 			{"recordUpdateAbort", "writeUpdateDisposalRecord", "saveUpdatePrivateRecord"},
-			{"readUpdateDisposal", "syncDisposalRecord", "readUpdateDisposalRecords"},
+			{"readUpdateDisposal", "syncUpdateDisposalRecord", "readUpdateDisposalRecords"},
 			{"publishUpdateDisposal", "writeUpdateDisposalRecord", "walkUpdateDisposal"},
 			{"settleUpdateDisposal", "syncDisposalRecord", "disposalEffect"},
 			{"settleUpdateRemainder", "checkDisposalDeparture", "readUpdateDisposal", "proveDisposalSource", "disposalEffect"},
@@ -3245,6 +3265,43 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 				if !slices.Equal(effects, []string{row.writer}) {
 					t.Fatalf("line ending %q: reader reached effects %v, want only %s", ending, effects, row.writer)
 				}
+			}
+		})
+	}
+}
+
+func TestUpdatePhysicalObservationReachability(t *testing.T) {
+	const root, settlement, writer = "observeCommandPhysical", "settleUpdateProgress", "writeUpdateStoreRecord"
+	sources := admissionReadSources(t)
+	source := strings.ReplaceAll(sources[updatePhysicalSourceFile], "\r\n", "\n")
+	var parses sourceParses
+	defer parses.close()
+	parsed, err := parses.parse(updatePhysicalSourceFile, source, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var boundary int
+	for _, declaration := range parsed.Decls {
+		if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Name.Name == root {
+			boundary = sourceFileSet.Position(fn.Body.Lbrace).Offset + 1
+			break
+		}
+	}
+	if boundary == 0 {
+		t.Fatalf("missing observation %s", root)
+	}
+	mutated := source[:boundary] + "\n\t_ = (updateStore)." + writer + "\n" + source[boundary:]
+	for _, row := range []struct{ name, ending string }{{"LF", "\n"}, {"CRLF", "\r\n"}} {
+		t.Run(row.name, func(t *testing.T) {
+			ended := referencesEnding(sources, row.ending)
+			references, effects := updateProgressObservationReferences(t, ended, root)
+			if !references["projectUpdateDisposal"] || !slices.Equal(effects, []string{settlement}) {
+				t.Fatalf("want passive disposal and only %s, got effects %v", settlement, effects)
+			}
+			ended[updatePhysicalSourceFile] = strings.ReplaceAll(mutated, "\n", row.ending)
+			_, effects = updateProgressObservationReferences(t, ended, root)
+			if !slices.Equal(effects, []string{settlement, writer}) {
+				t.Fatalf("writer mutant reached %v, want %s and %s", effects, settlement, writer)
 			}
 		})
 	}

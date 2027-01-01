@@ -149,6 +149,7 @@ var hostEffectOpenByFile = map[string]string{
 		syncDisposalRecord
 		disposalAbsent
 		readUpdateDisposal
+		projectUpdateDisposal
 		checkDisposalDeparture
 		publishUpdateDisposal
 		proveDisposalSource
@@ -224,6 +225,12 @@ var hostEffectOpenByFile = map[string]string{
 		readCommandTargetVersions
 		readCommandClaims
 		readCommandVolume
+	`,
+	"update_physical_read_linux.go": `
+		readCommandPhysical
+		observeCommandPhysical
+		readClosedUpdateDirection
+		readUpdatePhysicalTerminal
 	`,
 	"update_postgres_linux.go": `
 		startUpdatePostgres
@@ -601,10 +608,17 @@ func (r *hostEffectReview) checkReference(owner hostEffectName, ref hostEffectRe
 	}
 }
 
+// A scope method hands over the one store it holds, and no copy of it.
+var hostEffectScopedJournal = map[hostEffectName]bool{
+	{"update_prefix_linux.go", "settleCommandOpening"}:             true,
+	{"update_physical_read_linux.go", "observeCommandPhysical"}:    true,
+	{"update_physical_read_linux.go", "readClosedUpdateDirection"}: true,
+}
+
 func (r *hostEffectReview) checkJournalCall(owner hostEffectName, ref hostEffectReference) {
 	if ref.call != nil && len(ref.call.Args) != 0 {
 		last := hostEffectText(ref.call.Args[len(ref.call.Args)-1])
-		scoped := last == "s.store" && owner == (hostEffectName{"update_prefix_linux.go", "settleCommandOpening"})
+		scoped := last == "s.store" && hostEffectScopedJournal[owner]
 		if last == "&s" || scoped || (last == "store" && hostEffectJournalWriters[owner.name]) {
 			return
 		}
