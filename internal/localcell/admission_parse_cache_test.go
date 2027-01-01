@@ -11,36 +11,20 @@ import (
 	"testing"
 )
 
-type admissionParseEntry struct {
-	source      string
-	file        *ast.File
-	err         error
-	fingerprint uint64
+// Only admission validators register fingerprints. Temporary entries are
+// checked on release, retained entries after m.Run.
+type admissionFingerprints struct {
+	shared sync.Map // *sourceParse -> original fingerprint
 }
 
-type admissionSourceCache struct {
-	mu          sync.Mutex
-	files       map[string]admissionParseEntry
-	shared      sync.Map // *sourceParse -> original fingerprint
-	fingerprint admissionTreeFingerprint
-	inspect     func(ast.Node) bool
-}
-
-func newAdmissionSourceCache() *admissionSourceCache {
-	cache := &admissionSourceCache{files: make(map[string]admissionParseEntry)}
-	// Bind the visitor once, outside the allocation-free fingerprint walk.
-	cache.inspect = cache.fingerprint.visit
-	return cache
-}
-
-var admissionParseCache = newAdmissionSourceCache()
+var admissionParseCache admissionFingerprints
 
 // Validators only. Keep the admission fingerprint check for every shared
 // tree, on eviction for temporary texts and in TestMain for retained ones.
 func (row *sourceParses) admissionEntry(name, source string) *sourceParse {
 	p := row.entry(name, source, 0)
 	p.admissionOnce.Do(func() {
-		admissionParseCache.shared.Store(p, newAdmissionSourceCache().treeFingerprint(p.file))
+		admissionParseCache.shared.Store(p, newAdmissionTreeFingerprint().sum(p.file))
 	})
 	return p
 }
@@ -51,55 +35,40 @@ func (row *sourceParses) admissionReadOnlyParse(name, source string) (*ast.File,
 }
 
 func (p *sourceParse) verifyAdmission() {
-	if fingerprint, ok := admissionParseCache.shared.LoadAndDelete(p); ok && newAdmissionSourceCache().treeFingerprint(p.file) != fingerprint {
+	if fingerprint, ok := admissionParseCache.shared.LoadAndDelete(p); ok && newAdmissionTreeFingerprint().sum(p.file) != fingerprint {
 		panic("admission parse cache entry mutated")
 	}
 }
 
-// Private fixtures exercise replacement and deliberately mutate their trees.
-func (c *admissionSourceCache) parse(name, source string) (*ast.File, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if cached, ok := c.files[name]; ok {
-		if cached.source == source {
-			return cached.file, cached.err
-		}
-		if c.treeFingerprint(cached.file) != cached.fingerprint {
-			panic("admission parse cache entry mutated")
-		}
-	}
-	file, err := parser.ParseFile(token.NewFileSet(), name, source, 0)
-	c.files[name] = admissionParseEntry{source: source, file: file, err: err, fingerprint: c.treeFingerprint(file)}
-	return file, err
-}
-
-func (c *admissionSourceCache) verify() bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, entry := range c.files {
-		if c.treeFingerprint(entry.file) != entry.fingerprint {
-			return false
-		}
-	}
+func (c *admissionFingerprints) verify() bool {
+	h := newAdmissionTreeFingerprint()
 	ok := true
 	c.shared.Range(func(key, fingerprint any) bool {
-		ok = c.treeFingerprint(key.(*sourceParse).file) == fingerprint
+		ok = h.sum(key.(*sourceParse).file) == fingerprint
 		return ok
 	})
 	return ok
 }
 
-// Called only while the owning cache is locked (or by a private test cache).
-// The retained visitor avoids allocating a closure for each ast.Inspect walk.
-func (c *admissionSourceCache) treeFingerprint(file *ast.File) uint64 {
-	c.fingerprint.value = 14695981039346656037
-	if file != nil {
-		ast.Inspect(file, c.inspect)
-	}
-	return c.fingerprint.value
+type admissionTreeFingerprint struct {
+	value   uint64
+	inspect func(ast.Node) bool
 }
 
-type admissionTreeFingerprint struct{ value uint64 }
+// Bind the visitor once, outside the allocation-free fingerprint walk.
+func newAdmissionTreeFingerprint() *admissionTreeFingerprint {
+	h := &admissionTreeFingerprint{}
+	h.inspect = h.visit
+	return h
+}
+
+func (h *admissionTreeFingerprint) sum(file *ast.File) uint64 {
+	h.value = 14695981039346656037
+	if file != nil {
+		ast.Inspect(file, h.inspect)
+	}
+	return h.value
+}
 
 func (h *admissionTreeFingerprint) number(value uint64) {
 	for range 8 {
@@ -147,49 +116,20 @@ func (h *admissionTreeFingerprint) visit(node ast.Node) bool {
 	return true
 }
 
-func TestAdmissionParseCacheKeys(t *testing.T) {
-	cache := newAdmissionSourceCache()
-	const source = "package localcell; func f() { x := 1; _ = x }"
-	first, err := cache.parse("first.go", source)
+// These fixtures deliberately edit their trees. Give each a private parse
+// and the same fingerprint verification used after the test run.
+func admissionFingerprintFixture(t *testing.T, source string) (*ast.File, *admissionFingerprints) {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), "fixture.go", source, 0)
 	if err != nil {
-		t.Fatal("cache fixture did not parse")
+		t.Fatal(err)
 	}
-	again, err := cache.parse("first.go", source)
-	if err != nil || again != first {
-		t.Fatal("cache did not reuse identical name and source")
-	}
-	other, err := cache.parse("second.go", source)
-	if err != nil || other == first || len(cache.files) != 2 {
-		t.Fatal("cache conflated distinct filenames")
-	}
-	changed, err := cache.parse("first.go", source+"\nvar changed int")
-	if err != nil || changed == first || len(cache.files) != 2 {
-		t.Fatal("cache did not replace changed source")
-	}
-	returned, err := cache.parse("first.go", source)
-	if err != nil || returned == first || returned == changed {
-		t.Fatal("cache retained an evicted source version")
-	}
+	cache := &admissionFingerprints{}
+	cache.shared.Store(&sourceParse{file: file}, newAdmissionTreeFingerprint().sum(file))
 	if !cache.verify() {
-		t.Fatal("cache rejected unchanged trees")
+		t.Fatal("fingerprint fixture did not parse unchanged")
 	}
-}
-
-func TestAdmissionParseCacheErrors(t *testing.T) {
-	cache := newAdmissionSourceCache()
-	const invalid = "package localcell; func broken("
-	first, firstErr := cache.parse("fixture.go", invalid)
-	second, secondErr := cache.parse("fixture.go", invalid)
-	if firstErr == nil || secondErr == nil || first != second || firstErr.Error() != secondErr.Error() {
-		t.Fatal("cache did not retain the parse error with its source")
-	}
-	corrected, err := cache.parse("fixture.go", "package localcell; func fixed() {}")
-	if err != nil || corrected == nil || corrected == first {
-		t.Fatal("cache returned a stale parse error for corrected source")
-	}
-	if !cache.verify() {
-		t.Fatal("cache rejected a corrected source tree")
-	}
+	return file, cache
 }
 
 func TestAdmissionParseCacheFingerprint(t *testing.T) {
@@ -206,11 +146,7 @@ func TestAdmissionParseCacheFingerprint(t *testing.T) {
 		{"LiteralKind", func(fn *ast.FuncDecl) { fn.Body.List[0].(*ast.AssignStmt).Rhs[0].(*ast.BasicLit).Kind = token.FLOAT }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cache := newAdmissionSourceCache()
-			file, err := cache.parse("fixture.go", "package localcell; func f() int { x := 1; return x }")
-			if err != nil || !cache.verify() {
-				t.Fatal("fingerprint fixture did not parse unchanged")
-			}
+			file, cache := admissionFingerprintFixture(t, "package localcell; func f() int { x := 1; return x }")
 			test.edit(file.Decls[0].(*ast.FuncDecl))
 			if cache.verify() {
 				t.Fatal("admission parse cache mutation was not detected")
@@ -222,11 +158,7 @@ func TestAdmissionParseCacheFingerprint(t *testing.T) {
 // Hoisting the last statement out of a nested block keeps the preorder node
 // sequence and every position; only the child boundaries move.
 func TestAdmissionParseCacheFingerprintChildBoundary(t *testing.T) {
-	cache := newAdmissionSourceCache()
-	file, err := cache.parse("fixture.go", "package localcell; func f() { { g(); h() } }")
-	if err != nil || !cache.verify() {
-		t.Fatal("fingerprint fixture did not parse unchanged")
-	}
+	file, cache := admissionFingerprintFixture(t, "package localcell; func f() { { g(); h() } }")
 	outer := file.Decls[0].(*ast.FuncDecl).Body
 	inner := outer.List[0].(*ast.BlockStmt)
 	outer.List = append(outer.List, inner.List[1])
@@ -236,28 +168,30 @@ func TestAdmissionParseCacheFingerprintChildBoundary(t *testing.T) {
 	}
 }
 
-func TestAdmissionParseCacheReplacementGuard(t *testing.T) {
-	cache := newAdmissionSourceCache()
-	file, err := cache.parse("fixture.go", "package localcell; func f() {}")
-	if err != nil {
-		t.Fatal("replacement fixture did not parse")
+func TestAdmissionParseCacheReleaseGuard(t *testing.T) {
+	var row sourceParses
+	entry := row.admissionEntry("release_guard.go", "package localcell; func f() {}")
+	if entry.err != nil {
+		t.Fatal(entry.err)
 	}
-	file.Name.Name = "othercell"
+	// Simulate a mismatch without editing a shared tree.
+	defer sourceFileSet.RemoveFile(sourceFileSet.File(entry.file.FileStart))
+	sum := newAdmissionTreeFingerprint().sum(entry.file)
+	if !admissionParseCache.shared.CompareAndSwap(entry, sum, ^sum) {
+		t.Fatal("admission parse did not register its fingerprint")
+	}
 	defer func() {
 		if recover() != "admission parse cache entry mutated" {
-			t.Fatal("cache replacement did not reject the mutated entry")
+			t.Fatal("cache release did not reject the mutated entry")
 		}
 	}()
-	_, _ = cache.parse("fixture.go", "package localcell; func g() {}")
+	row.close()
 }
 
 func TestAdmissionParseCacheFingerprintAllocations(t *testing.T) {
-	cache := newAdmissionSourceCache()
-	file, err := cache.parse("fixture.go", "package localcell; func f(x int) int { return x + 1 }")
-	if err != nil {
-		t.Fatal("allocation fixture did not parse")
-	}
-	if testing.AllocsPerRun(100, func() { cache.treeFingerprint(file) }) != 0 {
+	file, _ := admissionFingerprintFixture(t, "package localcell; func f(x int) int { return x + 1 }")
+	h := newAdmissionTreeFingerprint()
+	if testing.AllocsPerRun(100, func() { h.sum(file) }) != 0 {
 		t.Fatal("fingerprint walk allocated")
 	}
 }
@@ -411,8 +345,17 @@ func TestAdmissionMutableParsersStayFresh(t *testing.T) {
 						}
 						found = true
 						ast.Inspect(fn, func(node ast.Node) bool {
-							if ident, ok := node.(*ast.Ident); ok && ident.Name == "admissionReadOnlyParse" {
-								t.Error("mutation builder used the read-only parse cache")
+							switch n := node.(type) {
+							case *ast.Ident:
+								switch n.Name {
+								case "admissionReadOnlyParse", "admissionEntry", "fileIdentityParse", "updateAbortTypedSources", "sourceCache":
+									t.Error("mutation builder used the read-only parse cache")
+								}
+							case *ast.SelectorExpr:
+								switch n.Sel.Name {
+								case "entry", "parse", "parseDisk":
+									t.Error("mutation builder used the read-only parse cache")
+								}
 							}
 							return true
 						})

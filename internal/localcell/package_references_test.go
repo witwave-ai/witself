@@ -80,7 +80,9 @@ func (w *referencesWorld) load(system string) {
 // world lock unless the world is private.
 func (w *referencesWorld) initImports() {
 	if w.packages == nil {
-		w.fset, w.packages = token.NewFileSet(), map[string]*types.Package{}
+		// A secondary diagnostic can point into an imported package. Its
+		// positions must not overlap those of the files under check.
+		w.fset, w.packages = sourceFileSet, map[string]*types.Package{}
 	}
 }
 
@@ -204,16 +206,20 @@ func (w *referencesWorld) check(row *sourceParses, system string, sources map[st
 	info := &types.Info{Uses: make(map[*ast.Ident]types.Object, size/16), Defs: make(map[*ast.Ident]types.Object, size/80), Instances: map[*ast.Ident]types.Instance{}, Types: make(map[ast.Expr]types.TypeAndValue, size/11)}
 	config := types.Config{Importer: w.locked(w.importer(w.listed[w.self].ImportMap, w.listed[w.self].Dir)), Sizes: types.SizesFor("gc", "amd64"),
 		Error: func(err error) {
-			fail("types:"+system+":"+fset.PositionFor(err.(types.Error).Pos, false).Filename, true)
+			diagnostic := err.(types.Error)
+			name := fset.PositionFor(diagnostic.Pos, false).Filename
+			if view.compiled[name] || !strings.HasPrefix(diagnostic.Msg, "\t") {
+				fail("types:"+system+":"+name, true)
+			}
 		}}
 	self, _ := config.Check(w.self, fset, files, info)
 	// objects are the guarded names each object stands for: a guarded object its
 	// own, and a package variable or field each guarded name given to it.
-	objects, methods := map[types.Object][]string{}, []*types.Func{}
+	objects, methods := map[types.Object][]string{}, map[string][]*types.Func{}
 	for _, name := range guarded {
 		object := w.resolve(self, name)
 		if method, ok := object.(*types.Func); ok && method.Signature().Recv() != nil {
-			methods = append(methods, method)
+			methods[method.Name()] = append(methods[method.Name()], method)
 		}
 		if object != nil {
 			objects[object], view.resolved[name] = append(objects[object], name), true
@@ -234,8 +240,8 @@ func (w *referencesWorld) check(row *sourceParses, system string, sources map[st
 		}
 		names := slices.Clone(objects[object])
 		if method != nil && method.Signature().Recv() != nil && types.IsInterface(method.Signature().Recv().Type()) {
-			for _, guard := range methods {
-				if guard != method.Origin() && guard.Name() == method.Name() && types.Identical(guard.Signature(), method.Signature()) {
+			for _, guard := range methods[method.Name()] {
+				if guard != method.Origin() && types.Identical(guard.Signature(), method.Signature()) {
 					names = append(names, objects[guard]...)
 				}
 			}
@@ -245,6 +251,10 @@ func (w *referencesWorld) check(row *sourceParses, system string, sources map[st
 	// supplied adds, at an instantiation, each guarded method a type argument
 	// supplies for a method of its type parameter's constraint.
 	supplied := func(identifier *ast.Ident) (names []string) {
+		arguments := info.Instances[identifier].TypeArgs
+		if arguments.Len() == 0 {
+			return nil
+		}
 		var generic *types.TypeParamList
 		if function, ok := info.Uses[identifier].(*types.Func); ok {
 			generic = function.Origin().Signature().TypeParams()
@@ -253,10 +263,6 @@ func (w *referencesWorld) check(row *sourceParses, system string, sources map[st
 				generic = named.Origin().TypeParams()
 			}
 		}
-		if generic.Len() == 0 {
-			return nil
-		}
-		arguments := info.Instances[identifier].TypeArgs
 		for index := range min(generic.Len(), arguments.Len()) {
 			if constraint, ok := generic.At(index).Constraint().Underlying().(*types.Interface); ok {
 				for method := range constraint.Methods() {
@@ -270,17 +276,19 @@ func (w *referencesWorld) check(row *sourceParses, system string, sources map[st
 	// typesIn returns a tuple's types; typesOf, those of values, a value of
 	// several results spread.
 	typesIn := func(tuple *types.Tuple) (found []types.Type) {
-		for variable := range tuple.Variables() {
-			found = append(found, variable.Type())
+		found = make([]types.Type, tuple.Len())
+		for index := range tuple.Len() {
+			found[index] = tuple.At(index).Type()
 		}
 		return found
 	}
 	typesOf := func(values ...ast.Expr) (found []types.Type) {
 		for _, value := range values {
-			if tuple, ok := info.TypeOf(value).(*types.Tuple); ok {
+			t := info.TypeOf(value)
+			if tuple, ok := t.(*types.Tuple); ok {
 				found = append(found, typesIn(tuple)...)
 			} else {
-				found = append(found, info.TypeOf(value))
+				found = append(found, t)
 			}
 		}
 		return found
@@ -290,9 +298,19 @@ func (w *referencesWorld) check(row *sourceParses, system string, sources map[st
 	// converts to the interface type at its index in to, each guarded method it
 	// supplies for a method the interface declares; matched, each guarded method
 	// that can supply a method of an interface type a value is asserted to.
-	converted := func(from, to []types.Type) (names []string) {
-		for index := range min(len(from), len(to)) {
-			if face, ok := underlying(to[index]).(*types.Interface); ok && from[index] != nil && !types.IsInterface(from[index]) {
+	converted := func(to []types.Type, values ...ast.Expr) (names []string) {
+		// Only an interface destination needs the (possibly tuple-valued)
+		// source types. Most calls and assignments have none.
+		var from []types.Type
+		for index, dest := range to {
+			face, ok := underlying(dest).(*types.Interface)
+			if !ok || face.NumMethods() == 0 {
+				continue
+			}
+			if from == nil {
+				from = typesOf(values...)
+			}
+			if index < len(from) && from[index] != nil && !types.IsInterface(from[index]) {
 				for method := range face.Methods() {
 					found, _, _ := types.LookupFieldOrMethod(from[index], true, self, method.Name())
 					names = append(names, targets(found)...)
@@ -388,26 +406,26 @@ func (w *referencesWorld) check(row *sourceParses, system string, sources map[st
 			} else if callee.IsType() {
 				to = append(to, callee.Type)
 			}
-			return append(names, converted(typesOf(node.Args...), to)...)
+			return append(names, converted(to, node.Args...)...)
 		case *ast.AssignStmt:
 			for _, left := range node.Lhs {
 				to = append(to, info.TypeOf(left))
 			}
-			return append(names, converted(typesOf(node.Rhs...), to)...)
+			return append(names, converted(to, node.Rhs...)...)
 		case *ast.ValueSpec:
 			for _, name := range node.Names {
 				to = append(to, info.TypeOf(name))
 			}
-			return append(names, converted(typesOf(node.Values...), to)...)
+			return append(names, converted(to, node.Values...)...)
 		case *ast.ReturnStmt:
-			return append(names, converted(typesOf(node.Results...), typesIn(results[node]))...)
+			return append(names, converted(typesIn(results[node]), node.Results...)...)
 		case *ast.SendStmt:
 			if channel, ok := underlying(info.TypeOf(node.Chan)).(*types.Chan); ok {
-				return append(names, converted(typesOf(node.Value), []types.Type{channel.Elem()})...)
+				return append(names, converted([]types.Type{channel.Elem()}, node.Value)...)
 			}
 		case *ast.IndexExpr:
 			if container, ok := underlying(info.TypeOf(node.X)).(*types.Map); ok {
-				return append(names, converted(typesOf(node.Index), []types.Type{container.Key()})...)
+				return append(names, converted([]types.Type{container.Key()}, node.Index)...)
 			}
 		case *ast.CompositeLit:
 			container := underlying(info.TypeOf(node))
@@ -429,9 +447,9 @@ func (w *referencesWorld) check(row *sourceParses, system string, sources map[st
 					to = []types.Type{container.Elem()}
 				}
 				if container, ok := container.(*types.Map); ok {
-					names = append(names, converted(typesOf(key), []types.Type{container.Key()})...)
+					names = append(names, converted([]types.Type{container.Key()}, key)...)
 				}
-				names = append(names, converted(typesOf(value), to)...)
+				names = append(names, converted(to, value)...)
 			}
 		case *ast.TypeAssertExpr:
 			return append(names, matched(info.TypeOf(node.Type))...)
@@ -448,47 +466,58 @@ func (w *referencesWorld) check(row *sourceParses, system string, sources map[st
 		}
 		return names
 	}
-	// held returns the names a given value holds: a function literal, what it
+	// A given value holds these names: a function literal, what it
 	// references; any other value, each guarded identifier or local in it that is
 	// not called and has no basic type, and what each function literal in it
 	// holds. A call holds an argument it converts or can return, or when a result
 	// is neither of a basic type nor an interface with methods. What a value
 	// holds is found once (shape): its identifiers, and the names that cannot
-	// change; an identifier's own are read on every pass.
+	// change. A variable's own names are read on every pass.
 	type valueNames struct {
-		static      []string
-		identifiers []*ast.Ident
+		value     ast.Expr
+		to        *types.Var
+		static    []string
+		variables []*types.Var
 	}
-	shapes := map[ast.Expr]*valueNames{}
 	var shape func(*valueNames, ast.Node, bool)
 	shape = func(names *valueNames, value ast.Node, whole bool) {
 		var skipped map[ast.Node]bool
 		ast.Inspect(value, func(node ast.Node) bool {
 			identifier, _ := node.(*ast.Ident)
-			expression, _ := node.(ast.Expr)
-			basic, _ := underlying(info.TypeOf(expression)).(*types.Basic)
+			if !whole {
+				expression, _ := node.(ast.Expr)
+				basic, _ := underlying(info.TypeOf(expression)).(*types.Basic)
+				if skipped[node] || basic != nil && basic.Kind() != types.Uintptr && basic.Kind() != types.UnsafePointer {
+					return false
+				}
+			}
 			literal, nested := node.(*ast.FuncLit)
 			switch call, isCall := node.(*ast.CallExpr); {
-			case whole && identifier != nil:
-				names.identifiers, names.static = append(names.identifiers, identifier), append(names.static, supplied(identifier)...)
+			case identifier != nil:
+				obj := info.Uses[identifier]
+				if v, ok := obj.(*types.Var); ok {
+					names.variables = append(names.variables, v)
+				} else {
+					names.static = append(names.static, targets(obj)...)
+				}
+				if whole {
+					names.static = append(names.static, supplied(identifier)...)
+				}
 			case whole:
 				names.static = append(names.static, referenced(node)...)
-			case skipped[node] || basic != nil && basic.Kind() != types.Uintptr && basic.Kind() != types.UnsafePointer:
-				return false
 			case nested:
 				shape(names, literal, true)
 				return false
-			case identifier != nil:
-				names.identifiers = append(names.identifiers, identifier)
 			case isCall:
 				if skipped == nil {
 					skipped = map[ast.Node]bool{}
 				}
 				_, invoked := ast.Unparen(call.Fun).(*ast.FuncLit)
 				skipped[call.Fun] = !invoked
+				results := typesOf(call)
 				for _, argument := range call.Args {
 					kept := info.Types[ast.Unparen(call.Fun)].IsType()
-					for _, result := range typesOf(call) {
+					for _, result := range results {
 						face, _ := underlying(result).(*types.Interface)
 						_, basic := underlying(result).(*types.Basic)
 						kept = kept || !basic && (face == nil || face.NumMethods() == 0) || info.TypeOf(argument) != nil && types.AssignableTo(info.TypeOf(argument), result)
@@ -499,17 +528,13 @@ func (w *referencesWorld) check(row *sourceParses, system string, sources map[st
 			return true
 		})
 	}
-	held := func(value ast.Expr) []string {
-		if shapes[value] == nil {
-			_, whole := ast.Unparen(value).(*ast.FuncLit)
-			shapes[value] = &valueNames{}
-			shape(shapes[value], value, whole)
+	// Preserve the first pass's interleaved discovery and propagation.
+	// Subsequent passes only need to reread names held by variables.
+	assignments := make([]valueNames, 0, len(given))
+	for value, to := range given {
+		if variable, ok := to.(*types.Var); ok {
+			assignments = append(assignments, valueNames{value: value, to: variable})
 		}
-		names := slices.Clone(shapes[value].static)
-		for _, identifier := range shapes[value].identifiers {
-			names = append(append(names, targets(info.Uses[identifier])...), carried[info.Uses[identifier]]...)
-		}
-		return names
 	}
 	for _, uses := range []map[*ast.Ident]types.Object{info.Defs, info.Uses} {
 		for _, object := range uses {
@@ -518,22 +543,30 @@ func (w *referencesWorld) check(row *sourceParses, system string, sources map[st
 			}
 		}
 	}
-	for changed := true; changed; {
+	for first, changed := true, true; changed; first = false {
 		changed = false
-		add := func(to types.Object, names []string) {
-			variable, ok := to.(*types.Var)
+		add := func(variable *types.Var, names []string) {
 			holder := carried
-			if ok && (variable.Kind() == types.PackageVar || variable.Kind() == types.FieldVar) {
+			if variable.Kind() == types.PackageVar || variable.Kind() == types.FieldVar {
 				holder = objects
 			}
 			for _, target := range names {
-				if ok && !slices.Contains(holder[variable.Origin()], target) {
+				if !slices.Contains(holder[variable.Origin()], target) {
 					holder[variable.Origin()], changed = append(holder[variable.Origin()], target), true
 				}
 			}
 		}
-		for value, to := range given {
-			add(to, held(value))
+		for i := range assignments {
+			a := &assignments[i]
+			if first {
+				_, whole := ast.Unparen(a.value).(*ast.FuncLit)
+				shape(a, a.value, whole)
+				add(a.to, a.static)
+			}
+			for _, v := range a.variables {
+				add(a.to, objects[v.Origin()])
+				add(a.to, carried[v])
+			}
 		}
 		for object, names := range objects {
 			if field, ok := object.(*types.Var); ok && field.Kind() == types.FieldVar {
@@ -687,12 +720,37 @@ func referencesTokens(texts ...string) (shape, lines bool) {
 	return shape, lines
 }
 
+// The list and its zero counts are read-only across rows. Each system
+// starts with a private copy so that even missing references are compared.
+type referencesInventory struct {
+	text           string
+	files          map[string]bool
+	expected, zero map[string]int
+}
+
+func referencesInventoryFor(list string) referencesInventory {
+	files, expected := referencesParseList(list)
+	zero := map[string]int{}
+	for key := range expected {
+		zero[key[:strings.LastIndex(key, "\t")]] = 0
+	}
+	return referencesInventory{list, files, expected, zero}
+}
+
+var referencesDefaultInventory = sync.OnceValue(func() referencesInventory {
+	return referencesInventoryFor(packageReferencesList)
+})
+
 // packageReferencesContract merges the views of the sources against the list
 // and the guarded names, a system without a view failing closed, and returns
 // its keys, sorted, and for each key of a count the wanted and found counts on
 // each system that compiles its file.
 func packageReferencesContract(views referencesViews, sources map[string]string, guarded []string, list string) ([]string, map[string]string) {
-	listed, expected := referencesParseList(list)
+	inventory := referencesDefaultInventory()
+	if list != inventory.text {
+		inventory = referencesInventoryFor(list)
+	}
+	listed, expected := inventory.files, inventory.expected
 	keys, counted, compiled, resolved := map[string]bool{}, map[string]string{}, map[string]bool{}, map[string]bool{}
 	fail := func(key string, bad bool) { keys[key] = keys[key] || bad }
 	for index, view := range views {
@@ -702,10 +760,8 @@ func packageReferencesContract(views referencesViews, sources map[string]string,
 		}
 		maps.Copy(compiled, view.compiled)
 		maps.Copy(resolved, view.resolved)
-		counts := maps.Collect(maps.All(view.counts))
-		for key := range expected {
-			counts[key[:strings.LastIndex(key, "\t")]] += 0 // a listed reference counts on every system
-		}
+		counts := maps.Clone(inventory.zero)
+		maps.Copy(counts, view.counts)
 		for key, count := range counts {
 			file, rest, _ := strings.Cut(key, "\t")
 			named, system := "ref:"+strings.ReplaceAll(key, "\t", ":"), referencesSystems[index]

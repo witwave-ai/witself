@@ -3118,6 +3118,32 @@ func TestPackageReferencesSourceContractMutations(t *testing.T) {
 	}
 }
 
+// The dot import makes the other declaration of Less a position in cmp.
+// In separate position spaces that offset can point into checkpoint.go.
+func TestPackageReferencesDependencyPositions(t *testing.T) {
+	var row sourceParses
+	defer row.close()
+	if _, err := row.parseDisk("checkpoint.go", parser.SkipObjectResolution); err != nil {
+		t.Fatal(err)
+	}
+	var world referencesWorld
+	sources := map[string]string{"zz.go": "package zz\nimport . \"cmp\"\nvar Less int\nvar _ = Compare(1, 2)\n"}
+	for _, ending := range []string{"\n", "\r\n"} {
+		view := world.check(&row, "linux", referencesEnding(sources, ending), []string{"cmp.Less"})
+		maps.DeleteFunc(view.keys, func(_ string, bad bool) bool { return !bad })
+		if !view.resolved["cmp.Less"] {
+			t.Fatal("dependency position fixture did not resolve cmp.Less")
+		}
+		if keys := slices.Sorted(maps.Keys(view.keys)); !slices.Equal(keys, []string{"types:linux:zz.go"}) {
+			t.Errorf("ending %q: dependency diagnostic reported keys %v, want only types:linux:zz.go", ending, keys)
+		}
+		less := world.packages["cmp"].Scope().Lookup("Less")
+		if file := sourceFileSet.PositionFor(less.Pos(), false).Filename; filepath.Base(filepath.Dir(file)) != "cmp" {
+			t.Errorf("cmp.Less position resolved to %q outside cmp", file)
+		}
+	}
+}
+
 // The world rows. A listing the go command failed, one cut short, one without
 // runtime and an empty one each fail their system with world:, as a missing go
 // command does; a dependency that does not type-check is refused, so the file

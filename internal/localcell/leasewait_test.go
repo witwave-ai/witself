@@ -1587,14 +1587,144 @@ type leaseWaitCall struct {
 	target string
 }
 
-// Each references world's lock also protects its clean result. The exact
-// ordered input to Check must match, including the names (part of each parse
-// key). A row editing only Linux files can thus reuse other systems' checks.
-// Never retain a mutation, a failed check or a partial package analysis.
-var leaseWaitChecks [len(referencesSystems)]struct {
-	files    []*ast.File
-	calls    map[leaseWaitCall]string
-	resolved map[string]bool
+// Each world's lock protects its last successful check of retained files.
+// A system that sees no edit reuses the entire result. A body-only edit
+// can reuse calls outside its file, including their original byte offsets.
+var leaseWaitChecks [len(referencesSystems)]leaseWaitCheck
+
+type leaseWaitCheck struct {
+	files, declarations []*ast.File
+	text                map[string]string
+	calls               map[leaseWaitCall]string
+	resolved            map[string]bool
+}
+
+// Keep the bodies of functions reachable from package initializers. Editing
+// one could introduce an initialization cycle through another file. Include
+// method values and transitive references, not just direct calls.
+func leaseWaitDeclarations(files []*ast.File, info *types.Info) []*ast.File {
+	bodies := map[*types.Func]*ast.FuncDecl{}
+	for _, file := range files {
+		for _, decl := range file.Decls {
+			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
+				bodies[info.Defs[fn.Name].(*types.Func)] = fn
+			}
+		}
+	}
+	var keep func(ast.Node)
+	keep = func(node ast.Node) {
+		for n := range ast.Preorder(node) {
+			id, _ := n.(*ast.Ident)
+			fn, ok := info.Uses[id].(*types.Func)
+			if !ok {
+				continue
+			}
+			if decl := bodies[fn.Origin()]; decl != nil {
+				delete(bodies, fn.Origin())
+				keep(decl)
+			}
+		}
+	}
+	for _, init := range info.InitOrder {
+		keep(init.Rhs)
+	}
+	decls := make([]*ast.File, len(files))
+	for i, file := range files {
+		copyFile := *file
+		copyFile.Decls = slices.Clone(file.Decls)
+		for j, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil || fn.Name.Name == "init" {
+				continue
+			}
+			// Leave generic instantiation checks intact across files.
+			obj := info.Defs[fn.Name].(*types.Func)
+			if bodies[obj] == nil || obj.Signature().TypeParams().Len() != 0 || obj.Signature().RecvTypeParams().Len() != 0 {
+				continue
+			}
+			header := *fn
+			header.Body = nil
+			copyFile.Decls[j] = &header
+		}
+		decls[i] = &copyFile
+	}
+	return decls
+}
+
+// Accept exactly one changed file, with identical bytes on both sides of
+// one omitted body. Compare the actual parsed boundaries on both trees so
+// a change that closes the function early cannot add a declaration.
+func (clean *leaseWaitCheck) bodyEdit(files []*ast.File, sources map[string]string) int {
+	if len(files) != len(clean.files) {
+		return -1
+	}
+	edit := -1
+	for i, file := range files {
+		if file != clean.files[i] {
+			if edit >= 0 {
+				return -1
+			}
+			edit = i
+		}
+	}
+	if edit < 0 {
+		return -1
+	}
+	old, file := clean.files[edit], files[edit]
+	name := sourceFileSet.PositionFor(file.Package, false).Filename
+	if name != sourceFileSet.PositionFor(old.Package, false).Filename || len(old.Decls) != len(file.Decls) {
+		return -1
+	}
+	before, after := clean.text[name], sources[name]
+	for i, decl := range old.Decls {
+		if decl == clean.declarations[edit].Decls[i] {
+			continue
+		}
+		fn, ok := file.Decls[i].(*ast.FuncDecl)
+		if !ok || fn.Body == nil {
+			continue
+		}
+		body := decl.(*ast.FuncDecl).Body
+		if before[:body.Lbrace-old.FileStart] == after[:fn.Body.Lbrace-file.FileStart] &&
+			before[body.Rbrace-old.FileStart:] == after[fn.Body.Rbrace-file.FileStart:] {
+			return edit
+		}
+	}
+	return -1
+}
+
+// Recheck the entire edited file against the clean declarations. Omitted
+// bodies can hide import uses in other files, so require positive evidence
+// of each non-blank import in this file. Dot imports, unused imports and
+// type errors all return to a full check, including its partial results.
+func (clean *leaseWaitCheck) recheck(config types.Config, path string, file *ast.File, edit, size int) (*types.Package, *types.Info) {
+	input := slices.Clone(clean.declarations)
+	input[edit] = file
+	config.DisableUnusedImportCheck = true
+	info := &types.Info{
+		Uses:      make(map[*ast.Ident]types.Object, size/80),
+		Defs:      make(map[*ast.Ident]types.Object, size/160),
+		Implicits: map[ast.Node]types.Object{},
+	}
+	self, err := config.Check(path, sourceFileSet, input, info)
+	if err != nil {
+		return nil, nil
+	}
+	used := map[types.Object]bool{}
+	for _, obj := range info.Uses {
+		if _, ok := obj.(*types.PkgName); ok {
+			used[obj] = true
+		}
+	}
+	for _, spec := range file.Imports {
+		if spec.Name != nil && spec.Name.Name == "_" {
+			continue
+		}
+		if !used[info.PkgNameOf(spec)] {
+			return nil, nil
+		}
+	}
+	return self, info
 }
 
 // leaseWaitTyped type-checks the sources system builds through the package
@@ -1622,24 +1752,45 @@ func leaseWaitTyped(index int, sources map[string]string, row *sourceParses) (ca
 	retained, size := true, 0
 	matcher.OpenFile = func(path string) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(sources[path])), nil }
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
-		if match, err := matcher.MatchFile(".", name); err == nil && match {
-			parsed := row.entry(name, sources[name], parser.SkipObjectResolution)
-			if parsed.err != nil {
-				failed = true
-			} else {
-				files = append(files, parsed.file)
-				retained = retained && parsed.retained
-				size += len(sources[name])
+		// Only files selected by this system's successful full check
+		// appear in clean.text. Re-evaluate every new or changed input.
+		if text, ok := clean.text[name]; !ok || text != sources[name] {
+			if match, err := matcher.MatchFile(".", name); err != nil || !match {
+				continue
 			}
+		}
+		parsed := row.entry(name, sources[name], parser.SkipObjectResolution)
+		if parsed.err != nil {
+			failed = true
+		} else {
+			files = append(files, parsed.file)
+			retained = retained && parsed.retained
+			size += len(sources[name])
 		}
 	}
 	if !failed && clean.calls != nil && slices.Equal(files, clean.files) {
 		return clean.calls, clean.resolved, false
 	}
-	info := &types.Info{Uses: make(map[*ast.Ident]types.Object, size/16), Defs: make(map[*ast.Ident]types.Object, size/80)}
-	config := types.Config{Importer: world.importer(world.listed[world.self].ImportMap, world.listed[world.self].Dir), Sizes: types.SizesFor("gc", "amd64"),
-		Error: func(error) { failed = true }}
-	self, _ := config.Check(world.self, fset, files, info)
+	config := types.Config{Importer: world.importer(world.listed[world.self].ImportMap, world.listed[world.self].Dir), Sizes: types.SizesFor("gc", "amd64")}
+	var self *types.Package
+	var info *types.Info
+	if edit := clean.bodyEdit(files, sources); !failed && !retained && edit >= 0 {
+		self, info = clean.recheck(config, world.self, files[edit], edit, size)
+		if self != nil {
+			name := fset.PositionFor(files[edit].Package, false).Filename
+			for call, kind := range clean.calls {
+				if file, _, _ := strings.Cut(call.site, ":"); file != name {
+					calls[call] = kind
+				}
+			}
+			files = files[edit : edit+1]
+		}
+	}
+	if self == nil {
+		info = &types.Info{Uses: make(map[*ast.Ident]types.Object, size/16), Defs: make(map[*ast.Ident]types.Object, size/80)}
+		config.Error = func(error) { failed = true }
+		self, _ = config.Check(world.self, fset, files, info)
+	}
 	targets, released, methods := map[types.Object]bool{}, map[types.Object]bool{}, map[string]types.Type{}
 	for _, name := range leaseWaitOpeners {
 		if object := world.resolve(self, name); object != nil {
@@ -1902,6 +2053,11 @@ func leaseWaitTyped(index int, sources map[string]string, row *sourceParses) (ca
 	}
 	if retained && !failed {
 		clean.files, clean.calls, clean.resolved = files, calls, resolved
+		clean.declarations, clean.text = leaseWaitDeclarations(files, info), map[string]string{}
+		for _, file := range files {
+			name := fset.PositionFor(file.Package, false).Filename
+			clean.text[name] = sources[name]
+		}
 	}
 	return calls, resolved, failed
 }
@@ -2154,12 +2310,33 @@ func leaseWaitExposed(info *types.Info, lit *ast.FuncLit, arguments []ast.Expr) 
 	return exposed
 }
 
-func leaseWaitNormalize(sources map[string]string) map[string]string {
-	lf := make(map[string]string, len(sources))
+// retainSource has already normalized the disk bytes once and built
+// CRLF from that result. Reuse only exact inputs to the same operation.
+// In particular, never assume a text labeled LF needs no normalization:
+// replacing a doubled CR before a newline can leave another CRLF.
+func leaseWaitEnding(sources map[string]string, ending string) map[string]string {
+	out := make(map[string]string, len(sources))
 	for name, source := range sources {
-		lf[name] = strings.ReplaceAll(source, "\r\n", "\n")
+		sourceCache.Lock()
+		original, known := sourceCache.originals[name]
+		sourceCache.Unlock()
+		if known && (source == original.original || source == original.crlf) {
+			switch ending {
+			case "\n":
+				out[name] = original.lf
+				continue
+			case "\r\n":
+				out[name] = original.crlf
+				continue
+			}
+		}
+		out[name] = strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\n", ending)
 	}
-	return lf
+	return out
+}
+
+func leaseWaitNormalize(sources map[string]string) map[string]string {
+	return leaseWaitEnding(sources, "\n")
 }
 
 // leaseWaitAnalyze checks the sorted raw filenames against the normalized text.
@@ -2557,6 +2734,77 @@ func leaseWaitPairWith(sources map[string]string, ended func(map[string]string, 
 		keys = analyze(crlfNames, crlf)
 	}
 	check(keys)
+}
+
+func TestLeaseWaitRetainedEndings(t *testing.T) {
+	const name, original = "lease_endings.go", "a\r\r\nb\nc\r\n"
+	retainSource(name, original)
+	lf := strings.ReplaceAll(original, "\r\n", "\n")
+	for _, text := range []string{original, lf, strings.ReplaceAll(lf, "\n", "\r\n"), original + "edit"} {
+		input := map[string]string{name: text}
+		for _, ending := range []string{"\n", "\r\n"} {
+			if !maps.Equal(leaseWaitEnding(input, ending), referencesEnding(input, ending)) {
+				t.Fatalf("cached ending %q changed the bytes of %q", ending, text)
+			}
+		}
+	}
+}
+
+func TestLeaseWaitBodyEdit(t *testing.T) {
+	const file = "lease_body.go"
+	const text = `package fixture
+import "unsafe"
+func size() uintptr { return unsafe.Sizeof(1) }
+func read() int { return 1 }
+type box[T any] struct{}
+func (box[T]) get() int { return 2 }
+`
+	const other = "package fixture\nvar x = indirect()\nfunc indirect() int { return read() }\n"
+	var row sourceParses
+	defer row.close()
+	parse := func(name, source string) *ast.File {
+		f, err := row.parse(name, source, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	config := types.Config{Importer: readers4Importer(func(string) (*types.Package, error) { return types.Unsafe, nil })}
+	for _, ending := range []string{"\n", "\r\n"} {
+		sources := referencesEnding(map[string]string{file: text, "other.go": other}, ending)
+		files := []*ast.File{parse(file, sources[file]), parse("other.go", sources["other.go"])}
+		info := &types.Info{Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}}
+		if _, err := config.Check("fixture", sourceFileSet, files, info); err != nil {
+			t.Fatal(err)
+		}
+		clean := leaseWaitCheck{files: files, text: sources, declarations: leaseWaitDeclarations(files, info)}
+		for _, test := range []struct {
+			name, before, after string
+			body, usable        bool
+		}{
+			{"body", "Sizeof(1)", "Sizeof(100)", true, true},
+			{"unused import", "unsafe.Sizeof(1)", "1", true, false},
+			{"type error", "Sizeof(1)", "Sizeof(missing)", true, false},
+			{"initialization cycle", "return 1", "return x", false, false},
+			{"generic receiver", "return 2", "return 3", false, false},
+			{"signature", "size()", "size(n int)", false, false},
+			{"extra declaration", "Sizeof(1)", "Sizeof(1) }; func added() {", false, false},
+		} {
+			edited := maps.Clone(sources)
+			edited[file] = strings.Replace(sources[file], test.before, test.after, 1)
+			changed := parse(file, edited[file])
+			edit := clean.bodyEdit([]*ast.File{changed, files[1]}, edited)
+			if (edit == 0) != test.body {
+				t.Fatalf("%s with %q: unexpected body edit index %d", test.name, ending, edit)
+			}
+			if edit == 0 {
+				pkg, _ := clean.recheck(config, "fixture", changed, edit, len(text)+len(other))
+				if (pkg != nil) != test.usable {
+					t.Fatalf("%s with %q: unexpected recheck result", test.name, ending)
+				}
+			}
+		}
+	}
 }
 
 func TestLeaseWaitContractPair(t *testing.T) {
@@ -3004,13 +3252,7 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 // The every-platform contract of the lease wait (R6), with LF and CRLF endings;
 // each row's mutation reports its key with both.
 func TestLeaseWaitSourceContract(t *testing.T) {
-	sources, ended := admissionReadSources(t), func(input map[string]string, ending string) map[string]string {
-		output := map[string]string{}
-		for name, source := range input {
-			output[name] = strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\n", ending)
-		}
-		return output
-	}
+	sources, ended := admissionReadSources(t), leaseWaitEnding
 	leaseWaitPair(sources, ended, func(failures []string) {
 		if slices.Contains(failures, "lease_wait_live:lifecycle.go:(*Cell).postmaster") {
 			t.Fatal("postmaster must call only observePostmaster with its own context once")
