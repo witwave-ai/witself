@@ -190,15 +190,15 @@ func newMigrationAttemptFixture(t *testing.T, approval string) migrationAttemptF
 	return newMigrationAttemptFixtureWithRange(t, approval, false)
 }
 
-func newMigrationAttemptFixtureWithRange(t *testing.T, approval string, differentCore bool) migrationAttemptFixture {
+func newMigrationAttemptFixtureWithRange(t *testing.T, approval string, earlierSync bool) migrationAttemptFixture {
 	t.Helper()
 	target := update.Schemas{Core: store.SchemaVersion(), Sync: store.SyncSchemaVersion()}
 	source := target
-	if differentCore {
-		source.Core--
+	if earlierSync {
+		source.Sync--
 		description, err := store.DescribeMigration(store.MigrationVersions(source), store.MigrationVersions(target))
 		if err != nil {
-			t.Fatal("fixture could not approve the latest core migration")
+			t.Fatal("fixture could not approve the latest sync migration")
 		}
 		approval = description.Digest
 	}
@@ -213,8 +213,8 @@ func newMigrationAttemptFixtureWithRange(t *testing.T, approval string, differen
 	if seen.progress.head != pf.events[10].link || seen.progress.tail != updateTxnCleanTail {
 		t.Fatal("fixture did not settle event 11 on the native preparation")
 	}
-	if differentCore {
-		setupMigrationAttemptPriorLedger(t, pg, source.Core)
+	if earlierSync {
+		setupMigrationAttemptPriorLedger(t, pg, source)
 	} else {
 		setupUpdateProofNativeSchema(t, pg)
 	}
@@ -231,9 +231,11 @@ func newMigrationAttemptFixtureWithRange(t *testing.T, approval string, differen
 			start: pg.start, postmaster: pg.process, incarnation: pg.inc, server: program, password: migrationAttemptPass, wait: 12 * time.Second}}
 }
 
-// Apply only the predecessor's core files to the empty fixture. The child
-// later verifies the recorded source and moves it through the real range.
-func setupMigrationAttemptPriorLedger(t *testing.T, pg updatePGNativeFixture, core int) {
+// Apply only the predecessor's files to the empty fixture. The child later
+// verifies the recorded source and moves it through the real range. The sync
+// files already name the newest core table, so no database with sync custody
+// can stand one core version back. One sync version back is a real state.
+func setupMigrationAttemptPriorLedger(t *testing.T, pg updatePGNativeFixture, source update.Schemas) {
 	t.Helper()
 	admin := updateSQLNativeBootstrap(pg.ctx, t, pg.start, pg.process, pg.socketDir)
 	for _, role := range installerRoleNames() {
@@ -260,18 +262,21 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC`)
 	defer func() { _ = db.Close() }()
 	files, err := fs.Sub(store.MigrationFiles(), "migrations")
 	updateHoldCheck(t, err)
-	provider, err := goose.NewProvider(goose.DialectPostgres, db, files, goose.WithDisableGlobalRegistry(true), goose.WithLogger(goose.NopLogger()))
-	updateHoldCheck(t, err)
-	if _, err := provider.UpTo(pg.ctx, int64(core)); err != nil {
-		t.Fatal("could not apply the predecessor's core files")
-	}
-	dbStore, err := store.Open(pg.ctx, address.String())
-	if err != nil {
-		t.Fatal("could not open the private sync predecessor")
-	}
-	defer dbStore.Close()
-	if dbStore.MigrateSync(pg.ctx) != nil {
-		t.Fatal("could not apply the fixture's sync schema")
+	for _, ledger := range []struct {
+		files   fs.FS
+		version int
+		options []goose.ProviderOption
+	}{
+		{files, source.Core, nil},
+		{os.DirFS(filepath.Join("..", "store", "sync_migrations")), source.Sync,
+			[]goose.ProviderOption{goose.WithTableName("witself_sync_schema_version")}},
+	} {
+		provider, err := goose.NewProvider(goose.DialectPostgres, db, ledger.files,
+			append(ledger.options, goose.WithDisableGlobalRegistry(true), goose.WithLogger(goose.NopLogger()))...)
+		updateHoldCheck(t, err)
+		if _, err := provider.UpTo(pg.ctx, int64(ledger.version)); err != nil {
+			t.Fatal("could not apply the predecessor's files")
+		}
 	}
 	admin = updateSQLNativeBootstrap(pg.ctx, t, pg.start, pg.process, pg.socketDir)
 	updateSQLNativeExec(pg.ctx, t, admin, "INSERT INTO public.accounts(id,is_default,display_name) VALUES ('account',true,'migration fixture')")
@@ -619,13 +624,13 @@ func TestUpdateMigrationAttemptExchange(t *testing.T) {
 		approval               string
 		wait, delay, exitDelay time.Duration
 		caller                 time.Duration
-		differentCore          bool
+		earlierSync            bool
 		answer                 bool
 		naturalExitOK          bool
 	}{
 		{name: "no_op", answer: true, naturalExitOK: true},
 		{name: "equal_approved_repairs", approval: update.Digest([]byte("fixture repairs approval")), answer: true, naturalExitOK: true},
-		{name: "approved_core_range", differentCore: true, answer: true, naturalExitOK: true},
+		{name: "approved_sync_range", earlierSync: true, answer: true, naturalExitOK: true},
 		{name: "answer_after_delivery", mode: "delay_answer", delay: 5500 * time.Millisecond, answer: true, naturalExitOK: true},
 		{name: "earlier_caller_deadline", caller: 9 * time.Second, answer: true, naturalExitOK: true},
 		{name: "answer_before_deadline_and_exit_after", mode: "delay_answer", caller: 7 * time.Second, delay: 2 * time.Second, exitDelay: 7 * time.Second, answer: true, naturalExitOK: true},
@@ -638,7 +643,7 @@ func TestUpdateMigrationAttemptExchange(t *testing.T) {
 		{name: "closed_child_endpoint", mode: "closed_child_endpoint"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			f := newMigrationAttemptFixtureWithRange(t, row.approval, row.differentCore)
+			f := newMigrationAttemptFixtureWithRange(t, row.approval, row.earlierSync)
 			f.setAction(t, migrationAttemptActionFixture{row.mode, row.delay, row.exitDelay})
 			if row.name == "wrong_credential" {
 				f.input.password = "different-fixture-credential"
@@ -856,19 +861,19 @@ func TestUpdateMigrationJoinPublishesMeasuredAttempt(t *testing.T) {
 	equal, err := store.DescribeMigration(versions, versions)
 	updateHoldCheck(t, err)
 	for _, row := range []struct {
-		name          string
-		approval      string
-		differentCore bool
-		action        migrationAttemptActionFixture
-		wait          time.Duration
+		name        string
+		approval    string
+		earlierSync bool
+		action      migrationAttemptActionFixture
+		wait        time.Duration
 	}{
 		{name: "approved_no_op", action: migrationAttemptActionFixture{Mode: "execute_candidate"}},
-		{name: "approved_core_range", differentCore: true},
+		{name: "approved_sync_range", earlierSync: true},
 		{name: "equal_approved_repairs", approval: equal.Digest, action: migrationAttemptActionFixture{Mode: "execute_candidate"}},
 		{name: "exit_uses_its_own_wait", action: migrationAttemptActionFixture{Mode: "delay_answer", Delay: time.Second, ExitDelay: 5 * time.Second}, wait: 4 * time.Second},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			f := newMigrationAttemptFixtureWithRange(t, row.approval, row.differentCore)
+			f := newMigrationAttemptFixtureWithRange(t, row.approval, row.earlierSync)
 			f.setAction(t, row.action)
 			if row.wait != 0 {
 				f.input.wait = row.wait
