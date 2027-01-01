@@ -4,6 +4,7 @@ package localcell
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
 
@@ -69,6 +71,27 @@ func TestStartingUpdateReadTargetVersions(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+func TestStartingUpdateUseTarget(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, guard, pair := newStartingUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	target := commandTargetTestValues()
+	before := updateHoldTree(t, c)
+	var saved port.Recovery
+	updateHoldCheck(t, c.WithStartingUpdate(ctx, pair, guard, commandAuthorityFirst, func(recovery port.Recovery) error {
+		if recovery.UseTarget == nil {
+			t.Fatal("starting port has no target setter")
+		}
+		saved = recovery
+		updateHoldCheck(t, recovery.UseTarget(ctx, target))
+		return nil
+	}))
+	if err := saved.UseTarget(ctx, target); err != errUpdateCommandUnavailable {
+		t.Fatalf("copied target setter survived the starting callback: %v", err)
+	}
+	updateHoldUnchanged(t, c, before)
 }
 
 func TestStartingUpdateRefusesInvalidEntrance(t *testing.T) {
@@ -592,6 +615,173 @@ func TestStartingUpdatePrefixWhileOtherFencesHeld(t *testing.T) {
 	updateHoldCheck(t, err)
 	updateHoldCheck(t, reacquired.Close())
 	assertHBusy()
+}
+
+func newStartingUpdateOpeningFixture(t *testing.T, torn bool) updateProgressFixture {
+	t.Helper()
+	c, marker, pair := newCommandUpdateTestFixture(t, updateOpenTestInstallation)
+	ctx := t.Context()
+	s, err := newUpdateStore(ctx, c, pair)
+	updateHoldCheck(t, err)
+	s.installation = marker
+	prep := updateStorePreparationFixture(t, &s)
+	updateHoldCheck(t, s.publishUpdatePreparation(ctx, prep))
+	f := updateProgressFixture{
+		updateStore: s,
+		open:        journalUpdateTestOpen(prep.OperationID),
+		dir:         c.path("journal", "updates", prep.OperationID),
+		events:      updateTxnFixture(updateTxnEventLimit).progress.entries,
+		preparation: prep.updatePreparation,
+		intent: updateRecord{
+			OperationID: prep.OperationID, InstallationID: marker.ID(),
+			MaintenanceGeneration: prep.Fence.Generation, Target: prep.Target,
+			Channel: "unmanaged", LayoutVersion: LayoutVersion, PGMajor: 16, State: updatePrepared,
+		},
+	}
+	for i := range f.events {
+		event := &f.events[i]
+		event.subject.key = updateTxnKey{installation: marker.ID(), operation: prep.OperationID, generation: prep.Initial.Counter}
+		event.subject.owner = prep.updateTxnOwner()
+		event.proof = ""
+	}
+	raw, err := json.Marshal(f.intent)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(c.updateIntentPath(prep.OperationID), raw, 0o600))
+	repairSeed(t, c, f.open)
+	normalizeTestPG(t, c)
+	if torn {
+		event := f.events[0]
+		line := progressTestLine(event)
+		updateHoldCheck(t, f.append(t, event, line))
+		updateHoldCheck(t, os.Truncate(c.path(repairLog), int64(len(f.open)+len(line)/2)))
+	}
+	updateHoldCheck(t, pair.Close())
+	updateHoldCheck(t, marker.Close())
+	return f
+}
+
+func TestStartingUpdateNormalizeOpening(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	for _, row := range []struct {
+		name string
+		torn bool
+	}{
+		{"missing_fence", false},
+		{"torn_line", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newStartingUpdateOpeningFixture(t, row.torn)
+			c, ctx := f.cell, t.Context()
+			hostPath := c.path(updateHoldHostFile)
+			_, err := os.Lstat(hostPath)
+			if errors.Is(err, os.ErrNotExist) {
+				err = os.WriteFile(hostPath, nil, 0o600)
+			}
+			updateHoldCheck(t, err)
+			guard := startingUpdateTestGuard(t, c, updateHoldHostFile)
+			pair, err := c.HoldUpdateForStart(ctx)
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { updateHoldCheck(t, pair.Close()) })
+			startingUpdateTestGuard(t, c, updateHoldMarker)
+			places := trust.InstallationFenceLocations(c.cfg.Root)
+			for _, place := range places[:len(places)-1] {
+				fence, err := lockfile.AcquireExisting(ctx, place.Dir, place.Name)
+				updateHoldCheck(t, err)
+				t.Cleanup(func() { updateHoldCheck(t, fence.Close()) })
+			}
+
+			logPath := c.path(repairLog)
+			fencePath := c.path("journal", "maintenance.json")
+			before := updateHoldTree(t, c)
+			want := normalizeTestOpenWant(f.preparation, 0, update.NextFenceAbsent)
+			if row.torn {
+				want.Suffix = update.NextExact
+			}
+			subject := want.Subject
+			var saved port.Recovery
+			var settled map[string]updateHoldTreeEntry
+			updateHoldCheck(t, c.WithStartingUpdate(ctx, pair, guard, updateOpenTestInstallation, func(recovery port.Recovery) error {
+				if recovery.Normalize == nil {
+					t.Fatal("starting port has no normalization member")
+				}
+				if !row.torn {
+					if recovery.ReadPhysical == nil {
+						t.Fatal("starting port has no physical reader")
+					}
+					physical, err := recovery.ReadPhysical(ctx, subject, update.NextUntouched)
+					updateHoldCheck(t, err)
+					want := port.Physical{Facts: update.NextFacts{Mark: update.NextAbsent, Prefix: update.NextPending,
+						Suffix: update.NextAbsent, Operation: update.NextOpen, Fence: update.NextFenceAbsent, Events: 1}}
+					if physical != want {
+						t.Fatal("starting physical reader did not stop at the unsettled prefix")
+					}
+					updateHoldUnchanged(t, c, before)
+				}
+				saved = recovery
+				read := func(subject port.Subject, want port.Opening) {
+					t.Helper()
+					got, err := recovery.Normalize(ctx, subject)
+					updateHoldCheck(t, err)
+					if got != want {
+						t.Fatalf("starting opening = %+v, want %+v", got, want)
+					}
+				}
+				read(port.Subject{}, want)
+				updateHoldUnchanged(t, c, before)
+				var proof, event string
+				if row.torn {
+					proof = updateLogContents(t, f.path("proof", 1))
+					event = updateLogContents(t, f.path("event", 1))
+				}
+				changed := port.Opening{Subject: subject, Changed: true}
+				read(subject, changed)
+				if updateLogContents(t, logPath) != f.open {
+					t.Fatal("first normalization did not leave exactly the complete journal prefix")
+				}
+				if !row.torn {
+					updateHoldUnchanged(t, c, before)
+				}
+				want.Prefix, want.Suffix = update.NextExact, update.NextAbsent
+				read(port.Subject{}, want)
+				read(subject, changed)
+				if updateLogContents(t, fencePath) != string(updateMaintenanceBytes(f.preparation.Fence)) {
+					t.Fatal("starting normalization did not replay the prepared fence bytes and time")
+				}
+				settled = updateHoldTree(t, c)
+				want.Fence = update.NextFenceExact
+				read(subject, want)
+				if updateLogContents(t, logPath) != f.open {
+					t.Fatal("fence settlement changed the journal prefix")
+				}
+				if row.torn {
+					if updateLogContents(t, f.path("proof", 1)) != proof || updateLogContents(t, f.path("event", 1)) != event {
+						t.Fatal("starting normalization changed the protected event or proof")
+					}
+				} else {
+					physical, err := recovery.ReadPhysical(ctx, subject, update.NextUntouched)
+					updateHoldCheck(t, err)
+					if physical.Facts.Prefix != update.NextExact || physical.Facts.Fence != update.NextFenceExact || physical.Facts.Events != 1 ||
+						physical.Facts.Abort != update.NextAbsent || physical.Facts.Disposal != update.NextNoDisposal {
+						t.Fatal("starting physical reader did not report the settled opening and absent disposal")
+					}
+				}
+				updateHoldUnchanged(t, c, settled)
+				return nil
+			}))
+			if got, err := saved.Normalize(ctx, subject); err != errUpdateCommandUnavailable || got != (port.Opening{}) {
+				t.Fatal("copied normalization member survived the starting callback")
+			}
+			if !row.torn {
+				if got, err := saved.ReadPhysical(ctx, subject, update.NextUntouched); err != errUpdateCommandUnavailable || got != (port.Physical{}) {
+					t.Fatal("copied physical reader survived the starting callback")
+				}
+			}
+			updateHoldUnchanged(t, c, settled)
+			updateHoldCheck(t, pair.RevalidatePair(ctx, c.cfg.Root))
+			updateHoldCheck(t, guard.RevalidateAt(ctx, c.cfg.Root, updateHoldHostFile))
+		})
+	}
 }
 
 func TestStartingUpdateCancellationAndPublication(t *testing.T) {

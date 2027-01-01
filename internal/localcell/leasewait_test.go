@@ -1263,10 +1263,12 @@ var leaseWaitUpdateContextPins = map[string][]string{
 			return errUpdateStoreScope
 		}`,
 		`return c.withUpdateStore(ctx, hold, installation, host, "", func(scope *updateCommandScope) error {
-			return use(port.Local{ Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadTargetVersions: scope.readCommandTargetVersions}, Normalize: scope.normalizeCommandOpening, ReadPhysical: scope.readCommandPhysical, ReadSwitch: scope.readCommandSwitch, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, ReadSource: scope.readUpdateSource,
+			return use(port.Local{ Recovery: port.Recovery{
+				ReadPrefix: scope.readCommandPrefix, Normalize: scope.normalizeCommandOpening, ReadPhysical: scope.readCommandPhysical,
+				ReadTargetVersions: scope.readCommandTargetVersions, UseTarget: scope.useCommandTarget,
+			}, ReadSwitch: scope.readCommandSwitch, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, ReadSource: scope.readUpdateSource,
 				WriteStageClaim: scope.writeCommandStageClaim, IssueStageTicket: scope.issueCommandStageTicket, SettleStageTicket: scope.settleCommandStageTicket,
 				SweepStageRecord: scope.sweepCommandStageRecord, ConsumeStageClaim: scope.consumeCommandStageClaim, AdvanceStageTicket: scope.advanceCommandStageTicket,
-				UseTarget: scope.useCommandTarget,
 				StartCopy: scope.startCommandCopy, CheckCopyRoom: scope.checkCommandCopyRoom, CopyCold: scope.copyCommandCold, CheckStageRoom: scope.checkCommandStageRoom,
 				CheckSweptRoom: scope.checkCommandSweptRoom, FinishCopy: scope.finishCommandCopy, CheckMigrationRoom: scope.checkCommandMigrationRoom, CheckColdSource: scope.recheckCommandSource,
 				Reap: scope.reapCommandPreparations, Prepare: scope.prepareCommandUpdate, Open: scope.openCommandUpdate,
@@ -1283,7 +1285,10 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		}`,
 		`authority := &startingUpdateHold{root: c.cfg.Root, guard: guard, pair: hold, starting: true}
 		return c.withUpdateStore(ctx, hold, authority, authority, expectedID, func(scope *updateCommandScope) error {
-			return use(port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadTargetVersions: scope.readCommandTargetVersions})
+			return use(port.Recovery{
+				ReadPrefix: scope.readCommandPrefix, Normalize: scope.normalizeCommandOpening, ReadPhysical: scope.readCommandPhysical,
+				ReadTargetVersions: scope.readCommandTargetVersions, UseTarget: scope.useCommandTarget,
+			})
 		})`,
 	},
 	updateStartingHoldFile + ":(*startingUpdateHold).RevalidateInstallation": {leaseWaitStartingHoldCheck},
@@ -1823,7 +1828,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
 	"update_port_linux.go:(*Cell).WithCommandUpdate":            26,
-	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":      2,
+	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":      5,
 	leaseWaitUpdateAdmissionSource:                              1,
 	"update_owner.go:openUpdateOwnerRecord":                     1,
 	"update_store.go:readUpdateStoreFileLimited":                1,

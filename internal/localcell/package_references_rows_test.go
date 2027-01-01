@@ -716,7 +716,7 @@ func updateNextPhysicalReference(path, owner, name string) bool {
 	switch {
 	case path == updateCommandPortLocal && owner == "Physical":
 		return name == "NextFacts"
-	case path == updateCommandPortLocal && owner == "Local":
+	case path == updateRecoveryPortFile && owner == "Recovery":
 		return name == "NextSelection"
 	case path == updateRunFactsFile && owner == "readPhysical":
 		return name == "NextFacts" || name == "NextSelection"
@@ -861,8 +861,10 @@ func TestUpdatePhysicalNextReferenceFixtures(t *testing.T) {
 	}{
 		{updateCommandPortLocal, "Physical", "NextFacts", true},
 		{updateCommandPortLocal, "Physical", "NextSelection", false},
-		{updateCommandPortLocal, "Local", "NextSelection", true},
+		{updateCommandPortLocal, "Local", "NextSelection", false},
 		{updateCommandPortLocal, "Local", "NextFacts", false},
+		{updateRecoveryPortFile, "Recovery", "NextSelection", true},
+		{updateRecoveryPortFile, "Recovery", "NextFacts", false},
 		{updatePhysicalFile, "(*updateCommandScope).readCommandPhysical", "NextSelection", true},
 		{updatePhysicalFile, "(*updateCommandScope).readCommandPhysical", "NextFacts", false},
 		{updatePhysicalFile, updatePhysicalObserveOwner, "NextFacts", true},
@@ -3162,6 +3164,7 @@ const (
 	updateStartingTest      = "internal/localcell/update_start_hold_linux_test.go"
 	updateCommandPortPath   = "internal/localcell/update/port/"
 	updateCommandPortLocal  = updateCommandPortPath + "local.go"
+	updateRecoveryPortFile  = updateCommandPortPath + "recovery.go"
 	updateCommandPort       = "github.com/witwave-ai/witself/internal/localcell/update/port"
 	updateRunPath           = "internal/localcell/update/run/"
 	updateRunPackage        = "github.com/witwave-ai/witself/internal/localcell/update/run"

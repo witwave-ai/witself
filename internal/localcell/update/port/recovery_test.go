@@ -12,6 +12,9 @@ func TestPortRecoveryDeclarations(t *testing.T) {
 			"Operation string", "Step string", "UpdateID string", "ClosureID string", "ClosureLine string", "Tail string",
 			"CompleteBytes int64", "Length int64", "Padding int64", "Digest [32]byte", "Lines []string", "Fence *Fence"},
 		"Versions": {"struct", "PostgreSQL string", "Server string", "Worker string"},
-		"Recovery": {"struct", "ReadPrefix func(context.Context) (Prefix, error)", "ReadTargetVersions func(context.Context) (Versions, error)"},
+		"Recovery": {"struct", "ReadPrefix func(context.Context) (Prefix, error)",
+			"Normalize func(context.Context, Subject) (Opening, error)",
+			"ReadPhysical func(context.Context, Subject, update.NextSelection) (Physical, error)",
+			"ReadTargetVersions func(context.Context) (Versions, error)", "UseTarget func(context.Context, Target) error"},
 	})
 }

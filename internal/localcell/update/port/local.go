@@ -99,12 +99,6 @@ type Prepared struct {
 // Local provides the local observations and effects scoped to one command callback.
 type Local struct {
 	Recovery
-	// Normalize reads with a zero subject or performs one due normalization
-	// effect for the observed subject. It accepts no caller-supplied step or choice.
-	Normalize func(context.Context, Subject) (Opening, error)
-	// An error of the call means that the whole reading failed and there are no facts.
-	// A single fact that could not be read is no error of the call.
-	ReadPhysical       func(context.Context, Subject, update.NextSelection) (Physical, error)
 	ReadSwitch         func(context.Context, Subject) (Switch, error)
 	ReadClaims         func(context.Context) (map[string]update.StageMember, error)
 	ReadVolume         func(context.Context) (Volume, error)
@@ -115,10 +109,6 @@ type Local struct {
 	SweepStageRecord   func(context.Context, string, update.StageObservation) error
 	ConsumeStageClaim  func(context.Context, update.StageClaim, update.StageObservation) error
 	AdvanceStageTicket func(context.Context, string, update.StageObservation) error
-	// UseTarget is called once per scope before the first private start. The same
-	// four values may be passed again. The version lines may all be empty until
-	// the first issue of the ticket and may be filled together once.
-	UseTarget func(context.Context, Target) error
 	// AdmitCold checks the stopped source after the caller has admitted its pair.
 	// The registration reader reports two empty paths for proved absence.
 	AdmitCold func(context.Context, func(context.Context) (string, string, error)) error

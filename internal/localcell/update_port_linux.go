@@ -45,9 +45,13 @@ func (c *Cell) WithCommandUpdate(
 	}
 	return c.withUpdateStore(ctx, hold, installation, host, "", func(scope *updateCommandScope) error {
 		return use(port.Local{
-			Recovery:           port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadTargetVersions: scope.readCommandTargetVersions},
-			Normalize:          scope.normalizeCommandOpening,
-			ReadPhysical:       scope.readCommandPhysical,
+			Recovery: port.Recovery{
+				ReadPrefix:         scope.readCommandPrefix,
+				Normalize:          scope.normalizeCommandOpening,
+				ReadPhysical:       scope.readCommandPhysical,
+				ReadTargetVersions: scope.readCommandTargetVersions,
+				UseTarget:          scope.useCommandTarget,
+			},
 			ReadSwitch:         scope.readCommandSwitch,
 			ReadClaims:         scope.readCommandClaims,
 			ReadVolume:         scope.readCommandVolume,
@@ -58,7 +62,6 @@ func (c *Cell) WithCommandUpdate(
 			SweepStageRecord:   scope.sweepCommandStageRecord,
 			ConsumeStageClaim:  scope.consumeCommandStageClaim,
 			AdvanceStageTicket: scope.advanceCommandStageTicket,
-			UseTarget:          scope.useCommandTarget,
 			StartCopy:          scope.startCommandCopy,
 			CheckCopyRoom:      scope.checkCommandCopyRoom,
 			CopyCold:           scope.copyCommandCold,

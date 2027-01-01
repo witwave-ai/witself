@@ -32,8 +32,19 @@ type Versions struct {
 	PostgreSQL, Server, Worker string
 }
 
-// Recovery provides the shared readers for local update state.
+// Recovery provides the shared prefix reader, opening settlement and physical
+// facts for a command and for a starting host.
 type Recovery struct {
-	ReadPrefix         func(context.Context) (Prefix, error)
+	ReadPrefix func(context.Context) (Prefix, error)
+	// Normalize reads with a zero subject or performs one due normalization
+	// effect for the observed subject. It accepts no caller-supplied step or choice.
+	Normalize func(context.Context, Subject) (Opening, error)
+	// An error of the call means that the whole reading failed and there are no facts.
+	// A single fact that could not be read is no error of the call.
+	ReadPhysical       func(context.Context, Subject, update.NextSelection) (Physical, error)
 	ReadTargetVersions func(context.Context) (Versions, error)
+	// UseTarget is called once per scope before the first private start. The same
+	// four values may be passed again. The version lines may all be empty until
+	// the first issue of the ticket and may be filled together once.
+	UseTarget func(context.Context, Target) error
 }
