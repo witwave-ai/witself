@@ -525,9 +525,14 @@ func updatePGReadPID(raw, left []byte, dir string, pid int) (int64, error) {
 	return epoch, nil
 }
 
+// updatePGUnreadLimit is how many failed readings of postmaster.pid in a row
+// end the wait for readiness.
+const updatePGUnreadLimit = 20
+
 func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedProcess, dir string, left []byte, socket *os.File, config *pgconn.Config, system string, recovering bool) (updatePGIncarnation, error) {
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
+	unread := 0
 	for ctx.Err() == nil {
 		if !updateProcessHolds(ctx, s) {
 			if ctx.Err() != nil {
@@ -544,12 +549,18 @@ func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedPro
 		if ctx.Err() != nil {
 			return updatePGIncarnation{}, errUpdatePGReady
 		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		// A starting server removes, creates and rewrites this file. A reading it
+		// cut across proves nothing; only a file that stays unreadable refuses.
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			unread = 0
+		} else if unread++; unread == updatePGUnreadLimit {
 			return updatePGIncarnation{}, errUpdatePGReadyPID
 		}
-		started, err := updatePGReadPID(raw, left, dir, process.PID)
-		if err != nil {
-			return updatePGIncarnation{}, err
+		started := int64(0)
+		if unread == 0 {
+			if started, err = updatePGReadPID(raw, left, dir, process.PID); err != nil {
+				return updatePGIncarnation{}, err
+			}
 		}
 		if started != 0 {
 			connectCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)

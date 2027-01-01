@@ -435,6 +435,44 @@ func TestUpdatePGReadinessEnvelope(t *testing.T) {
 			}
 		})
 	}
+	for _, row := range []struct {
+		name string
+		want error
+	}{{"torn_readings", errUpdatePGReady}, {"unreadable", errUpdatePGReadyPID}} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			dir := t.TempDir()
+			pidFile := filepath.Join(dir, "postmaster.pid")
+			// The reader refuses this mode, as it refuses a file that changes under it.
+			updateHoldCheck(t, os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600))
+			updateHoldCheck(t, os.Chmod(pidFile, 0o644))
+			birth, _, err := processIdentity(os.Getpid())
+			updateHoldCheck(t, err)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			original, polls := f.store.installation, 0
+			f.store.installation = updateStoreTestInstallation(func(ctx context.Context, root string) error {
+				if polls++; row.want == errUpdatePGReady {
+					switch polls {
+					case updatePGUnreadLimit:
+						updateHoldCheck(t, os.Chmod(pidFile, 0o600))
+					case updatePGUnreadLimit + 1:
+						updateHoldCheck(t, os.Chmod(pidFile, 0o644))
+					case 2 * updatePGUnreadLimit:
+						cancel()
+					}
+				}
+				return original.RevalidateInstallation(ctx, root)
+			})
+			got, err := f.store.waitUpdatePG(ctx, updateLaunchedProcess{PID: os.Getpid(), Identity: birth}, dir, nil, nil, nil, "12345", false)
+			if got != (updatePGIncarnation{}) || err != row.want {
+				t.Fatalf("a process file that could not be read returned %v", err)
+			}
+			if row.want == errUpdatePGReadyPID && (polls != updatePGUnreadLimit || ctx.Err() != nil) {
+				t.Fatalf("an unreadable process file was read %d times", polls)
+			}
+		})
+	}
 	t.Run("ambient_pg_settings", func(t *testing.T) {
 		t.Setenv("PGOPTIONS", "")
 		if cfg, err := updatePGClientConfig("fixture"); cfg != nil || err != errUpdatePGLogin {
