@@ -6,7 +6,6 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
-	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/run"
 )
 
@@ -36,7 +35,7 @@ func UpdateStatus(ctx context.Context, root, installation string, busy bool) Upd
 	}
 	if !busy && !got.Reading.Closed {
 		if inspection, err := cell.Inspect(ctx); err == nil && inspection.Locked {
-			got.Token, got.Reason = update.JudgeUpdateStatus(got.Reading, "", "", true)
+			got = got.Held()
 		}
 	}
 	if ctx.Err() != nil {

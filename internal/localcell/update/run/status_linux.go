@@ -16,6 +16,12 @@ type Status struct {
 	Reason  update.ResultReason
 }
 
+// Held is the reading of an open update judged once more beside a taken operation lock.
+func (s Status) Held() Status {
+	s.Token, s.Reason = update.JudgeUpdateStatus(s.Reading, "", "", true)
+	return s
+}
+
 // statusCell is (*localcell.Cell).ReadUpdateStatus, a value because that package's tests import this one.
 type statusCell = func(context.Context, func(context.Context, port.Switch) (update.HandoffSelection, *string), func(context.Context) (uint64, bool)) (update.StatusReading, error)
 
