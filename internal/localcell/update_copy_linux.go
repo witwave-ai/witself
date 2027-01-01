@@ -27,6 +27,8 @@ const (
 	updateCopyChunk                 = 1 << 20
 )
 
+const updateCopyEstimateOperation = "update_aaaaaaaaaaaaaaaa"
+
 type updateCopyPhase uint8
 
 const (
@@ -73,16 +75,56 @@ func planUpdateCopy(ctx context.Context, c *Cell, installationID string) (*updat
 		if !checkpointVerifyPath(e.path) {
 			return nil, errUpdateCopyInvalid
 		}
-		if e.directory {
+		if e.directory && e.path != "pg" && !strings.HasPrefix(e.path, "pg/") {
 			continue
 		}
 		st, err := updateCopyStat(root, e.path)
-		if err != nil || st.Size != e.size || !updateCopyMember(st, st.Dev, false, e.size) {
+		if err != nil || !e.directory && st.Size != e.size || !updateCopyMember(st, uint64(st.Dev), e.directory, e.size) {
 			return nil, errUpdateCopyInvalid
 		}
 		p.source[e.path] = st
 	}
 	return p, nil
+}
+
+func measureUpdateCopy(ctx context.Context, root *os.File, w updateColdWitness, blockSize uint64) (updateCapacityUsage, error) {
+	usage, err := measureUpdateCapacityTree(ctx, root, "pg", blockSize, updateCapacityPrivate)
+	if err != nil {
+		return updateCapacityUsage{}, err
+	}
+	c := updateCopySession{key: updateTxnKey{operation: updateCopyEstimateOperation}, witness: w}
+	if err := c.setInventoryTemplate(); err != nil {
+		return updateCapacityUsage{}, err
+	}
+	if !usage.addUpdateCapacityStat(w.plan.directoryStat(""), blockSize) ||
+		!usage.addUpdateCapacityStat(unix.Stat_t{Size: int64(len(c.template))}, blockSize) {
+		return updateCapacityUsage{}, errUpdateCapacityUnknown
+	}
+	for _, e := range w.plan.entries {
+		if e.path == "pg" || strings.HasPrefix(e.path, "pg/") {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return updateCapacityUsage{}, err
+		}
+		st := w.plan.directoryStat(e.path)
+		if !e.directory {
+			st, err = updateCopyStat(root, e.path)
+			if expected, ok := w.plan.source[e.path]; err != nil || !ok || !sameUpdateCopySource(st, expected) {
+				return updateCapacityUsage{}, errUpdateColdChanged
+			}
+		}
+		if !usage.addUpdateCapacityStat(st, blockSize) {
+			return updateCapacityUsage{}, errUpdateCapacityUnknown
+		}
+	}
+	return usage, ctx.Err()
+}
+
+func (p *updateCopyPlan) directoryStat(name string) unix.Stat_t {
+	st := p.source[name] // New directories use the minimum allocation.
+	st.Mode = unix.S_IFDIR
+	return st
 }
 
 func updateCopyStat(parent *os.File, name string) (st unix.Stat_t, err error) {
@@ -130,11 +172,9 @@ type updateCopySession struct {
 	inventoryCreateAttempted bool
 }
 
-func (s updateStore) withUpdateCopy(ctx context.Context, key updateTxnKey, w updateColdWitness, use func(*updateCopySession) error) error {
-	if w.plan == nil {
-		return errUpdateCopyInvalid
-	}
-	return s.withUpdateCopyReader(ctx, key, w, func(c *updateCopySession) error {
+func (c *updateCopySession) setInventoryTemplate() error {
+	key, w := c.key, c.witness
+	if w.plan != nil {
 		c.inventory = checkpointInventory{Format: 1, CheckpointID: key.operation}
 		for _, e := range w.plan.entries {
 			item := checkpointInventoryEntry{Path: e.path, Type: "dir"}
@@ -146,6 +186,16 @@ func (s updateStore) withUpdateCopy(ctx context.Context, key updateTxnKey, w upd
 		slices.SortFunc(c.inventory.Entries, func(a, b checkpointInventoryEntry) int { return strings.Compare(a.Path, b.Path) })
 		c.template, _ = json.Marshal(c.inventory)
 		c.template = append(c.template, '\n')
+		return nil
+	}
+	return errUpdateCopyInvalid
+}
+
+func (s updateStore) withUpdateCopy(ctx context.Context, key updateTxnKey, w updateColdWitness, use func(*updateCopySession) error) error {
+	return s.withUpdateCopyReader(ctx, key, w, func(c *updateCopySession) error {
+		if err := c.setInventoryTemplate(); err != nil {
+			return err
+		}
 		return use(c)
 	})
 }
@@ -280,6 +330,13 @@ func (c *updateCopySession) giveBack(n uint64, parent, file *os.File) error {
 }
 
 func (c *updateCopySession) makeDirectory(parent *os.File, name string) error {
+	var need updateCapacityUsage
+	if !need.addUpdateCapacityStat(c.witness.plan.directoryStat(path.Join(parent.Name(), name)), c.budget.BlockSize) {
+		return errUpdateReserveInsufficient
+	}
+	if err := c.giveBack(need.copyBytes, parent, nil); err != nil {
+		return err
+	}
 	return c.effect("mkdir", parent, nil, func() error { return unix.Mkdirat(int(parent.Fd()), name, 0o700) })
 }
 
@@ -407,9 +464,21 @@ func (s updateStore) copyUpdateCold(ctx context.Context, key updateTxnKey, w upd
 			return errUpdateCopyInvalid
 		}
 		remaining := c.budget.WorkingBytes
+		var directories updateCapacityUsage
+		for _, e := range w.plan.entries {
+			if e.directory && !directories.addUpdateCapacityStat(w.plan.directoryStat(e.path), block) {
+				return errUpdateReserveInsufficient
+			}
+		}
+		if !directories.addUpdateCapacityStat(w.plan.directoryStat(""), block) || directories.copyBytes > remaining {
+			return errUpdateReserveInsufficient
+		}
+		remaining -= directories.copyBytes
 		sizes := []int64{int64(len(c.template))}
 		for _, st := range w.plan.source {
-			sizes = append(sizes, st.Size)
+			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+				sizes = append(sizes, st.Size)
+			}
 		}
 		for _, size := range sizes {
 			n := uint64(size)

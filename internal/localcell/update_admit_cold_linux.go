@@ -32,6 +32,7 @@ type updateColdAdmission struct {
 	witness                  updateColdWitness
 	sourceSystem             string
 	settings                 updatePGSettings
+	walSegmentBytes          uint64
 	account, postgresVersion string
 	coreVersion              int
 	enabled                  bool
@@ -84,7 +85,8 @@ func (s *updateCommandScope) recheckCommandCold(ctx context.Context, admission u
 		if current, err = w.readUpdateAdmissionPG(ctx, s.store.hold.directories[0]); err != nil {
 			return err
 		}
-		if current.sourceSystem != admission.sourceSystem || current.settings != admission.settings || current.bootstrap != admission.bootstrap {
+		if current.sourceSystem != admission.sourceSystem || current.settings != admission.settings ||
+			current.walSegmentBytes != admission.walSegmentBytes || current.bootstrap != admission.bootstrap {
 			return errUpdateColdChanged
 		}
 		return w.initial.recheckUpdateCold(ctx, &prep.Fence, true)
@@ -142,7 +144,7 @@ func (w updateColdWitness) readUpdateAdmissionPG(ctx context.Context, root *os.F
 		return updateColdAdmission{}, err
 	}
 	return updateColdAdmission{
-		sourceSystem: pg.system, settings: pg.settings, account: m.AccountID, postgresVersion: m.PostgreSQLVersion,
+		sourceSystem: pg.system, settings: pg.settings, walSegmentBytes: pg.walSegmentBytes, account: m.AccountID, postgresVersion: m.PostgreSQLVersion,
 		coreVersion: m.LastVerifiedSchemaVersion, bootstrap: password, profile: profile,
 	}, nil
 }

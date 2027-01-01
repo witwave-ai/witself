@@ -19,7 +19,7 @@ const (
 	errUpdateCapacityChanged fixedCause = "localcell: update capacity tree changed"
 )
 
-type updateCapacityVolume struct{ blockSize, availableBlocks, freeInodes uint64 }
+type updateCapacityVolume struct{ blockSize, availableBlocks, freeInodes, kind uint64 }
 
 func observeUpdateCapacityVolume(root *os.File) (updateCapacityVolume, error) {
 	var directory unix.Stat_t
@@ -35,14 +35,14 @@ func updateCapacityVolumeFromStat(volume unix.Statfs_t) (updateCapacityVolume, e
 	if volume.Frsize <= 0 || volume.Bavail > volume.Blocks || volume.Files == 0 || volume.Ffree > volume.Files {
 		return updateCapacityVolume{}, errUpdateCapacityUnknown
 	}
-	return updateCapacityVolume{uint64(volume.Frsize), volume.Bavail, volume.Ffree}, nil
+	return updateCapacityVolume{uint64(volume.Frsize), volume.Bavail, volume.Ffree, uint64(volume.Type)}, nil
 }
 
 type updateCapacityUsage struct{ copyBytes, occupiedBytes, inodes uint64 }
 
-type updateCapacityPolicy bool
+type updateCapacityPolicy uint8
 
-const updateCapacityPrivate, updateCapacityStagedProgram updateCapacityPolicy = false, true
+const updateCapacityPrivate, updateCapacityStagedProgram, updateCapacityInstallation updateCapacityPolicy = 0, 1, 2
 
 // The second walk detects changes to entries closed during the first walk.
 func measureUpdateCapacityTree(ctx context.Context, root *os.File, name string, blockSize uint64, policy updateCapacityPolicy) (updateCapacityUsage, error) {
@@ -67,15 +67,15 @@ func walkUpdateCapacityTree(ctx context.Context, parent *os.File, leaf, name str
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	entry, err := openUpdateCapacityEntry(parent, leaf, unix.O_PATH)
+	entry, err := openUpdateCapacityEntry(parent, leaf, unix.O_PATH|unix.O_NOFOLLOW)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = entry.Close() }()
 	var stat unix.Stat_t
-	if unix.Fstat(int(entry.Fd()), &stat) != nil || stat.Uid != uint32(os.Geteuid()) || !checkpointNameSupported(name) ||
-		(len(entries) == 0 && stat.Mode&unix.S_IFMT != unix.S_IFDIR) ||
-		!allowsUpdateCapacityMode(stat, policy, depth, leaf) || !usage.addUpdateCapacityStat(stat, blockSize) {
+	if unix.Fstat(int(entry.Fd()), &stat) != nil || (depth == 0 && stat.Mode&unix.S_IFMT != unix.S_IFDIR) ||
+		policy != updateCapacityInstallation && (stat.Uid != uint32(os.Geteuid()) || !checkpointNameSupported(name) ||
+			!allowsUpdateCapacityMode(stat, policy, depth, leaf) || !usage.addUpdateCapacityStat(stat, blockSize)) {
 		return errUpdateCapacityUnknown
 	}
 	entries[name] = stat

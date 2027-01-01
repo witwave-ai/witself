@@ -99,6 +99,9 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		{"update_hold_linux.go", "UpdateHold", "PublicationAttempted"}:     true,
 		{"update_hold_linux.go", "UpdateHold", "MarkPublicationUnproved"}:  true,
 		{"update_hold_linux.go", "UpdateHold", "PublicationUnproved"}:      true,
+		{"drill_reserve_linux.go", "", "updateReserveXFSAdmitted"}:         true,
+		{"drill_reserve_linux.go", "", "updateReserveVolumeKind"}:          true,
+		{"drill_reserve_linux.go", "", "updateReserveVolumeUnit"}:          true,
 		{"drill_reserve_linux.go", "", "updateReserveVolume"}:              true,
 		{"drill_reserve_linux.go", "", "updateReserveExtent"}:              true,
 		{"drill_reserve_linux.go", "", "updateReserveAllocation"}:          true,
@@ -191,7 +194,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
-			"update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
+			"update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go",
 			"update_recovery_source_linux.go", "update_context_linux.go", updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
@@ -1901,7 +1904,7 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_context_linux.go", "update_event_linux.go", updateStartingHoldFile, updateLandStepFile} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_context_linux.go", "update_event_linux.go", updateStartingHoldFile, updateLandStepFile} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -2021,6 +2024,46 @@ func TestUpdateOpenFoundationEntryStaysUnwired(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestUpdateBudgetFoundationGuard(t *testing.T) {
+	const method = "measureUpdateBudget"
+	for _, row := range []struct{ name, use, owner string }{
+		{"shipped_selector", "func Start(s *updateCommandScope) { s.measureUpdateBudget() }", "Start"},
+		{"saved_method", "var measure = (*updateCommandScope).measureUpdateBudget", "package initializer"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go":        "package localcell\nfunc maintenanceFixture() {}\n",
+				"update_budget_linux.go": "package localcell\nfunc (*updateCommandScope) measureUpdateBudget() {}\n",
+				"shipped.go":             "package localcell\n" + row.use + "\n",
+			}
+			want := []string{
+				"shipped.go: " + row.owner + " references update helper " + method,
+				"shipped.go: " + row.owner + " selects update helper " + method,
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+					t.Fatalf("line ending %q: budget reference findings = %v, want %v", ending, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateBudgetFoundationImports(t *testing.T) {
+	const file = "update_budget_linux.go"
+	for _, imported := range []string{"trust", "update/bridge"} {
+		sources := map[string]string{
+			"update_fence.go": "package localcell\ntype maintenanceFence struct{}\n",
+			file:              "package localcell\nimport _ \"github.com/witwave-ai/witself/internal/localcell/" + imported + "\"\n",
+		}
+		for _, ending := range []string{"\n", "\r\n"} {
+			if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, []string{file + ": imports update trust records"}) {
+				t.Fatalf("line ending %q: budget %s import findings = %v", ending, imported, got)
+			}
+		}
 	}
 }
 

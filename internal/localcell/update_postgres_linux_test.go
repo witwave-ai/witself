@@ -216,10 +216,10 @@ func TestUpdatePGPIDFile(t *testing.T) {
 
 func TestUpdatePGControlState(t *testing.T) {
 	measure := updatePGSettings{connections: 75, workers: 4, walSenders: 2, prepared: 5, locks: 95}
-	inventory := updatePGInventory{system: "12345", settings: measure}
+	inventory := updatePGInventory{system: "12345", settings: measure, walSegmentBytes: 16 << 20}
 	for _, row := range []struct {
 		name, state, role string
-		edit              func(*pgControlData, *updatePGSettings)
+		edit              func(*updatePGInventory)
 		want              error
 	}{
 		{"clean_start", "shut down", "postmaster", nil, nil},
@@ -227,15 +227,16 @@ func TestUpdatePGControlState(t *testing.T) {
 		{"dirty_recovery", "in crash recovery", "recovery", nil, nil},
 		{"clean_recovery", "shut down", "recovery", nil, nil},
 		{"standby", "shut down in recovery", "recovery", nil, errUpdatePGControl},
-		{"system", "shut down", "postmaster", func(c *pgControlData, _ *updatePGSettings) { c.SystemIdentifier = "54321" }, errUpdatePGSystem},
-		{"settings", "shut down", "postmaster", func(_ *pgControlData, s *updatePGSettings) { s.locks++ }, errUpdatePGSystem},
+		{"system", "shut down", "postmaster", func(observed *updatePGInventory) { observed.system = "54321" }, errUpdatePGSystem},
+		{"settings", "shut down", "postmaster", func(observed *updatePGInventory) { observed.settings.locks++ }, errUpdatePGSystem},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			control, settings := pgControlData{SystemIdentifier: inventory.system, State: row.state}, measure
+			observed := inventory
 			if row.edit != nil {
-				row.edit(&control, &settings)
+				row.edit(&observed)
 			}
-			if err := checkUpdatePGControl(control, settings, inventory, row.role, nil); err != row.want {
+			control := pgControlData{SystemIdentifier: observed.system, State: row.state}
+			if err := checkUpdatePGControl(control, observed, inventory, row.role, nil); err != row.want {
 				t.Fatalf("control refused with %v, want %v", err, row.want)
 			}
 		})
@@ -751,8 +752,8 @@ func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...upd
 	run("initdb", "", "-D", source, "--username=localcell", "--auth=trust", "--no-locale", "--encoding=UTF8")
 	run("postgres", "ALTER ROLE localcell PASSWORD '"+fixturePassword+"';\nCREATE DATABASE witself;\n", "--single", "-D", source,
 		"-c", "max_connections=31", "-c", "max_worker_processes=5", "-c", "max_wal_senders=3", "-c", "max_locks_per_transaction=71", "postgres")
-	control, settings, err := cell.readUpdatePGControl(ctx, source)
-	if err != nil || control.State != "shut down" || control.SystemIdentifier == "" {
+	control, inventory, err := cell.readUpdatePGControl(ctx, source)
+	if err != nil || control.State != "shut down" || control.SystemIdentifier == "" || inventory.walSegmentBytes == 0 {
 		t.Fatal("fixture source has no clean measured PostgreSQL control state")
 	}
 	updateHoldCheck(t, os.Mkdir(filepath.Dir(copyDir), 0o700))
@@ -793,7 +794,7 @@ func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...upd
 	boot, err := serviceBootID()
 	updateHoldCheck(t, err)
 	start := updatePGStart{intent: updatePermitIntent{Scope: scope, Program: "postgres", ProgramDigest: hex.EncodeToString(digest[:]),
-		Attempt: "attempt_aaaaaaaaaaaaaaaa", Boot: boot}, inventory: updatePGInventory{control.SystemIdentifier, settings},
+		Attempt: "attempt_aaaaaaaaaaaaaaaa", Boot: boot}, inventory: inventory,
 		roles: roles, password: fixturePassword}
 	prove := func(reason updateExitReason) *updateAllGone {
 		t.Helper()
@@ -893,6 +894,7 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 		t.Fatal("recovery admitted an access list containing the proof login")
 	}
 	second.roles = []updatePGRole{updatePGBootstrap}
+	second.inventory.walSegmentBytes = 0 // The committed SQL target supplies the system and five settings.
 	recovery, recoveredID, err := store.recoverUpdatePostgres(ctx, second, departed)
 	f.register(recovery)
 	updateHoldCheck(t, err)
@@ -906,7 +908,7 @@ func TestUpdatePostgresNativeLifecycle(t *testing.T) {
 	result := stopUpdatePGNative(t, f, updatePGStopClean, []updateExitExpectation{firstPermit, recoveryPermit},
 		updatePGNativeFinalCheck(f, recovery, recoveredID))
 	clean, after, err := store.cell.readUpdatePGControl(ctx, f.copyDir)
-	if err != nil || clean.State != "shut down" || clean.SystemIdentifier != start.inventory.system || after != start.inventory.settings {
+	if err != nil || clean.State != "shut down" || clean.SystemIdentifier != start.inventory.system || after != start.inventory {
 		t.Fatal("native recovery did not leave the original clean control identity")
 	}
 	if got := nextUpdatePGNativeStep(result, update.NextExact); got != update.NextRestoreSettings {
@@ -1117,7 +1119,7 @@ func newUpdatePGPreflightFixture(t *testing.T) (updateStore, updatePGStart, stri
 	updateHoldCheck(t, os.WriteFile(filepath.Join(pg, "base", "relation"), []byte("relation"), 0o600))
 	f.intent.Program = "postgres"
 	start := updatePGStart{intent: f.intent,
-		inventory: updatePGInventory{"12345", updatePGSettings{10, 1, 0, 0, 64}},
+		inventory: updatePGInventory{"12345", updatePGSettings{10, 1, 0, 0, 64}, 16 << 20},
 		roles:     []updatePGRole{updatePGBootstrap}, password: "fixture-password"}
 	store.cell.cfg.Binaries.PostgresDir = t.TempDir()
 	const control = `#!/bin/sh
@@ -1181,6 +1183,10 @@ func TestUpdatePGCopyLayoutPreflight(t *testing.T) {
 	t.Run("dirty_recovery", func(t *testing.T) {
 		store, start, op, pg := newUpdatePGPreflightFixture(t)
 		start.intent.Role = updatePGPermitRole(true)
+		start.inventory.walSegmentBytes = 0
+		if _, err := os.Stat(store.cell.path("pg")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("recovery fixture must have no readable old database")
+		}
 		if _, err := store.checkUpdatePGCopy(t.Context(), start, nil, pg); err != nil {
 			t.Fatalf("ordinary dirty copy did not reach control admission: %v", err)
 		}
@@ -1188,6 +1194,46 @@ func TestUpdatePGCopyLayoutPreflight(t *testing.T) {
 			t.Fatal("ordinary dirty copy did not run the control reader")
 		}
 	})
+}
+
+func TestUpdatePGCopyWALSegment(t *testing.T) {
+	for _, row := range []struct {
+		name, segment string
+		admitted      uint64
+		want          error
+	}{
+		{"exact", "Bytes per WAL segment: 16777216", 16 << 20, nil},
+		{"changed", "Bytes per WAL segment: 33554432", 16 << 20, errUpdatePGSystem},
+		{"missing", "", 16 << 20, errUpdatePGSystem},
+		{"unproved", "", 0, errUpdatePGSystem},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			store, start, op, pg := newUpdatePGPreflightFixture(t)
+			start.intent.Role = updatePGPermitRole(false)
+			start.inventory.walSegmentBytes = row.admitted
+			tool := filepath.Join(store.cell.cfg.Binaries.PostgresDir, "pg_controldata")
+			raw, err := os.ReadFile(tool)
+			updateHoldCheck(t, err)
+			control := strings.Replace(string(raw), "in production", "shut down", 1)
+			control += "[ ! -f global/pg_control ] || /bin/cat global/pg_control\n"
+			updateHoldCheck(t, os.WriteFile(tool, []byte(control), 0o700))
+			if row.segment != "" {
+				updateHoldCheck(t, os.WriteFile(filepath.Join(pg, "global", "pg_control"), []byte(row.segment+"\n"), 0o600))
+			}
+			if row.want == nil {
+				_, err := store.checkUpdatePGCopy(t.Context(), start, nil, pg)
+				updateHoldCheck(t, err)
+				return
+			}
+			process, ready, err := store.startUpdatePostgres(t.Context(), start)
+			if process.Handle != nil || ready != (updatePGIncarnation{}) || err != row.want {
+				t.Fatalf("private start returned %v, want %v", err, row.want)
+			}
+			if _, err := os.Stat(filepath.Join(op, updatePGConfigDir)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("a segment size refusal created a launch profile")
+			}
+		})
+	}
 }
 
 func TestUpdatePGCommitDepartureProof(t *testing.T) {

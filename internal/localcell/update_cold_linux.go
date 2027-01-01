@@ -471,7 +471,7 @@ type updateColdPG struct {
 	directory                      uint64
 	tree, inventory, controlDigest [sha256.Size]byte
 	control                        updateColdControl
-	settings                       updatePGSettings
+	startup                        updatePGInventory
 }
 
 // This inventory reads metadata for relations. The copy hashes their contents,
@@ -564,15 +564,18 @@ func (w updateColdWitness) measureUpdatePGSource(ctx context.Context) (updatePGI
 	if err != nil {
 		return updatePGInventory{}, err
 	}
-	settings := pg.settings
-	pg.settings = updatePGSettings{}
+	startup := pg.startup
+	pg.startup = updatePGInventory{}
 	if pg != w.initial.pg {
 		return updatePGInventory{}, errUpdateColdChanged
+	}
+	if startup.walSegmentBytes == 0 {
+		return updatePGInventory{}, errUpdatePGControl
 	}
 	if err := source.checkUpdateColdHolds(ctx); err != nil {
 		return updatePGInventory{}, err
 	}
-	return updatePGInventory{system: pg.control.system, settings: settings}, nil
+	return startup, nil
 }
 
 func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *syscall.Stat_t) error, measureSettings bool, witnessed *updateColdControl) (updateColdPG, error) {
@@ -670,7 +673,7 @@ func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *sys
 	p.control, err = (updateColdProbe{c}).measureUpdateColdPostgres(ctx, dir)
 	if err == nil && measureSettings {
 		var control pgControlData
-		control, p.settings, err = c.readUpdatePGControl(ctx, dir)
+		control, p.startup, err = c.readUpdatePGControl(ctx, dir)
 		if err == nil && control != (pgControlData{p.control.version, p.control.catalog, p.control.system, p.control.state, p.control.checkpoint}) {
 			return p, errUpdatePGControl
 		}
@@ -680,10 +683,10 @@ func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *sys
 
 // pg_controldata reports the lower bounds recorded in WAL as well as the
 // cluster identity and state. It does not load PostgreSQL configuration.
-func (c *Cell) readUpdatePGControl(ctx context.Context, dir string) (pgControlData, updatePGSettings, error) {
+func (c *Cell) readUpdatePGControl(ctx context.Context, dir string) (pgControlData, updatePGInventory, error) {
 	bin := c.cfg.Binaries.PostgresDir
 	if !filepath.IsAbs(bin) {
-		return pgControlData{}, updatePGSettings{}, errUpdatePGControl
+		return pgControlData{}, updatePGInventory{}, errUpdatePGControl
 	}
 	controlCtx, cancel := context.WithTimeout(ctx, c.cfg.Timeout)
 	defer cancel()
@@ -692,14 +695,28 @@ func (c *Cell) readUpdatePGControl(ctx context.Context, dir string) (pgControlDa
 	var output checkpointControlOutput
 	cmd.Stdout, cmd.Stderr = &output, &output
 	if cmd.Run() != nil {
-		return pgControlData{}, updatePGSettings{}, errUpdatePGControl
+		return pgControlData{}, updatePGInventory{}, errUpdatePGControl
 	}
 	control, err := parseCheckpointControl(output.data)
 	if err != nil {
-		return pgControlData{}, updatePGSettings{}, errUpdatePGControl
+		return pgControlData{}, updatePGInventory{}, errUpdatePGControl
 	}
-	settings, err := parseUpdatePGSettings(string(output.data))
-	return control, settings, err
+	raw := string(output.data)
+	settings, err := parseUpdatePGSettings(raw)
+	return control, updatePGInventory{control.SystemIdentifier, settings, parseUpdateWALSegmentBytes(raw)}, err
+}
+
+// Zero means the PostgreSQL 16 segment size is unproved.
+func parseUpdateWALSegmentBytes(control string) uint64 {
+	const field = "\nBytes per WAL segment:"
+	_, remaining, _ := strings.Cut("\n"+control, field)
+	value, _, _ := strings.Cut(remaining, "\n")
+	value = strings.TrimSpace(value)
+	size, err := strconv.ParseUint(value, 10, 32)
+	if err != nil || size < 1<<20 || size > 1<<30 || size&(size-1) != 0 || strconv.FormatUint(size, 10) != value || strings.Contains(remaining, field) {
+		return 0
+	}
+	return size
 }
 
 func parseUpdatePGSettings(control string) (updatePGSettings, error) {

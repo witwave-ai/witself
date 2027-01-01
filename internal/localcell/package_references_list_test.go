@@ -138,10 +138,12 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 WithUpdateOperation updateOperation
 (*updateCommandScope).readCommandPrefix (*updateCommandScope).readCommandClaims (*updateCommandScope).readCommandVolume
 (*updateCommandScope).admitCommandCold (*updateCommandScope).recheckCommandCold
-(*updateCommandScope).readUpdateRecoverySource
+(*updateCommandScope).readUpdateRecoverySource (*updateCommandScope).measureUpdateBudget
 updateAdmissionIdentities (updateColdWitness).readUpdateAdmissionPG (updateStore).readUpdateAdmissionService readUpdateAdmissionDescriptor
 renderUpdatePGConfig updatePGClientConfig updatePGStartRoles
 (updateStore).underUpdateColdSource observeUpdateCapacityVolume
+measureUpdateBudgetVolume measureUpdateCapacityTree walkUpdateCapacityTree measureUpdateCopy (*updateCopySession).setInventoryTemplate (*updateCopySession).makeDirectory (*updateCopySession).giveBack
+updateReserveVolume updateReserveVolumeKind updateReserveVolumeUnit parseUpdateWALSegmentBytes
 (*Cell).AdmitServiceRegistration (*Cell).updateLineAllows (*systemdUserAdapter).admitStartEffect
 (*Cell).readUpdateStableOwner (*Cell).loadUpdateStableOwner openUpdateOwnerRecord
 (*Cell).readUpdateBarrierBoot
@@ -398,7 +400,8 @@ drill_reserve_linux.go
 	drillPlatformMap golang.org/x/sys/unix.Syscall unsafe.Pointer
 	drillPlatformMkdir golang.org/x/sys/unix.Mkdirat
 	drillPlatformOpen golang.org/x/sys/unix.Openat os.NewFile
-	updateReserveVolume golang.org/x/sys/unix.IoctlGetUint32
+	updateReserveVolume updateReserveVolumeKind updateReserveVolumeUnit
+	updateReserveVolumeUnit golang.org/x/sys/unix.IoctlGetUint32
 drill_reserve_other.go
 	import os
 drill_reserve_windows.go
@@ -891,10 +894,15 @@ update_barrier.go
 	import bytes context encoding/json github.com/witwave-ai/witself/internal/localcell/update io strings
 	(*Cell).readUpdateBarrierBoot openRegularBy
 	(updateColdObservation).proveUpdateBarrier (*Cell).readUpdateBarrierBoot (*processSurvey).updateNamespace (updateColdSource).checkUpdateColdHolds x2
+update_budget_linux.go
+	import context os
+	(*updateCommandScope).measureUpdateBudget (*updateCommandScope).withCommandRead (updateColdWitness).measureUpdatePGSource measureUpdateBudgetVolume measureUpdateCopy
+	measureUpdateBudgetVolume measureUpdateCapacityTree observeUpdateCapacityVolume updateReserveVolume
 update_capacity.go
 	import context golang.org/x/sys/unix io/fs maps math math/bits os path
 	openUpdateCapacityEntry golang.org/x/sys/unix.Openat2 os.NewFile
-	walkUpdateCapacityTree openUpdateCapacityEntry x2
+	measureUpdateCapacityTree walkUpdateCapacityTree x2
+	walkUpdateCapacityTree openUpdateCapacityEntry x2 walkUpdateCapacityTree
 update_claim.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath slices strings
 	(updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).ensureUpdateStoreRecord x2 (updateStore).removeUpdateStageRecord x2 (updateStore).settleUpdateStoreRecord x2 (updateStore).updateStageClaimPath golang.org/x/sys/unix.Renameat2
@@ -917,6 +925,7 @@ update_cold.go
 update_cold_linux.go
 	import bytes context crypto/sha256 encoding/json errors fmt github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os os/exec path/filepath reflect regexp slices strconv strings syscall unicode/utf8
 	(*Cell).observeUpdateStopped (*Cell).observeUpdateService (*Cell).observeUpdateStoppedProcesses
+	(*Cell).readUpdatePGControl parseUpdateWALSegmentBytes
 	(*Cell).readUpdateColdPGTree (*Cell).readUpdatePGControl (*os.File).Write x2 os.Mkdir os.MkdirTemp os.Remove os.WriteFile x2
 	(*Cell).verifyUpdateTicketCold (*updateCopySession).readCopyMember
 	(updateColdSource).admitUpdateSource openRegularBy
@@ -945,17 +954,18 @@ update_copy_linux.go
 	(*updateCopySession).checkCopyHolds (updateColdSource).checkUpdateColdHolds (updateStore).checkUpdateStore
 	(*updateCopySession).copyUpdateFile (*os.File).Write openUpdateCapacityEntry
 	(*updateCopySession).createCopyFile golang.org/x/sys/unix.Openat os.NewFile
-	(*updateCopySession).fill updateOperation
+	(*updateCopySession).fill (*updateCopySession).makeDirectory updateOperation
 	(*updateCopySession).giveBack (updateStore).shrinkUpdateReserve updateOperation
-	(*updateCopySession).makeDirectory golang.org/x/sys/unix.Mkdirat
+	(*updateCopySession).makeDirectory (*updateCopySession).giveBack golang.org/x/sys/unix.Mkdirat
 	(*updateCopySession).openDirectory openUpdateCapacityEntry
 	(*updateCopySession).observe (*updateCopySession).readCopyMember
 	(*updateCopySession).scan (*updateCopySession).compareCopyMember
 	(*updateCopySession).sealCopyRecord golang.org/x/sys/unix.Renameat2
-	(*updateCopySession).writeUpdateCopyChunk (*os.File).Write golang.org/x/sys/unix.Fallocate
-	(updateStore).copyUpdateCold (*updateCopySession).admitCopyEffects (updateStore).readUpdateReserve (updateStore).withUpdateCopy
+	(*updateCopySession).writeUpdateCopyChunk (*os.File).Write (*updateCopySession).giveBack golang.org/x/sys/unix.Fallocate
+	(updateStore).copyUpdateCold (*updateCopySession).admitCopyEffects (*updateCopySession).makeDirectory (updateStore).readUpdateReserve (updateStore).withUpdateCopy
 	(updateStore).readUpdateCopy (updateStore).withUpdateCopy
-	(updateStore).withUpdateCopy (updateStore).withUpdateCopyReader
+	(updateStore).withUpdateCopy (*updateCopySession).setInventoryTemplate (updateStore).withUpdateCopyReader
+	measureUpdateCopy (*updateCopySession).setInventoryTemplate measureUpdateCapacityTree
 	(updateStore).withUpdateCopyReader (updateStore).withUpdateOperation
 	planUpdateCopy readManifestBy
 	updateCopyStat openUpdateCapacityEntry
@@ -1213,7 +1223,7 @@ update_reserve_linux.go
 	(updateStore).releaseUpdateReserve (updateStore).clearUpdateReserve
 	(updateStore).shrinkUpdateReserve (*updateReserveSession).syncReserveWorking (updateStore).withUpdateReserve updateOperation x2
 	(updateStore).withUpdateReserve (updateStore).useUpdateReserve (updateStore).withUpdateOperation
-	(updateStore).useUpdateReserve (*updateReserveSession).observeReserve (*updateReserveSession).reserveEffect x2 openUpdateCapacityEntry updateOperation
+	(updateStore).useUpdateReserve (*updateReserveSession).observeReserve (*updateReserveSession).reserveEffect x2 openUpdateCapacityEntry updateOperation updateReserveVolume
 update_selector.go
 	import github.com/witwave-ai/witself/internal/localcell/update math
 	updateTxnSelectObserved github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment updateTxnSwitchBinding

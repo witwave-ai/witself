@@ -333,12 +333,19 @@ func TestUpdateCancellationCopyRecords(t *testing.T) {
 		work, operation, _, stopWork, _ := updateCancellationContexts(t)
 		var truncations, syncs int
 		var afterReturn []string
+		fileStarted := false
 		err := updateCopyTestHooks(func(stage string) error {
+			if stage == "create" {
+				fileStarted = true
+			}
 			if syncs != 0 {
 				afterReturn = append(afterReturn, stage)
 			}
 			return nil
 		}, func(stage string) error {
+			if !fileStarted {
+				return nil
+			}
 			switch stage {
 			case "truncate":
 				truncations++

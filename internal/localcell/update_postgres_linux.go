@@ -36,8 +36,9 @@ const (
 )
 
 type updatePGInventory struct {
-	system   string
-	settings updatePGSettings
+	system          string
+	settings        updatePGSettings
+	walSegmentBytes uint64
 }
 
 type updatePGSocketID struct{ device, inode uint64 }
@@ -418,21 +419,24 @@ func (s updateStore) checkUpdatePGCopy(ctx context.Context, start updatePGStart,
 		}
 		return check, errUpdatePGLayout
 	}
-	control, settings, err := s.cell.readUpdatePGControl(ctx, dir)
+	control, observed, err := s.cell.readUpdatePGControl(ctx, dir)
 	if err != nil {
 		return check, err
 	}
 	number, _ := updatePermitNextNumber(attempts) // readUpdatePermits already proved the sequence.
-	return updatePGCopyCheck{pidFile, number}, checkUpdatePGControl(control, settings, start.inventory, start.intent.Role, attempts)
+	return updatePGCopyCheck{pidFile, number}, checkUpdatePGControl(control, observed, start.inventory, start.intent.Role, attempts)
 }
 
-func checkUpdatePGControl(control pgControlData, settings updatePGSettings, inventory updatePGInventory, role string, attempts map[string]updatePermitObservation) error {
-	if control.SystemIdentifier != inventory.system || settings != inventory.settings {
+func checkUpdatePGControl(control pgControlData, observed, inventory updatePGInventory, role string, attempts map[string]updatePermitObservation) error {
+	if control.SystemIdentifier != inventory.system || observed.settings != inventory.settings {
 		return errUpdatePGSystem
 	}
 	switch control.State {
 	case "shut down":
 		if role == updatePGPermitRole(false) {
+			if observed.walSegmentBytes == 0 || observed.walSegmentBytes != inventory.walSegmentBytes {
+				return errUpdatePGSystem
+			}
 			for _, previous := range attempts {
 				if isUpdatePGPermitRole(previous.Intent.Role) {
 					return errUpdatePGSecond

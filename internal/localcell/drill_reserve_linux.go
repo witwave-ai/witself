@@ -185,10 +185,23 @@ func drillPlatformVerify(f *os.File, size uint64) error {
 	return drillStorageError{reason: "allocation_unproved"}
 }
 
+const updateReserveXFSAdmitted = false // Enable after the native landing, staging and exhaustion proofs.
+
+func updateReserveVolumeKind(kind uint64) bool {
+	return kind == unix.EXT4_SUPER_MAGIC || kind == unix.XFS_SUPER_MAGIC && updateReserveXFSAdmitted
+}
+
 func updateReserveVolume(f *os.File) (uint64, error) {
 	var volume unix.Statfs_t
-	if unix.Fstatfs(int(f.Fd()), &volume) != nil || volume.Type != unix.EXT4_SUPER_MAGIC || volume.Frsize <= 0 {
+	if unix.Fstatfs(int(f.Fd()), &volume) != nil || !updateReserveVolumeKind(uint64(volume.Type)) || volume.Frsize <= 0 {
 		return 0, errUpdateReserveUnsupported
+	}
+	return updateReserveVolumeUnit(f, volume)
+}
+
+func updateReserveVolumeUnit(f *os.File, volume unix.Statfs_t) (uint64, error) {
+	if volume.Type == unix.XFS_SUPER_MAGIC {
+		return uint64(volume.Frsize), nil // Each reserve file still needs a complete FIEMAP proof.
 	}
 	flags, err := unix.IoctlGetUint32(int(f.Fd()), unix.FS_IOC_GETFLAGS)
 	if err != nil || flags&drillExtentInodeFlag == 0 || !drillPlatformMap(f, &drillFiemap{length: 1}) {

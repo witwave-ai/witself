@@ -59,14 +59,14 @@ func TestUpdateCapacityVolume(t *testing.T) {
 }
 
 func TestUpdateCapacityVolumeUnits(t *testing.T) {
-	stat := unix.Statfs_t{Frsize: 4096, Bsize: 8192, Blocks: 10, Bfree: 8, Bavail: 6, Files: 9, Ffree: 7}
+	stat := unix.Statfs_t{Frsize: 4096, Bsize: 8192, Blocks: 10, Bfree: 8, Bavail: 6, Files: 9, Ffree: 7, Type: unix.EXT4_SUPER_MAGIC}
 	got, err := updateCapacityVolumeFromStat(stat)
-	if err != nil || got != (updateCapacityVolume{4096, 6, 7}) {
+	if err != nil || got != (updateCapacityVolume{4096, 6, 7, unix.EXT4_SUPER_MAGIC}) {
 		t.Fatalf("want allocation fragment, available blocks and free inodes: %+v, %v", got, err)
 	}
 	stat.Bavail, stat.Ffree = 0, 0
 	got, err = updateCapacityVolumeFromStat(stat)
-	if err != nil || got != (updateCapacityVolume{4096, 0, 0}) {
+	if err != nil || got != (updateCapacityVolume{4096, 0, 0, unix.EXT4_SUPER_MAGIC}) {
 		t.Fatalf("exhausted free space and inodes are observed zeroes: %+v, %v", got, err)
 	}
 	for _, row := range []struct {

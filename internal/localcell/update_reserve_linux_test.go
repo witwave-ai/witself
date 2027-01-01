@@ -21,32 +21,49 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
-// The native exhaustion proof uses a bounded, disposable ext4 volume. The test
-// never fills the volume holding the worktree or uses sudo to obtain a mount.
 func updateReserveTestVolume(t *testing.T) string {
 	t.Helper()
+	return updateReserveTestLoopVolume(t, "ext4")
+}
+
+// The native proofs use bounded, disposable volumes. They never fill the
+// worktree's filesystem or use sudo to obtain a mount.
+func updateReserveTestLoopVolume(t *testing.T, kind string) string {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("native reserve proof requires a nonroot update store owner")
+	}
 	_, control := os.Stat("/dev/loop-control")
 	_, device := os.Stat("/dev/loop0")
 	if errors.Is(control, os.ErrNotExist) && errors.Is(device, os.ErrNotExist) {
 		t.Skip("native reserve exhaustion requires a small loop volume: no loop devices are exposed")
 	}
-	for _, command := range []string{"mke2fs", "mount", "umount"} {
+	base := t.TempDir()
+	image := filepath.Join(base, "volume.img")
+	owner := fmt.Sprintf("root_owner=%d:%d", os.Geteuid(), os.Getegid())
+	size := int64(8 << 20)
+	format, args := "mke2fs", []string{"-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0", "-N", "128", "-E", owner}
+	if kind == "xfs" {
+		size = 320 << 20 // XFS requires at least 300 MiB. Keep the inode ceiling at 1%.
+		prototype := filepath.Join(base, "prototype")
+		data := fmt.Appendf(nil, "unused\n0 0\nd--700 %d %d\n$\n", os.Geteuid(), os.Getegid())
+		updateHoldCheck(t, os.WriteFile(prototype, data, 0o600))
+		format, args = "mkfs.xfs", []string{"-q", "-f", "-b", "size=4096", "-i", "maxpct=1", "-p", prototype}
+	}
+	for _, command := range []string{format, "mount", "umount"} {
 		if _, err := exec.LookPath(command); err != nil {
 			t.Skipf("native reserve exhaustion requires a small loop volume: %s unavailable", command)
 		}
 	}
-	base := t.TempDir()
-	image := filepath.Join(base, "volume.img")
 	f, err := os.OpenFile(image, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	updateHoldCheck(t, err)
-	updateHoldCheck(t, errors.Join(f.Truncate(8<<20), f.Close()))
-	owner := fmt.Sprintf("root_owner=%d:%d", os.Geteuid(), os.Getegid())
-	if err := exec.CommandContext(t.Context(), "mke2fs", "-q", "-F", "-t", "ext4", "-b", "4096", "-m", "0", "-N", "128", "-E", owner, image).Run(); err != nil {
+	updateHoldCheck(t, errors.Join(f.Truncate(size), f.Close()))
+	if err := exec.CommandContext(t.Context(), format, append(args, image)...).Run(); err != nil {
 		t.Fatalf("could not format the small reserve test volume: %v", err)
 	}
 	point := filepath.Join(base, "mount")
 	updateHoldCheck(t, os.Mkdir(point, 0o700))
-	if output, err := exec.CommandContext(t.Context(), "mount", "-n", "-t", "ext4", "-o", "loop,nodev,nosuid,noexec", image, point).CombinedOutput(); err != nil {
+	if output, err := exec.CommandContext(t.Context(), "mount", "-n", "-t", kind, "-o", "loop,nodev,nosuid,noexec", image, point).CombinedOutput(); err != nil {
 		message := strings.ToLower(string(output))
 		for _, unavailable := range []string{"permission denied", "operation not permitted", "must be superuser", "failed to setup loop device"} {
 			if strings.Contains(message, unavailable) {
@@ -1035,6 +1052,39 @@ func TestUpdateReserveUnsupportedVolume(t *testing.T) {
 	t.Run("tmpfs", testUpdateReserveTmpfs)
 }
 
+func TestUpdateReserveVolumeKinds(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		kind uint64
+		want bool
+	}{
+		{"ext4", unix.EXT4_SUPER_MAGIC, true},
+		{"xfs_withheld", unix.XFS_SUPER_MAGIC, false},
+		{"btrfs", unix.BTRFS_SUPER_MAGIC, false},
+		{"tmpfs", unix.TMPFS_MAGIC, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if updateReserveVolumeKind(row.kind) != row.want {
+				t.Fatalf("filesystem admission want %t", row.want)
+			}
+		})
+	}
+}
+
+func TestUpdateReserveXFSVolumeUnit(t *testing.T) {
+	fd, err := unix.Open(t.TempDir(), unix.O_PATH|unix.O_CLOEXEC, 0)
+	updateHoldCheck(t, err)
+	dir := os.NewFile(uintptr(fd), "directory without ioctl access")
+	t.Cleanup(func() { updateHoldCheck(t, dir.Close()) })
+	const unit = 4096
+	if got, err := updateReserveVolumeUnit(dir, unix.Statfs_t{Type: unix.XFS_SUPER_MAGIC, Frsize: unit}); got != unit || err != nil {
+		t.Fatalf("XFS unit reading depends on the ext4 inode proof: %d, %v", got, err)
+	}
+	if got, err := updateReserveVolumeUnit(dir, unix.Statfs_t{Type: unix.EXT4_SUPER_MAGIC, Frsize: unit}); got != 0 || !errors.Is(err, errUpdateReserveUnsupported) {
+		t.Fatalf("ext4 accepted a directory without a proved extent inode: %d, %v", got, err)
+	}
+}
+
 func testUpdateReserveTmpfs(t *testing.T) {
 	f, err := os.Open("/dev/shm")
 	if errors.Is(err, os.ErrNotExist) {
@@ -1050,6 +1100,113 @@ func testUpdateReserveTmpfs(t *testing.T) {
 	got, err := updateReserveVolume(f)
 	if got != 0 || err == nil || err.Error() != "localcell: update reserve allocation proof unavailable" {
 		t.Fatalf("unsupported volume returned %d, %v", got, err)
+	}
+}
+
+// These proofs run on the same bounded loop fixtures for each filesystem. The
+// XFS exhaustion rows exercise a proof build with XFS admission enabled.
+func TestUpdateReserveNativeKinds(t *testing.T) {
+	for _, kind := range []string{"ext4", "xfs"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Run("landing", func(t *testing.T) {
+				t.Setenv("TMPDIR", updateReserveTestLoopVolume(t, kind))
+				TestUpdateLandNativeCuts(t)
+			})
+			t.Run("staging", func(t *testing.T) {
+				point := updateReserveTestLoopVolume(t, kind)
+				binary := filepath.Join(t.TempDir(), "trust-test")
+				if err := exec.CommandContext(t.Context(), "go", "test", "-c", "-o", binary, "./trust").Run(); err != nil {
+					t.Fatalf("cannot build native staging proof: %v", err)
+				}
+				t.Setenv("TMPDIR", point)
+				command := exec.CommandContext(t.Context(), binary, "-test.run=^TestUpdateStageNativeMoveBeforeSeal$", "-test.v")
+				output, err := command.CombinedOutput()
+				if err != nil || strings.Contains(string(output), "--- SKIP:") || !strings.Contains(string(output), "--- PASS: TestUpdateStageNativeMoveBeforeSeal") {
+					t.Fatalf("native staging proof did not complete: %v", err)
+				}
+			})
+			for _, resource := range []string{"blocks", "inodes"} {
+				t.Run(resource, func(t *testing.T) {
+					point := updateReserveTestLoopVolume(t, kind)
+					if kind == "xfs" && !updateReserveXFSAdmitted {
+						t.Skip("native reserve proofs require a scratch build with XFS admission enabled")
+					}
+					updateReserveTestNativeShortage(t, point, resource)
+				})
+			}
+		})
+	}
+}
+
+func updateReserveTestNativeShortage(t *testing.T, point, resource string) {
+	t.Helper()
+	f := newUpdateReserveTestFixture(t, updateReserveTestStoreOnVolume(t, point))
+	const working, piece = 3, 8
+	ctx := t.Context()
+	updateHoldCheck(t, f.store.createUpdateReserve(ctx, f.key, f.block, working*f.block, piece*updateReserveTestPieces*f.block))
+	updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, working*f.block))
+	updateReserveTestFillResource(t, point, resource)
+	name := filepath.Join(filepath.Dir(f.dir), "settlement-proof.json")
+	data := []byte(`{"settled":true}`)
+	if err := f.store.writeUpdateStoreRecord(ctx, name, nil, data); err == nil {
+		t.Fatalf("%s exhaustion still admitted a record before release", resource)
+	}
+	f.fresh(t)
+	updateHoldCheck(t, f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, piece*f.block, 1))
+	updateHoldCheck(t, f.store.writeUpdateStoreRecord(ctx, name, nil, data))
+	got, err := readUpdateStoreBytes(ctx, name)
+	if err != nil || string(got) != string(data) {
+		t.Fatalf("after releasing one piece, durable store record did not read back: %v", err)
+	}
+	seen := f.checkDiskState(t)
+	if _, present := seen.files["settlement-1"]; present || len(seen.files) != updateReserveTestPieces {
+		t.Fatal("usable settlement did not consume exactly one piece")
+	}
+}
+
+func updateReserveTestFillResource(t *testing.T, point, resource string) {
+	t.Helper()
+	var volume unix.Statfs_t
+	var stat unix.Stat_t
+	updateHoldCheck(t, unix.Statfs(point, &volume))
+	updateHoldCheck(t, unix.Stat(point, &stat))
+	var parent unix.Stat_t
+	updateHoldCheck(t, unix.Stat(filepath.Dir(point), &parent))
+	if stat.Dev == parent.Dev || volume.Frsize != 4096 || volume.Blocks > (320<<20)/4096 {
+		t.Fatal("exhaustion fixture must live on a bounded loop volume")
+	}
+	fill := filepath.Join(point, "fill")
+	updateHoldCheck(t, os.Mkdir(fill, 0o700))
+	if resource == "inodes" {
+		for i := 0; i < 8192; i++ {
+			err := os.WriteFile(filepath.Join(fill, strconv.Itoa(i)), nil, 0o600)
+			if errors.Is(err, unix.ENOSPC) {
+				updateHoldCheck(t, unix.Statfs(point, &volume))
+				if volume.Bavail <= 8 {
+					t.Fatal("inode exhaustion also exhausted the blocks")
+				}
+				return
+			}
+			updateHoldCheck(t, err)
+		}
+		t.Fatal("bounded inode fixture never exhausted")
+	}
+	f, err := os.OpenFile(filepath.Join(fill, "blocks"), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	updateHoldCheck(t, err)
+	defer func() { updateHoldCheck(t, f.Close()) }()
+	for offset, size := int64(0), int64(256*4096); offset <= 320<<20 && size >= 4096; {
+		err := unix.Fallocate(int(f.Fd()), 0, offset, size)
+		if errors.Is(err, unix.ENOSPC) {
+			size /= 2
+			continue
+		}
+		updateHoldCheck(t, err)
+		offset += size
+	}
+	updateHoldCheck(t, f.Sync())
+	updateHoldCheck(t, unix.Statfs(point, &volume))
+	if volume.Bavail > 8 || volume.Ffree <= 1 {
+		t.Fatal("block exhaustion fixture did not leave only the blocks exhausted")
 	}
 }
 

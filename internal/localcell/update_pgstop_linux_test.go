@@ -72,6 +72,7 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 		want                     updateExitState
 	}{
 		{name: "nothing_left", want: updatePGStopClean},
+		{name: "unneeded_wal_segment_size", want: updatePGStopClean},
 		{name: "leftover_pid", pid: "own", want: updatePGStopClean},
 		{name: "leftover_lock", lock: "own", want: updatePGStopClean},
 		{name: "leftover_socket", pid: "own", lock: "own", socket: true, want: updatePGStopClean},
@@ -97,6 +98,9 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 			updateHoldCheck(t, err)
 			control = []byte(strings.Replace(string(control), "#!/bin/sh\n", "#!/bin/sh\n[ -d pg_twophase ] || exit 16\n", 1))
 			control = append(control, "printf '%s\\n' 'max_connections setting: 10' 'max_worker_processes setting: 1' 'max_wal_senders setting: 0' 'max_prepared_xacts setting: 0' 'max_locks_per_xact setting: 64'\n"...)
+			if row.name == "unneeded_wal_segment_size" {
+				control = append(control, "printf '%s\\n' 'Bytes per WAL segment: 3145728'\n"...)
+			}
 			updateHoldCheck(t, os.WriteFile(script, control, 0o700))
 			op := store.cell.path("journal", "updates", scope.Operation)
 			data := filepath.Join(op, "copy", "pg")

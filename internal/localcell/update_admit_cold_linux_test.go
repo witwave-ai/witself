@@ -28,6 +28,7 @@ var coldAdmissionBounds = [...]string{
 	"max_wal_senders setting: 5",
 	"max_prepared_xacts setting: 3",
 	"max_locks_per_xact setting: 64",
+	"Bytes per WAL segment: 16777216",
 }
 
 func writeColdAdmissionControl(t *testing.T, c *Cell, bounds []string) {
@@ -146,11 +147,12 @@ func TestCommandColdAdmissionNativeOffline(t *testing.T) {
 		checkpointWrite(t, c, "pg/global/pg_control", "")
 		updateHoldCheck(t, updateColdNativeCommand(t.Context(), c, "pg_resetwal", "-f", c.path("pg")))
 		checkpointWrite(t, c, "pg/postgresql.conf", "max_prepared_transactions = 3\nmax_prepared_transactions = 0\n")
-		control, settings, err := c.readUpdatePGControl(t.Context(), c.path("pg"))
+		control, observed, err := c.readUpdatePGControl(t.Context(), c.path("pg"))
 		updateHoldCheck(t, err)
 		admission, err := scope.admitCommandCold(t.Context(), true, coldAdmissionNoService)
 		updateHoldCheck(t, err)
-		if admission.sourceSystem != control.SystemIdentifier || admission.settings != settings {
+		if admission.sourceSystem != control.SystemIdentifier || admission.settings != observed.settings ||
+			admission.walSegmentBytes != observed.walSegmentBytes || admission.walSegmentBytes == 0 {
 			t.Fatal("native admission lost the packaged tool's source identity or WAL bounds")
 		}
 		checkColdAdmissionHBA(t, admission.profile)
@@ -216,6 +218,47 @@ func TestCommandColdAdmissionSettings(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+func TestCommandColdAdmissionWALSegment(t *testing.T) {
+	for _, row := range []struct {
+		name     string
+		segments []string
+		want     uint64
+	}{
+		{"missing", nil, 0},
+		{"duplicate", []string{"Bytes per WAL segment: 16777216", "Bytes per WAL segment: 16777216"}, 0},
+		{"impossible", []string{"Bytes per WAL segment: 3145728"}, 0},
+		{"changed", []string{"Bytes per WAL segment: 33554432"}, 32 << 20},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withColdAdmissionScope(t, nil, func(c *Cell, scope *updateCommandScope) {
+				admitted, err := scope.admitCommandCold(t.Context(), true, coldAdmissionNoService)
+				updateHoldCheck(t, err)
+				if admitted.walSegmentBytes != 16<<20 {
+					t.Fatal("admission did not carry the measured WAL segment size")
+				}
+				prep := coldAdmissionFence(t, c)
+				bounds := append(slices.Clone(coldAdmissionBounds[:5]), row.segments...)
+				writeColdAdmissionControl(t, c, bounds)
+				want := errUpdatePGControl
+				if row.want != 0 {
+					want = errUpdateColdChanged
+				}
+				checkColdEvent8Refusal(t, scope, admitted, prep, want)
+				updateHoldCheck(t, os.Remove(c.path("journal", "maintenance.json")))
+				changed, err := scope.admitCommandCold(t.Context(), true, coldAdmissionNoService)
+				if row.want == 0 {
+					checkColdAdmissionRefusal(t, changed, err, errUpdatePGControl)
+					return
+				}
+				updateHoldCheck(t, err)
+				if changed.walSegmentBytes != row.want || changed.settings != admitted.settings {
+					t.Fatal("fresh admission did not carry only the changed WAL segment size")
+				}
+			})
+		})
 	}
 }
 

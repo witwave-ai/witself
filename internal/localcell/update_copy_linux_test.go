@@ -1094,3 +1094,217 @@ func TestUpdateCopyWriterRereadsPublishedInventory(t *testing.T) {
 	f.fresh(t)
 	f.expect(t, updateCopyComplete)
 }
+
+func TestUpdateCopyBudgetInventory(t *testing.T) {
+	cell, _ := unitCell(t)
+	writeUpdateBarrierPG(t, cell)
+	const emptyDirectory, emptyFile = "pg/base/empty-dir", "pg/base/empty-file"
+	updateHoldCheck(t, os.Mkdir(cell.path(emptyDirectory), 0o700))
+	updateHoldCheck(t, os.WriteFile(cell.path(emptyFile), nil, 0o600))
+	f := newUpdateCopyTestFixture(t, cell, updateCopyTestWorking)
+	usage, err := measureUpdateCopy(t.Context(), f.store.hold.directories[0], f.witness, f.block)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, f.store.copyUpdateCold(t.Context(), f.key, f.witness))
+	published, err := os.ReadFile(filepath.Join(f.copyDir, checkpointInventoryName))
+	updateHoldCheck(t, err)
+	c := updateCopySession{key: updateTxnKey{operation: updateCopyEstimateOperation}, witness: f.witness}
+	updateHoldCheck(t, c.setInventoryTemplate())
+	t.Run("issued_length_including_lf", func(t *testing.T) {
+		if c.inventory.CheckpointID == f.key.operation || len(c.template) != len(published) || c.template[len(c.template)-1] != '\n' {
+			t.Fatal("unissued inventory does not have the exact issued wire length")
+		}
+	})
+	t.Run("directory_and_empty_file_entries", func(t *testing.T) {
+		members := make(map[string]checkpointInventoryEntry)
+		for _, e := range c.inventory.Entries {
+			members[e.Path] = e
+		}
+		file := members[emptyFile]
+		if members[emptyDirectory].Type != "dir" || file.Type != "file" || file.Size == nil || *file.Size != 0 || len(file.SHA256) != 64 {
+			t.Fatal("inventory template did not include the empty directory and zero-byte file")
+		}
+	})
+	t.Run("full_copy_blocks_and_inodes", func(t *testing.T) {
+		var bytes, names uint64
+		updateHoldCheck(t, filepath.WalkDir(f.copyDir, func(name string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			names++
+			rel, err := filepath.Rel(f.copyDir, name)
+			if err != nil {
+				return err
+			}
+			size := uint64(len(published))
+			switch {
+			case entry.IsDir() && rel != "pg" && !strings.HasPrefix(rel, "pg/"):
+				size = f.block
+			case rel != checkpointInventoryName:
+				var st unix.Stat_t
+				if err := unix.Stat(cell.path(rel), &st); err != nil {
+					return err
+				}
+				size = uint64(max(st.Size, st.Blocks*512))
+				if entry.IsDir() {
+					size = max(size, f.block)
+				}
+			}
+			bytes += (size + f.block - 1) / f.block * f.block
+			return nil
+		}))
+		if usage.copyBytes != bytes || usage.inodes != names {
+			t.Fatalf("full copy needs %d bytes and %d names, measured %d and %d", bytes, names, usage.copyBytes, usage.inodes)
+		}
+	})
+}
+
+func TestUpdateCopyDirectoryReserve(t *testing.T) {
+	for _, row := range []string{"exact_fit", "one_block_short"} {
+		t.Run(row, func(t *testing.T) {
+			cell, _ := unitCell(t)
+			writeUpdateBarrierPG(t, cell)
+			var volume unix.Statfs_t
+			updateHoldCheck(t, unix.Statfs(cell.cfg.Root, &volume))
+			for i := range max(48, int(volume.Frsize/120)+16) {
+				dir := fmt.Sprintf("pg/base/empty-%02d-%s", i, strings.Repeat("x", 120))
+				updateHoldCheck(t, os.Mkdir(cell.path(dir), 0o700))
+			}
+			f := newUpdateCopyTestFixture(t, cell, 0)
+			round := func(n uint64) uint64 { return (n + f.block - 1) / f.block * f.block }
+			working := f.block
+			beforeMkdir := []uint64{working}
+			inventory := checkpointInventory{Format: 1, CheckpointID: f.key.operation}
+			for _, e := range f.witness.plan.entries {
+				item := checkpointInventoryEntry{Path: e.path, Type: "dir"}
+				if e.directory {
+					bytes := f.block
+					if e.path == "pg" || strings.HasPrefix(e.path, "pg/") {
+						var st unix.Stat_t
+						updateHoldCheck(t, unix.Stat(cell.path(e.path), &st))
+						bytes = max(bytes, uint64(max(st.Size, st.Blocks*512)))
+						if e.path == "pg/base" && bytes <= f.block {
+							t.Fatal("directory fixture did not span multiple blocks")
+						}
+					}
+					working += round(bytes)
+					beforeMkdir = append(beforeMkdir, working)
+				} else {
+					working += round(uint64(e.size))
+					item.Type, item.Size, item.SHA256 = "file", &e.size, strings.Repeat("f", 64)
+				}
+				inventory.Entries = append(inventory.Entries, item)
+			}
+			slices.SortFunc(inventory.Entries, func(a, b checkpointInventoryEntry) int { return strings.Compare(a.Path, b.Path) })
+			raw, err := json.Marshal(inventory)
+			updateHoldCheck(t, err)
+			working += round(uint64(len(raw) + 1))
+			if row == "one_block_short" {
+				working -= f.block
+			}
+			updateHoldCheck(t, f.store.createUpdateReserve(t.Context(), f.key, f.block, working, f.block))
+			workingName := filepath.Join(filepath.Dir(f.copyDir), "reserve", "working")
+			mkdirs, truncates := 0, 0
+			err = updateCopyTestHooks(func(stage string) error {
+				if stage == "mkdir" {
+					if row == "exact_fit" {
+						info, err := os.Stat(workingName)
+						updateHoldCheck(t, err)
+						returned := working - uint64(info.Size())
+						if mkdirs >= len(beforeMkdir) || returned != beforeMkdir[mkdirs] {
+							t.Fatalf("mkdir %d followed the wrong cumulative working release of %d bytes", mkdirs, returned)
+						}
+					}
+					mkdirs++
+				}
+				return nil
+			}, func(stage string) error {
+				if stage == "truncate" {
+					truncates++
+				}
+				return nil
+			}, func() error { return f.store.copyUpdateCold(t.Context(), f.key, f.witness) })
+			if row == "one_block_short" {
+				if !errors.Is(err, errUpdateReserveInsufficient) || mkdirs != 0 || truncates != 0 {
+					t.Fatalf("one-block shortage did not refuse before mkdir or shrink (%d mkdir, %d shrink)", mkdirs, truncates)
+				}
+				f.expect(t, updateCopyAbsent)
+				return
+			}
+			updateHoldCheck(t, err)
+			if mkdirs != len(beforeMkdir) {
+				t.Fatal("exact-fit fixture did not create every planned directory")
+			}
+			info, err := os.Stat(workingName)
+			updateHoldCheck(t, err)
+			if info.Size() != 0 {
+				t.Fatal("exact-fit copy left working space behind")
+			}
+			f.expect(t, updateCopyComplete)
+		})
+	}
+	t.Run("canceled_before_mkdir", func(t *testing.T) {
+		f := newUpdateCopyTestFixture(t, nil, updateCopyTestWorking)
+		work, operation, _, stopWork, _ := updateCancellationContexts(t)
+		err := updateCopyTestHooks(nil, func(stage string) error {
+			if stage == "file-sync" {
+				stopWork()
+			}
+			return nil
+		}, func() error { return f.store.copyUpdateCold(work, f.key, f.witness) })
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled directory creation returned %v", err)
+		}
+		copyState, err := f.store.readUpdateCopy(operation, f.key, f.witness)
+		updateHoldCheck(t, err)
+		reserve, err := f.store.readUpdateReserve(operation, f.key)
+		updateHoldCheck(t, err)
+		if copyState.phase != updateCopyAbsent || reserve.files[updateReserveWorkingName] != updateCopyTestWorking-f.block {
+			t.Fatal("canceled copy did not leave exactly the directory release and an absent copy")
+		}
+	})
+}
+
+func TestUpdateCopyMeasurementCancellation(t *testing.T) {
+	f := newUpdateCopyTestFixture(t, nil, 0)
+	root := f.store.hold.directories[0]
+	pgEntries := 0
+	for _, entry := range f.witness.plan.entries {
+		if entry.path == "pg" || strings.HasPrefix(entry.path, "pg/") {
+			pgEntries++
+		}
+	}
+	for _, row := range []struct {
+		name string
+		at   int
+	}{
+		{"first_pg_walk", pgEntries},
+		{"second_pg_walk", pgEntries + 2},
+		{"managed_members", 2*pgEntries + 2},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			work, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cut := &updateCapacityCutContext{Context: work, when: row.at, cut: cancel}
+			ctx := WithUpdateOperation(cut, t.Context())
+			usage, err := measureUpdateCopy(ctx, root, f.witness, f.block)
+			if cut.calls != row.at || usage != (updateCapacityUsage{}) || !errors.Is(err, context.Canceled) {
+				t.Fatal("copy measurement did not stop with ended work and a live operation")
+			}
+		})
+	}
+}
+
+func TestUpdateCopyMeasurementChangedCustody(t *testing.T) {
+	f := newUpdateCopyTestFixture(t, nil, 0)
+	cell := f.store.cell
+	// Same logical length, different inode and content.
+	name := cell.path("run", "postgres.password")
+	before, err := os.Stat(name)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.Rename(name, name+".previous"))
+	updateHoldCheck(t, os.WriteFile(name, bytes.Repeat([]byte{'x'}, int(before.Size())), 0o600))
+	usage, err := measureUpdateCopy(t.Context(), f.store.hold.directories[0], f.witness, f.block)
+	if usage != (updateCapacityUsage{}) || !errors.Is(err, errUpdateColdChanged) {
+		t.Fatal("copy measurement accepted an exchanged custody file")
+	}
+}

@@ -1199,6 +1199,30 @@ func TestUpdatePGMeasuredControlSettings(t *testing.T) {
 	}
 }
 
+func TestUpdatePGWALSegmentParsing(t *testing.T) {
+	const key = "Bytes per WAL segment: "
+	for _, row := range []struct {
+		name, value string
+		want        uint64
+	}{
+		{"minimum", key + "1048576\n", 1 << 20},
+		{"maximum", key + "1073741824\n", 1 << 30},
+		{"missing", "Bytes per WAL block: 8192\n", 0},
+		{"duplicate", key + "16777216\n" + key + "16777216\n", 0},
+		{"noncanonical", key + "016777216\n", 0},
+		{"non_numeric", key + "unknown\n", 0},
+		{"below_minimum", key + "524288\n", 0},
+		{"above_maximum", key + "2147483648\n", 0},
+		{"not_power_of_two", key + "3145728\n", 0},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if got := parseUpdateWALSegmentBytes(row.value); got != row.want {
+				t.Fatalf("WAL segment size = %d, want %d", got, row.want)
+			}
+		})
+	}
+}
+
 func TestUpdatePGMeasureWitness(t *testing.T) {
 	cell, _ := unitCell(t)
 	writeUpdateBarrierPG(t, cell)
@@ -1213,12 +1237,13 @@ func TestUpdatePGMeasureWitness(t *testing.T) {
 	tool := filepath.Join(cell.cfg.Binaries.PostgresDir, "pg_controldata")
 	file, err := os.OpenFile(tool, os.O_WRONLY|os.O_APPEND, 0)
 	updateHoldCheck(t, err)
-	_, err = file.WriteString("printf '%s\\n' 'max_connections setting: 83' 'max_worker_processes setting: 7' 'max_wal_senders setting: 5' 'max_prepared_xacts setting: 3' 'max_locks_per_xact setting: 42'\n")
+	_, err = file.WriteString("printf '%s\\n' 'max_connections setting: 83' 'max_worker_processes setting: 7' 'max_wal_senders setting: 5' 'max_prepared_xacts setting: 3' 'max_locks_per_xact setting: 42' 'Bytes per WAL segment: 33554432'\n")
 	updateHoldCheck(t, err)
 	updateHoldCheck(t, file.Close())
-	want := updatePGInventory{system: initial.pg.control.system, settings: updatePGSettings{connections: 83, workers: 7, walSenders: 5, prepared: 3, locks: 42}}
+	want := updatePGInventory{system: initial.pg.control.system, walSegmentBytes: 32 << 20,
+		settings: updatePGSettings{connections: 83, workers: 7, walSenders: 5, prepared: 3, locks: 42}}
 	if got, err := witness.measureUpdatePGSource(ctx); got != want || err != nil {
-		t.Fatal("the exact cold witness did not supply its five measured startup values")
+		t.Fatal("the exact cold witness did not supply the measured startup settings and WAL segment size")
 	}
 	updateHoldCheck(t, os.WriteFile(cell.path("pg", "base", "100"), []byte("modified relation"), 0o600))
 	if got, err := witness.measureUpdatePGSource(ctx); got != (updatePGInventory{}) || err != errUpdateColdChanged {

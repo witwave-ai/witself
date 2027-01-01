@@ -716,7 +716,7 @@ var checkpointSystemSelectors = map[string][]string{
 		"windows.GetFileInformationByHandle", "windows.IO_STATUS_BLOCK", "windows.UTF16ToString", "windows.FILE_ATTRIBUTE_COMPRESSED"},
 	"drill_reserve_linux.go": {"unix.ENOSPC", "unix.EDQUOT", "unix.EFBIG", "unix.EOPNOTSUPP", "unix.SYS_IOCTL", "unix.EINVAL", "unix.EBADF", "unix.EXDEV",
 		"unix.Stat_t", "unix.O_NOFOLLOW", "unix.O_DIRECTORY", "unix.O_CLOEXEC", "unix.O_WRONLY", "unix.O_CREAT", "unix.O_EXCL", "unix.O_RDONLY", "unix.O_NONBLOCK",
-		"unix.S_IFMT", "unix.S_IFREG", "unix.O_NOCTTY", "unix.Statfs_t", "unix.EXT4_SUPER_MAGIC", "unix.FS_IOC_GETFLAGS"},
+		"unix.S_IFMT", "unix.S_IFREG", "unix.O_NOCTTY", "unix.Statfs_t", "unix.EXT4_SUPER_MAGIC", "unix.XFS_SUPER_MAGIC", "unix.FS_IOC_GETFLAGS"},
 	"drill_reserve_windows.go": {"windows.Handle", "windows.ERROR_INVALID_NAME", "windows.ERROR_DISK_FULL", "windows.ERROR_HANDLE_DISK_FULL",
 		"windows.ERROR_DISK_QUOTA_EXCEEDED", "windows.ERROR_FILE_TOO_LARGE", "windows.ByHandleFileInformation", "windows.FileStandardInfo"},
 	"drill_copy_linux.go": {"unix.O_PATH", "unix.O_NOFOLLOW", "unix.O_CLOEXEC", "unix.O_RDONLY", "unix.O_NONBLOCK", "unix.O_NOCTTY", "unix.O_WRONLY",
@@ -1635,8 +1635,9 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"checkpoint_journal_binding_unix.go:syncCheckpointJournalPrefix:checkpointRootHere": 2, "checkpoint_journal_binding_windows.go:repairOwnedJournal:checkpointRootHere": 1,
 		// The measure of an update asks the checkpoint's own rule about names. The
 		// reserve of an update shares the drill's allocation and its proof, not its ownership.
-		"update_capacity.go:walkUpdateCapacityTree:checkpointNameSupported": 1,
-		"update_reserve_linux.go:useUpdateReserve:updateReserveVolume":      1, "update_reserve_linux.go:reserveNamed:drillReserveSame": 1,
+		"update_capacity.go:walkUpdateCapacityTree:checkpointNameSupported":    1,
+		"update_budget_linux.go:measureUpdateBudgetVolume:updateReserveVolume": 1,
+		"update_reserve_linux.go:useUpdateReserve:updateReserveVolume":         1, "update_reserve_linux.go:reserveNamed:drillReserveSame": 1,
 		"update_reserve_linux.go:reserveFileBytes:updateReserveAllocation": 1, "update_reserve_linux.go:allocateReserveFile:drillPlatformAllocate": 1,
 		"update_reserve_linux.go:syncReserveWorking:updateReserveExtent": 1,
 
@@ -1651,8 +1652,8 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"update_copy_linux.go:copyUpdateFile:checkpointEntry":                                1,
 		"update_copy_linux.go:bottomUp:checkpointEntry":                                      2,
 		"update_copy_linux.go::checkpointInventory":                                          2,
-		"update_copy_linux.go:withUpdateCopy:checkpointInventory":                            1,
-		"update_copy_linux.go:withUpdateCopy:checkpointInventoryEntry":                       2,
+		"update_copy_linux.go:setInventoryTemplate:checkpointInventory":                      1,
+		"update_copy_linux.go:setInventoryTemplate:checkpointInventoryEntry":                 2,
 		"update_copy_linux.go:observe:checkpointInventoryEntry":                              3,
 		"update_copy_linux.go:scan:checkpointInventoryEntry":                                 1,
 		"update_copy_linux.go:sizeUpdateCopyEntry:checkpointInventoryEntry":                  1,
