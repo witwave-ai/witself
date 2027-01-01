@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -20,7 +21,6 @@ import (
 
 const (
 	errUpdatePGDirty    fixedCause = "update_postgres_dirty"
-	errUpdatePGClean    fixedCause = "update_postgres_recovery_clean"
 	errUpdatePGForeign  fixedCause = "update_postgres_foreign_postmaster"
 	errUpdatePGReadyPID fixedCause = "update_postgres_pid_file_mismatch"
 	errUpdatePGSecond   fixedCause = "update_postgres_already_started"
@@ -29,6 +29,8 @@ const (
 	errUpdatePGBackend  fixedCause = "update_postgres_backend_mismatch"
 	errUpdatePGLogin    fixedCause = "update_postgres_login_unproved"
 	errUpdatePGSystem   fixedCause = "update_postgres_system_mismatch"
+
+	errUpdatePGRecoveryLayout fixedCause = "update_postgres_recovery_layout"
 )
 
 type updatePGInventory struct {
@@ -57,7 +59,7 @@ func (s updateStore) startUpdatePostgres(ctx context.Context, start updatePGStar
 }
 
 func (s updateStore) recoverUpdatePostgres(ctx context.Context, start updatePGStart, gone *updateAllGone) (updateLaunchedProcess, updatePGIncarnation, error) {
-	if gone == nil || gone.scope != start.intent.Scope {
+	if gone == nil || gone.scope != start.intent.Scope || gone.hold != s.hold || gone.reason != updateExitCommit {
 		return updateLaunchedProcess{}, updatePGIncarnation{}, errUpdatePGForeign
 	}
 	return s.runUpdatePostgres(ctx, start, gone)
@@ -151,8 +153,10 @@ func (s updateStore) prepareUpdatePGProfile(ctx context.Context, config, endpoin
 		if !updateProcessHolds(ctx, s) {
 			return errUpdateStoreScope
 		}
-		if err := os.Mkdir(name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-			return errUpdatePGProfile
+		if !recovering {
+			if err := os.Mkdir(name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+				return errUpdatePGProfile
+			}
 		}
 		if privateDir(name, false) != nil {
 			return errUpdatePGProfile
@@ -164,12 +168,40 @@ func (s updateStore) prepareUpdatePGProfile(ctx context.Context, config, endpoin
 			return errUpdatePGProfile
 		}
 	}
-	for _, file := range []struct {
+	bootstrap, _ := updatePGRoleName(updatePGBootstrap)
+	initialHBA, recoveryHBA := profile.hba, []byte(updatePGAccessLine(bootstrap))
+	if recovering {
+		// The initial profile may have had additional roles. Settle its
+		// surviving bytes, but only use the bootstrap-only profile to start.
+		var err error
+		initialHBA, err = readUpdateStoreBytes(ctx, filepath.Join(config, updatePGHBA))
+		if err != nil || !bytes.Equal(profile.hba, recoveryHBA) {
+			return errUpdatePGProfile
+		}
+	}
+	files := []struct {
 		name string
 		data []byte
 	}{
-		{updatePGMain, profile.main}, {updatePGHBAName(recovering), profile.hba}, {updatePGIdent, profile.ident},
-	} {
+		{updatePGMain, profile.main}, {updatePGHBA, initialHBA}, {updatePGIdent, profile.ident},
+		{updatePGRecoveryHBA, recoveryHBA},
+	}
+	if recovering {
+		compare := func() bool {
+			for _, file := range files {
+				got, err := readUpdateStoreBytes(ctx, filepath.Join(config, file.name))
+				if err != nil || !bytes.Equal(got, file.data) {
+					return false
+				}
+			}
+			return updateProcessHolds(ctx, s)
+		}
+		if !compare() || syncUpdateJournalDirectory(config) != nil || !compare() {
+			return errUpdatePGProfile
+		}
+		return nil
+	}
+	for _, file := range files {
 		if err := s.ensureUpdateStoreRecord(ctx, filepath.Join(config, file.name), file.data); err != nil {
 			return err
 		}
@@ -192,10 +224,12 @@ func updatePGInventoryMatches(inventory checkpointInventory, name string, data [
 }
 
 func (s updateStore) removeUpdatePGSettings(ctx context.Context, scope updatePermitScope, result updatePGStopResult, inventory checkpointInventory) error {
+	gone := result.allGone
+	if result.state != updatePGStopClean || gone == nil || gone.scope != scope || gone.hold != s.hold || gone.reason != updateExitCommit {
+		return errUpdatePGProfile
+	}
 	return s.withUpdateOperation(ctx, updateTxnKey{scope.Installation, scope.Operation, scope.Generation}, func(op *os.File, prep updatePreparation) error {
-		gone := result.allGone
-		if result.state != updatePGStopClean || gone == nil || gone.scope != scope ||
-			prep.Data != scope.Candidate || inventory.Format != 1 || inventory.CheckpointID != scope.Operation {
+		if prep.Data != scope.Candidate || inventory.Format != 1 || inventory.CheckpointID != scope.Operation {
 			return errUpdatePGProfile
 		}
 		dir := s.cell.path("journal", "updates", scope.Operation)
@@ -355,6 +389,14 @@ func (s updateStore) checkUpdatePGCopy(ctx context.Context, start updatePGStart,
 	if err := checkUpdatePGPrevious(start.intent, departed, dir, pidFile, attempts); err != nil {
 		return nil, err
 	}
+	if err := walkUpdateColdPG(ctx, filepath.Dir(dir), syscall.Fstat, func(*os.File, *syscall.Stat_t) error {
+		return nil
+	}, nil); err != nil {
+		if start.intent.Role == updatePGPermitRole(true) {
+			return nil, errUpdatePGRecoveryLayout
+		}
+		return nil, errUpdatePGLayout
+	}
 	control, settings, err := s.cell.readUpdatePGControl(ctx, dir)
 	if err != nil {
 		return nil, err
@@ -368,12 +410,11 @@ func checkUpdatePGControl(control pgControlData, settings updatePGSettings, inve
 	}
 	switch control.State {
 	case "shut down":
-		if role == updatePGPermitRole(true) {
-			return errUpdatePGClean
-		}
-		for _, previous := range attempts {
-			if isUpdatePGPermitRole(previous.Intent.Role) {
-				return errUpdatePGSecond
+		if role == updatePGPermitRole(false) {
+			for _, previous := range attempts {
+				if isUpdatePGPermitRole(previous.Intent.Role) {
+					return errUpdatePGSecond
+				}
 			}
 		}
 	case "in production", "in crash recovery", "starting up", "shutting down":
@@ -428,7 +469,7 @@ func checkUpdatePGPrevious(intent updatePermitIntent, departed []string, dir str
 		if state != updateExitDeparted {
 			return errUpdatePGSecond
 		}
-		matched = matched || prior.State == updatePermitPermitted && prior.Binding.PID == recorded && confirmUpdateDeparture(recorded)
+		matched = matched || prior.State == updatePermitPermitted && prior.Binding.PID == recorded
 	}
 	if !matched {
 		return errUpdatePGForeign

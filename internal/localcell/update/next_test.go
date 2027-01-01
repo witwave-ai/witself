@@ -33,18 +33,130 @@ func TestNextUpdateCuts(t *testing.T) {
 }
 
 func TestNextUpdateOtherSelection(t *testing.T) {
-	for _, operation := range []NextOperation{NextOpen, NextClosedAbort, NextClosedForward} {
-		t.Run(string(operation), func(t *testing.T) {
-			facts := nextOldInput()
-			facts.Operation, facts.Selection = operation, NextOtherSelection
-			if operation != NextOpen {
-				facts.Fence = NextFenceAbsent
+	facts := nextOldInput()
+	facts.Selection = NextOtherSelection
+	for _, count := range []NextCount{facts.Events, 0} {
+		facts.Events = count
+		if step, reason := NextUpdateStep(facts); step != NextHold || reason != nextSelection {
+			t.Fatalf("selection refusal with %d encoded events gave %v (%q), want hold (%q)", count, step, reason, nextSelection)
+		}
+	}
+}
+
+func TestNextUpdateClosedFacts(t *testing.T) {
+	for _, row := range []struct {
+		operation NextOperation
+		want      NextVersion
+		other     NextVersion
+	}{
+		{NextClosedAbort, NextOriginal, NextResult},
+		{NextClosedForward, NextResult, NextOriginal},
+	} {
+		t.Run(string(row.operation), func(t *testing.T) {
+			for _, projection := range []struct {
+				name           string
+				entry, binding NextVersion
+				step           NextStep
+				reason         NextReason
+			}{
+				{"settled", row.want, row.want, NextDone, nextSettled},
+				{"no binding needed", row.want, NextNotApplicable, NextDone, nextSettled},
+				{"entry due before binding", row.other, row.other, NextWriteEntry, nextEntry},
+				{"binding due", row.want, row.other, NextWriteBinding, nextBinding},
+				{"entry unread", "", row.want, NextUnfinished, nextEntry},
+				{"binding unread", row.want, "", NextUnfinished, nextEntry},
+				{"entry missing", NextMissingVersion, row.want, NextHold, nextEntry},
+				{"binding foreign", row.other, NextOtherVersion, NextHold, nextBinding},
+			} {
+				t.Run(projection.name, func(t *testing.T) {
+					base := NextFacts{Mark: NextAbsent, Fence: NextFenceAbsent, Operation: row.operation, Entry: projection.entry, Binding: projection.binding}
+					check := func(facts NextFacts, field string, value any) {
+						t.Helper()
+						if step, reason := NextUpdateStep(facts); step != projection.step || reason != projection.reason {
+							t.Fatalf("%s = %v: step = %v (%v), want %v (%v)", field, value, step, reason, projection.step, projection.reason)
+						}
+					}
+					check(base, "other facts", "all unread")
+					typ := reflect.TypeFor[NextFacts]()
+					for i := range typ.NumField() {
+						field := typ.Field(i)
+						switch field.Name {
+						case "Mark", "Fence", "Operation", "Entry", "Binding":
+							continue
+						}
+						for _, value := range nextClosedOtherValues(t, field.Type) {
+							facts := base
+							reflect.ValueOf(&facts).Elem().Field(i).Set(value)
+							check(facts, field.Name, value.Interface())
+						}
+					}
+				})
 			}
-			for _, count := range []NextCount{facts.Events, 0} {
-				facts.Events = count
-				if step, reason := NextUpdateStep(facts); step != NextHold || reason != nextSelection {
-					t.Fatalf("selection refusal with %d encoded events gave %v (%q), want hold (%q)", count, step, reason, nextSelection)
-				}
+		})
+	}
+}
+
+func nextClosedOtherValues(t *testing.T, typ reflect.Type) []reflect.Value {
+	t.Helper()
+	if typ.Kind() == reflect.Uint8 {
+		values := make([]reflect.Value, 256)
+		for i := range values {
+			values[i] = reflect.ValueOf(uint8(i)).Convert(typ)
+		}
+		return values
+	}
+	values := map[reflect.Type][]any{
+		reflect.TypeFor[NextFence]():     {NextFenceAbsent, NextFenceExact, NextFenceForeign, NextFenceUnsynced, NextUnlinkUnsynced, NextUnlinked},
+		reflect.TypeFor[NextSelection](): {NextUntouched, NextPrestaged, NextStaged, NextIntent, NextCommit, NextDiscarded, NextOtherSelection},
+		reflect.TypeFor[NextPrograms]():  {NextNever, NextRestricted, NextPrivatePG, NextDeparted, NextRecoveryPending, NextDepartureUnproved},
+		reflect.TypeFor[NextCandidate](): {NextNoCandidate, NextPartial, NextWhole, NextClean, NextDirty},
+		reflect.TypeFor[NextLayout]():    {NextSourceLayout, NextFirstMove, NextSecondMove, NextOtherLayout},
+		reflect.TypeFor[NextVersion]():   {NextOriginal, NextResult, NextEqual, NextNotApplicable, NextMissingVersion, NextOtherVersion},
+		reflect.TypeFor[NextDisposal]():  {NextNoDisposal, NextDisposalTicket, NextDisposalRemoved, NextDisposalDurable, NextDisposalRemainder, NextDisposalComplete, NextDisposalOther},
+		reflect.TypeFor[NextAsker]():     {NextCommand, NextHost, NextDirect},
+	}[typ]
+	if len(values) == 0 {
+		t.Fatalf("no alternate observations for %v", typ)
+	}
+	result := []reflect.Value{reflect.Zero(typ), reflect.ValueOf("unrelated observation").Convert(typ)}
+	for _, value := range values {
+		result = append(result, reflect.ValueOf(value))
+	}
+	return result
+}
+
+func TestNextUpdateCleanRecovery(t *testing.T) {
+	facts := nextCommitInput()
+	facts.Events, facts.Programs, facts.Candidate = 18, NextDeparted, NextClean
+	for _, row := range []struct {
+		name   string
+		change func(*NextFacts)
+		step   NextStep
+		reason NextReason
+	}{
+		{"proof unread", func(f *NextFacts) { f.SQL = 0 }, NextUnfinished, nextSQL},
+		{"proof foreign", func(f *NextFacts) { f.SQL = NextOther }, NextHold, nextSQL},
+		{"exact evidence", func(f *NextFacts) { f.SQL = NextExact }, NextRestoreSettings, nextSettings},
+		{"exact evidence with pending permit", func(f *NextFacts) {
+			f.Programs, f.SQL = NextRecoveryPending, NextExact
+		}, NextHold, nextPrograms},
+		{"unread evidence with pending permit", func(f *NextFacts) {
+			f.Programs, f.SQL = NextRecoveryPending, 0
+		}, NextUnfinished, nextSQL},
+		{"departure unproved", func(f *NextFacts) { f.Programs = NextDepartureUnproved }, NextUnfinished, nextPrograms},
+		{"live private server", func(f *NextFacts) { f.Programs = NextPrivatePG }, NextPersistSQL, nextSQL},
+		{"source already moved", func(f *NextFacts) { f.Layout = NextFirstMove }, NextHold, nextSQL},
+		{"before commit event", func(f *NextFacts) { f.Events = 17 }, NextAppendCommit, nextProgress},
+		{"whole copy", func(f *NextFacts) { f.Candidate = NextWhole }, NextHold, nextSQL},
+		{"abort direction", func(f *NextFacts) {
+			f.Selection, f.Events, f.Abort = NextDiscarded, 17, NextExact
+		}, NextPublishDisposal, nextDisposal},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			input := facts
+			row.change(&input)
+			if step, reason := NextUpdateStep(input); step != row.step || reason != row.reason {
+				t.Fatalf("step = %v (%v), want %v (%v)", step, reason, row.step, row.reason)
 			}
 		})
 	}
@@ -182,7 +294,9 @@ func nextForwardCuts() []nextCut {
 	rows = append(rows, nextCut{"28f", facts, NextRestoreSettings})
 	missingSQL := facts
 	missingSQL.SQL = NextAbsent
-	rows = append(rows, nextCut{"28g", missingSQL, NextHold})
+	rows = append(rows, nextCut{"28g", missingSQL, NextRecoverCandidate})
+	missingSQL.Programs = NextRecoveryPending
+	rows = append(rows, nextCut{"28g pending permit", missingSQL, NextRecoverCandidate})
 	facts.Settings = NextExact
 	rows = append(rows, nextCut{"28h", facts, NextPublishTicket})
 
@@ -248,10 +362,10 @@ func nextForwardTerminalCuts(facts NextFacts) []nextCut {
 	command.Operation, command.Fence = NextClosedForward, NextFenceAbsent
 	rows = append(rows, nextCut{"38", command, NextDone})
 	host.Operation, host.Fence = NextClosedForward, NextFenceAbsent
-	rows = append(rows, nextCut{"38/host", host, NextDone})
+	rows = append(rows, nextCut{"38/host projections", host, NextWriteEntry})
 	host.Asker = NextCommand
 	rows = append(rows, nextCut{"38/command-after-host", host, NextWriteEntry})
-	command.Prefix = NextPending
+	command.Operation, command.Prefix = NextOpen, NextPending
 	return append(rows, nextCut{"38a", command, NextSyncPrefix})
 }
 
@@ -318,10 +432,10 @@ func nextAbortTerminalCuts(facts NextFacts) []nextCut {
 	command.Operation, command.Fence = NextClosedAbort, NextFenceAbsent
 	rows = append(rows, nextCut{"46", command, NextDone})
 	host.Operation, host.Fence = NextClosedAbort, NextFenceAbsent
-	rows = append(rows, nextCut{"46/host", host, NextDone})
+	rows = append(rows, nextCut{"46/host projections", host, NextWriteEntry})
 	host.Asker = NextCommand
 	rows = append(rows, nextCut{"46/command-after-host", host, NextWriteEntry})
-	command.Prefix = NextPending
+	command.Operation, command.Prefix = NextOpen, NextPending
 	return append(rows, nextCut{"46a", command, NextSyncPrefix})
 }
 
@@ -606,6 +720,7 @@ func nextInterruptions(before, after NextFacts, step NextStep) []NextFacts {
 		visible.Fence = NextFenceUnsynced
 		cuts = append(cuts, visible)
 	case NextAppendCommit, NextAppendLanding, NextCloseOperation:
+		visible.Operation = before.Operation // A visible done line is not yet a classified closure.
 		visible.Prefix = NextPending
 		torn := before
 		torn.Suffix = NextExact
@@ -653,6 +768,9 @@ func TestNextUpdateStartingCarriers(t *testing.T) {
 func assertNextCarrierNames(t *testing.T, input NextFacts, path []NextFacts, end NextFacts) {
 	t.Helper()
 	for _, state := range append(path, end) {
+		if state.Operation == NextClosedAbort || state.Operation == NextClosedForward {
+			return // After closure the names are due for any asker.
+		}
 		step, _ := NextUpdateStep(state)
 		if step == NextWriteEntry || step == NextWriteBinding || state.Entry != input.Entry || state.Binding != input.Binding {
 			t.Fatalf("starting carrier could change a projection at %v with %+v", step, state)
@@ -710,6 +828,18 @@ func TestNextUpdateRuleOrder(t *testing.T) {
 		{"closed journal with orphan fence", func(f *NextFacts) {
 			f.Operation = NextClosedAbort
 		}, NextUnfinished, nextFence},
+		{"closed journal with unread fence", func(f *NextFacts) {
+			f.Operation, f.Fence, f.Entry = NextClosedForward, "", NextOriginal
+		}, NextUnfinished, nextFence},
+		{"closed journal beside a removal", func(f *NextFacts) {
+			f.Mark, f.Operation, f.Fence, f.Entry = NextExact, NextClosedForward, NextFenceAbsent, NextOriginal
+		}, NextNotOurs, nextMark},
+		{"closed journal with unread mark", func(f *NextFacts) {
+			f.Mark, f.Operation, f.Fence, f.Entry = 0, NextClosedForward, NextFenceAbsent, NextOriginal
+		}, NextUnfinished, nextMark},
+		{"closed journal with unclassifiable mark", func(f *NextFacts) {
+			f.Mark, f.Operation, f.Fence, f.Entry = NextOther, NextClosedForward, NextFenceAbsent, NextOriginal
+		}, NextHold, nextMark},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -729,12 +859,6 @@ func TestNextUpdateDirectionConflicts(t *testing.T) {
 		change func(*NextFacts)
 		reason NextReason
 	}{
-		{"close forward beside source", nextOldInput(), func(f *NextFacts) {
-			f.Operation, f.Fence = NextClosedForward, NextFenceAbsent
-		}, nextDirection},
-		{"close abort beside commitment", nextCommitInput(), func(f *NextFacts) {
-			f.Operation, f.Fence = NextClosedAbort, NextFenceAbsent
-		}, nextDirection},
 		{"forward terminal beside source", nextOldInput(), func(f *NextFacts) {
 			f.TerminalForward = NextExact
 		}, nextDirection},
@@ -759,9 +883,6 @@ func TestNextUpdateDirectionConflicts(t *testing.T) {
 		{"commitment with nineteen events", nextCommitInput(), func(f *NextFacts) {
 			f.Events = 20 // Event counts are encoded plus one.
 		}, nextProgress},
-		{"closed operation without terminal", nextOldInput(), func(f *NextFacts) {
-			f.Operation, f.Fence = NextClosedAbort, NextFenceAbsent
-		}, nextTerminal},
 		{"unlinked fence without terminal", nextOldInput(), func(f *NextFacts) {
 			f.Fence = NextUnlinked
 		}, nextTerminal},

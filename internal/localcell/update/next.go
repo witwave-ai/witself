@@ -90,9 +90,10 @@ const (
 type NextCount uint8
 
 // NextFacts contains observations for one installation and operation. Zero
-// fields are unread. Open and closed operations require authentication under
-// the holds, even before prefix durability is known. Selection requires
-// definitive readback. Admission covers fresh exclusion and barrier checks.
+// fields are unread. A closed operation must already be authenticated under
+// the holds and durable. An authenticated open operation can still require
+// prefix normalization. Selection requires definitive readback. Admission
+// covers fresh exclusion and barrier checks.
 // An exact reserve is this operation's own disk space, whole or partly released.
 // Reserve pending means an exact release has been authorized after exhaustion.
 // On abort, the ticket precedes durable absence, even if no candidate existed.
@@ -194,20 +195,30 @@ const (
 
 // NextUpdateStep classifies one held snapshot. Reobserve after each effect.
 func NextUpdateStep(f NextFacts) (NextStep, NextReason) {
-	closed := f.Operation == NextClosedAbort || f.Operation == NextClosedForward
-	open := f.Operation == NextOpen
 	step, reason := nextFirst(
 		nextRule{f.Mark == NextExact, NextNotOurs, nextMark}, // 38c–38f
 		nextRule{f.Mark == 0, NextUnfinished, nextMark},
 		nextRule{f.Mark != NextAbsent, NextHold, nextMark},
+	)
+	if step != NextDone {
+		return step, reason
+	}
+	switch f.Operation {
+	case NextClosedAbort:
+		return f.nextClosed(NextOriginal)
+	case NextClosedForward:
+		return f.nextClosed(NextResult)
+	}
+	open := f.Operation == NextOpen
+	step, reason = nextFirst(
 		nextRule{f.Operation == "", NextUnfinished, nextOperation}, // 49, 51
-		nextRule{!open && !closed && f.Operation != NextNoOperation && f.Operation != NextTornOpener, NextHold, nextOperation},
-		nextRule{(open || closed) && f.Prefix == 0, NextUnfinished, nextPrefix}, // 05a, 38a, 46a, 47a–47b
-		nextRule{(open || closed) && f.Prefix == NextPending, NextSyncPrefix, nextPrefix},
-		nextRule{(open || closed) && f.Prefix != NextExact, NextHold, nextPrefix},
-		nextRule{(open || closed) && f.Suffix == 0, NextUnfinished, nextSuffix}, // 47–47c
+		nextRule{!open && f.Operation != NextNoOperation && f.Operation != NextTornOpener, NextHold, nextOperation},
+		nextRule{open && f.Prefix == 0, NextUnfinished, nextPrefix}, // 05a, 38a, 46a, 47a–47b
+		nextRule{open && f.Prefix == NextPending, NextSyncPrefix, nextPrefix},
+		nextRule{open && f.Prefix != NextExact, NextHold, nextPrefix},
+		nextRule{open && f.Suffix == 0, NextUnfinished, nextSuffix}, // 47–47c
 		nextRule{open && f.Suffix == NextExact, NextTrimSuffix, nextSuffix},
-		nextRule{(open || closed) && f.Suffix != NextAbsent, NextHold, nextSuffix},
+		nextRule{open && f.Suffix != NextAbsent, NextHold, nextSuffix},
 		nextRule{f.Fence == "", NextUnfinished, nextFence}, // 06, 37, 45, 48–48b, 50
 		nextRule{!open && f.Fence != NextFenceAbsent, NextUnfinished, nextFence},
 		nextRule{f.Operation == NextTornOpener, NextHold, nextOperation}, // 05
@@ -215,7 +226,7 @@ func NextUpdateStep(f NextFacts) (NextStep, NextReason) {
 		nextRule{open && f.Fence == NextFenceUnsynced, NextSyncFence, nextFence},
 		nextRule{open && f.Fence != NextFenceExact && f.Fence != NextUnlinkUnsynced && f.Fence != NextUnlinked, NextHold, nextFence},
 	)
-	if step != NextDone || !open && !closed {
+	if step != NextDone || !open {
 		return step, reason
 	}
 	// Exact classification constraints, including 24 and 49c. The handoff
@@ -236,10 +247,8 @@ func NextUpdateStep(f NextFacts) (NextStep, NextReason) {
 		return NextHold, nextSelection
 	case !allowed:
 		return NextHold, nextProgress
-	case closed && (f.Operation == NextClosedForward) != forward:
-		return NextHold, nextDirection
 	}
-	return f.nextSettlement(count, forward, closed)
+	return f.nextSettlement(count, forward)
 }
 
 type nextRule struct {
@@ -257,14 +266,35 @@ func nextFirst(rules ...nextRule) (NextStep, NextReason) {
 	return NextDone, nextSettled
 }
 
-func (f NextFacts) nextSettlement(count int, forward, closed bool) (NextStep, NextReason) {
+func (f NextFacts) nextProjectionValidity() (NextStep, NextReason) {
+	return nextFirst(
+		nextRule{f.Entry == "" || f.Binding == "", NextUnfinished, nextEntry}, // 38b, 49, 51
+		nextRule{f.Entry != NextOriginal && f.Entry != NextResult, NextHold, nextEntry},
+		nextRule{f.Binding != NextOriginal && f.Binding != NextResult && f.Binding != NextNotApplicable, NextHold, nextBinding},
+	)
+}
+
+// nextClosed asks nothing about the ended update's data, which ordinary work
+// may have changed since. A removal mark and a standing fence are today's state.
+func (f NextFacts) nextClosed(want NextVersion) (NextStep, NextReason) {
+	step, reason := f.nextProjectionValidity()
+	return nextFirst(
+		nextRule{f.Fence != NextFenceAbsent, NextUnfinished, nextFence}, // 50
+		nextRule{step != NextDone, step, reason},
+		nextRule{f.Entry != want, NextWriteEntry, nextEntry},
+		nextRule{f.Binding != want && f.Binding != NextNotApplicable, NextWriteBinding, nextBinding},
+	)
+}
+
+func (f NextFacts) nextSettlement(count int, forward bool) (NextStep, NextReason) {
 	terminal, opposite := f.TerminalAbort, f.TerminalForward
 	want, publish := NextOriginal, NextPublishAbortTerminal
 	if forward {
 		terminal, opposite = opposite, terminal
 		want, publish = NextResult, NextPublishForwardTerminal
 	}
-	closing := closed || f.Fence == NextUnlinkUnsynced || f.Fence == NextUnlinked
+	closing := f.Fence == NextUnlinkUnsynced || f.Fence == NextUnlinked
+	projection, projectionReason := f.nextProjectionValidity()
 	step, reason := nextFirst(
 		nextRule{f.Admission == 0, NextUnfinished, nextAdmission}, // 49, 51
 		nextRule{f.Admission != NextExact, NextHold, nextAdmission},
@@ -274,11 +304,9 @@ func (f NextFacts) nextSettlement(count int, forward, closed bool) (NextStep, Ne
 		nextRule{!forward && f.Abort != NextExact && (f.Abort != NextAbsent || terminal == NextExact || f.Disposal != NextNoDisposal), NextHold, nextDirection},
 		nextRule{f.Disposal == NextDisposalOther, NextHold, nextDisposal},
 		nextRule{closing && terminal != NextExact || forward && terminal == NextExact && count != 18, NextHold, nextTerminal},
-		nextRule{f.Entry == "" || f.Binding == "", NextUnfinished, nextEntry}, // 38b, 49, 51
-		nextRule{f.Entry != NextOriginal && f.Entry != NextResult, NextHold, nextEntry},
-		nextRule{f.Binding != NextOriginal && f.Binding != NextResult && f.Binding != NextNotApplicable, NextHold, nextBinding},
+		nextRule{projection != NextDone, projection, projectionReason},
 		nextRule{f.Reserve == 0, NextUnfinished, nextReserve}, // 49f
-		nextRule{!closed && f.Reserve == NextPending, NextReleaseReserve, nextReserve},
+		nextRule{f.Reserve == NextPending, NextReleaseReserve, nextReserve},
 		nextRule{f.Reserve != NextAbsent && f.Reserve != NextExact, NextHold, nextReserve},
 	)
 	if step != NextDone {
@@ -295,17 +323,17 @@ func (f NextFacts) nextSettlement(count int, forward, closed bool) (NextStep, Ne
 		}
 		return step, reason
 	}
-	// 33–38, 41b–46. A host or direct start verifies explained projections.
+	// 33–37, 41b–45. A host or direct start verifies explained projections.
 	return nextFirst(
 		nextRule{f.Asker == "", NextUnfinished, nextAsker},
 		nextRule{f.Asker != NextCommand && f.Asker != NextHost && f.Asker != NextDirect, NextHold, nextAsker},
 		nextRule{f.Asker == NextCommand && f.Entry != want, NextWriteEntry, nextEntry},
 		nextRule{f.Asker == NextCommand && f.Binding != want && f.Binding != NextNotApplicable, NextWriteBinding, nextBinding},
-		nextRule{!closed && f.Reserve == NextExact, NextDisposeReserve, nextReserve}, // M637
-		nextRule{!closed && terminal == NextAbsent, publish, nextTerminal},
-		nextRule{!closed && f.Fence == NextFenceExact, NextRemoveFence, nextFence},
-		nextRule{!closed && f.Fence == NextUnlinkUnsynced, NextSyncFenceRemoval, nextFence},
-		nextRule{!closed, NextCloseOperation, nextTerminal},
+		nextRule{f.Reserve == NextExact, NextDisposeReserve, nextReserve}, // M637
+		nextRule{terminal == NextAbsent, publish, nextTerminal},
+		nextRule{f.Fence == NextFenceExact, NextRemoveFence, nextFence},
+		nextRule{f.Fence == NextUnlinkUnsynced, NextSyncFenceRemoval, nextFence},
+		nextRule{true, NextCloseOperation, nextTerminal},
 	)
 }
 
@@ -332,6 +360,7 @@ func (f NextFacts) nextAbort(count int) (NextStep, NextReason) {
 }
 
 func (f NextFacts) nextForward(count int) (NextStep, NextReason) {
+	cleanWithoutSQL := f.Candidate == NextClean && f.SQL == NextAbsent
 	return nextFirst(
 		nextRule{f.Layout == "" || f.Candidate == "", NextUnfinished, nextLayout}, // 27–32c, 49d
 		nextRule{f.Layout != NextSourceLayout && f.Layout != NextFirstMove && f.Layout != NextSecondMove, NextHold, nextLayout},
@@ -341,9 +370,10 @@ func (f NextFacts) nextForward(count int) (NextStep, NextReason) {
 		nextRule{f.Programs == "" || f.Programs == NextDepartureUnproved, NextUnfinished, nextPrograms}, // 27–28e, 49e, M626.B
 		nextRule{f.Layout != NextSourceLayout && f.Programs != NextDeparted, NextHold, nextPrograms},
 		nextRule{f.Programs == NextRestricted, NextEndRestricted, nextPrograms},
-		nextRule{f.Programs == NextRecoveryPending, NextRecoverCandidate, nextPrograms},
+		nextRule{f.Programs == NextRecoveryPending && f.Candidate == NextClean && f.SQL == 0, NextUnfinished, nextSQL},
+		nextRule{f.Programs == NextRecoveryPending && (f.Candidate != NextClean || cleanWithoutSQL), NextRecoverCandidate, nextPrograms},
 		nextRule{f.Programs != NextPrivatePG && f.Programs != NextDeparted, NextHold, nextPrograms},
-		nextRule{f.Programs == NextDeparted && f.Layout == NextSourceLayout && f.Candidate == NextDirty, NextRecoverCandidate, nextCandidate},
+		nextRule{f.Programs == NextDeparted && f.Layout == NextSourceLayout && (f.Candidate == NextDirty || cleanWithoutSQL), NextRecoverCandidate, nextCandidate},
 		nextRule{f.SQL == 0, NextUnfinished, nextSQL},
 		nextRule{f.Programs == NextPrivatePG && f.SQL == NextAbsent, NextPersistSQL, nextSQL},
 		nextRule{f.SQL != NextExact, NextHold, nextSQL},

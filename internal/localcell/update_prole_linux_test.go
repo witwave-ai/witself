@@ -227,7 +227,7 @@ func testUpdateProofNativeRecovery(t *testing.T, f updatePGNativeFixture, passwo
 	t.Helper()
 	ctx, oid := f.ctx, target.Reading.ProofOID
 	updateHoldCheck(t, unix.PidfdSendSignal(int(f.process.Handle.Fd()), unix.SIGKILL, nil, 0))
-	gone := f.prove()
+	gone := f.prove(updateExitCommit)
 	recovery := f.start
 	recovery.intent.Attempt = "attempt_bbbbbbbbbbbbbbbb"
 	recovery.roles = []updatePGRole{updatePGBootstrap}

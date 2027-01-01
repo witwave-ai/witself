@@ -67,18 +67,21 @@ func TestUpdatePGStopAnswers(t *testing.T) {
 
 func TestUpdatePGStopArtifacts(t *testing.T) {
 	for _, row := range []struct {
-		name, pid, lock  string
-		socket, prepared bool
-		want             updateExitState
+		name, pid, lock          string
+		socket, prepared, reused bool
+		want                     updateExitState
 	}{
 		{name: "nothing_left", want: updatePGStopClean},
 		{name: "leftover_pid", pid: "own", want: updatePGStopClean},
 		{name: "leftover_lock", lock: "own", want: updatePGStopClean},
 		{name: "leftover_socket", pid: "own", lock: "own", socket: true, want: updatePGStopClean},
+		{name: "reused_pid_from_earlier_boot", pid: "live", lock: "live", socket: true, reused: true, want: updatePGStopClean},
 		{name: "unattributed_socket", socket: true},
 		{name: "foreign_pid", pid: "live", lock: "own", socket: true},
 		{name: "foreign_pid_alone", pid: "live"},
 		{name: "foreign_lock", pid: "own", lock: "live", socket: true},
+		{name: "empty_pid", pid: "empty", lock: "own", socket: true},
+		{name: "unreadable_pid", pid: "unreadable", lock: "own", socket: true},
 		{name: "foreign_data_directory", pid: "directory"},
 		{name: "different_start_epoch", pid: "own", lock: "epoch"},
 		{name: "invalid_socket_location", lock: "socketdir", socket: true},
@@ -110,6 +113,10 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 				switch kind {
 				case "live":
 					pid = os.Getpid()
+				case "empty":
+					return ""
+				case "unreadable":
+					return fmt.Sprintf("unknown\n%s\n%d\n%d\n%s\n", dir, epoch, updatePGPort, endpoint)
 				case "directory":
 					dir = op
 				case "epoch":
@@ -141,8 +148,26 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 			if row.prepared {
 				updateHoldCheck(t, os.WriteFile(filepath.Join(data, "pg_twophase", "00000001"), nil, 0o600))
 			}
+			permits := []updatePermitObservation{permit}
+			if row.reused {
+				intent := f.intent
+				intent.Boot, intent.ParentIdentity = updateExitOldBoot, updateExitOldBoot+":1"
+				permitUpdateExitChild(t, store, intent, updateExitChild{pid: os.Getpid(), birth: updateExitOldBoot + ":2"})
+				fake := newCensusFake()
+				fake.namespace = f.intent.Namespace
+				survey := &processSurvey{proc: fake, root: op, uid: censusFakeUser, self: censusFakeSelf}
+				send := func(int, unix.Signal, *unix.Siginfo, int) error {
+					t.Fatal("departure proof tried to signal the unrelated test process")
+					return unix.EPERM
+				}
+				exit := store.proveUpdateExitWithMode(t.Context(), scope, updateExitCommit, nil, nil, survey, send, time.Second, updateExitFast)
+				if exit.allGone == nil || len(exit.allGone.postgres) != 1 {
+					t.Fatal("prior-boot permit did not produce a departure proof")
+				}
+				permits = exit.allGone.postgres
+			}
 			for range 2 {
-				if got := store.readStoppedUpdatePostgres(t.Context(), scope, []updatePermitObservation{permit}); got != row.want {
+				if got := store.readStoppedUpdatePostgres(t.Context(), scope, permits); got != row.want {
 					t.Fatalf("stopped copy disposition = %v, want %v", got, row.want)
 				}
 			}
@@ -150,6 +175,12 @@ func TestUpdatePGStopArtifacts(t *testing.T) {
 				_, err := os.Stat(path)
 				if row.want == updatePGStopClean && !errors.Is(err, os.ErrNotExist) || row.want != updatePGStopClean && err != nil {
 					t.Fatal("lock file removal disagrees with attribution")
+				}
+			}
+			if row.socket {
+				_, err := os.Lstat(filepath.Join(socket, updatePGSocketName))
+				if row.want == updatePGStopClean && !errors.Is(err, os.ErrNotExist) || row.want != updatePGStopClean && err != nil {
+					t.Fatal("socket removal disagrees with attribution")
 				}
 			}
 		})
@@ -252,7 +283,13 @@ func TestUpdatePGStopNative(t *testing.T) {
 
 func TestUpdatePGStopLockAttribution(t *testing.T) {
 	const pid = 2147483647
-	p := updatePermitObservation{Intent: updatePermitIntent{Endpoint: "sock"}, Binding: updatePermitBinding{PID: pid}}
+	p := updatePermitObservation{State: updatePermitPermitted, Intent: updatePermitIntent{
+		Endpoint: "sock", Boot: updateExitOldBoot, Attempt: "attempt_aaaaaaaaaaaaaaaa"},
+		Binding: updatePermitBinding{PID: pid, Identity: updateExitOldBoot + ":1"}}
+	earlier := p
+	earlier.Intent.Boot = updatePermitFixtureIntent().Boot
+	earlier.Intent.Attempt = "attempt_bbbbbbbbbbbbbbbb"
+	earlier.Binding.Identity = earlier.Intent.Boot + ":2"
 	own := strconv.Itoa(pid) + "\n/data\n1\n5432\n" + updatePGSocketRelative + "\n"
 	for _, row := range []struct {
 		name, body string
@@ -261,12 +298,12 @@ func TestUpdatePGStopLockAttribution(t *testing.T) {
 	}{
 		{"exact", own, []updatePermitObservation{p}, true},
 		{"no_permit", own, nil, false},
-		{"duplicate_pid", own, []updatePermitObservation{p, p}, false},
+		{"duplicate_pid", own, []updatePermitObservation{p, earlier}, true},
 		{"bad_epoch", strings.Replace(own, "\n1\n", "\n0\n", 1), []updatePermitObservation{p}, false},
 		{"bad_port", strings.Replace(own, "\n5432\n", "\n5433\n", 1), []updatePermitObservation{p}, false},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			if updatePGStopOwns(&updatePGStopNode{body: row.body}, row.permits, "/data", "sock", true) != row.want {
+			if updatePGStopOwns(&updatePGStopNode{lines: strings.Split(row.body, "\n")}, row.permits, "/data", "sock", true) != row.want {
 				t.Fatal("socket lock made the wrong attribution")
 			}
 		})
@@ -274,7 +311,7 @@ func TestUpdatePGStopLockAttribution(t *testing.T) {
 }
 
 func TestUpdatePGStopRetainsChangedObjects(t *testing.T) {
-	for _, row := range []string{"hold_lost", "directory_rebound", "file_rebound", "wrong_kind", "symlink", "hard_link"} {
+	for _, row := range []string{"hold_lost", "directory_rebound", "file_rebound", "wrong_kind", "symlink", "hard_link", "empty_record"} {
 		t.Run(row, func(t *testing.T) {
 			f := newUpdateProcessFixture(t)
 			store := f.store
@@ -284,7 +321,14 @@ func TestUpdatePGStopRetainsChangedObjects(t *testing.T) {
 			defer func() { _ = dir.Close() }()
 			const leaf = "postmaster.pid"
 			name := filepath.Join(path, leaf)
-			updateHoldCheck(t, os.WriteFile(name, []byte("old"), 0o600))
+			if row == "empty_record" {
+				updateHoldCheck(t, os.WriteFile(name, nil, 0o600))
+				if node, err := updatePGStopEntry(dir, leaf, unix.S_IFREG); node != nil || err != errUpdatePGForeign {
+					t.Fatal("empty lock file did not return a foreign entry error")
+				}
+				return
+			}
+			updateHoldCheck(t, os.WriteFile(name, []byte("123\n/data\n1\n"), 0o600))
 			if row == "wrong_kind" {
 				if _, err := updatePGStopEntry(dir, leaf, unix.S_IFSOCK); err == nil {
 					t.Fatal("foreign object passed socket observation")

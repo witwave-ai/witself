@@ -76,7 +76,7 @@ func (s updateStore) readStoppedUpdatePostgres(ctx context.Context, scope update
 		node, nodeErr := updatePGStopEntry(socket, updatePGSocketName, unix.S_IFSOCK)
 		if lockErr != nil || nodeErr != nil || !updatePGStopOwns(lock, permits, dataPath, endpoint, true) ||
 			node != nil && lock == nil ||
-			pid != nil && lock != nil && !slices.Equal(strings.SplitN(pid.body, "\n", 4)[:3], strings.SplitN(lock.body, "\n", 4)[:3]) ||
+			pid != nil && lock != nil && !slices.Equal(pid.lines[:3], lock.lines[:3]) ||
 			!s.reapUpdatePGStopEntries(ctx, socket, socketPath, node, lock) {
 			return updateExitUnknown
 		}
@@ -113,9 +113,9 @@ func classifyUpdatePGStop(control string, noPrepared bool) updateExitState {
 }
 
 type updatePGStopNode struct {
-	name string
-	stat unix.Stat_t
-	body string
+	name  string
+	stat  unix.Stat_t
+	lines []string
 }
 
 func updatePGStopEntry(dir *os.File, name string, kind uint32) (*updatePGStopNode, error) {
@@ -140,7 +140,10 @@ func updatePGStopEntry(dir *os.File, name string, kind uint32) (*updatePGStopNod
 		if unix.Fstat(leaf, &st) != nil || st != node.stat || err != nil || int64(n) != st.Size || n == len(body) {
 			return nil, errUpdatePGForeign
 		}
-		node.body = string(body[:n])
+		node.lines = strings.Split(string(body[:n]), "\n")
+		if len(node.lines) < 4 {
+			return nil, errUpdatePGForeign
+		}
 	}
 	return node, nil
 }
@@ -149,22 +152,20 @@ func updatePGStopOwns(node *updatePGStopNode, permits []updatePermitObservation,
 	if node == nil {
 		return true
 	}
-	lines := strings.Split(node.body, "\n")
-	if len(lines) < 4 || lines[1] != data ||
+	lines := node.lines
+	if lines[1] != data ||
 		socket && (len(lines) < 6 || lines[3] != strconv.Itoa(updatePGPort) || lines[4] != updatePGSocketRelative) {
 		return false
 	}
 	if started, err := strconv.ParseInt(lines[2], 10, 64); err != nil || started <= 0 {
 		return false
 	}
-	matches := 0
 	for _, permit := range permits {
-		if permit.Intent.Endpoint == endpoint && lines[0] == strconv.Itoa(permit.Binding.PID) &&
-			confirmUpdateDeparture(permit.Binding.PID) {
-			matches++
+		if permit.Intent.Endpoint == endpoint && lines[0] == strconv.Itoa(permit.Binding.PID) {
+			return true
 		}
 	}
-	return matches == 1
+	return false
 }
 
 func (s updateStore) reapUpdatePGStopEntries(ctx context.Context, dir *os.File, path string, nodes ...*updatePGStopNode) bool {
