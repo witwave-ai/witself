@@ -639,7 +639,8 @@ func (f *updatePGDirectionFixture) writeMoveTicket(t *testing.T) {
 		OldData: f.preparation.Initial.Data, NewData: f.preparation.Data, OldControl: update.Digest(control),
 		OldState: update.MoveSourceDiffers, NewInventory: newInventory,
 		Target: update.ManifestTuple{PostgreSQLVersion: updateTicketVersions[0], ServerVersion: updateTicketVersions[1],
-			WorkerVersion: updateTicketVersions[2], LastVerifiedSchemaVersion: f.plan.SchemaTo.Core}}
+			WorkerVersion: updateTicketVersions[2], LastVerifiedSchemaVersion: f.plan.SchemaTo.Core},
+		Witness: update.Digest([]byte("witness record")), Final: struct{ Attempt, Digest string }{"attempt_aaaaaaaaaaaaaaaa", update.Digest([]byte("final SQL record"))}}
 	if oldInventory != newInventory {
 		ticket.OldState, ticket.OldInventory = update.MoveSourceExact, oldInventory
 	}
