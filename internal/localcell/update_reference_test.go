@@ -953,6 +953,7 @@ func TestUpdateReferenceNameAdmission(t *testing.T) {
 	}
 	t.Run("clean_up_keeps_it", func(t *testing.T) {
 		s := newUpdateStoreFixture(t)
+		seedUpdateReapIdleJournal(t, s)
 		c := updateReferenceTestFixture(s)
 		c.write(t, s)
 		updateHoldCheck(t, s.reapUpdatePreparations(t.Context()))
