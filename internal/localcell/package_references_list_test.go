@@ -77,8 +77,10 @@ golang.org/x/sys/unix.Syscall golang.org/x/sys/unix.Syscall6 golang.org/x/sys/un
 golang.org/x/sys/unix.PidfdOpen golang.org/x/sys/unix.PidfdSendSignal golang.org/x/sys/unix.GetsockoptUcred
 golang.org/x/sys/unix.Kill syscall.Kill golang.org/x/sys/unix.Ppoll
 (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).VerifyEndpoint (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendMigrationGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).ReceiveMigrationAnswer
+(*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).ReceiveAnswer (updateLaunchedProcess).sendUpdateProofGrant
 github.com/witwave-ai/witself/internal/localcell/update/probe.NewLink github.com/witwave-ai/witself/internal/localcell/update/probe.BuildMigrationOrder
 github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink github.com/witwave-ai/witself/internal/localcell/update/probe.Grant (updateLaunchedProcess).verifyUpdateProofPeer
+github.com/witwave-ai/witself/internal/localcell/update/probe.NewSwitchGate github.com/witwave-ai/witself/internal/localcell/update/probe.SwitchGate github.com/witwave-ai/witself/internal/localcell/update/probe.ReadLiveEvidence
 net.Dial net.DialTimeout net.DialUnix (*net.Dialer).Dial (*net.Dialer).DialContext net.Listen net.ListenUnix net.ListenUnixgram net.ListenPacket (*net.ListenConfig).Listen
 net/http.ListenAndServeTLS net/http.ServeTLS (*net/http.Server).ListenAndServeTLS (*net/http.Server).ServeTLS
 golang.org/x/sys/unix.OpenTree golang.org/x/sys/unix.NameToHandleAt golang.org/x/sys/unix.OpenByHandleAt golang.org/x/sys/unix.Syscall9
@@ -187,8 +189,9 @@ updatePermitNextNumber (updateStore).readUpdateFinalSQL updateSQLPrincipals
 (updateStore).checkUpdatePGDeparture (updatePGDeparture).recheckUpdatePGDeparture
 (updatePGDeparture).readUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld
 (updateLaunchedProcess).sendUpdateMigrationGrant (updateLaunchedProcess).waitUpdateNaturalExit (updateStore).observeUpdateMigrationExit
-(updateStore).runUpdateMigrationAttempt (updateStore).checkHeldUpdateProgress (*UpdateHold).takeUpdateMigrationTurn buildUpdateMigrationOrder (updateMigrationLine).receiveUpdateMigrationAnswer (updateMigrationLine).closeUpdateMigrationLine
+(updateStore).runUpdateMigrationAttempt (updateStore).checkHeldUpdateProgress (updateStore).checkHeldUpdatePrefix (updateStore).appendHeldUpdateEvent (*UpdateHold).takeUpdateMigrationTurn buildUpdateMigrationOrder (updateMigrationLine).receiveUpdateMigrationAnswer (updateMigrationLine).closeUpdateMigrationLine
 (updateStore).runUpdateMigration (updateStore).proveUpdateMigrationDeparture (updateStore).waitUpdateMigrationSessions (updateStore).createUpdateProofRole (updateStore).withUpdateProofAdmin
+(updateStore).withUpdateHealth (updateStore).exchangeUpdateHealth (updateStore).readUpdateHealthBinding checkUpdateHealthEndpoint bindUpdateHealthProcesses checkUpdateHealthProcesses updateHealthProgress
 (updateStore).checkUpdateMigrationStart
 compareUpdateMigrationExitLaunches updateMigrationExitExpectations validUpdateExitProofMode updateMigrationExitObservation updateProcessCompletion updateExitMigration updateExitObserve
 (updateStore).departUpdatePostgres (updatePGDeparture).checkUpdatePGDepartureFinal (updatePGDeparture).readUpdatePGDepartureAttempts (updatePGDeparture).readUpdatePGDepartureFinal (updatePGDeparture).finishUpdatePGDeparture updateExitFinalCheck
@@ -211,6 +214,7 @@ github.com/witwave-ai/witself/internal/localcell/update.FundedRecoveryStarts
 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep
 github.com/witwave-ai/witself/internal/localcell/update.DecodeProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidenceKind
 github.com/witwave-ai/witself/internal/localcell/update.MeasureMigration github.com/witwave-ai/witself/internal/localcell/update.MigratedProgress github.com/witwave-ai/witself/internal/localcell/update.MigrationFirstAttemptDeparted
+github.com/witwave-ai/witself/internal/localcell/update.ProgramsProgress github.com/witwave-ai/witself/internal/localcell/update.HealthProgress
 github.com/witwave-ai/witself/internal/localcell/update.CommitProgress github.com/witwave-ai/witself/internal/localcell/update.LandedProgress github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket
 github.com/witwave-ai/witself/internal/store.VerifySyncPrincipalCatalog
 installerOwnerCatalogSQL installerMigratorCatalogSQL installerStartupGrantsSQL installerStartupAccessGrantSQL
@@ -1208,15 +1212,22 @@ update_helper_entry_other.go
 	import context
 update_health_linux.go
 	import bytes context github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os path/filepath time
+	(updateStore).exchangeUpdateHealth (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).ReceiveAnswer (updateLaunchedProcess).sendUpdateProofGrant updateProcessHolds
+	(updateStore).readUpdateHealthBinding (*Cell).readUpdateLog (*Cell).settleUpdateProgress updateTxnScan updateTxnSwitchBinding
+	(updateStore).withUpdateHealth (updateStore).appendHeldUpdateEvent x4 (updateStore).checkHeldUpdateProgress (updateStore).exchangeUpdateHealth x2 (updateStore).readUpdateHealthBinding bindUpdateHealthProcesses checkUpdateHealthEndpoint x2 github.com/witwave-ai/witself/internal/localcell/update.ProgramsProgress github.com/witwave-ai/witself/internal/localcell/update/probe.NewSwitchGate github.com/witwave-ai/witself/internal/localcell/update/probe.SwitchGate openUpdatePGDir updateHealthProgress updateOperation
+	bindUpdateHealthProcesses checkUpdateHealthProcesses
 	buildUpdateHealth github.com/witwave-ai/witself/internal/localcell/update/probe.NewLink
+	updateHealthProgress github.com/witwave-ai/witself/internal/localcell/update.HealthProgress github.com/witwave-ai/witself/internal/localcell/update/probe.ReadLiveEvidence
 	updateHealthRole github.com/witwave-ai/witself/internal/localcell/update/probe.Grant github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink
 update_migrate_linux.go
 	import context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update math os path/filepath reflect slices time
-	(updateStore).runUpdateMigration (updateStore).appendUpdateProgress (updateStore).createUpdateProofRole (updateStore).proveUpdateMigrationDeparture (updateStore).updateEventHeld x4 github.com/witwave-ai/witself/internal/localcell/update.MeasureMigration github.com/witwave-ai/witself/internal/localcell/update.MigratedProgress
+	(updateStore).appendHeldUpdateEvent (updateStore).appendUpdateProgress (updateStore).updateEventHeld github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidenceKind
+	(updateStore).runUpdateMigration (updateStore).appendHeldUpdateEvent (updateStore).createUpdateProofRole (updateStore).proveUpdateMigrationDeparture (updateStore).updateEventHeld x3 github.com/witwave-ai/witself/internal/localcell/update.MeasureMigration github.com/witwave-ai/witself/internal/localcell/update.MigratedProgress
 	(updateStore).proveUpdateMigrationDeparture (updateLaunchedProcess).waitUpdateNaturalExit (updateMigrationLine).closeUpdateMigrationLine (updateStore).observeUpdateMigrationExit (updateStore).readUpdateAttempts (updateStore).runUpdateMigrationAttempt (updateStore).updateEventHeld x4 (updateStore).waitUpdateMigrationSessions github.com/witwave-ai/witself/internal/localcell/update.MigrationFirstAttemptDeparted updateOperation
-	(updateStore).checkHeldUpdateProgress (*Cell).observeUpdateProgress (updateStore).readUpdateEventStart (updateStore).updateEventHeld x2 (updateStore).withUpdateOperation updateTxnScan
+	(updateStore).checkHeldUpdateProgress (updateStore).checkHeldUpdatePrefix (updateStore).readUpdateAttempts (updateStore).updatePrivatePGOrigin updateOperation updatePGPermitRole updateProcessHolds
+	(updateStore).checkHeldUpdatePrefix (*Cell).observeUpdateProgress (updateStore).readUpdateEventStart (updateStore).updateEventHeld x2 (updateStore).withUpdateOperation updateTxnScan
 	(updateStore).checkUpdateMigrationStart updatePGClientConfig updateProcessHolds
-	(updateStore).runUpdateMigrationAttempt (*UpdateHold).takeUpdateMigrationTurn (updateMigrationLine).closeUpdateMigrationLine (updateMigrationLine).receiveUpdateMigrationAnswer (updateLaunchedProcess).sendUpdateMigrationGrant (updateStore).checkHeldUpdateProgress (updateStore).checkUpdateMigrationStart (updateStore).readUpdateAttempts (updateStore).updateEventHeld x2 (updateStore).updatePrivatePGOrigin buildUpdateMigrationOrder openUpdatePGDir updateOperation updatePGPermitRole updateProcessHolds x3
+	(updateStore).runUpdateMigrationAttempt (*UpdateHold).takeUpdateMigrationTurn (updateMigrationLine).closeUpdateMigrationLine (updateMigrationLine).receiveUpdateMigrationAnswer (updateLaunchedProcess).sendUpdateMigrationGrant (updateStore).checkHeldUpdateProgress (updateStore).checkUpdateMigrationStart (updateStore).updateEventHeld x2 buildUpdateMigrationOrder openUpdatePGDir updateOperation updateProcessHolds x3
 update_private_pg_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update maps os reflect slices strconv strings
 	(updateStore).updatePrivatePGOrigin (*Cell).processSurvey (*processSurvey).isUpdatePostgres (*processSurvey).look (updateStore).checkUpdateAttemptPreparation x2 (updateStore).withUpdateOperation compareUpdateExitExpectations isUpdatePGPermitRole x2 os.ReadFile readUpdatePermits updateAttemptExpectations updateOperation updatePGPermitRole updateProcessHolds x2 updateTxnScan

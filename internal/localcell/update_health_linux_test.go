@@ -3,12 +3,16 @@ package localcell
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -16,6 +20,7 @@ import (
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/probe"
+	"github.com/witwave-ai/witself/internal/store"
 	"golang.org/x/sys/unix"
 )
 
@@ -191,6 +196,99 @@ func updateHealthTestFDCount(t *testing.T) int {
 	entries, err := os.ReadDir("/proc/self/fd")
 	updateHoldCheck(t, err)
 	return len(entries)
+}
+
+func TestUpdateHealthBindingFromSettledRecord(t *testing.T) {
+	for _, row := range []struct {
+		name                string
+		head, extra         int
+		event, torn, change bool
+	}{
+		{name: "complete_health", head: 16},
+		{name: "before_health", head: 15},
+		{name: "orphan_health", head: 15, extra: 16},
+		{name: "proposed_health", head: 15, extra: 16, event: true},
+		{name: "past_health", head: 17},
+		{name: "orphan_commit", head: 16, extra: 17},
+		{name: "proposed_commit", head: 16, extra: 17, event: true},
+		{name: "foreign_torn_tail", head: 16, torn: true},
+		{name: "changed_live_byte", head: 16, change: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateEvidenceFixture(t, false)
+			f.appendThrough(t, row.head)
+			before, err := f.observe(t)
+			updateHoldCheck(t, err)
+			if row.extra != 0 {
+				event := f.events[row.extra-1]
+				f.seed(t, event, progressTestLine(event), row.event)
+			}
+			if row.torn {
+				prefix := updateLogContents(t, f.cell.path(repairLog))
+				repairSeed(t, f.cell, prefix+`{"operation":"foreign"`)
+			}
+			if row.change {
+				path := f.path("proof", 16)
+				var proof updateProgressProof
+				_, err := readUpdateProgressRecord(t.Context(), path, &proof)
+				updateHoldCheck(t, err)
+				proof.Body = bytes.Replace(proof.Body, []byte(`"AP8B"`), []byte(`"AP8C"`), 1)
+				if _, ok := update.DecodeProgressEvidence(16, proof.Kind, proof.Body); !ok {
+					t.Fatal("changed live byte made the body invalid before envelope verification")
+				}
+				updateHoldCheck(t, os.WriteFile(path, updateEvidenceTestJSON(t, proof), 0o600))
+			}
+			got, err := f.readUpdateHealthBinding(t.Context(), f.preparation, f.plan, f.events[0].subject)
+			if row.name == "complete_health" {
+				updateHoldCheck(t, err)
+				if !got.ValidHealth() || got != f.referenceBinding(before.progress.entries[15]) {
+					t.Fatal("binding differs from the complete event read from disk")
+				}
+			} else if err == nil || got != (update.Binding{}) {
+				t.Fatal("binding accepted a prefix or proof outside the settled event 16")
+			}
+		})
+	}
+}
+
+func TestUpdateHealthProgressRequiresLiveEvidence(t *testing.T) {
+	_, _, _, sql := updateSQLStoreFixture(t)
+	input := updateHealthTestInput(t)
+	moment := updateHealthTestMoment()
+	proof, err := buildUpdateHealth(input, moment, updateHealthTestLimits(), updateHealthTestEntropy(), nil)
+	updateHoldCheck(t, err)
+	t.Cleanup(proof.closeUpdateHealth)
+	for i, grant := range [...]probe.Grant{proof.server.grant, proof.worker.grant} {
+		binding := grant.Binding
+		candidate := binding.Candidate
+		answer := probe.Answer{Version: probe.Version, Binding: binding, Process: binding.Process,
+			Proof: probe.Proof{Candidate: candidate.Identity, Marker: candidate.Marker, Database: candidate.Database,
+				Role: candidate.Role, SessionRole: candidate.Role, DefaultAccount: candidate.DefaultAccount,
+				Peer: probe.Peer{Network: "unix", Address: probe.AddressFingerprint(updatePGSocketRelative + "/" + updatePGSocketName)},
+				Core: input.schemas.Core, Sync: input.schemas.Sync, PostmasterStart: input.incarnation.Started,
+				BackendPID: int64(100 + i), ReadOnly: true}}
+		if proof.judge.AcceptAnswer(binding.Process.Role, answer, moment) != probe.LiveOK {
+			t.Fatal("fixture answer was refused")
+		}
+	}
+	live := proof.judge.Evidence().Bytes()
+	raw, err := sql.Bytes()
+	updateHoldCheck(t, err)
+	kind, body, err := updateHealthProgress(sql, live)
+	updateHoldCheck(t, err)
+	decoded, ok := update.DecodeProgressEvidence(16, kind, body)
+	if !ok || decoded.Health == nil || !bytes.Equal(decoded.Health.Live, live) || decoded.Health.SQLTarget != update.Digest(raw) {
+		t.Fatal("builder changed the SQL digest or live evidence bytes")
+	}
+	invalid := bytes.Replace(live, []byte(`"installation"`), []byte(`"foreign_name"`), 1)
+	kind, body, err = update.HealthProgress(update.Digest(raw), invalid)
+	updateHoldCheck(t, err)
+	if _, ok := update.DecodeProgressEvidence(16, kind, body); !ok || bytes.Equal(live, invalid) {
+		t.Fatal("fixture does not distinguish outer body form from inner live evidence")
+	}
+	if kind, body, err = updateHealthProgress(sql, invalid); err == nil || kind != "" || body != nil {
+		t.Fatal("builder accepted invalid live evidence in a valid health body")
+	}
 }
 
 func TestBuildUpdateHealthExpiry(t *testing.T) {
@@ -399,4 +497,812 @@ func TestBuildUpdateHealthCloseAfterTransfer(t *testing.T) {
 	if after := updateHealthTestFDCount(t); after != before {
 		t.Fatalf("descriptor count changed after transfer and close: %d -> %d", before, after)
 	}
+}
+
+type updateHealthNativePrograms struct {
+	programs [2]updateHealthProgram
+	images   [2][]byte
+}
+
+func buildUpdateHealthNativePrograms(t *testing.T) updateHealthNativePrograms {
+	t.Helper()
+	if os.Getenv("WITSELF_LOCALCELL_PGBIN") == "" {
+		t.Skip("NOT RUN: no owner-selected PostgreSQL distribution")
+	}
+	out := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "build", "-p=2", "-o", out+string(os.PathSeparator),
+		"./cmd/witself-server", "./cmd/witself-worker")
+	cmd.Dir = "../.."
+	if cmd.Run() != nil {
+		t.Fatal("could not build the two real proving programs")
+	}
+	var programs updateHealthNativePrograms
+	for i, name := range [...]string{"witself-server", "witself-worker"} {
+		image, err := os.ReadFile(filepath.Join(out, name))
+		updateHoldCheck(t, err)
+		programs.images[i] = image
+		programs.programs[i] = updateHealthProgram{path: name, digest: update.Digest(image)}
+	}
+	return programs
+}
+
+type updateHealthNativeFixture struct {
+	updatePGNativeFixture
+	updateProgressFixture
+	input updateHealthRunInput
+}
+
+func newUpdateHealthNativeFixture(t *testing.T, programs updateHealthNativePrograms, head int, needsLogin bool) updateHealthNativeFixture {
+	t.Helper()
+	schemas := update.Schemas{Core: store.SchemaVersion(), Sync: store.SyncSchemaVersion()}
+	pg := newUpdatePGNativeFixture(t, []updatePGRole{updatePGBootstrap, updatePGMigrator, updatePGProof}, schemas)
+	for i, program := range programs.programs {
+		updateHoldCheck(t, os.WriteFile(pg.store.cell.path(program.path), programs.images[i], 0o700))
+	}
+	scope := pg.start.intent.Scope
+	dir := pg.store.cell.path("journal", "updates", scope.Operation)
+	prep, plan, err := pg.store.readUpdatePreparationSet(pg.ctx, dir)
+	updateHoldCheck(t, err)
+	progress := updateProgressFixture{updateStore: pg.store, open: journalUpdateTestOpen(scope.Operation), dir: dir,
+		events: updateTxnFixture(updateTxnEventLimit).progress.entries, preparation: prep}
+	subject := updateTxnSubject{plan.IntentID, updateTxnKey{scope.Installation, scope.Operation, scope.Generation}, prep.updateTxnOwner()}
+	for i := range progress.events {
+		progress.events[i].subject = subject
+		progress.events[i].proof = ""
+	}
+	updateHoldCheck(t, os.WriteFile(pg.store.cell.path("journal", "maintenance.json"), updateMaintenanceBytes(prep.Fence), 0o600))
+	prefix := progress.open
+	for _, event := range progress.events[:11] {
+		line := progressTestLine(event)
+		progress.seed(t, event, line, true)
+		prefix += line
+	}
+	f := updateHealthNativeFixture{updatePGNativeFixture: pg, updateProgressFixture: progress}
+	login := updateMigrationProofLogin{password: "unused-early-health-fixture", expires: time.Now().Add(time.Minute)}
+	if needsLogin {
+		setupUpdateProofNativeSchema(t, pg)
+		login.expires = time.Now().UTC().Add(updateMigrationProofLoginLifetime).Truncate(time.Microsecond)
+		login.password, err = pg.store.createUpdateProofRole(pg.ctx, pg.start, pg.process, pg.inc, login.expires)
+		updateHoldCheck(t, err)
+	}
+	if head == 12 {
+		migrator := f.seedDepartedPermit(t, probe.MigratorRole, programs.programs[0])
+		event := progress.events[11]
+		kind, body, err := update.MigratedProgress(pg.process.Attempt, migrator, []byte("fixture migration answer"))
+		updateHoldCheck(t, err)
+		proof := progressTestProof(event)
+		proof.Kind, proof.Body = kind, body
+		line := progressTestLine(event)
+		progress.seedProof(t, event, line, true, proof)
+		prefix += line
+	}
+	repairSeed(t, pg.store.cell, prefix)
+	seen := settleMigrationAttemptFixture(t, progress, subject)
+	if seen.progress.head.revision != uint64(head) || seen.progress.tail != updateTxnCleanTail {
+		t.Fatal("fixture did not settle the requested head on its native preparation")
+	}
+	f.input = updateHealthRunInput{prep: prep, plan: plan, subject: subject, progress: seen,
+		start: pg.start, postmaster: pg.process, incarnation: pg.inc, login: login,
+		server: programs.programs[0], worker: programs.programs[1]}
+	return f
+}
+
+func (f updateHealthNativeFixture) seedDepartedPermit(t *testing.T, role string, program updateHealthProgram) string {
+	t.Helper()
+	intent := f.process.intent
+	intent.Role, intent.Number = role, 0
+	intent.Program, intent.ProgramDigest = program.path, program.digest
+	// There is at most one seeded record per role.
+	intent.Attempt = "attempt_bbbbbbbbbbbbbbbb"
+	if role == probe.ServerRole {
+		intent.Attempt = "attempt_cccccccccccccccc"
+	}
+	cmd := exec.CommandContext(f.ctx, "/bin/sleep", "10")
+	cmd.Env = []string{}
+	updateHoldCheck(t, cmd.Start())
+	birth, alive, err := processIdentity(cmd.Process.Pid)
+	_ = cmd.Process.Kill()
+	_ = cmd.Wait()
+	if err != nil || !alive {
+		t.Fatal("fixture could not measure the departed launcher")
+	}
+	intent.ParentPID, intent.ParentIdentity = cmd.Process.Pid, birth
+	updateHoldCheck(t, f.store.beginUpdatePermit(f.ctx, intent))
+	body := updateEvidenceTestJSON(t, intent)
+	binding, err := f.store.writeUpdatePermit(f.ctx, intent, updatePermitBinding{
+		Intent: update.Digest(body), PID: cmd.Process.Pid, Identity: birth,
+	})
+	updateHoldCheck(t, err)
+	_, err = f.store.writeUpdatePermit(f.ctx, intent, updatePermitPermission{Binding: binding})
+	updateHoldCheck(t, err)
+	return intent.Attempt
+}
+
+func (f updateHealthNativeFixture) permitFor(t *testing.T, role string) updatePermitObservation {
+	t.Helper()
+	permits, err := readUpdatePermits(f.ctx, f.store.scope.Root, f.start.intent.Scope)
+	updateHoldCheck(t, err)
+	var found updatePermitObservation
+	for _, p := range permits {
+		if p.Intent.Role == role {
+			if found.State != updatePermitNone {
+				t.Fatal("more than one launch record for a role")
+			}
+			found = p
+		}
+	}
+	return found
+}
+
+func (f updateHealthNativeFixture) assertHead(t *testing.T, want int) {
+	t.Helper()
+	log := updateLogObserve(t, f.cell)
+	if len(log.lines) != want || log.tornTail {
+		t.Fatalf("journal has %d complete lines, torn %t, want %d complete lines", len(log.lines), log.tornTail, want)
+	}
+}
+
+func (f updateHealthNativeFixture) assertNoSQL(t *testing.T) {
+	t.Helper()
+	for _, path := range [...]string{filepath.Join(f.dir, updateSQLTargetName), f.path("proof", 16)} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("failed exchange left a SQL record or body 16")
+		}
+	}
+}
+
+func updateHealthNativeLimits() updateHealthLimits {
+	return updateHealthLimits{delivery: 8 * time.Second, hold: 12 * time.Second, exchange: 2 * time.Second}
+}
+
+func updateHealthAssertFDs(ctx context.Context, t *testing.T, want int) {
+	t.Helper()
+	// A launched child has a separate Go waiter that may still be reaping it.
+	for {
+		if got := updateHealthTestFDCount(t); got <= want {
+			if got < want {
+				t.Fatalf("health call closed a borrowed descriptor: got %d, want %d", got, want)
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("health call leaked descriptors: got %d, want %d", updateHealthTestFDCount(t), want)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+func updateHealthAwait(ctx context.Context, t *testing.T, limit time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+		t.Fatal("fixture ended while waiting for a private health deadline")
+	}
+}
+
+func updateHealthNativeRound(t *testing.T, gate *probe.SwitchGate, binding update.Binding, moment probe.LiveMoment,
+	publication update.SwitchMoment, want probe.SwitchNext,
+) {
+	t.Helper()
+	full, final := gate.SwitchProof(moment).SwitchChecks(update.BindingCommitment(binding), publication)
+	if full == nil || final == nil || full() != nil || final() != nil {
+		t.Fatal("live switch round or its last check refused")
+	}
+	if gate.Resolve(moment, probe.SwitchReplaced) != want {
+		t.Fatal("switch did not resolve the completed round")
+	}
+}
+
+func (f updateHealthNativeFixture) assertEvidence(t *testing.T, server, worker updateLaunchedProcess) {
+	t.Helper()
+	seen, err := f.observe(t)
+	updateHoldCheck(t, err)
+	programs := seen.evidence[13].Programs
+	health := seen.evidence[15].Health
+	if programs == nil || health == nil || programs.Server != server.Attempt || programs.Worker != worker.Attempt {
+		t.Fatal("completed events did not name both launched attempts")
+	}
+	sql, err := os.ReadFile(filepath.Join(f.dir, updateSQLTargetName))
+	updateHoldCheck(t, err)
+	if update.Digest(sql) != health.SQLTarget {
+		t.Fatal("event 16 does not digest the exact durable SQL record")
+	}
+	var live struct {
+		Roles [2]struct {
+			Role       string `json:"role"`
+			Attempt    string `json:"attempt"`
+			BackendPID int    `json:"backend_pid"`
+		} `json:"roles"`
+	}
+	updateHoldCheck(t, json.Unmarshal(health.Live, &live))
+	if live.Roles[0].BackendPID == live.Roles[1].BackendPID {
+		t.Fatal("health evidence did not record two different sessions")
+	}
+	for i, role := range live.Roles {
+		launch := [...]updateLaunchedProcess{server, worker}[i]
+		wantRole := [...]string{probe.ServerRole, probe.WorkerRole}[i]
+		record := f.permitFor(t, wantRole)
+		if role.Role != wantRole || role.Attempt != launch.Attempt || record.State != updatePermitPermitted ||
+			record.Intent.Attempt != launch.Attempt || !checkUpdatePGBackend(role.BackendPID, f.process.PID) {
+			t.Fatal("live role disagrees with its permit, launch or PostgreSQL backend")
+		}
+	}
+	for _, index := range [...]int{13, 15} {
+		var proof updateProgressProof
+		_, err := readUpdateProgressRecord(f.ctx, f.path("proof", index), &proof)
+		updateHoldCheck(t, err)
+		if proof.Body != nil {
+			t.Fatal("started event carried a body")
+		}
+	}
+}
+
+func (f updateHealthNativeFixture) assertPrivate(t *testing.T, err error, challenges ...string) {
+	t.Helper()
+	password := f.input.login.password
+	needles := append(challenges, password, base64.StdEncoding.EncodeToString([]byte(password)))
+	check := func(data []byte) {
+		for _, needle := range needles {
+			if needle != "" && bytes.Contains(data, []byte(needle)) {
+				t.Fatal("health operation disclosed private material")
+			}
+		}
+	}
+	if err != nil {
+		check([]byte(err.Error()))
+	}
+	check([]byte(updateLogContents(t, f.cell.path(repairLog))))
+	updateHoldCheck(t, filepath.WalkDir(f.dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() && path == filepath.Dir(f.copyDir) {
+			return filepath.SkipDir
+		}
+		if !entry.Type().IsRegular() {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err == nil {
+			check(data)
+		}
+		return err
+	}))
+}
+
+func TestUpdateHealthNative(t *testing.T) {
+	programs := buildUpdateHealthNativePrograms(t)
+	t.Run("callback", func(t *testing.T) { testUpdateHealthNativeCallback(t, programs) })
+	t.Run("admission", func(t *testing.T) { testUpdateHealthNativeAdmission(t, programs) })
+	t.Run("exchange", func(t *testing.T) { testUpdateHealthNativeExchange(t, programs) })
+	t.Run("deadlines", func(t *testing.T) { testUpdateHealthNativeDeadlines(t, programs) })
+	t.Run("cancel", func(t *testing.T) { testUpdateHealthNativeCancel(t, programs) })
+}
+
+func testUpdateHealthNativeCallback(t *testing.T, programs updateHealthNativePrograms) {
+	t.Helper()
+	for _, name := range []string{"release", "close_only", "callback_error"} {
+		t.Run(name, func(t *testing.T) {
+			f := newUpdateHealthNativeFixture(t, programs, 12, true)
+			limits := updateHealthNativeLimits()
+			wantErr := error(nil)
+			if name == "callback_error" {
+				wantErr = errors.New("callback fixture")
+			}
+			wantCuts := []struct {
+				name string
+				head int
+			}{
+				{"after_13", 13}, {"before_server_launch", 13}, {"before_worker_launch", 13}, {"after_launches", 13},
+				{"before_server_endpoint", 13}, {"before_worker_endpoint", 13}, {"after_14", 14}, {"after_15", 15},
+				{"before_server_grant", 15}, {"before_server_send", 15}, {"before_worker_grant", 15}, {"before_worker_send", 15},
+				{"before_sql", 15}, {"after_16", 16}, {"before_reread", 16},
+			}
+			var used bool
+			var launches [2]updateLaunchedProcess
+			var retained *probe.SwitchGate
+			var binding update.Binding
+			before := updateHealthTestFDCount(t)
+			err := f.store.withUpdateHealth(f.ctx, f.input, limits,
+				func(gate *probe.SwitchGate, record update.Binding, server, worker updateLaunchedProcess) error {
+					if used {
+						t.Fatal("callback called again")
+					}
+					used, launches, retained, binding = true, [2]updateLaunchedProcess{server, worker}, gate, record
+					f.assertHead(t, 16)
+					f.assertEvidence(t, server, worker)
+					if wantErr != nil {
+						return wantErr
+					}
+					updateHealthNativeRound(t, gate, record, probe.BeforeIntent, update.SwitchIntent, probe.SwitchCommit)
+					updateHealthNativeRound(t, gate, record, probe.BeforeCommit, update.SwitchCommit, probe.SwitchForward)
+					if name == "release" {
+						return gate.Release(f.ctx, func(context.Context) error { return nil })
+					}
+					return nil
+				}, func(cut string) {
+					if len(wantCuts) == 0 || wantCuts[0].name != cut {
+						t.Fatalf("unexpected cut %s", cut)
+					}
+					f.assertHead(t, wantCuts[0].head)
+					wantCuts = wantCuts[1:]
+				})
+			if err != wantErr || !used || len(wantCuts) != 0 {
+				t.Fatal("callback or complete cut sequence differed")
+			}
+			var waitErrors error
+			for _, launch := range launches {
+				err := launch.waitUpdateNaturalExit(f.ctx)
+				waitErrors = errors.Join(waitErrors, err)
+				if name == "release" {
+					if err != nil {
+						t.Fatal("released program did not exit successfully")
+					}
+				} else {
+					var exit *exec.ExitError
+					if err != errUpdateProcessNaturalExit || !errors.As(launch.completion.err, &exit) || exit.ExitCode() != 1 {
+						t.Fatal("program did not exit 1 on line closure")
+					}
+				}
+			}
+			f.assertPrivate(t, errors.Join(err, waitErrors), launches[0].proofBinding.Challenge, launches[1].proofBinding.Challenge)
+			if name == "callback_error" {
+				full, _ := retained.SwitchProof(probe.BeforeIntent).SwitchChecks(update.BindingCommitment(binding), update.SwitchIntent)
+				if full == nil || full() == nil {
+					t.Fatal("retained gate proved a round after the callback")
+				}
+			}
+			wait, cancel := context.WithTimeout(f.ctx, limits.exchange*2)
+			defer cancel()
+			updateHealthAssertFDs(wait, t, before)
+			if retry := f.store.withUpdateHealth(f.ctx, f.input, limits, failUpdateHealthCallback(t), failUpdateHealthCut(t)); retry == nil {
+				t.Fatal("completed health operation ran again")
+			} else {
+				f.assertPrivate(t, retry, launches[0].proofBinding.Challenge, launches[1].proofBinding.Challenge)
+			}
+		})
+	}
+	t.Run("changed_proof_before_reread", func(t *testing.T) {
+		f := newUpdateHealthNativeFixture(t, programs, 12, true)
+		limits := updateHealthNativeLimits()
+		before := updateHealthTestFDCount(t)
+		var changed bool
+		err := f.store.withUpdateHealth(f.ctx, f.input, limits, failUpdateHealthCallback(t), func(cut string) {
+			if cut != "before_reread" {
+				return
+			}
+			path := f.path("proof", 16)
+			var proof updateProgressProof
+			_, err := readUpdateProgressRecord(f.ctx, path, &proof)
+			updateHoldCheck(t, err)
+			old, ok := update.DecodeProgressEvidence(16, proof.Kind, proof.Body)
+			if !ok || old.Health == nil {
+				t.Fatal("new event 16 did not have valid body bytes")
+			}
+			live := old.Health.Live
+			member := []byte(`"challenge_sha256":"`)
+			index := bytes.Index(live, member)
+			if index < 0 {
+				t.Fatal("live body did not have the expected challenge digest")
+			}
+			index += len(member)
+			if live[index] == 'A' {
+				live[index] = 'B'
+			} else {
+				live[index] = 'A'
+			}
+			if _, reason := probe.ReadLiveEvidence(live); reason != probe.LiveOK {
+				t.Fatal("changed challenge digest made the live bytes invalid")
+			}
+			proof.Kind, proof.Body, err = update.HealthProgress(old.Health.SQLTarget, live)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, os.WriteFile(path, updateEvidenceTestJSON(t, proof), 0o600))
+			changed = true
+		})
+		if !changed || err == nil {
+			t.Fatal("health run accepted a changed proof on disk")
+		}
+		f.assertHead(t, 16)
+		f.assertPrivate(t, err)
+		wait, cancel := context.WithTimeout(f.ctx, limits.exchange*2)
+		defer cancel()
+		updateHealthAssertFDs(wait, t, before)
+	})
+}
+
+func failUpdateHealthCallback(t *testing.T) func(*probe.SwitchGate, update.Binding, updateLaunchedProcess, updateLaunchedProcess) error {
+	t.Helper()
+	return func(*probe.SwitchGate, update.Binding, updateLaunchedProcess, updateLaunchedProcess) error {
+		t.Fatal("unexpected health callback")
+		return nil
+	}
+}
+
+func failUpdateHealthCut(t *testing.T) func(string) {
+	t.Helper()
+	return func(cut string) { t.Fatalf("unexpected health cut %s", cut) }
+}
+
+func testUpdateHealthNativeAdmission(t *testing.T, programs updateHealthNativePrograms) {
+	t.Helper()
+	for _, row := range []struct {
+		name string
+		head int
+	}{
+		{"head_11", 11}, {"fresh_store", 12}, {"early_server_permit", 12},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateHealthNativeFixture(t, programs, row.head, false)
+			writingStore := f.store
+			switch row.name {
+			case "fresh_store":
+				var err error
+				writingStore, err = newUpdateStore(f.ctx, f.cell, f.hold)
+				updateHoldCheck(t, err)
+				writingStore.installation = f.store.installation
+				writingStore, err = writingStore.underUpdateColdSource(*f.store.cold)
+				updateHoldCheck(t, err)
+			case "early_server_permit":
+				f.seedDepartedPermit(t, probe.ServerRole, f.input.server)
+			}
+			err := writingStore.withUpdateHealth(f.ctx, f.input, updateHealthNativeLimits(), failUpdateHealthCallback(t), failUpdateHealthCut(t))
+			if err == nil {
+				t.Fatal("unauthorized acquisition or prefix published event 13")
+			}
+			f.assertPrivate(t, err)
+			f.assertHead(t, row.head)
+		})
+	}
+}
+
+func (f updateHealthNativeFixture) signal(t *testing.T, role string, signal unix.Signal) func() {
+	t.Helper()
+	permit := f.permitFor(t, role)
+	if permit.State != updatePermitPermitted {
+		t.Fatal("injecting a process failure requires a permitted launch")
+	}
+	pid := permit.Binding.PID
+	fd, err := unix.PidfdOpen(pid, 0)
+	updateHoldCheck(t, err)
+	restore := func() {
+		if fd < 0 {
+			return
+		}
+		if signal == unix.SIGSTOP {
+			_ = unix.PidfdSendSignal(fd, unix.SIGCONT, nil, 0)
+		}
+		_ = unix.Close(fd)
+		fd = -1
+	}
+	t.Cleanup(restore)
+	birth, alive, err := processIdentity(pid)
+	if err != nil || !alive || birth != permit.Binding.Identity {
+		t.Fatal("process no longer matches the permitted birth")
+	}
+	updateHoldCheck(t, unix.PidfdSendSignal(fd, signal, nil, 0))
+	for {
+		if signal == unix.SIGSTOP {
+			status, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/status")
+			updateHoldCheck(t, err)
+			if bytes.Contains(status, []byte("\nState:\tT")) {
+				return restore
+			}
+		} else {
+			fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+			ready, err := unix.Poll(fds, 0)
+			if err != unix.EINTR {
+				updateHoldCheck(t, err)
+			}
+			if ready == 1 {
+				restore()
+				return restore
+			}
+		}
+		updateHealthAwait(f.ctx, t, 5*time.Millisecond)
+	}
+}
+
+func testUpdateHealthNativeExchange(t *testing.T, programs updateHealthNativePrograms) {
+	t.Helper()
+	for _, row := range []struct {
+		name, cut, role string
+		signal          unix.Signal
+		head            int
+		login           bool
+	}{
+		{"server_killed_before_endpoint", "after_launches", probe.ServerRole, unix.SIGKILL, 13, false},
+		{"worker_killed_before_endpoint", "after_launches", probe.WorkerRole, unix.SIGKILL, 13, false},
+		{"server_timeout", "before_server_grant", probe.ServerRole, unix.SIGSTOP, 15, false},
+		{"worker_killed_before_grant", "before_worker_grant", probe.WorkerRole, unix.SIGKILL, 15, true},
+		{"worker_incorrect_digest", "before_worker_launch", "", 0, 13, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateHealthNativeFixture(t, programs, 12, row.login)
+			limits := updateHealthNativeLimits()
+			if row.name == "worker_incorrect_digest" {
+				f.input.worker.digest = update.Digest([]byte("a different worker binary"))
+			}
+			before := updateHealthTestFDCount(t)
+			var injected, deliveryStart time.Time
+			var restore func()
+			var cuts []string
+			err := f.store.withUpdateHealth(f.ctx, f.input, limits, failUpdateHealthCallback(t), func(cut string) {
+				cuts = append(cuts, cut)
+				if cut == "before_server_launch" {
+					deliveryStart = time.Now()
+				}
+				if cut == row.cut {
+					if row.signal != 0 {
+						restore = f.signal(t, row.role, row.signal)
+					}
+					injected = time.Now()
+				}
+			})
+			elapsed := time.Since(injected)
+			if restore != nil {
+				restore()
+			}
+			if err == nil || injected.IsZero() {
+				t.Fatal("exchange did not refuse the injected failure")
+			}
+			f.assertPrivate(t, err)
+			f.assertHead(t, row.head)
+			f.assertNoSQL(t)
+			if slices.Contains(cuts, "before_sql") {
+				t.Fatal("failed exchange reached the SQL action")
+			}
+			if row.name == "server_timeout" {
+				midpoint := limits.exchange + (limits.delivery-limits.exchange)/2
+				if elapsed < limits.exchange || time.Since(deliveryStart) >= midpoint ||
+					!slices.Contains(cuts, "before_server_send") || slices.Contains(cuts, "before_worker_send") {
+					t.Fatal("server did not consume only its exchange window before any worker grant")
+				}
+			}
+			if row.name == "worker_incorrect_digest" && f.permitFor(t, probe.WorkerRole).State != updatePermitPermitted {
+				t.Fatal("incorrect worker digest did not fail after durable permission")
+			}
+			wait, cancel := context.WithTimeout(f.ctx, limits.exchange*2)
+			defer cancel()
+			updateHealthAssertFDs(wait, t, before)
+		})
+	}
+}
+
+func testUpdateHealthNativeDeadlines(t *testing.T, programs updateHealthNativePrograms) {
+	t.Helper()
+	for _, row := range []struct {
+		name, cut             string
+		head                  int
+		workerPermit, hasGate bool
+	}{
+		{"login_expires_first", "after_13", 13, false, false},
+		{"delivery_between_launches", "before_worker_launch", 13, false, false},
+		{"delivery_before_grant", "after_15", 15, true, false},
+		{"gate_uses_hold_deadline", "before_reread", 16, true, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateHealthNativeFixture(t, programs, 12, row.hasGate)
+			limits := updateHealthNativeLimits()
+			if row.name == "login_expires_first" {
+				f.input.login.expires = time.Now().Add(limits.hold / 2)
+			}
+			before := updateHealthTestFDCount(t)
+			var reached bool
+			var proofStart time.Time
+			var seen []string
+			use := failUpdateHealthCallback(t)
+			if row.hasGate {
+				use = func(gate *probe.SwitchGate, binding update.Binding, _, _ updateLaunchedProcess) error {
+					updateHealthAwait(f.ctx, t, time.Until(proofStart.Add(limits.delivery)))
+					updateHealthNativeRound(t, gate, binding, probe.BeforeIntent, update.SwitchIntent, probe.SwitchCommit)
+					updateHealthAwait(f.ctx, t, time.Until(proofStart.Add(limits.hold)))
+					full, _ := gate.SwitchProof(probe.BeforeCommit).SwitchChecks(update.BindingCommitment(binding), update.SwitchCommit)
+					if full == nil || full() == nil {
+						t.Fatal("gate accepted a round after the hold deadline")
+					}
+					return nil
+				}
+			}
+			err := f.store.withUpdateHealth(f.ctx, f.input, limits, use, func(cut string) {
+				seen = append(seen, cut)
+				if cut == "before_server_launch" {
+					proofStart = time.Now()
+				}
+				if cut == row.cut {
+					reached = true
+					if row.name == "delivery_between_launches" || row.name == "delivery_before_grant" {
+						updateHealthAwait(f.ctx, t, time.Until(proofStart.Add(limits.delivery)))
+					}
+				}
+			})
+			if !reached || (err == nil) != row.hasGate {
+				t.Fatal("health deadline did not produce the expected result")
+			}
+			f.assertPrivate(t, err)
+			f.assertHead(t, row.head)
+			if present := f.permitFor(t, probe.WorkerRole).State != updatePermitNone; present != row.workerPermit {
+				t.Fatal("worker permit does not match the delivery deadline")
+			}
+			if row.name == "login_expires_first" && (len(seen) != 1 || f.permitFor(t, probe.ServerRole).State != updatePermitNone) {
+				t.Fatal("short login proceeded past event 13")
+			}
+			if !row.hasGate {
+				if slices.Contains(seen, "before_server_send") {
+					t.Fatal("expired delivery reached the grant send")
+				}
+				f.assertNoSQL(t)
+			}
+			wait, cancel := context.WithTimeout(f.ctx, limits.exchange*2)
+			defer cancel()
+			updateHealthAssertFDs(wait, t, before)
+		})
+	}
+}
+
+func (f updateHealthNativeFixture) abortUnderSameHold(t *testing.T, head int) {
+	t.Helper()
+	prep, plan := f.input.prep, f.input.plan
+	intent := plan.updatePlanIntent(prep)
+	old := intent.handoff.old
+	staged := old
+	staged.revision++
+	staged.rows.target = updateTxnRow{id: intent.handoff.target, state: updateTxnRowStaged}
+	selection := updateTxnSelection{journal: staged, bridge: &updateTxnBridgeEvidence{
+		current: staged, previous: old, old: old, count: uint64(head),
+	}}
+	abort := updateAbortDecision{Operation: prep.OperationID, Generation: prep.Fence.Generation, Events: uint64(head),
+		Selected: plan.SourceGeneration, Revision: staged.revision, Reason: updateAbortFailedStep}
+	if err := f.store.recordUpdateAbort(f.ctx, f.input.subject.key, abort, func() (updateTxnSelection, error) {
+		return selection, nil
+	}); err != nil {
+		t.Fatal("same hold could not record abort after WORK ended")
+	}
+}
+
+func testUpdateHealthNativeCancel(t *testing.T, programs updateHealthNativePrograms) {
+	t.Helper()
+	for _, row := range []struct {
+		cut      string
+		head     int
+		inWriter bool
+	}{
+		{"after_13", 13, false}, {"before_server_launch", 13, false}, {"before_worker_launch", 13, false},
+		{"after_launches", 13, false}, {"before_server_endpoint", 13, false}, {"before_worker_endpoint", 13, false},
+		{"after_14", 14, false}, {"after_15", 15, false},
+		{"before_server_grant", 15, false}, {"before_server_send", 15, false},
+		{"before_worker_grant", 15, false}, {"before_worker_send", 15, false},
+		{"before_sql", 15, false}, {"after_16", 16, false},
+		{"event13_in_progress", 13, true}, {"event14_in_progress", 14, true},
+		{"event15_in_progress", 15, true}, {"event16_in_progress", 16, true},
+	} {
+		t.Run(row.cut, func(t *testing.T) {
+			needLogin := row.cut == "before_worker_grant" || row.cut == "before_worker_send" ||
+				row.cut == "before_sql" || row.head == 16
+			f := newUpdateHealthNativeFixture(t, programs, 12, needLogin)
+			limits := updateHealthNativeLimits()
+			work, cancel := context.WithCancel(f.ctx)
+			defer cancel()
+			var ended, used bool
+			if row.inWriter {
+				original := syncUpdateStoreDirectory
+				defer func() { syncUpdateStoreDirectory = original }()
+				syncUpdateStoreDirectory = func(dir string) error {
+					if !ended && dir == f.dir {
+						if _, err := os.Stat(f.path("proof", row.head)); err == nil {
+							cancel()
+							ended = true
+						}
+					}
+					return original(dir)
+				}
+			}
+			before := updateHealthTestFDCount(t)
+			err := f.store.withUpdateHealth(WithUpdateOperation(work, f.ctx), f.input, limits,
+				func(gate *probe.SwitchGate, binding update.Binding, _, _ updateLaunchedProcess) error {
+					if row.head != 16 || !ended {
+						t.Fatal("callback admitted a canceled prefix before complete health")
+					}
+					used = true
+					updateHealthNativeRound(t, gate, binding, probe.BeforeIntent, update.SwitchIntent, probe.SwitchCommit)
+					return nil
+				}, func(cut string) {
+					if !row.inWriter && cut == row.cut {
+						cancel()
+						ended = true
+					}
+					if ended && row.head < 16 && cut != row.cut &&
+						(strings.HasSuffix(cut, "_send") || cut == "before_sql" || cut == "before_reread") {
+						t.Fatal("WORK cancellation admitted a later effect")
+					}
+				})
+			if !ended || used != (row.head == 16) || (err == nil) != used {
+				t.Fatal("WORK cancellation did not stop at the expected boundary")
+			}
+			f.assertPrivate(t, err)
+			f.assertHead(t, row.head)
+			switch row.cut {
+			case "after_13", "event13_in_progress", "before_server_launch":
+				if f.permitFor(t, probe.ServerRole).State != updatePermitNone {
+					t.Fatal("canceled WORK wrote a server permit")
+				}
+				fallthrough
+			case "before_worker_launch":
+				if f.permitFor(t, probe.WorkerRole).State != updatePermitNone {
+					t.Fatal("canceled WORK wrote a worker permit")
+				}
+			}
+			seen, err := f.observe(t)
+			updateHoldCheck(t, err)
+			if seen.replay != (updateProgressReplay{}) || seen.proposed != (updateTxnEvent{}) {
+				t.Fatal("canceled WORK left an unfinished event or proof")
+			}
+			if row.head < 16 {
+				f.assertNoSQL(t)
+			}
+			wait, stop := context.WithTimeout(f.ctx, limits.exchange*2)
+			defer stop()
+			updateHealthAssertFDs(wait, t, before)
+			if !used {
+				f.abortUnderSameHold(t, row.head)
+			}
+		})
+	}
+	for _, source := range []string{"host", "installation"} {
+		for _, role := range []string{probe.ServerRole, probe.WorkerRole} {
+			t.Run(source+"_lost_before_"+role+"_grant", func(t *testing.T) {
+				testUpdateHealthNativeLostHold(t, programs, source, role)
+			})
+		}
+	}
+}
+
+func testUpdateHealthNativeLostHold(t *testing.T, programs updateHealthNativePrograms, source, role string) {
+	t.Helper()
+	f := newUpdateHealthNativeFixture(t, programs, 12, role == probe.WorkerRole)
+	limits := updateHealthNativeLimits()
+	writingStore := f.store
+	lost := false
+	if source == "host" {
+		cold := *writingStore.cold
+		previous := cold.hostSession
+		cold.hostSession = updateColdTestHost(func(ctx context.Context, root string) error {
+			if lost {
+				return errUpdateColdHold
+			}
+			return previous.RevalidateHostSession(ctx, root)
+		})
+		writingStore.cold = &cold
+	} else {
+		previous := writingStore.installation
+		writingStore.installation = updateStoreTestInstallation(func(ctx context.Context, root string) error {
+			if lost {
+				return errUpdateStoreScope
+			}
+			return previous.RevalidateInstallation(ctx, root)
+		})
+	}
+	before := updateHealthTestFDCount(t)
+	err := writingStore.withUpdateHealth(f.ctx, f.input, limits, failUpdateHealthCallback(t), func(cut string) {
+		if cut == "before_"+role+"_grant" {
+			lost = true
+		}
+		if lost && strings.HasSuffix(cut, "_send") {
+			t.Fatal("grant reached send after loss of hold")
+		}
+	})
+	if err == nil || !lost || updateProcessHolds(f.ctx, f.store) {
+		t.Fatal("lost hold did not close the grant path")
+	}
+	f.assertPrivate(t, err)
+	f.assertHead(t, 15)
+	f.assertNoSQL(t)
+	wait, cancel := context.WithTimeout(f.ctx, limits.exchange*2)
+	defer cancel()
+	updateHealthAssertFDs(wait, t, before)
 }

@@ -818,25 +818,63 @@ func TestUpdateMigrationHeldProgressExactEventCount(t *testing.T) {
 	updateHoldCheck(t, err)
 	subject := f.events[0].subject
 	seen := settleMigrationAttemptFixture(t, f, subject)
-	updateHoldCheck(t, f.checkHeldUpdateProgress(t.Context(), prep, plan, subject, seen, 11))
-	if f.checkHeldUpdateProgress(t.Context(), prep, plan, subject, seen, 12) == nil {
+	updateHoldCheck(t, f.checkHeldUpdatePrefix(t.Context(), prep, plan, subject, seen, 11))
+	if f.checkHeldUpdatePrefix(t.Context(), prep, plan, subject, seen, 12) == nil {
 		t.Fatal("shared held guard treated event 11 as event 12")
 	}
 	updateHoldCheck(t, f.append(t, f.events[11], progressTestLine(f.events[11])))
-	if f.checkHeldUpdateProgress(t.Context(), prep, plan, subject, seen, 11) == nil {
+	if f.checkHeldUpdatePrefix(t.Context(), prep, plan, subject, seen, 11) == nil {
 		t.Fatal("shared held guard accepted a stale settled prefix after event 12")
 	}
 	head12 := settleMigrationAttemptFixture(t, f, subject)
-	updateHoldCheck(t, f.checkHeldUpdateProgress(t.Context(), prep, plan, subject, head12, 12))
+	updateHoldCheck(t, f.checkHeldUpdatePrefix(t.Context(), prep, plan, subject, head12, 12))
 	for _, name := range []string{".pending-" + updateAbortName, ".pending-terminal.json"} {
 		t.Run(name, func(t *testing.T) {
 			pending := filepath.Join(f.dir, name)
 			updateHoldCheck(t, os.WriteFile(pending, []byte("{"), 0o600))
 			t.Cleanup(func() { updateHoldCheck(t, os.Remove(pending)) })
-			if f.checkHeldUpdateProgress(t.Context(), prep, plan, subject, head12, 12) == nil {
+			if f.checkHeldUpdatePrefix(t.Context(), prep, plan, subject, head12, 12) == nil {
 				t.Fatal("shared held guard accepted an uncertain decision")
 			}
 		})
+	}
+}
+
+func TestAppendHeldUpdateEventCanonicalProgress(t *testing.T) {
+	f := newUpdateProgressFixture(t)
+	for _, event := range f.events[:11] {
+		updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+	}
+	head := f.events[10].link
+	subject := f.events[10].subject
+	for _, expected := range f.events[11:16] {
+		number := expected.link.revision
+		kind, body := progressTestBody(number)
+		suppliedKind := kind
+		if body == nil {
+			suppliedKind = ""
+		}
+		previous := head
+		updateHoldCheck(t, f.appendHeldUpdateEvent(t.Context(), subject, &head, expected.state, expected.kind, suppliedKind, body))
+		log, err := f.cell.readUpdateLog(t.Context())
+		updateHoldCheck(t, err)
+		seen, err := f.cell.observeUpdateProgress(t.Context(), log, subject)
+		updateHoldCheck(t, err)
+		event := seen.progress.entries[number-1]
+		if head != event.link || event.link.revision != number || event.link.id == expected.link.id ||
+			event.previous != previous || event.state != expected.state || event.kind != expected.kind {
+			t.Fatalf("event %d did not extend the preceding event with a fresh identity", number)
+		}
+		var proof updateProgressProof
+		_, err = readUpdateProgressRecord(t.Context(), f.path("proof", int(number)), &proof)
+		updateHoldCheck(t, err)
+		if proof.Kind != kind || !bytes.Equal(proof.Body, body) || (body == nil && proof.Body != nil) {
+			t.Fatalf("event %d did not carry the supplied evidence", number)
+		}
+		line := log.lines[number-1]
+		if !strings.HasSuffix(line, "\n") || strings.ContainsRune(line, '\r') || !strings.HasSuffix(strings.TrimSuffix(line, "\n"), `Z"}`) {
+			t.Fatalf("event %d did not have a UTC line ending in one LF", number)
+		}
 	}
 }
 

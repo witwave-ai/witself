@@ -74,17 +74,8 @@ func (s updateStore) runUpdateMigration(ctx context.Context, input updateMigrati
 	if err != nil {
 		return updateMigrationProofLogin{}, errUpdateProgress
 	}
-	identity, err := id.New("event")
-	if err != nil {
-		return updateMigrationProofLogin{}, errUpdateProgress
-	}
-	event := updateTxnEvent{version: updateTxnVersion, subject: input.subject, previous: input.progress.progress.head,
-		link: updateTxnLink{id: identity, revision: 12}, state: updateMigrating, kind: updateTxnCompleted}
-	line, err := json.Marshal(updateJournalEntry{Operation: "update", Step: string(updateMigrating), State: "done", At: time.Now().UTC()})
-	if err != nil || !s.updateEventHeld(ctx) {
-		return updateMigrationProofLogin{}, errUpdateProgress
-	}
-	if err := s.appendUpdateProgress(ctx, event, string(line)+"\n", kind, body, updateFenceAcknowledgment{}); err != nil {
+	head := input.progress.progress.head
+	if err := s.appendHeldUpdateEvent(ctx, input.subject, &head, updateMigrating, updateTxnCompleted, kind, body); err != nil {
 		return updateMigrationProofLogin{}, err
 	}
 	return updateMigrationProofLogin{password: password, expires: expires}, nil
@@ -119,7 +110,54 @@ func (s updateStore) proveUpdateMigrationDeparture(ctx context.Context, input up
 	return attempt, update.MigrationFirstAttemptDeparted, nil
 }
 
+func (s updateStore) appendHeldUpdateEvent(ctx context.Context, subject updateTxnSubject, head *updateTxnLink,
+	state updateState, eventKind updateTxnEventKind, proofKind string, body []byte) error {
+	identity, err := id.New("event")
+	if err != nil {
+		return errUpdateProgress
+	}
+	event := updateTxnEvent{version: updateTxnVersion, subject: subject, previous: *head,
+		link: updateTxnLink{id: identity, revision: head.revision + 1}, state: state, kind: eventKind}
+	if proofKind == "" {
+		proofKind = update.ProgressEvidenceKind(int(event.link.revision))
+	}
+	lineState := "started"
+	if eventKind == updateTxnCompleted {
+		lineState = "done"
+	}
+	line, err := json.Marshal(updateJournalEntry{Operation: "update", Step: string(state), State: lineState, At: time.Now().UTC()})
+	if err != nil || !s.updateEventHeld(ctx) {
+		return errUpdateProgress
+	}
+	if err := s.appendUpdateProgress(ctx, event, string(line)+"\n", proofKind, body, updateFenceAcknowledgment{}); err != nil {
+		return err
+	}
+	*head = event.link
+	return nil
+}
+
 func (s updateStore) checkHeldUpdateProgress(ctx context.Context, prep updatePreparation, plan updatePlan,
+	subject updateTxnSubject, seen updateProgressObservation, number uint64, start updatePGStart, original updateLaunchedProcess) (updateAttemptFacts, error) {
+	if err := s.checkHeldUpdatePrefix(ctx, prep, plan, subject, seen, number); err != nil {
+		return updateAttemptFacts{}, err
+	}
+	operation := updateOperation(ctx)
+	facts, err := s.readUpdateAttempts(operation, subject, seen, false)
+	if err != nil {
+		return updateAttemptFacts{}, err
+	}
+	origin, permit := s.updatePrivatePGOrigin(operation, subject, seen, facts, &original)
+	intent := permit.Intent
+	if origin != update.NextExact || permit.State != updatePermitPermitted || intent.Role != updatePGPermitRole(false) ||
+		intent != original.intent || intent.Scope != start.intent.Scope || intent.Attempt != start.intent.Attempt ||
+		intent.Boot != start.intent.Boot || intent.Program != start.intent.Program || intent.ProgramDigest != start.intent.ProgramDigest ||
+		start.inventory.system != prep.SourceSystem || !updateProcessHolds(ctx, s) {
+		return updateAttemptFacts{}, errUpdateMigration
+	}
+	return facts, nil
+}
+
+func (s updateStore) checkHeldUpdatePrefix(ctx context.Context, prep updatePreparation, plan updatePlan,
 	subject updateTxnSubject, seen updateProgressObservation, number uint64) error {
 	if !s.updateEventHeld(ctx) || s.hold.starting || prep.Initial.Scope != s.scope ||
 		s.issued != prep.Initial.Counter || s.operation != prep.OperationID ||
@@ -170,10 +208,7 @@ func (s updateStore) runUpdateMigrationAttempt(ctx context.Context, input update
 		return updateMigrationAttempt{}, err
 	}
 	operation := updateOperation(ctx)
-	if err := s.checkHeldUpdateProgress(operation, input.prep, input.plan, input.subject, input.progress, 11); err != nil {
-		return updateMigrationAttempt{}, err
-	}
-	facts, err := s.readUpdateAttempts(operation, input.subject, input.progress, false)
+	facts, err := s.checkHeldUpdateProgress(operation, input.prep, input.plan, input.subject, input.progress, 11, input.start, input.postmaster)
 	if err != nil {
 		return updateMigrationAttempt{}, err
 	}
@@ -183,12 +218,8 @@ func (s updateStore) runUpdateMigrationAttempt(ctx context.Context, input update
 		}
 	}
 	original, start, inc := input.postmaster, input.start, input.incarnation
-	origin, permit := s.updatePrivatePGOrigin(operation, input.subject, input.progress, facts, &original)
-	intent := permit.Intent
-	if origin != update.NextExact || permit.State != updatePermitPermitted || intent.Role != updatePGPermitRole(false) ||
-		intent != original.intent || intent.Scope != start.intent.Scope || intent.Attempt != start.intent.Attempt ||
-		intent.Boot != start.intent.Boot || intent.Program != start.intent.Program || intent.ProgramDigest != start.intent.ProgramDigest ||
-		start.inventory.system != input.prep.SourceSystem || !slices.Contains(start.roles, updatePGMigrator) ||
+	intent := facts.lastPG.Intent
+	if !slices.Contains(start.roles, updatePGMigrator) ||
 		!input.checkUpdateMigrationPair() || !updateProcessHolds(ctx, s) || !s.hold.takeUpdateMigrationTurn() {
 		return updateMigrationAttempt{}, errUpdateMigration
 	}

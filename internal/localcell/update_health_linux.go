@@ -88,6 +88,10 @@ func prepareUpdateHealth(input updateHealthInput, moment time.Time) (*updateHeal
 	var _ [(updateHealthDelivery-updateHealthExchange)/time.Second - 1]struct{}
 	var _ [(updateHealthHold-updateHealthDelivery)/time.Second - 1]struct{}
 	limits := updateHealthLimits{delivery: updateHealthDelivery, hold: updateHealthHold, exchange: updateHealthExchange}
+	return prepareUpdateHealthAtLimits(input, moment, limits)
+}
+
+func prepareUpdateHealthAtLimits(input updateHealthInput, moment time.Time, limits updateHealthLimits) (*updateHealthProof, error) {
 	if moment.Add(limits.hold).After(input.expiry.Truncate(time.Microsecond)) {
 		return nil, errUpdateHealth
 	}
@@ -165,4 +169,186 @@ func buildUpdateHealth(input updateHealthInput, moment time.Time, limits updateH
 		role.env, role.proof.candidate, role.proof.challenge = environment, candidate, role.grant.Binding.Challenge
 	}
 	return proof, nil
+}
+
+type updateHealthRunInput struct {
+	prep           updatePreparation
+	plan           updatePlan
+	subject        updateTxnSubject
+	progress       updateProgressObservation
+	start          updatePGStart
+	postmaster     updateLaunchedProcess
+	incarnation    updatePGIncarnation
+	login          updateMigrationProofLogin
+	server, worker updateHealthProgram
+}
+
+// withUpdateHealth lends the gate and both launches for the lifetime of use.
+func (s updateStore) withUpdateHealth(ctx context.Context, input updateHealthRunInput, limits updateHealthLimits,
+	use func(*probe.SwitchGate, update.Binding, updateLaunchedProcess, updateLaunchedProcess) error, cut func(string)) error {
+	_, err := s.checkHeldUpdateProgress(ctx, input.prep, input.plan, input.subject, input.progress, 12, input.start, input.postmaster)
+	if err != nil {
+		return err
+	}
+	head := input.progress.progress.head
+	if err := s.appendHeldUpdateEvent(ctx, input.subject, &head, updateActivated, updateTxnStarted, "", nil); err != nil {
+		return err
+	}
+	step := func(name string) {
+		if cut != nil {
+			cut(name)
+		}
+	}
+	step("after_13")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	socket, err := openUpdatePGDir(int(s.hold.directories[0].Fd()), input.postmaster.intent.Endpoint)
+	if err != nil {
+		return errUpdateHealth
+	}
+	defer func() { _ = socket.Close() }()
+	endpoint := filepath.Join(s.scope.Root, input.postmaster.intent.Endpoint)
+	proof, err := prepareUpdateHealthAtLimits(updateHealthInput{
+		start: input.start, postmaster: input.postmaster, incarnation: input.incarnation, socket: socket,
+		root: s.scope.Root, endpoint: endpoint, password: input.login.password, expiry: input.login.expires,
+		server: input.server, worker: input.worker, account: input.plan.Account, schemas: input.plan.SchemaTo,
+	}, time.Now(), limits)
+	if err != nil {
+		return err
+	}
+	defer proof.closeUpdateHealth()
+	deliveryCtx, cancelDelivery := context.WithDeadline(ctx, proof.delivery)
+	defer cancelDelivery()
+	step("before_server_launch")
+	server, err := launchUpdateProcess(deliveryCtx, s, proof.server.intent, proof.server.argv, proof.server.env, &proof.server.proof, nil)
+	defer func() { _ = server.Handle.Close() }()
+	if err != nil {
+		return err
+	}
+	step("before_worker_launch")
+	worker, err := launchUpdateProcess(deliveryCtx, s, proof.worker.intent, proof.worker.argv, proof.worker.env, &proof.worker.proof, nil)
+	defer func() { _ = worker.Handle.Close() }()
+	if err != nil {
+		return err
+	}
+	step("after_launches")
+	step("before_server_endpoint")
+	if err := checkUpdateHealthEndpoint(deliveryCtx, limits.exchange, server, proof.server); err != nil {
+		return err
+	}
+	step("before_worker_endpoint")
+	if err := checkUpdateHealthEndpoint(deliveryCtx, limits.exchange, worker, proof.worker); err != nil {
+		return err
+	}
+	kind, body, err := update.ProgramsProgress(server.Attempt, worker.Attempt)
+	if err != nil {
+		return errUpdateProgress
+	}
+	if err := s.appendHeldUpdateEvent(deliveryCtx, input.subject, &head, updateActivated, updateTxnCompleted, kind, body); err != nil {
+		return err
+	}
+	step("after_14")
+	if err := s.appendHeldUpdateEvent(deliveryCtx, input.subject, &head, updateHealthVerified, updateTxnStarted, "", nil); err != nil {
+		return err
+	}
+	step("after_15")
+	if err := s.exchangeUpdateHealth(deliveryCtx, limits.exchange, proof, server, proof.server, step); err != nil {
+		return err
+	}
+	if err := s.exchangeUpdateHealth(deliveryCtx, limits.exchange, proof, worker, proof.worker, step); err != nil {
+		return err
+	}
+	holdCtx, cancelHold := context.WithDeadline(ctx, proof.hold)
+	defer cancelHold()
+	step("before_sql")
+	sqlCtx, cancelSQL := context.WithTimeout(holdCtx, s.cell.cfg.Timeout)
+	sql, err := s.recordUpdateSQL(sqlCtx, input.start, input.postmaster, input.incarnation, false, nil)
+	cancelSQL()
+	if err != nil {
+		return err
+	}
+	kind, body, err = updateHealthProgress(sql, proof.judge.Evidence().Bytes())
+	if err != nil {
+		return err
+	}
+	if err := s.appendHeldUpdateEvent(holdCtx, input.subject, &head, updateHealthVerified, updateTxnCompleted, kind, body); err != nil {
+		return err
+	}
+	step("after_16")
+	gateCtx, cancelGate := context.WithDeadline(updateOperation(ctx), proof.hold)
+	defer cancelGate()
+	step("before_reread")
+	binding, err := s.readUpdateHealthBinding(gateCtx, input.prep, input.plan, input.subject)
+	if err != nil {
+		return err
+	}
+	data := s.cell.path("journal", "updates", input.prep.OperationID, "copy", "pg")
+	gate, err := probe.NewSwitchGate(gateCtx, proof.judge, binding, proof.server.line, proof.worker.line,
+		[3]*os.File{server.Handle, worker.Handle, input.postmaster.Handle},
+		bindUpdateHealthProcesses(server, worker, input.postmaster, input.incarnation, socket, endpoint, data))
+	if err != nil {
+		return err
+	}
+	return use(gate, binding, server, worker)
+}
+
+func checkUpdateHealthEndpoint(ctx context.Context, limit time.Duration, process updateLaunchedProcess, role updateHealthRole) error {
+	exchangeCtx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	return process.checkUpdateProofEndpoint(exchangeCtx, role.line, role.grant.Binding)
+}
+
+func (s updateStore) exchangeUpdateHealth(ctx context.Context, limit time.Duration, proof *updateHealthProof,
+	process updateLaunchedProcess, role updateHealthRole, step func(string)) error {
+	step("before_" + role.intent.Role + "_grant")
+	exchangeCtx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	if !updateProcessHolds(exchangeCtx, s) {
+		return errUpdateHealth
+	}
+	step("before_" + role.intent.Role + "_send")
+	if err := process.sendUpdateProofGrant(exchangeCtx, role.line, role.grant); err != nil {
+		return err
+	}
+	answer, err := role.line.ReceiveAnswer(exchangeCtx)
+	if err != nil || proof.judge.AcceptAnswer(role.intent.Role, answer, time.Now()) != probe.LiveOK {
+		return errUpdateHealth
+	}
+	return nil
+}
+
+func updateHealthProgress(sql update.SQLEvidence, live []byte) (string, []byte, error) {
+	if _, reason := probe.ReadLiveEvidence(live); reason != probe.LiveOK {
+		return "", nil, errUpdateHealth
+	}
+	raw, err := sql.Bytes()
+	if err != nil {
+		return "", nil, errUpdateHealth
+	}
+	return update.HealthProgress(update.Digest(raw), live)
+}
+
+func (s updateStore) readUpdateHealthBinding(ctx context.Context, prep updatePreparation, plan updatePlan,
+	subject updateTxnSubject) (binding update.Binding, err error) {
+	log, err := s.cell.readUpdateLog(ctx)
+	if err != nil {
+		return binding, err
+	}
+	seen, _, err := s.cell.settleUpdateProgress(ctx, s.hold, log, subject, &s)
+	if err != nil {
+		return binding, err
+	}
+	scan, ok := updateTxnScan(subject, seen.progress)
+	if !ok || scan.head.revision != 16 || seen.proposed != (updateTxnEvent{}) || seen.replay != (updateProgressReplay{}) {
+		return binding, errUpdateProgress
+	}
+	return updateTxnSwitchBinding(plan.updatePlanIntent(prep), scan), nil
+}
+
+func bindUpdateHealthProcesses(server, worker, postmaster updateLaunchedProcess, inc updatePGIncarnation,
+	socket *os.File, endpoint, data string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		return checkUpdateHealthProcesses(ctx, server, worker, postmaster, inc, socket, endpoint, data)
+	}
 }

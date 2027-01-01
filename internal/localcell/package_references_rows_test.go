@@ -122,6 +122,14 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_selector.go:ordinaryBinding:github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment"}},
 	{"update_switch_binding_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nvar ordinarySwitchBinding = updateTxnSwitchBinding\n"}},
 		[]string{"ref:update_selector.go:ordinarySwitchBinding:updateTxnSwitchBinding"}},
+	{"update_health_programs_builder_bypass", [][4]string{{updateHealthFile, "replace", "update.ProgramsProgress(server.Attempt, worker.Attempt)", "string(\"\"), []byte(nil), error(nil)"}},
+		[]string{"ref:update_health_linux.go:" + updateHealthOwner + ":" + updateNextImport + ".ProgramsProgress"}},
+	{"update_health_evidence_builder_bypass", [][4]string{{updateHealthFile, "replace", "return update.HealthProgress(update.Digest(raw), live)", "_ = raw\n\treturn \"\", nil, nil"}},
+		[]string{"ref:update_health_linux.go:updateHealthProgress:" + updateNextImport + ".HealthProgress"}},
+	{"update_health_binding_builder_bypass", [][4]string{{updateHealthFile, "replace", "return updateTxnSwitchBinding(plan.updatePlanIntent(prep), scan), nil", "return binding, nil"}},
+		[]string{"ref:update_health_linux.go:(updateStore).readUpdateHealthBinding:updateTxnSwitchBinding"}},
+	{"update_health_saved_grant_method", [][4]string{{updateHealthFile, "append", "", "\nvar savedProofGrant = (updateLaunchedProcess).sendUpdateProofGrant\n"}},
+		[]string{"ref:update_health_linux.go:savedProofGrant:(updateLaunchedProcess).sendUpdateProofGrant"}},
 	{"update_progress_writer_validator_bypass", [][4]string{{"update_progress.go", "replace", "validateUpdateProgressProof(envelope, event, int(revision), seen.preparation.StopEpoch)", "(updateProgressEvidence{}), true"}},
 		[]string{"ref:update_progress.go:(updateStore).appendUpdateProgress:validateUpdateProgressProof"}},
 	{"update_progress_orphan_validator_bypass", [][4]string{{"update_progress.go", "replace", "if _, ok := validateUpdateProgressProof(proof, proofScope, i+1, prep.StopEpoch);", "if _, ok := (updateProgressEvidence{}), true;"}},
@@ -623,7 +631,7 @@ func updateNextMarkReference(path, owner, name string) bool {
 }
 
 func updateNextPrivatePGReference(path, owner, name string) bool {
-	if path == updateMigrationAttemptPath && owner == updateMigrationAttemptOwner {
+	if path == updateMigrationAttemptPath && owner == "(updateStore).checkHeldUpdateProgress" {
 		return name == "NextExact"
 	}
 	if path != "internal/localcell/"+updatePrivatePGOriginFile || owner != updatePrivatePGOriginOwner {
@@ -693,9 +701,9 @@ func TestUpdatePrivatePGNextReferenceFixtures(t *testing.T) {
 		{file, updatePrivatePGOriginOwner, "NextPending", false},
 		{file, updatePrivatePGOriginOwner, "NextFacts", false},
 		{file, "(*updateStore).updatePrivatePGOrigin", "NextProof", false},
-		{updateMigrationAttemptPath, updateMigrationAttemptOwner, "NextExact", true},
-		{updateMigrationAttemptPath, updateMigrationAttemptOwner, "NextAbsent", false},
-		{updateMigrationAttemptPath, "(updateStore).checkHeldUpdateProgress", "NextExact", false},
+		{updateMigrationAttemptPath, "(updateStore).checkHeldUpdateProgress", "NextExact", true},
+		{updateMigrationAttemptPath, "(updateStore).checkHeldUpdateProgress", "NextAbsent", false},
+		{updateMigrationAttemptPath, updateMigrationAttemptOwner, "NextExact", false},
 		{file, "(updateStore).otherOrigin", "NextExact", false},
 		{"internal/localcell/update_permit.go", updatePrivatePGOriginOwner, "NextProof", false},
 	} {
@@ -2041,13 +2049,16 @@ const (
 	updateProbeLauncher     = "internal/localcell/update_process_linux.go"
 	updateProbeGrantSender  = "(updateLaunchedProcess).sendUpdateProofGrant"
 	updateProbeEndpoint     = "(updateLaunchedProcess).checkUpdateProofEndpoint"
-	updateProbeHealth       = "internal/localcell/update_health_linux.go"
+	updateProbeHealth       = "internal/localcell/" + updateHealthFile
 	updateMigrationSender   = "(updateLaunchedProcess).sendUpdateMigrationGrant"
 	updateMigrationBuilder  = "buildUpdateMigrationOrder"
 	updateMigrationReceiver = "(updateMigrationLine).receiveUpdateMigrationAnswer"
 )
 
 const (
+	updateHealthFile              = "update_health_linux.go"
+	updateHealthOwner             = "(updateStore).withUpdateHealth"
+	updateHealthExchangeOwner     = "(updateStore).exchangeUpdateHealth"
 	updateMigrationAttemptFile    = "update_migrate_linux.go"
 	updateMigrationAttemptPath    = "internal/localcell/" + updateMigrationAttemptFile
 	updateMigrationAttemptOwner   = "(updateStore).runUpdateMigrationAttempt"
@@ -2333,11 +2344,11 @@ func checkUpdateSwitchHandleReferences(report func(string, ...any), fset *token.
 func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token.FileSet, path, owner string, declaration ast.Node) {
 	direct := map[*ast.SelectorExpr]bool{}
 	calls := map[string]int{}
-	once := func(expression *ast.SelectorExpr) {
+	once := func(expression *ast.SelectorExpr, exchange string) {
 		name := expression.Sel.Name
 		calls[name]++
 		if calls[name] > 1 {
-			report("%s: private migration exchange calls %s more than once", fset.PositionFor(expression.Pos(), false), name)
+			report("%s: private %s calls %s more than once", fset.PositionFor(expression.Pos(), false), exchange, name)
 		}
 	}
 	ast.Inspect(declaration, func(node ast.Node) bool {
@@ -2358,8 +2369,10 @@ func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token
 			if member == "SendMigrationGrant" {
 				sender = updateMigrationSender
 			}
-			if path != updateProbeLauncher || owner != sender || !named || id.Name != "line" {
+			if path != updateProbeLauncher || owner != sender || !named || id.Name != "line" || member == "SendGrant" && !direct[expression] {
 				report("%s: private proof grant sent outside its launch verifier", fset.PositionFor(expression.Pos(), false))
+			} else if member == "SendGrant" {
+				once(expression, "health exchange")
 			}
 			return true
 		}
@@ -2374,7 +2387,16 @@ func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token
 				admissionNodeText(expression.X) != "l.line" || !direct[expression] {
 				report("%s: private migration answer received outside its launch exchange", fset.PositionFor(expression.Pos(), false))
 			} else {
-				once(expression)
+				once(expression, "migration exchange")
+			}
+			return true
+		}
+		if member == "ReceiveAnswer" {
+			if path != updateProbeHealth || owner != updateHealthExchangeOwner ||
+				admissionNodeText(expression.X) != "role.line" || !direct[expression] {
+				report("%s: private health answer received outside its launch exchange", fset.PositionFor(expression.Pos(), false))
+			} else {
+				once(expression, "health exchange")
 			}
 			return true
 		}
@@ -2399,7 +2421,7 @@ func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token
 				allowed = member == "ProgramConnection" || member == "Grant" || member == "Candidate" || member == "Marker"
 				if (member == "NewLink" || member == "BuildMigrationOrder") && direct[expression] {
 					allowed = true
-					once(expression)
+					once(expression, "migration exchange")
 				}
 			case "updateMigrationExchange":
 				allowed = member == "Grant"
@@ -2410,6 +2432,20 @@ func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token
 			}
 		case updateProbeHealth:
 			switch owner {
+			case updateHealthOwner:
+				allowed = member == "SwitchGate"
+				if member == "NewSwitchGate" && direct[expression] {
+					allowed = true
+					once(expression, "health operation")
+				}
+			case updateHealthExchangeOwner:
+				allowed = member == "LiveOK"
+			case "updateHealthProgress":
+				allowed = member == "LiveOK"
+				if member == "ReadLiveEvidence" && direct[expression] {
+					allowed = true
+					once(expression, "health evidence")
+				}
 			case "updateHealthProof":
 				allowed = member == "LiveJudge"
 			case "updateHealthRole":
@@ -2574,14 +2610,28 @@ func TestUpdateHoldProbeReferenceFixtures(t *testing.T) {
 		{"entry_order_writer", updateProbeWorkerEntry, forward + "var launch = probe.BuildProgramOrder\n", "private proof member BuildProgramOrder outside its role's restricted entry"},
 		{"caller_import", "cmd/witself/main.go", "var _ probe.Sample\n", "private update probe import outside its restricted entry"},
 		{"launcher_binding", updateProbeLauncher, "type updateLaunchedProcess struct { binding probe.Binding }\n", ""},
-		{"launcher_grant", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateProofGrant(line *probe.UpdateLink, grant probe.Grant) { _ = line.SendGrant }\n", ""},
+		{"launcher_grant", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateProofGrant(line *probe.UpdateLink, grant probe.Grant) { _ = line.SendGrant(ctx, grant, verify) }\n", ""},
+		{"launcher_grant_value", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateProofGrant(line *probe.UpdateLink) { _ = line.SendGrant }\n", "private proof grant sent outside its launch verifier"},
+		{"launcher_extra_grant", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateProofGrant() { line.SendGrant(ctx, grant, verify); line.SendGrant(ctx, grant, verify) }\n", "private health exchange calls SendGrant more than once"},
 		{"launcher_endpoint", updateProbeLauncher, "func (updateLaunchedProcess) checkUpdateProofEndpoint(line *probe.UpdateLink, binding probe.Binding) { _ = line.VerifyEndpoint }\n", ""},
 		{"launcher_other_endpoint", updateProbeLauncher, "func (updateLaunchedProcess) checkUpdateProofEndpoint(other *probe.UpdateLink) { _ = other.VerifyEndpoint }\n", "private proof endpoint checked outside its launch verifier"},
 		{"service_endpoint", "internal/localcell/service.go", "func checkNormally(line otherLink) { _ = line.VerifyEndpoint }\n", "private proof endpoint checked outside its launch verifier"},
 		{"health_builder", updateProbeHealth, "func buildUpdateHealth() { _ = probe.NewLiveJudge }\n", ""},
 		{"health_role_builder", updateProbeHealth, "func buildUpdateHealth() { _, _ = probe.NewLink, probe.BuildProgramOrder }\n", ""},
 		{"health_second_judge", updateProbeHealth, "func buildElsewhere() { _ = probe.NewLiveJudge }\n", "private proof member NewLiveJudge outside its health proof builder"},
-		{"health_grant", updateProbeHealth, "func buildUpdateHealth(line otherLink) { _ = line.SendGrant }\n", "private proof grant sent outside its launch verifier"},
+		{"health_grant", updateProbeHealth, "func buildUpdateHealth(line otherLink) { line.SendGrant(ctx, grant, verify) }\n", "private proof grant sent outside its launch verifier"},
+		{"health_answer", updateProbeHealth, "func (updateStore) exchangeUpdateHealth() { role.line.ReceiveAnswer(ctx) }\n", ""},
+		{"health_extra_answer", updateProbeHealth, "func (updateStore) exchangeUpdateHealth() { role.line.ReceiveAnswer(ctx); role.line.ReceiveAnswer(ctx) }\n", "private health exchange calls ReceiveAnswer more than once"},
+		{"health_answer_other_owner", updateProbeHealth, "func receiveElsewhere() { role.line.ReceiveAnswer(ctx) }\n", "private health answer received outside its launch exchange"},
+		{"health_answer_value", updateProbeHealth, "func (updateStore) exchangeUpdateHealth() { _ = role.line.ReceiveAnswer }\n", "private health answer received outside its launch exchange"},
+		{"health_gate", updateProbeHealth, "func (updateStore) withUpdateHealth(use func(*probe.SwitchGate)) { probe.NewSwitchGate() }\n", ""},
+		{"health_extra_gate", updateProbeHealth, "func (updateStore) withUpdateHealth() { probe.NewSwitchGate(); probe.NewSwitchGate() }\n", "private health operation calls NewSwitchGate more than once"},
+		{"health_gate_value", updateProbeHealth, "func (updateStore) withUpdateHealth() { _ = probe.NewSwitchGate }\n", "private proof member NewSwitchGate outside its health proof builder"},
+		{"health_gate_other_owner", updateProbeHealth, "func gateElsewhere() { probe.NewSwitchGate() }\n", "private proof member NewSwitchGate outside its health proof builder"},
+		{"health_gate_type_other_owner", updateProbeHealth, "func saveElsewhere(*probe.SwitchGate) {}\n", "private proof member SwitchGate outside its health proof builder"},
+		{"health_evidence", updateProbeHealth, "func updateHealthProgress() { probe.ReadLiveEvidence(raw) }\n", ""},
+		{"health_evidence_other_owner", updateProbeHealth, "func readElsewhere() { probe.ReadLiveEvidence(raw) }\n", "private proof member ReadLiveEvidence outside its health proof builder"},
+		{"health_role_other_owner", updateProbeHealth, "const otherRole = probe.ServerRole\n", "private proof member ServerRole outside its health proof builder"},
 		{"health_alias", updateProbeHealth, "import private \"" + updateProbeImport + "\"\n", "private update probe import outside its restricted entry"},
 		{"launcher_migration_grant", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateMigrationGrant(line *probe.UpdateLink, grant probe.Grant) { _ = line.SendMigrationGrant(ctx, grant, order, verify) }\n", ""},
 		{"launcher_migration_role", updateProbeLauncher, "const updateMigratorPermitRole = probe.MigratorRole\n", ""},

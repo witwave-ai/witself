@@ -207,6 +207,56 @@ func TestMigratedProgress(t *testing.T) {
 	}
 }
 
+func TestProgramsProgress(t *testing.T) {
+	const server, worker = "attempt_eeeeeeeeeeeeeeee", "attempt_ffffffffffffffff"
+	t.Run("canonical", func(t *testing.T) {
+		const want = `{"version":1,"server":"attempt_eeeeeeeeeeeeeeee","worker":"attempt_ffffffffffffffff"}`
+		kind, body, err := ProgramsProgress(server, worker)
+		if err != nil || kind != "programs-permitted" || string(body) != want {
+			t.Fatal("builder did not return the canonical programs progress")
+		}
+	})
+	for _, row := range []struct{ name, server, worker string }{
+		{"server", "bad", worker},
+		{"worker", server, "bad"},
+		{"equal", server, server},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			kind, body, err := ProgramsProgress(row.server, row.worker)
+			if err == nil || kind != "" || body != nil {
+				t.Fatal("builder returned progress with an invalid program attempt")
+			}
+		})
+	}
+}
+
+func TestHealthProgress(t *testing.T) {
+	digest := strings.Repeat("c", 64)
+	live := []byte{0, 0x80, 0xff}
+	t.Run("canonical", func(t *testing.T) {
+		const want = `{"version":1,"sql_target":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","live":"AID/"}`
+		kind, body, err := HealthProgress(digest, live)
+		if err != nil || kind != "health-evidence" || string(body) != want {
+			t.Fatal("builder did not return the canonical health progress")
+		}
+	})
+	for _, row := range []struct {
+		name, digest string
+		live         []byte
+	}{
+		{"sql_target_short", digest[:63], live},
+		{"live_nil", digest, nil},
+		{"live_too_long", digest, make([]byte, 16385)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			kind, body, err := HealthProgress(row.digest, row.live)
+			if err == nil || kind != "" || body != nil {
+				t.Fatal("builder returned progress with an invalid health member")
+			}
+		})
+	}
+}
+
 func TestCommitProgress(t *testing.T) {
 	binding, receipt := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	t.Run("canonical", func(t *testing.T) {

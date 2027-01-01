@@ -132,6 +132,16 @@ func MigratedProgress(postmaster, migrator string, measured []byte) (kind string
 	})
 }
 
+// ProgramsProgress returns the canonical proof body for the permitted programs.
+func ProgramsProgress(server, worker string) (kind string, body []byte, err error) {
+	return encodeProgressEvidence(14, programsProgressEvidence{Version: 1, Server: server, Worker: worker})
+}
+
+// HealthProgress returns the canonical proof body for the target SQL and live evidence.
+func HealthProgress(sqlTarget string, live []byte) (kind string, body []byte, err error) {
+	return encodeProgressEvidence(16, healthProgressEvidence{Version: 1, SQLTarget: sqlTarget, Live: live})
+}
+
 // CommitProgress returns the canonical proof body for a verified commit.
 func CommitProgress(revision uint64, binding, receipt string) (kind string, body []byte, err error) {
 	return encodeProgressEvidence(17, commitProgressEvidence{

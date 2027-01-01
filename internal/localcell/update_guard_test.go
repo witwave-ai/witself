@@ -160,7 +160,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		helpers[name] = true
 	}
 	helpers["BindingCommitment"] = true
-	for _, name := range []string{"ProgressEvidence", "ProgressEvidenceKind", "DecodeProgressEvidence", "CommitProgress", "LandedProgress", "MigratedProgress"} {
+	for _, name := range []string{"ProgressEvidence", "ProgressEvidenceKind", "DecodeProgressEvidence", "CommitProgress", "LandedProgress", "MigratedProgress", "ProgramsProgress", "HealthProgress"} {
 		helpers[name] = true
 	}
 	for _, name := range []string{"HostMember", "EntryIdentity", "EntryText", "CustodyIdentifier", "ValidHealth"} {
@@ -1002,7 +1002,7 @@ func updateMigrationEndViolations(sources map[string]*ast.File) []string {
 				return updateMigrationProofLogin{}, err
 			}`,
 			"measured_body":   "kind, body, err := update.MigratedProgress(attempt.postmaster.Attempt, attempt.migrator.Attempt, measured)",
-			"published_body":  `s.appendUpdateProgress(ctx, event, string(line)+"\n", kind, body, updateFenceAcknowledgment{})`,
+			"published_body":  "s.appendHeldUpdateEvent(ctx, input.subject, &head, updateMigrating, updateTxnCompleted, kind, body)",
 			"retained_expiry": "return updateMigrationProofLogin{password: password, expires: expires}, nil",
 		}
 		pins[updateMigrationAttemptFile+":updateMigrationProofLoginLifetime"] = map[string]string{
@@ -1404,6 +1404,8 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_progress_kind", `var result = update.ProgressEvidenceKind`, "", true},
 		{"shipped_progress_decoder", `var result = update.DecodeProgressEvidence`, "", true},
 		{"shipped_progress_evidence", `var result = update.ProgressEvidence{}`, "", true},
+		{"shipped_programs_progress", `var result = update.ProgramsProgress`, "", true},
+		{"shipped_health_progress", `var result = update.HealthProgress`, "", true},
 		{"shipped_update_host_member", `var result = update.HostMember{}`, "", true},
 		{"shipped_update_entry_identity", `var result = update.EntryIdentity`, "", true},
 		{"shipped_update_entry_text", `func shipped(member any) { _ = member.EntryText }`, "", true},
@@ -1958,7 +1960,7 @@ func TestUpdateMigrationJoinFoundationContract(t *testing.T) {
 			[]string{join + ": retained_expiry"}},
 		{"fixed_measured_bytes", updateMigrationAttemptFile, "attempt.migrator.Attempt, measured)", `attempt.migrator.Attempt, []byte("fixed historical evidence"))`,
 			[]string{join + ": measured_body"}},
-		{"different_published_body", updateMigrationAttemptFile, "kind, body, updateFenceAcknowledgment{})", "kind, append(body, '\\n'), updateFenceAcknowledgment{})",
+		{"different_published_body", updateMigrationAttemptFile, "updateMigrating, updateTxnCompleted, kind, body)", "updateMigrating, updateTxnCompleted, kind, append(body, '\\n'))",
 			[]string{join + ": published_body"}},
 		{"early_line_close", updateMigrationAttemptFile, "defer attempt.line.closeUpdateMigrationLine()", "attempt.line.closeUpdateMigrationLine()",
 			[]string{updateMigrationDepartureSite + ": retained_line"}},
@@ -2750,6 +2752,83 @@ func TestUpdateHealthProcessReachability(t *testing.T) {
 	t.Fatalf("cannot find %s in %s", root, file)
 }
 
+func TestUpdateHealthGateProcessCallback(t *testing.T) {
+	const root = "bindUpdateHealthProcesses"
+	const effect = "updateProcessHolds"
+	forbidden := []string{"checkUpdateStore", "checkReadUpdateStore", effect, "RevalidatePair", "RevalidateInstallation", "RevalidateHostSession"}
+	source := strings.ReplaceAll(admissionReadSources(t)[updateHealthFile], "\r\n", "\n")
+	var parses sourceParses
+	defer parses.close()
+	parse := func(t *testing.T, raw string) *ast.File {
+		t.Helper()
+		file, err := parses.parse(updateHealthFile, raw, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	gateCallback := func(file *ast.File) ast.Expr {
+		var callback ast.Expr
+		for node := range ast.Preorder(file) {
+			call, ok := node.(*ast.CallExpr)
+			if !ok || admissionNodeText(call.Fun) != "probe.NewSwitchGate" {
+				continue
+			}
+			if len(call.Args) != 7 || callback != nil {
+				return nil
+			}
+			callback = call.Args[6]
+		}
+		if bound, ok := callback.(*ast.CallExpr); ok {
+			if name, ok := bound.Fun.(*ast.Ident); ok && name.Name == root && name.Obj != nil {
+				if fn, ok := name.Obj.Decl.(*ast.FuncDecl); ok && fn.Recv == nil && fn.Name.Name == root {
+					return callback
+				}
+			}
+		}
+		return nil
+	}
+	file := parse(t, source)
+	callback := gateCallback(file)
+	if callback == nil {
+		t.Fatal("switch gate must take its process callback from bindUpdateHealthProcesses")
+	}
+	start, end := sourceFileSet.Position(callback.Pos()).Offset, sourceFileSet.Position(callback.End()).Offset
+	unbound := source[:start] + "func(context.Context) error { return nil }" + source[end:]
+	var body *ast.BlockStmt
+	for _, declaration := range file.Decls {
+		if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Name.Name == root {
+			for node := range ast.Preorder(fn.Body) {
+				if closure, ok := node.(*ast.FuncLit); ok {
+					body = closure.Body
+					break
+				}
+			}
+		}
+	}
+	if body == nil {
+		t.Fatal("missing bound health process callback")
+	}
+	at := sourceFileSet.Position(body.Lbrace).Offset + 1
+	withHold := source[:at] + "\n\t\t_ = updateProcessHolds(ctx, updateStore{})\n" + source[at:]
+	for _, ending := range []string{"\n", "\r\n"} {
+		if gateCallback(parse(t, strings.ReplaceAll(source, "\n", ending))) == nil ||
+			gateCallback(parse(t, strings.ReplaceAll(unbound, "\n", ending))) != nil {
+			t.Fatalf("switch gate with %q did not pin its bound process callback", ending)
+		}
+		files, info := updateAbortTypedSources(t, ".", referencesEnding(map[string]string{updateHealthFile: source}, ending))
+		references, effects := indexUpdateAbortSources(files, info).reachable(root, forbidden)
+		if !references["checkUpdateHealthProcesses"] || len(effects) != 0 {
+			t.Fatalf("health callback with %q lost its kernel check or reached forbidden authority %v", ending, effects)
+		}
+		files, info = updateAbortTypedSources(t, ".", referencesEnding(map[string]string{updateHealthFile: withHold}, ending))
+		_, effects = indexUpdateAbortSources(files, info).reachable(root, forbidden)
+		if !slices.Equal(effects, []string{effect}) {
+			t.Fatalf("health callback with %q reached %v, want only %s", ending, effects, effect)
+		}
+	}
+}
+
 func TestUpdateAbortStagingReachability(t *testing.T) {
 	// A raw staging path in the store gives a generic I/O helper staging
 	// authority, even when the helper only syncs. The trust side can use
@@ -3098,6 +3177,7 @@ var updateAttemptObservationEffects = slices.Concat(updateProgressWriteEffects, 
 	"updateAllGone", "restrictedGone",
 	"beginUpdatePermit", "writeUpdatePermit", "reapUpdatePermit", "launchUpdateProcess",
 	"sendUpdateProofGrant", "SendGrant", "sendUpdateMigrationGrant", "SendMigrationGrant", "waitUpdateNaturalExit",
+	"withUpdateHealth", "exchangeUpdateHealth", "ReceiveAnswer", "NewSwitchGate",
 	"runUpdateMigrationAttempt", "buildUpdateMigrationOrder", "receiveUpdateMigrationAnswer", "takeUpdateMigrationTurn",
 	"runUpdateMigration", "proveUpdateMigrationDeparture", "waitUpdateMigrationSessions", "pollUpdateMigrationSessions",
 	"observeUpdateMigrationExit", "migrationGone", "connectUpdatePG", "dialUpdatePG", "withUpdatePGSession",

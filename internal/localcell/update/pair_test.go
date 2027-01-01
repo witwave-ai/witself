@@ -684,6 +684,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const progress = "internal/localcell/update_progress.go"
 	const progressEvidence = "internal/localcell/update/progress_evidence.go"
 	const progressEvent = "internal/localcell/update_event_linux.go"
+	const health = "internal/localcell/update_health_linux.go"
 	const sweep = "internal/localcell/trust/update_sweep_linux.go"
 	const stage = "internal/localcell/trust/update_stage_linux.go"
 	const session = "internal/localcell/trust/update_session_linux.go"
@@ -733,6 +734,8 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"ProgressEvidenceKind":   {progressEvidence, progress, migrateAttempt},
 		"DecodeProgressEvidence": {progressEvidence, progress},
 		"MigratedProgress":       {progressEvidence, migrateAttempt},
+		"ProgramsProgress":       {progressEvidence, health},
+		"HealthProgress":         {progressEvidence, health},
 		"CommitProgress":         {progressEvidence, progressEvent},
 		"LandedProgress":         {progressEvidence, progressEvent},
 	}
