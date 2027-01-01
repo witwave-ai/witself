@@ -52,11 +52,7 @@ func openUpdateEvidenceFixture(t *testing.T, prestaged, bound bool) updateEviden
 	var prior updateReferenceRecord
 	if bound {
 		prior = *updateReferenceTestFixture(store).record
-		plan.SourceBinding = &update.Binding{
-			Intent: "prior-intent", Installation: store.scope.InstallationID, Operation: prior.Operation,
-			Generation: uint64(prior.Generation), CandidateData: prior.Data,
-			HealthLink: "prior-health", HealthRevision: 16, HealthProof: update.Digest([]byte("prior-proof")),
-		}
+		plan.SourceBinding = &prior.Binding
 	}
 	journal := makeUpdatePlanJournal(&plan, prepared.updatePreparation, 0)
 	prepared.Initial.Lineage, prepared.Initial.Data = update.FirstReference(store.scope.InstallationID, plan.SourceGeneration, plan.SourceReceipt)
@@ -134,25 +130,41 @@ func (f *updateEvidenceFixture) appendThrough(t *testing.T, count int) {
 	}
 }
 
-func (f updateEvidenceFixture) landReference(t *testing.T) {
+func (f updateEvidenceFixture) referenceBinding(health updateTxnEvent) update.Binding {
+	p := f.preparation
+	return update.Binding{
+		Intent: f.plan.IntentID, Installation: f.scope.InstallationID, Operation: p.OperationID,
+		Generation: uint64(p.Initial.Counter), CandidateData: p.Data,
+		HealthLink: health.link.id, HealthRevision: health.link.revision, HealthProof: health.proof,
+	}
+}
+
+func (f updateEvidenceFixture) landedBinding(t *testing.T) update.Binding {
+	t.Helper()
+	seen, err := f.observe(t)
+	updateHoldCheck(t, err)
+	binding := f.referenceBinding(seen.progress.entries[15])
+	if !binding.ValidHealth() {
+		t.Fatal("landing fixture lacks its complete health event")
+	}
+	return binding
+}
+
+func (f updateEvidenceFixture) landReference(t *testing.T, binding update.Binding) {
 	t.Helper()
 	p := f.preparation
 	record := updateReferenceRecord{
 		Scope: f.scope, Operation: p.OperationID, Generation: p.Initial.Counter,
-		Lineage: p.Initial.Lineage, Data: p.Data,
+		Lineage: p.Initial.Lineage, Data: p.Data, Binding: binding,
+	}
+	path := f.cell.path("journal", "updates", updateReferenceName)
+	prior, err := readUpdateStoreBytes(t.Context(), path)
+	if !errors.Is(err, os.ErrNotExist) {
+		updateHoldCheck(t, err)
 	}
 	raw, err := f.updateReferenceBytes(record)
 	updateHoldCheck(t, err)
-	updateHoldCheck(t, f.writeUpdateStoreRecord(t.Context(), f.cell.path("journal", "updates", updateReferenceName), nil, raw))
-}
-
-func (f updateEvidenceFixture) switchBinding(seen updateProgressObservation) update.Binding {
-	health := seen.progress.entries[15]
-	return update.Binding{
-		Intent: f.plan.IntentID, Installation: f.scope.InstallationID, Operation: f.preparation.OperationID,
-		Generation: uint64(f.preparation.Initial.Counter), CandidateData: f.preparation.Data,
-		HealthLink: health.link.id, HealthRevision: health.link.revision, HealthProof: health.proof,
-	}
+	updateHoldCheck(t, f.writeUpdateStoreRecord(t.Context(), path, prior, raw))
 }
 
 func (f updateEvidenceFixture) selection(meaning update.HandoffMeaning, continuous bool, seen updateProgressObservation) update.HandoffSelection {
@@ -174,7 +186,7 @@ func (f updateEvidenceFixture) selection(meaning update.HandoffMeaning, continuo
 	activating := staged
 	activating.Revision++
 	activating.Target.State = "activating"
-	activating.Target.Binding = update.BindingCommitment(f.switchBinding(seen))
+	activating.Target.Binding = update.BindingCommitment(f.referenceBinding(seen.progress.entries[15]))
 	current, previous := old, update.HandoffProjection{}
 	switch meaning {
 	case update.HandoffOwnStaged:
@@ -210,7 +222,7 @@ func TestUpdateEvidenceSettledSwitchBinding(t *testing.T) {
 	observed := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, f.reader(update.HandoffCommitted, false))
 	expectUpdateEvidenceReason(t, observed, updateEvidenceComplete)
 	intent := observed.input.preparation.expected
-	want := f.switchBinding(seen)
+	want := f.referenceBinding(seen.progress.entries[15])
 	binding := updateTxnSwitchBinding(intent, scanned)
 	t.Run("commitment", func(t *testing.T) {
 		if update.BindingCommitment(binding) != observed.input.selection.journal.rows.target.binding {
@@ -359,7 +371,7 @@ func TestUpdateEvidenceWrittenImages(t *testing.T) {
 			)
 			for count := 1; count <= updateTxnEventLimit; count++ {
 				if count == updateTxnEventLimit {
-					f.landReference(t)
+					f.landReference(t, f.landedBinding(t))
 				}
 				f.appendThrough(t, count)
 				var completed updateState
@@ -428,6 +440,11 @@ func TestUpdateEvidenceBeforeMaintenanceMark(t *testing.T) {
 }
 
 func TestUpdateEvidenceRetainedReferenceImages(t *testing.T) {
+	testUpdateEvidenceReferenceImages(t, false)
+}
+
+func testUpdateEvidenceReferenceImages(t *testing.T, bound bool) {
+	t.Helper()
 	for _, row := range []struct {
 		name      string
 		count     int
@@ -439,41 +456,76 @@ func TestUpdateEvidenceRetainedReferenceImages(t *testing.T) {
 		{"after_completion", 18, updateEvidenceReference, updateEvidenceComplete},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			f := newUpdateEvidenceFixture(t, false)
+			f := openUpdateEvidenceFixture(t, false, bound)
 			f.appendThrough(t, row.count)
 			reader := f.reader(update.HandoffCommitted, false)
-			checkReference := func(t *testing.T, want updateEvidenceReason, data string) {
-				t.Helper()
-				evidence := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
-				if evidence.reason != want || want == updateEvidenceComplete && evidence.input.preparation.currentRetained.sourceData != data {
-					t.Fatalf("joined read did not report this reference image (reason %v, want %v)", evidence.reason, want)
-				}
+			original := row.original
+			if bound && row.count == updateTxnEventLimit {
+				original = updateEvidenceReferenceImage
 			}
-			checkReference(t, row.original, f.preparation.Initial.Data)
-			if row.count == updateTxnEventLimit {
+			checkUpdateEvidenceReference(t, f, reader, original, f.preparation.Initial.Data)
+			binding := f.landedBinding(t)
+			if !bound && row.count == updateTxnEventLimit {
 				path := f.cell.path("journal", "updates", updateReferenceName)
 				foreignScope := f.scope
 				foreignScope.InstallationID = "other-installation"
+				foreignBinding := binding
+				foreignBinding.Installation = foreignScope.InstallationID
 				foreign, err := json.Marshal(updateReferenceRecord{
 					Scope: foreignScope, Operation: f.preparation.OperationID, Generation: f.preparation.Initial.Counter,
-					Lineage: f.preparation.Initial.Lineage, Data: f.preparation.Data,
+					Lineage: f.preparation.Initial.Lineage, Data: f.preparation.Data, Binding: foreignBinding,
 				})
 				updateHoldCheck(t, err)
 				t.Run("damaged", func(t *testing.T) {
 					updateHoldCheck(t, os.WriteFile(path, []byte("{"), 0o600))
-					checkReference(t, updateEvidenceReference, "")
+					checkUpdateEvidenceReference(t, f, reader, updateEvidenceReference, "")
 				})
 				t.Run("foreign", func(t *testing.T) {
 					updateHoldCheck(t, os.WriteFile(path, foreign, 0o600))
-					checkReference(t, updateEvidenceReference, "")
+					checkUpdateEvidenceReference(t, f, reader, updateEvidenceReference, "")
 				})
 				if err := os.Remove(path); !errors.Is(err, os.ErrNotExist) {
 					updateHoldCheck(t, err)
 				}
 			}
-			f.landReference(t)
-			checkReference(t, row.successor, f.preparation.Data)
+			f.landReference(t, binding)
+			checkUpdateEvidenceReference(t, f, reader, row.successor, f.preparation.Data)
+			if row.successor == updateEvidenceComplete {
+				t.Run("wrong_target_commitment", func(t *testing.T) {
+					wrong := reader
+					wrong.selection = func(ctx context.Context, generation int, prepared updatePreparationInput, seen updateProgressObservation) update.HandoffSelection {
+						selection := reader.selection(ctx, generation, prepared, seen)
+						selection.Current.Target.Binding = update.Digest([]byte("different target binding"))
+						return selection
+					}
+					checkUpdateEvidenceReference(t, f, wrong, updateEvidenceReferenceImage, "")
+				})
+				t.Run("wrong_health_proof", func(t *testing.T) {
+					binding.HealthProof = update.Digest([]byte("different health proof"))
+					f.landReference(t, binding)
+					checkUpdateEvidenceReference(t, f, reader, updateEvidenceReferenceImage, "")
+				})
+			}
 		})
+	}
+}
+
+func checkUpdateEvidenceReference(t *testing.T, f updateEvidenceFixture, reader updateEvidenceReader, want updateEvidenceReason, data string) {
+	t.Helper()
+	check := func(name string, evidence updateEvidence) {
+		t.Helper()
+		if evidence.reason != want || want == updateEvidenceComplete && evidence.input.preparation.currentRetained.sourceData != data {
+			t.Fatalf("%s did not report this reference image (reason %v, want %v)", name, evidence.reason, want)
+		}
+		if want != updateEvidenceComplete && (evidence.input != (updateTxnInput{}) || evidence.observer != nil) {
+			t.Fatalf("%s left usable evidence after refusing the reference", name)
+		}
+	}
+	check("held read", f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader))
+	before := updateHoldTree(t, f.cell)
+	check("status", f.cell.observeUpdateEvidence(t.Context(), reader))
+	if !maps.Equal(before, updateHoldTree(t, f.cell)) {
+		t.Fatal("status changed the observed files")
 	}
 }
 
@@ -493,6 +545,7 @@ func TestUpdateEvidenceBoundSourceReference(t *testing.T) {
 	path := f.cell.path("journal", "updates", updateReferenceName)
 	foreign := *updateReferenceTestFixture(f.updateStore).record
 	foreign.Scope.InstallationID = "other-installation"
+	foreign.Binding.Installation = foreign.Scope.InstallationID
 	foreignBytes, err := json.Marshal(foreign)
 	updateHoldCheck(t, err)
 	for _, row := range []struct {
@@ -511,6 +564,63 @@ func TestUpdateEvidenceBoundSourceReference(t *testing.T) {
 			}
 			if got := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader); got.reason != updateEvidenceReference {
 				t.Fatalf("unusable bound-source reference got reason %v", got.reason)
+			}
+		})
+	}
+	t.Run("images", func(t *testing.T) {
+		testUpdateEvidenceReferenceImages(t, true)
+	})
+}
+
+func TestUpdateEvidenceSuccessorComparisonPrecedence(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		want updateEvidenceReason
+	}{
+		{"lost_during_selection", updateEvidenceHoldLost},
+		{"changed_log", updateEvidenceChanged},
+		{"changed_revision", updateEvidenceChanged},
+		{"invalid_selection", updateEvidenceSelection},
+		{"wrong_count", updateEvidenceSelection},
+		{"lost_during_revision", updateEvidenceHoldLost},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateEvidenceFixture(t, false)
+			f.appendThrough(t, updateTxnEventLimit-1)
+			binding := f.landedBinding(t)
+			binding.HealthProof = update.Digest([]byte("different health proof"))
+			f.landReference(t, binding)
+			good := f.reader(update.HandoffCommitted, false)
+			reader := updateEvidenceReader{
+				selection: func(ctx context.Context, generation int, prepared updatePreparationInput, seen updateProgressObservation) update.HandoffSelection {
+					selection := good.selection(ctx, generation, prepared, seen)
+					switch row.name {
+					case "lost_during_selection":
+						updateHoldCheck(t, f.hold.Close())
+					case "changed_log":
+						f.appendThrough(t, updateTxnEventLimit)
+					case "invalid_selection":
+						selection.Current.Target.Entry = "unexpected-entry"
+					case "wrong_count":
+						selection.Count--
+					}
+					return selection
+				},
+				revision: func(ctx context.Context) (uint64, bool) {
+					revision, ok := good.revision(ctx)
+					switch row.name {
+					case "changed_revision":
+						revision++
+					case "lost_during_revision":
+						updateHoldCheck(t, f.hold.Close())
+					}
+					return revision, ok
+				},
+			}
+			evidence := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
+			expectUpdateEvidenceReason(t, evidence, row.want)
+			if evidence.input != (updateTxnInput{}) || evidence.observer != nil {
+				t.Fatal("a refused join left usable evidence")
 			}
 		})
 	}
@@ -848,7 +958,11 @@ func TestUpdateEvidenceReasons(t *testing.T) {
 	})
 	t.Run("premature_successor", func(t *testing.T) {
 		f := newUpdateEvidenceFixture(t, false)
-		f.landReference(t)
+		binding := f.referenceBinding(updateTxnEvent{
+			link:  updateTxnLink{id: "premature-health", revision: 16},
+			proof: update.Digest([]byte("premature health proof")),
+		})
+		f.landReference(t, binding)
 		expectUpdateEvidenceReason(t, f.cell.readUpdateEvidence(t.Context(), f.hold, nil, f.reader(update.HandoffOld, false)), updateEvidenceReferenceImage)
 	})
 }

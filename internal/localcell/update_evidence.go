@@ -194,7 +194,7 @@ func (c *Cell) joinUpdateEvidence(ctx context.Context, store updateStore, prepar
 		return updateEvidence{reason: updateEvidenceSelection}
 	}
 
-	successor, _ := prep.updateReferenceImage(current)
+	successor, _ := prep.updateReferenceImage(current.updateRetainedReference)
 	if successor && (selection.Meaning != update.HandoffCommitted || selection.Count < updateTxnEventLimit-1) ||
 		!successor && selection.Count == updateTxnEventLimit {
 		return updateEvidence{reason: updateEvidenceReferenceImage}
@@ -219,11 +219,14 @@ func (c *Cell) joinUpdateEvidence(ctx context.Context, store updateStore, prepar
 		_, settlement, _ := updateTxnRebuildPrevious(model.expected.handoff, admitted.journal)
 		observer = updateTxnContinuous{previous: admitted.bridge.previous, settlement: settlement}
 	}
+	if hold != nil && hold.RevalidatePair(ctx, c.cfg.Root) != nil {
+		return updateEvidence{reason: updateEvidenceHoldLost}
+	}
+	if successor && update.BindingCommitment(current.binding) != selection.Current.Target.Binding {
+		return updateEvidence{reason: updateEvidenceReferenceImage}
+	}
 	input := updateTxnInput{presence: updateTxnPresent, preparation: model, progress: seen.progress, cache: cache, selection: admitted}
 	if hold != nil {
-		if hold.RevalidatePair(ctx, c.cfg.Root) != nil {
-			return updateEvidence{reason: updateEvidenceHoldLost}
-		}
 		owner := model.owner
 		input.exclusionProof = rand.Text()
 		input.exclusion = updateTxnExclusion{updateTxnPresent, subject, owner.boot, owner.process, owner.pid, seen.progress.head, revision, input.exclusionProof}

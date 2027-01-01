@@ -918,7 +918,7 @@ update_exit_linux.go
 update_evidence.go
 	import context crypto/rand github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update reflect
 	(*Cell).collectUpdateEvidence (*Cell).joinUpdateEvidence (*Cell).loadUpdateStableOwner (*Cell).readUpdateEvidenceScope (*Cell).readUpdateIdleEvidence (*Cell).readUpdateLog (*Cell).readUpdateStableOwner (*UpdateHold).RevalidatePair x2 (updateStore).readUpdatePreparationSet x2 privateDir readUpdateStoreBytes
-	(*Cell).joinUpdateEvidence (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (*UpdateHold).RevalidatePair x3 (updateStore).currentUpdateReference
+	(*Cell).joinUpdateEvidence (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (*UpdateHold).RevalidatePair x3 (updateStore).currentUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
 	(*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence (*Cell).observeUpdateProgress
 	(*Cell).readUpdateEvidence (*Cell).collectUpdateEvidence (*Cell).settleUpdateProgress (*UpdateHold).RevalidatePair
 	(*Cell).readUpdateEvidenceScope readUpdateStoreFileLimited
@@ -1043,9 +1043,9 @@ update_reap.go
 	syncUpdateReap syncDirectory
 update_reference.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix os path/filepath
-	(updateStore).currentUpdateReference (updateStore).checkReadUpdateStore x2 (updateStore).readUpdateReference readUpdateStoreBytes
+	(updateStore).currentUpdateReference (*Cell).readUpdateLog (updateStore).canInitializeUpdateJournalNames (updateStore).checkReadUpdateStore x3 (updateStore).readUpdateReapInventory (updateStore).readUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment readUpdateStoreBytes
 	(updateStore).readUpdateReference readUpdateStoreBytes
-	(updateStore).updateLandingReference (updateStore).currentUpdateReference
+	(updateStore).updateLandingReference (updateStore).currentUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
 	(updateStore).readUpdateLandingNames (updateLanding).recheckUpdateLandTrees (updateStore).updateLandingReference (updateStore).withUpdateLandingNames openUpdateLandDir readUpdateLandOldControl readUpdateStoreBytes
 	(updateStore).publishUpdateReference (updateLanding).recheckUpdateLandTrees x3 clearUpdateReferenceTemps (updateStore).publishUpdateLandingRecord (updateStore).updateLandingReference x3 (updateStore).withUpdateLandingNames openUpdateLandDir x4 readUpdateLandOldControl x3 readUpdateStoreBytes x4
 	clearUpdateReferenceTemps golang.org/x/sys/unix.Unlinkat

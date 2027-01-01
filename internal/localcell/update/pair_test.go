@@ -599,7 +599,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"HostMember":            {binding, plan, session, trustProjection, "internal/localcell/trust/update_names_linux.go", "internal/localcell/trust/update_host_linux.go", "internal/localcell/trust/update_read.go"},
 		"EntryIdentity":         {binding, bridge, plan, trustSelection},
 		"EntryText":             {binding, plan, trustProjection},
-		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_transaction.go"},
+		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_reference.go", "internal/localcell/update_transaction.go"},
 		"TargetDiscardRevision": {projection, trustProjection},
 
 		"ProgressEvidence":       {progressEvidence, progress},

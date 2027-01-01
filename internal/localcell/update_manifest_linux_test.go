@@ -155,6 +155,7 @@ type updateManifestFixture struct {
 	original, target, prior []byte
 	source                  updateReferenceSource
 	prep                    updatePreparation
+	landing                 updateLandingBinding
 }
 
 func newUpdateManifestFixture(t *testing.T, prior bool) *updateManifestFixture {
@@ -177,12 +178,15 @@ func prepareUpdateManifestFixture(t *testing.T, s updateStore, original Manifest
 	}
 	input := updateStorePreparationFixture(t, &f.store)
 	if prior {
-		binding := &update.Binding{
+		binding := update.Binding{
 			Intent: "previous-intent", Installation: s.scope.InstallationID, Operation: updateReferenceTestPrior,
 			Generation: 2, HealthLink: "previous-health", HealthRevision: 16, HealthProof: update.Digest([]byte("previous-proof")), CandidateData: input.Initial.Data,
 		}
-		input.plan.SourceBinding = binding
-		record := updateReferenceRecord{s.scope, binding.Operation, int(binding.Generation), input.Initial.Lineage, input.Initial.Data}
+		input.plan.SourceBinding = &binding
+		record := updateReferenceRecord{
+			Scope: s.scope, Operation: binding.Operation, Generation: int(binding.Generation),
+			Lineage: input.Initial.Lineage, Data: input.Initial.Data, Binding: binding,
+		}
 		f.prior = updateManifestTestJSON(t, record)
 		updateReferenceTestWrite(t, s, updateReferenceName, f.prior)
 	} else {
@@ -196,6 +200,14 @@ func prepareUpdateManifestFixture(t *testing.T, s updateStore, original Manifest
 	bindUpdatePlanFixture(t, &input.updatePreparation, input.plan, input.journal)
 	updateHoldCheck(t, f.store.publishUpdatePreparation(t.Context(), input))
 	f.prep, f.source = input.updatePreparation, input.plan.updateReferenceSource()
+	health := updateTxnFixture(16).progress.entries[15]
+	binding := update.Binding{
+		Intent: input.plan.IntentID, Installation: s.scope.InstallationID, Operation: f.prep.OperationID,
+		Generation: uint64(f.prep.Initial.Counter), CandidateData: f.prep.Data,
+		HealthLink: health.link.id, HealthRevision: health.link.revision, HealthProof: health.proof,
+	}
+	// The simulated selected target stays fixed when a test changes the supplied binding.
+	f.landing = updateLandingBinding{binding: binding, target: update.BindingCommitment(binding)}
 	f.setUpDisk(t, s.scope.Root, input.OperationID)
 	f.ticket.InstallationID, f.ticket.Generation = s.scope.InstallationID, input.Initial.Counter
 	f.ticket.Lineage, f.ticket.OldData, f.ticket.NewData = input.Initial.Lineage, input.Initial.Data, input.Data
@@ -230,12 +242,12 @@ func (f *updateManifestFixture) publishManifest(t *testing.T, hooks updateLandHo
 
 func (f *updateManifestFixture) publishReference(t *testing.T, hooks updateLandHooks) error {
 	t.Helper()
-	return f.store.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, hooks)
+	return f.store.publishUpdateReference(t.Context(), f.ticket, f.proof, f.original, f.source, f.prep, f.landing, hooks)
 }
 
 func (f *updateManifestFixture) assertNames(t *testing.T, want updateLandingNames) {
 	t.Helper()
-	state, err := f.store.readUpdateLandingNames(t.Context(), f.ticket, f.original, f.source, f.prep)
+	state, err := f.store.readUpdateLandingNames(t.Context(), f.ticket, f.original, f.source, f.prep, f.landing)
 	if state != want || (want == updateNamesUnknown) != (err != nil) {
 		t.Fatalf("landing names = %v, %v, want %v", state, err, want)
 	}
@@ -255,10 +267,14 @@ func (f *updateManifestFixture) assertRecords(t *testing.T, manifest, reference 
 
 func (f *updateManifestFixture) successor(t *testing.T) []byte {
 	t.Helper()
-	return updateManifestTestJSON(t, updateReferenceRecord{
+	return updateManifestTestJSON(t, f.successorRecord())
+}
+
+func (f *updateManifestFixture) successorRecord() updateReferenceRecord {
+	return updateReferenceRecord{
 		Scope: f.store.scope, Operation: f.ticket.OperationID, Generation: f.ticket.Generation,
-		Lineage: f.prep.Initial.Lineage, Data: f.ticket.NewData,
-	})
+		Lineage: f.prep.Initial.Lineage, Data: f.ticket.NewData, Binding: f.landing.binding,
+	}
 }
 
 var updateManifestPublishEffects = []string{"record-create", "record-write", "record-sync", "record-rename", "directory-sync"}
@@ -354,6 +370,214 @@ func TestUpdateReferencePublicationCuts(t *testing.T) {
 				f.assertNames(t, updateNamesComplete)
 			})
 		}
+	}
+}
+
+func TestUpdateReferenceLandingBindingRefusals(t *testing.T) {
+	for _, row := range updateReferenceBindingChanges {
+		for _, matchesTarget := range []bool{false, true} {
+			label := "different_target"
+			if matchesTarget {
+				switch row.name {
+				case "installation", "operation", "generation", "candidate_data":
+					label = "matching_target"
+				default:
+					continue
+				}
+			}
+			t.Run(label+"/"+row.name, func(t *testing.T) {
+				f := newUpdateManifestFixture(t, true)
+				f.finish(t, 0)
+				updateHoldCheck(t, f.publishManifest(t, updateLandHooks{}))
+				original := f.landing
+				row.change(&f.landing.binding)
+				if matchesTarget {
+					f.landing.target = update.BindingCommitment(f.landing.binding)
+				}
+				pending := []byte("publication interrupted before rename")
+				updateReferenceTestWrite(t, f.store, ".pending-47", pending)
+				f.fresh(t)
+				if err := f.publishReference(t, updateManifestRejectEffects(t)); err != errUpdateStoreRecord {
+					t.Fatalf("incorrect supplied binding returned %v", err)
+				}
+				f.assertNames(t, updateNamesUnknown)
+				f.assertRecords(t, f.target, f.prior)
+				updateReapFileUnchanged(t, f.store.cell.path("journal", "updates", ".pending-47"), pending)
+				f.landing = original
+				updateHoldCheck(t, f.publishReference(t, updateLandHooks{}))
+				f.assertRecords(t, f.target, f.successor(t))
+			})
+		}
+	}
+}
+
+func TestUpdateReferenceAdvancedBindingRefusals(t *testing.T) {
+	for _, fault := range []string{"different_target_commitment", "different_saved_binding"} {
+		t.Run(fault, func(t *testing.T) {
+			f := newUpdateManifestFixture(t, true)
+			f.finish(t, 0)
+			updateHoldCheck(t, f.publishManifest(t, updateLandHooks{}))
+			updateHoldCheck(t, f.publishReference(t, updateLandHooks{}))
+			original := f.landing
+			successor := f.successorRecord()
+			reference := f.successor(t)
+			successor.Binding.HealthProof = update.Digest([]byte("different health proof"))
+			if fault == "different_saved_binding" {
+				reference = updateManifestTestJSON(t, successor)
+				updateReferenceTestWrite(t, f.store, updateReferenceName, reference)
+			} else {
+				f.landing.target = update.BindingCommitment(successor.Binding)
+			}
+			pending := []byte("publication interrupted before rename")
+			updateReferenceTestWrite(t, f.store, ".pending-47", pending)
+			f.fresh(t)
+			path := f.store.cell.path("journal", "updates", ".pending-47")
+			prior, err := os.Lstat(path)
+			updateHoldCheck(t, err)
+
+			if err := f.publishReference(t, updateManifestRejectEffects(t)); err != errUpdateStoreRecord {
+				t.Fatalf("advanced binding mismatch returned %v", err)
+			}
+			f.assertNames(t, updateNamesUnknown)
+			f.assertRecords(t, f.target, reference)
+			updateReapFileUnchanged(t, path, pending)
+			after, err := os.Lstat(path)
+			updateHoldCheck(t, err)
+			if !sameUpdateLogFile(prior, after) || prior.Mode() != after.Mode() {
+				t.Fatal("advanced binding refusal changed the inherited pending file")
+			}
+
+			f.landing = original
+			if fault == "different_saved_binding" {
+				updateReferenceTestWrite(t, f.store, updateReferenceName, f.successor(t))
+			}
+			var trace []string
+			updateHoldCheck(t, f.publishReference(t, updateManifestTrace(&trace)))
+			updateLandAssertTrace(t, trace, append([]string{"pending-remove", "pending-sync"}, updateManifestSettleEffects...))
+			f.assertRecords(t, f.target, f.successor(t))
+			f.assertNames(t, updateNamesComplete)
+		})
+	}
+}
+
+func TestUpdateReferencePriorBindingRechecked(t *testing.T) {
+	f := newUpdateManifestFixture(t, true)
+	f.finish(t, 0)
+	updateHoldCheck(t, f.publishManifest(t, updateLandHooks{}))
+	var changed updateReferenceRecord
+	updateHoldCheck(t, json.Unmarshal(f.prior, &changed))
+	changed.Binding.HealthProof = update.Digest([]byte("different prior health proof"))
+	replacement := updateManifestTestJSON(t, changed)
+	reached := false
+	err := f.publishReference(t, updateLandHooks{before: func(effect string) {
+		if effect == "record-rename" {
+			reached = true
+			updateReferenceTestWrite(t, f.store, updateReferenceName, replacement)
+		}
+	}})
+	if !reached || err != errUpdateStoreRecord {
+		t.Fatalf("changed prior binding returned %v at rename = %t", err, reached)
+	}
+	f.assertRecords(t, f.target, replacement)
+	updateReferenceTestWrite(t, f.store, updateReferenceName, f.prior)
+	f.fresh(t)
+	updateHoldCheck(t, f.publishReference(t, updateLandHooks{}))
+	f.assertRecords(t, f.target, f.successor(t))
+}
+
+func TestUpdateReferencePostSyncBindingFailureEndsHold(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		settled bool
+	}{{name: "publishing"}, {name: "settling", settled: true}} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateManifestFixture(t, true)
+			f.finish(t, 0)
+			updateHoldCheck(t, f.publishManifest(t, updateLandHooks{}))
+			if row.settled {
+				updateHoldCheck(t, f.publishReference(t, updateLandHooks{}))
+			}
+			changed := f.successorRecord()
+			changed.Binding.HealthProof = update.Digest([]byte("different health proof"))
+			replacement := updateManifestTestJSON(t, changed)
+			reached := false
+			err := f.publishReference(t, updateLandHooks{apply: func(effect string, run func() error) error {
+				updateHoldCheck(t, run())
+				if effect == "directory-sync" {
+					reached = true
+					f.assertRecords(t, f.target, f.successor(t))
+					updateReferenceTestWrite(t, f.store, updateReferenceName, replacement)
+				}
+				return nil
+			}})
+			if !reached || err != errUpdateStoreRecord {
+				t.Fatalf("changed post-sync health proof returned %v after sync = %t", err, reached)
+			}
+			f.assertRecords(t, f.target, replacement)
+			updateReferenceTestWrite(t, f.store, updateReferenceName, f.successor(t))
+			if err := f.publishReference(t, updateManifestRejectEffects(t)); err != errUpdateLandScope {
+				t.Fatalf("holder could still publish after mismatched post-sync reference: %v", err)
+			}
+			f.fresh(t)
+			var trace []string
+			updateHoldCheck(t, f.publishReference(t, updateManifestTrace(&trace)))
+			updateLandAssertTrace(t, trace, updateManifestSettleEffects)
+			f.assertRecords(t, f.target, f.successor(t))
+			f.assertNames(t, updateNamesComplete)
+		})
+	}
+}
+
+func TestUpdateReferencePostSyncManifestFailureEndsHold(t *testing.T) {
+	f := newUpdateManifestFixture(t, true)
+	f.finish(t, 0)
+	updateHoldCheck(t, f.publishManifest(t, updateLandHooks{}))
+	reached := false
+	err := f.publishReference(t, updateLandHooks{apply: func(effect string, run func() error) error {
+		updateHoldCheck(t, run())
+		if effect == "directory-sync" {
+			reached = true
+			updateHoldCheck(t, os.WriteFile(f.store.cell.path("manifest.json"), f.original, 0o600))
+		}
+		return nil
+	}})
+	if !reached || err != errUpdateLandIdentity {
+		t.Fatalf("changed post-sync manifest returned %v after sync = %t", err, reached)
+	}
+	f.assertRecords(t, f.original, f.successor(t))
+	updateHoldCheck(t, os.WriteFile(f.store.cell.path("manifest.json"), f.target, 0o600))
+	if err := f.publishReference(t, updateManifestRejectEffects(t)); err != errUpdateLandScope {
+		t.Fatalf("holder could still publish after mismatched post-sync manifest: %v", err)
+	}
+}
+
+func TestUpdateReferencePendingCleanupThenOpenFailureEndsHold(t *testing.T) {
+	f := newUpdateManifestFixture(t, true)
+	f.finish(t, 0)
+	updateHoldCheck(t, f.publishManifest(t, updateLandHooks{}))
+	updateHoldCheck(t, f.publishReference(t, updateLandHooks{}))
+	const pending = ".pending-7"
+	updateReferenceTestWrite(t, f.store, pending, []byte("{"))
+	f.fresh(t)
+	cell := f.store.cell
+	path := cell.path("journal", "updates", updateReferenceName)
+	var trace []string
+	err := f.publishReference(t, updateLandHooks{apply: func(effect string, run func() error) error {
+		trace = append(trace, effect)
+		updateHoldCheck(t, run())
+		if effect == "pending-sync" {
+			updateHoldCheck(t, os.Chmod(path, 0o644))
+		}
+		return nil
+	}})
+	updateLandAssertTrace(t, trace, []string{"pending-remove", "pending-sync"})
+	if err != errUpdateOwnerUnreadable {
+		t.Fatalf("open after pending cleanup returned %v", err)
+	}
+	updateReapAbsent(t, cell.path("journal", "updates", pending))
+	updateHoldCheck(t, os.Chmod(path, 0o600))
+	if err := f.publishReference(t, updateManifestRejectEffects(t)); err != errUpdateLandScope {
+		t.Fatalf("holder could still publish after a failure following pending cleanup: %v", err)
 	}
 }
 
@@ -518,7 +742,10 @@ func TestUpdateManifestPublicationRefusals(t *testing.T) {
 		f := newUpdateManifestFixture(t, true)
 		f.finish(t, 0)
 		updateHoldCheck(t, f.publishManifest(t, updateLandHooks{}))
-		foreign := updateManifestTestJSON(t, updateReferenceRecord{f.store.scope, updateReferenceTestPrior, 2, "other-lineage", f.ticket.OldData})
+		foreign := updateManifestTestJSON(t, updateReferenceRecord{
+			Scope: f.store.scope, Operation: updateReferenceTestPrior, Generation: 2,
+			Lineage: "other-lineage", Data: f.ticket.OldData, Binding: *f.source.binding,
+		})
 		updateReferenceTestWrite(t, f.store, updateReferenceName, foreign)
 		if f.publishReference(t, updateManifestRejectEffects(t)) == nil {
 			t.Fatal("reference publication accepted a foreign predecessor")
