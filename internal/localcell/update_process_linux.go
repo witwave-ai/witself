@@ -255,6 +255,11 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 	if err != nil {
 		return p, errUpdateProcessUnverified
 	}
+	if isUpdatePGPermitRole(intent.Role) {
+		s.hold.mu.Lock()
+		s.hold.privatePGPermission = grant.Permission
+		s.hold.mu.Unlock()
+	}
 	step("permitted")
 	packet, _ = json.Marshal(grant)
 	if !updateProcessHolds(launchCtx, s) {

@@ -171,6 +171,7 @@ observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdate
 updatePermitNextNumber (updateStore).readUpdateFinalSQL updateSQLPrincipals
 (updateStore).readUpdateAttempts (updateStore).readUpdateAttemptsWith (updateStore).checkUpdateAttemptPreparation updateAttemptExpectations
 (updateStore).observeUpdateAttempts compareUpdateExitExpectations
+(updateStore).updatePrivatePGOrigin
 updateTxnScan updateProcessHolds validUpdatePermitAttempt updatePGPermitRole isUpdatePGPermitRole
 (*Cell).processSurvey (*processSurvey).updateNamespace (*processSurvey).runUpdatePass (*processSurvey).look (*processSurvey).isUpdatePostgres
 updateExitOrder openUpdateExitProcess (updateStore).updateExitInertHelper classifyUpdateExit
@@ -1121,13 +1122,16 @@ update_helper_entry_linux.go
 	DispatchUpdateProcessHelper runUpdateProcessHelper
 update_helper_entry_other.go
 	import context
+update_private_pg_linux.go
+	import context github.com/witwave-ai/witself/internal/localcell/update maps os reflect slices strconv strings
+	(updateStore).updatePrivatePGOrigin (*Cell).processSurvey (*processSurvey).isUpdatePostgres (*processSurvey).look (updateStore).checkUpdateAttemptPreparation x2 (updateStore).withUpdateOperation compareUpdateExitExpectations isUpdatePGPermitRole x2 os.ReadFile readUpdatePermits updateAttemptExpectations updateOperation updatePGPermitRole updateProcessHolds x2 updateTxnScan
 update_process_linux.go
 	import context crypto/sha256 encoding/hex encoding/json github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os os/exec path/filepath runtime strconv strings syscall unicode/utf8
 	(updateLaunchedProcess).sendUpdateProofGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant
 	(updateLaunchedProcess).verifyUpdateProofPeer os.ReadFile
 	(*updateProcessLog).Write (*os.File).Write
 	execUpdateProcess syscall.Exec
-	launchUpdateProcess (*os.File).Write (updateStore).beginUpdatePermit (updateStore).writeUpdatePermit x2 isUpdatePGPermitRole openUpdateProcessLog os.NewFile updateProcessHolds x6
+	launchUpdateProcess (*os.File).Write (updateStore).beginUpdatePermit (updateStore).writeUpdatePermit x2 isUpdatePGPermitRole x2 openUpdateProcessLog os.NewFile updateProcessHolds x6
 	openUpdateProcessLog golang.org/x/sys/unix.Openat golang.org/x/sys/unix.Openat2 os.NewFile
 	runUpdateProcessHelper (*os.File).Write golang.org/x/sys/unix.Openat2 x2 os.NewFile x2 readUpdatePermit x2
 	updateProcessHolds (*UpdateHold).RevalidatePair (updateStore).checkUpdateStore updateOperation

@@ -144,7 +144,12 @@ func TestNextUpdateCleanRecovery(t *testing.T) {
 			f.Programs, f.SQL = NextRecoveryPending, 0
 		}, NextUnfinished, nextSQL},
 		{"departure unproved", func(f *NextFacts) { f.Programs = NextDepartureUnproved }, NextUnfinished, nextPrograms},
-		{"live private server", func(f *NextFacts) { f.Programs = NextPrivatePG }, NextPersistSQL, nextSQL},
+		{"live private server launched here", func(f *NextFacts) {
+			f.Programs, f.PGLaunchedHere = NextPrivatePG, NextExact
+		}, NextPersistSQL, nextSQL},
+		{"surviving private server", func(f *NextFacts) {
+			f.Programs, f.PGLaunchedHere = NextPrivatePG, NextAbsent
+		}, NextEndPrivatePG, nextPrograms},
 		{"source already moved", func(f *NextFacts) { f.Layout = NextFirstMove }, NextHold, nextSQL},
 		{"before commit event", func(f *NextFacts) { f.Events = 17 }, NextAppendCommit, nextProgress},
 		{"whole copy", func(f *NextFacts) { f.Candidate = NextWhole }, NextHold, nextSQL},
@@ -159,6 +164,94 @@ func TestNextUpdateCleanRecovery(t *testing.T) {
 				t.Fatalf("step = %v (%v), want %v (%v)", step, reason, row.step, row.reason)
 			}
 		})
+	}
+}
+
+func TestNextUpdatePrivatePGOrigin(t *testing.T) {
+	facts := nextCommitInput()
+	facts.Events, facts.Programs = 18, NextPrivatePG
+	for _, row := range []struct {
+		name   string
+		origin NextProof
+		step   NextStep
+		reason NextReason
+	}{
+		{"owned", NextExact, NextPersistSQL, nextSQL},
+		{"survivor", NextAbsent, NextEndPrivatePG, nextPrograms},
+		{"unread", 0, NextUnfinished, nextPrograms},
+		{"pending", NextPending, NextHold, nextPrograms},
+		{"other", NextOther, NextHold, nextPrograms},
+		{"foreign", NextProof(255), NextHold, nextPrograms},
+	} {
+		for _, asker := range []NextAsker{NextCommand, NextHost, NextDirect} {
+			t.Run(row.name+"/"+string(asker), func(t *testing.T) {
+				input := facts
+				input.PGLaunchedHere, input.Asker = row.origin, asker
+				if step, reason := NextUpdateStep(input); step != row.step || reason != row.reason {
+					t.Fatalf("origin %v: step = %v (%v), want %v (%v)", row.origin, step, reason, row.step, row.reason)
+				}
+			})
+		}
+	}
+}
+
+func TestNextUpdateSQLBeforePrivatePGOrigin(t *testing.T) {
+	facts := nextCommitInput()
+	facts.Events, facts.Programs = 18, NextPrivatePG
+	for _, row := range []struct {
+		name        string
+		sql, origin NextProof
+		step        NextStep
+		reason      NextReason
+	}{
+		{"unread SQL", 0, NextExact, NextUnfinished, nextSQL},
+		{"exact SQL", NextExact, NextOther, NextEndPrivatePG, nextPrograms},
+		{"pending SQL", NextPending, NextExact, NextHold, nextSQL},
+		{"other SQL", NextOther, NextAbsent, NextHold, nextSQL},
+		{"foreign SQL", NextProof(255), 0, NextHold, nextSQL},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			input := facts
+			input.SQL, input.PGLaunchedHere = row.sql, row.origin
+			if step, reason := NextUpdateStep(input); step != row.step || reason != row.reason {
+				t.Fatalf("SQL %v: step = %v (%v), want %v (%v)", row.sql, step, reason, row.step, row.reason)
+			}
+		})
+	}
+}
+
+func TestNextUpdateDirtyRecovery(t *testing.T) {
+	for _, program := range []struct {
+		state  NextPrograms
+		reason NextReason
+	}{
+		{NextDeparted, nextCandidate},
+		{NextRecoveryPending, nextPrograms},
+	} {
+		for _, row := range []struct {
+			name string
+			sql  NextProof
+			step NextStep
+		}{
+			{"exact SQL", NextExact, NextRecoverCandidate},
+			{"absent SQL", NextAbsent, NextRecoverCandidate},
+			{"unread SQL", 0, NextUnfinished},
+			{"pending SQL", NextPending, NextHold},
+			{"other SQL", NextOther, NextHold},
+			{"foreign SQL", NextProof(255), NextHold},
+		} {
+			t.Run(string(program.state)+"/"+row.name, func(t *testing.T) {
+				facts := nextCommitInput()
+				facts.Events, facts.Programs, facts.SQL, facts.PGLaunchedHere = 18, program.state, row.sql, 0
+				why := nextSQL
+				if row.step == NextRecoverCandidate {
+					why = program.reason
+				}
+				if step, reason := NextUpdateStep(facts); step != row.step || reason != why {
+					t.Fatalf("dirty recovery with SQL %v: step = %v (%v), want %v (%v)", row.sql, step, reason, row.step, why)
+				}
+			})
+		}
 	}
 }
 
@@ -187,6 +280,14 @@ func nextWalk(t *testing.T, input NextFacts) ([]NextFacts, NextFacts, NextStep) 
 	seen := make(map[NextFacts]bool)
 	for {
 		step, reason := NextUpdateStep(input)
+		if input.Selection == NextCommit && input.Programs == NextPrivatePG && input.SQL == NextAbsent {
+			if step == NextPersistSQL && input.PGLaunchedHere != NextExact {
+				t.Fatalf("walk requested SQL without a launch on this acquisition: %+v", input)
+			}
+			if step == NextEndPrivatePG && input.PGLaunchedHere != NextAbsent {
+				t.Fatalf("walk requested departure with missing SQL without a proved survivor: %+v", input)
+			}
+		}
 		if seen[input] {
 			t.Fatalf("walk repeated %+v at %v (%v)", input, step, reason)
 		}
@@ -196,7 +297,9 @@ func nextWalk(t *testing.T, input NextFacts) ([]NextFacts, NextFacts, NextStep) 
 			return path, input, step
 		}
 		path = append(path, input)
-		input = nextEffect(t, input, step)
+		after := nextEffect(t, input, step)
+		assertNextEffectOrigin(t, input, after, step)
+		input = after
 	}
 }
 
@@ -275,6 +378,7 @@ func nextCommitInput() NextFacts {
 
 func nextForwardCuts() []nextCut {
 	facts := nextCommitInput()
+	facts.PGLaunchedHere = NextExact
 	rows := appendNextCuts(nil, facts, NextAppendCommit, "26", "26a/proposed")
 	tornCommit := facts
 	tornCommit.Suffix = NextExact
@@ -284,12 +388,20 @@ func nextForwardCuts() []nextCut {
 	rows = appendNextCuts(rows, facts, NextEndRestricted, "27", "28")
 	facts.Programs = NextPrivatePG
 	rows = append(rows, nextCut{"28a", facts, NextPersistSQL})
+	survivor := facts
+	survivor.PGLaunchedHere = NextAbsent
+	rows = append(rows, nextCut{"28a survivor", survivor, NextEndPrivatePG})
 	facts.SQL = NextExact
 	rows = appendNextCuts(rows, facts, NextEndPrivatePG, "28b", "28c")
-	facts.Programs = NextDeparted
+	facts.Programs, facts.PGLaunchedHere = NextDeparted, 0
 	rows = append(rows, nextCut{"28d", facts, NextRecoverCandidate})
+	absentFinal := facts
+	absentFinal.SQL = NextAbsent
+	rows = append(rows, nextCut{"28d missing SQL", absentFinal, NextRecoverCandidate})
 	facts.Programs = NextRecoveryPending
 	rows = append(rows, nextCut{"28e", facts, NextRecoverCandidate})
+	absentFinal.Programs = NextRecoveryPending
+	rows = append(rows, nextCut{"28e missing SQL", absentFinal, NextRecoverCandidate})
 	facts.Programs, facts.Candidate = NextDeparted, NextClean
 	rows = append(rows, nextCut{"28f", facts, NextRestoreSettings})
 	missingSQL := facts
@@ -581,14 +693,14 @@ func nextEffect(t *testing.T, facts NextFacts, step NextStep) NextFacts {
 	case NextEndRestricted:
 		facts.Programs = NextPrivatePG
 	case NextEndPrivatePG:
-		facts.Programs = NextDeparted
+		facts.Programs, facts.PGLaunchedHere = NextDeparted, 0
 		if facts.Selection == NextCommit {
 			facts.Candidate = NextClean
 		}
 	case NextPersistSQL:
 		facts.SQL = NextExact
 	case NextRecoverCandidate:
-		facts.Programs, facts.SQL = NextPrivatePG, NextAbsent
+		facts.Programs, facts.SQL, facts.PGLaunchedHere = NextPrivatePG, NextAbsent, NextExact
 	case NextRestoreSettings:
 		facts.Settings = NextExact
 	case NextPublishTicket:
@@ -643,6 +755,24 @@ func nextEffect(t *testing.T, facts NextFacts, step NextStep) NextFacts {
 	return facts
 }
 
+func assertNextEffectOrigin(t *testing.T, before, after NextFacts, step NextStep) {
+	t.Helper()
+	var want NextProof
+	switch step {
+	case NextEndRestricted:
+		want = before.PGLaunchedHere
+	case NextEndPrivatePG:
+		want = 0
+	case NextRecoverCandidate:
+		want = NextExact
+	default:
+		return
+	}
+	if after.PGLaunchedHere != want {
+		t.Fatalf("origin immediately after %v = %v, want %v", step, after.PGLaunchedHere, want)
+	}
+}
+
 func nextSelectedVersion(selection NextSelection) NextVersion {
 	if selection == NextCommit {
 		return NextResult
@@ -664,14 +794,19 @@ func TestNextUpdateWalk(t *testing.T) {
 				return
 			}
 			if row.facts.Selection == NextCommit {
-				if endStep != NextDone || end.Selection != NextCommit || end.Operation != NextClosedForward || end.Fence != NextFenceAbsent {
-					t.Fatalf("forward walk failed to close at %v with %+v", endStep, end)
-				}
+				assertNextClosedForward(t, end, endStep)
 			} else {
 				assertNextClosedAbort(t, row.facts, path, end, endStep)
 			}
 			assertNextWalkRestarts(t, path, end)
 		})
+	}
+}
+
+func assertNextClosedForward(t *testing.T, end NextFacts, endStep NextStep) {
+	t.Helper()
+	if endStep != NextDone || end.Selection != NextCommit || end.Operation != NextClosedForward || end.Fence != NextFenceAbsent {
+		t.Fatalf("forward walk failed to close at %v with %+v", endStep, end)
 	}
 }
 
@@ -692,16 +827,29 @@ func assertNextWalkRestarts(t *testing.T, path []NextFacts, end NextFacts) {
 	for _, before := range path {
 		step, _ := NextUpdateStep(before)
 		after := nextEffect(t, before, step)
-		for _, cut := range nextInterruptions(before, after, step) {
+		cuts := nextInterruptions(before, after, step)
+		if step == NextRecoverCandidate {
+			if len(cuts) != 3 {
+				t.Fatalf("recovery has %d cut snapshots, want before, after, and before permission", len(cuts))
+			}
+			pending := cuts[2]
+			if pending.Programs != NextRecoveryPending || pending.SQL != before.SQL || pending.PGLaunchedHere != 0 {
+				t.Fatalf("before recovery permission: programs %q, SQL %v, origin %v, want pending permit, SQL %v, unread origin", pending.Programs, pending.SQL, pending.PGLaunchedHere, before.SQL)
+			}
+		}
+		for i, cut := range cuts {
+			if (i == 0 && before.PGLaunchedHere == NextExact || i == 1 && after.PGLaunchedHere == NextExact) && cut.PGLaunchedHere != NextAbsent {
+				t.Fatalf("successor at %v with programs %q: origin = %v, want survivor", step, cut.Programs, cut.PGLaunchedHere)
+			}
 			restartPath, restarted, restartStep := nextWalk(t, cut)
 			if restarted != end || restartStep != NextDone {
 				t.Fatalf("second cut at %v with %+v ended at %v with %+v, want %+v", step, cut, restartStep, restarted, end)
 			}
 			if end.Operation == NextClosedAbort {
 				assertNextClosedAbort(t, cut, restartPath, restarted, restartStep)
-				if end.Asker != NextCommand {
-					assertNextCarrierNames(t, cut, restartPath, restarted)
-				}
+			}
+			if end.Asker != NextCommand {
+				assertNextCarrierNames(t, cut, restartPath, restarted)
 			}
 		}
 	}
@@ -726,10 +874,13 @@ func nextInterruptions(before, after NextFacts, step NextStep) []NextFacts {
 		torn.Suffix = NextExact
 		cuts = append(cuts, visible, torn)
 	case NextRecoverCandidate:
-		visible.Programs = NextRecoveryPending
+		visible.Programs, visible.SQL, visible.PGLaunchedHere = NextRecoveryPending, before.SQL, 0
 		cuts = append(cuts, visible)
 	}
 	for i := range cuts {
+		if cuts[i].PGLaunchedHere == NextExact {
+			cuts[i].PGLaunchedHere = NextAbsent
+		}
 		if cuts[i].Disposal == NextDisposalDurable {
 			cuts[i].Disposal = NextDisposalRemoved
 		}
@@ -756,7 +907,10 @@ func TestNextUpdateStartingCarriers(t *testing.T) {
 					}
 					return
 				}
-				if facts.Selection != NextCommit && (facts.Operation == NextOpen || facts.Operation == NextClosedAbort) {
+				if facts.Selection == NextCommit {
+					assertNextClosedForward(t, end, endStep)
+					assertNextWalkRestarts(t, path, end)
+				} else if facts.Operation == NextOpen || facts.Operation == NextClosedAbort {
 					assertNextClosedAbort(t, facts, path, end, endStep)
 					assertNextWalkRestarts(t, path, end)
 				}
@@ -815,6 +969,26 @@ func TestNextUpdateRuleOrder(t *testing.T) {
 		{"selection before reserve", func(f *NextFacts) {
 			f.Selection, f.Events, f.Reserve = NextIntent, 17, NextPending
 		}, NextHold, nextSelection},
+		{"intent before live private departure", func(f *NextFacts) {
+			f.Selection, f.Events = NextIntent, 17
+			f.Programs, f.PGLaunchedHere = NextPrivatePG, NextAbsent
+		}, NextHold, nextSelection},
+		{"commit event before live private origin", func(f *NextFacts) {
+			*f = nextCommitInput()
+			f.Programs, f.PGLaunchedHere = NextPrivatePG, NextOther
+		}, NextAppendCommit, nextProgress},
+		{"restricted departure before live private origin", func(f *NextFacts) {
+			*f = nextCommitInput()
+			f.Events, f.PGLaunchedHere = 18, NextOther
+		}, NextEndRestricted, nextPrograms},
+		{"live private server after landing", func(f *NextFacts) {
+			*f = nextCommitInput()
+			f.Events, f.Programs = 19, NextPrivatePG
+		}, NextHold, nextSQL},
+		{"abort decision before live private departure", func(f *NextFacts) {
+			f.Selection, f.Events = NextDiscarded, 17
+			f.Programs, f.PGLaunchedHere = NextPrivatePG, NextAbsent
+		}, NextRecordAbort, nextAbort},
 		{"unowned reserve", func(f *NextFacts) {
 			f.Reserve = NextOther
 		}, NextHold, nextReserve},
@@ -824,6 +998,10 @@ func TestNextUpdateRuleOrder(t *testing.T) {
 		{"closed journal ignores a reserve", func(f *NextFacts) {
 			f.Operation, f.Fence, f.Reserve = NextClosedAbort, NextFenceAbsent, NextExact
 			f.Abort, f.TerminalAbort, f.Disposal = NextExact, NextExact, NextDisposalComplete
+		}, NextDone, nextSettled},
+		{"closed journal ignores private origin", func(f *NextFacts) {
+			f.Operation, f.Fence, f.Entry, f.Binding = NextClosedForward, NextFenceAbsent, NextResult, NextResult
+			f.Programs, f.PGLaunchedHere = NextPrivatePG, NextOther
 		}, NextDone, nextSettled},
 		{"closed journal with orphan fence", func(f *NextFacts) {
 			f.Operation = NextClosedAbort

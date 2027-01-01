@@ -47,6 +47,11 @@ func newUpdateProcessFixture(t *testing.T) updateProcessFixture {
 	s := newUpdateStoreFixture(t)
 	p := updateStorePreparationFixture(t, &s)
 	updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), p))
+	return updateProcessFixtureForPreparation(t, s, p.updatePreparation)
+}
+
+func updateProcessFixtureForPreparation(t *testing.T, s updateStore, p updatePreparation) updateProcessFixture {
+	t.Helper()
 	boot, err := serviceBootID()
 	updateHoldCheck(t, err)
 	namespace, err := os.Readlink("/proc/self/ns/pid")
@@ -1088,4 +1093,184 @@ func TestUpdateProcessWrongObservedImage(t *testing.T) {
 		t.Fatal("replacement observer accepted a different executable inode")
 	}
 	f.read(t, updatePermitPermitted)
+}
+
+func TestUpdateProcessPrivatePGStampCuts(t *testing.T) {
+	for _, row := range []string{"postmaster", "recovery", "verification_failed", "publication_failed"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			f.intent.Role, f.intent.Number = "postmaster", 1
+			if row == "recovery" {
+				original := f.intent
+				original.Attempt = "attempt_bbbbbbbbbbbbbbbb"
+				updateHoldCheck(t, f.store.beginUpdatePermit(t.Context(), original))
+				f.intent.Role, f.intent.Number = "recovery", 2
+			}
+			syncDirectory := syncUpdateStoreDirectory
+			t.Cleanup(func() { syncUpdateStoreDirectory = syncDirectory })
+			var intent, bound, permitted, released, syncFailed bool
+			_, err := launchUpdateProcess(t.Context(), f.store, f.intent, f.args(), f.environment(), nil, func(stage string, p updateLaunchedProcess) {
+				switch stage {
+				case "started":
+					stopUpdateProcess(t, p)
+				case "intent":
+					intent = true
+					assertUpdatePrivatePGStamp(t, f.store, "", "intent")
+				case "bound":
+					bound = true
+					assertUpdatePrivatePGStamp(t, f.store, "", "binding")
+				case "rechecked":
+					if row == "publication_failed" {
+						syncUpdateStoreDirectory = func(path string) error {
+							if path != filepath.Dir(f.permissionPath()) {
+								return syncDirectory(path)
+							}
+							syncFailed = true
+							return os.ErrPermission
+						}
+					}
+				case "permitted":
+					permitted = true
+					assertUpdatePrivatePGStamp(t, f.store, f.read(t, updatePermitPermitted).PermissionDigest, "permitted cut")
+					assertUpdateProcessNoEffect(t, f.marker())
+				case "released":
+					released = true
+					assertUpdatePrivatePGStamp(t, f.store, f.read(t, updatePermitPermitted).PermissionDigest, "released cut")
+					if row == "verification_failed" {
+						endUpdatePrivatePGFixture(t, p)
+					}
+				}
+			})
+			if !intent || !bound {
+				t.Fatal("launcher did not cross intent and binding")
+			}
+			want := f.read(t, updatePermitPermitted).PermissionDigest
+			switch row {
+			case "publication_failed":
+				if !syncFailed || permitted || released || err != errUpdateProcessUnverified || updateProcessHolds(t.Context(), f.store) {
+					t.Fatal("effected publication failure did not stop before the permission cut and poison the hold")
+				}
+				want = ""
+			case "verification_failed":
+				if !permitted || !released || err != errUpdateProcessUnverified {
+					t.Fatal("verification failure did not follow a successful permission and release")
+				}
+			default:
+				if !permitted || !released || err != nil {
+					t.Fatalf("launcher did not complete permission, release and verification: %v", err)
+				}
+			}
+			assertUpdatePrivatePGStamp(t, f.store, want, "return from launch")
+		})
+	}
+}
+
+func TestUpdateProcessPrivatePGStampPreservation(t *testing.T) {
+	f := newUpdateProcessFixture(t)
+	f.intent.Role, f.intent.Number = "postmaster", 1
+	ctx := t.Context()
+	p, err := launchUpdateProcess(ctx, f.store, f.intent, f.args(), f.environment(), nil, nil)
+	stopUpdateProcess(t, p)
+	updateHoldCheck(t, err)
+	prior := f.read(t, updatePermitPermitted).PermissionDigest
+	assertUpdatePrivatePGStamp(t, f.store, prior, "first private permission")
+
+	helper := f
+	helper.intent.Role, helper.intent.Number, helper.intent.Attempt = "helper", 0, "attempt_bbbbbbbbbbbbbbbb"
+	h, err := launchUpdateProcess(ctx, helper.store, helper.intent, helper.args(), helper.environment(), nil, nil)
+	stopUpdateProcess(t, h)
+	updateHoldCheck(t, err)
+	helper.read(t, updatePermitPermitted)
+	assertUpdatePrivatePGStamp(t, helper.store, prior, "non-PostgreSQL permission")
+	endUpdatePrivatePGFixture(t, h)
+	endUpdatePrivatePGFixture(t, p)
+
+	failed := f
+	failed.intent.Role, failed.intent.Number, failed.intent.Attempt = "recovery", 2, "attempt_cccccccccccccccc"
+	// The bound attempt is valid when the permission writer starts. Introduce
+	// the refusing record from inside the writer's hold check.
+	var armed, refused, permitted bool
+	installation := failed.store.installation
+	failed.store.installation = updateStoreTestInstallation(func(ctx context.Context, root string) error {
+		if armed {
+			armed, refused = false, true
+			updateHoldCheck(t, os.WriteFile(failed.permissionPath(), []byte("permission conflict"), 0o600))
+		}
+		return installation.RevalidateInstallation(ctx, root)
+	})
+	rejected, err := launchUpdateProcess(ctx, failed.store, failed.intent, failed.args(), failed.environment(), nil, func(stage string, _ updateLaunchedProcess) {
+		switch stage {
+		case "bound":
+			assertUpdatePrivatePGStamp(t, failed.store, prior, "subsequent private binding")
+		case "rechecked":
+			armed = true
+		case "permitted":
+			permitted = true
+		}
+	})
+	stopUpdateProcess(t, rejected)
+	if !refused || permitted || err != errUpdateProcessUnverified {
+		t.Fatal("subsequent permission did not fail inside the writer before publication")
+	}
+	updateHoldCheck(t, os.Remove(failed.permissionPath()))
+	failed.read(t, updatePermitBound)
+	assertUpdatePrivatePGStamp(t, failed.store, prior, "refused private permission")
+	if failed.store.hold.PublicationUnproved() || !updateProcessHolds(ctx, failed.store) {
+		t.Fatal("permission refused before its first effect consumed the hold")
+	}
+
+	recovery := f
+	recovery.intent.Role, recovery.intent.Number, recovery.intent.Attempt = "recovery", 3, "attempt_dddddddddddddddd"
+	copied := recovery.store
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				if updatePrivatePGFixtureStamp(copied) == "" {
+					t.Error("copied store observed an empty stamp during permission replacement")
+					return
+				}
+			}
+		}
+	}()
+	next, err := launchUpdateProcess(ctx, recovery.store, recovery.intent, recovery.args(), recovery.environment(), nil, nil)
+	close(stop)
+	<-done
+	stopUpdateProcess(t, next)
+	updateHoldCheck(t, err)
+	want := recovery.read(t, updatePermitPermitted).PermissionDigest
+	if want == prior {
+		t.Fatal("fixture reused the first private permission digest")
+	}
+	assertUpdatePrivatePGStamp(t, recovery.store, want, "replacement recovery permission")
+}
+
+func (f updateProcessFixture) permissionPath() string {
+	return f.store.cell.path("journal", "updates", f.intent.Scope.Operation, "permits", f.intent.Attempt, "permission.json")
+}
+
+func endUpdatePrivatePGFixture(t *testing.T, p updateLaunchedProcess) {
+	t.Helper()
+	fd := int(p.Handle.Fd())
+	updateHoldCheck(t, unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0))
+	if n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 1000); err != nil || n != 1 {
+		t.Fatal("fixture process did not exit after its pidfd signal")
+	}
+}
+
+func assertUpdatePrivatePGStamp(t *testing.T, s updateStore, want string, at string) {
+	t.Helper()
+	if updatePrivatePGFixtureStamp(s) != want {
+		t.Fatalf("acquisition stamp did not match at %s", at)
+	}
+}
+
+func updatePrivatePGFixtureStamp(s updateStore) string {
+	s.hold.mu.Lock()
+	defer s.hold.mu.Unlock()
+	return s.hold.privatePGPermission
 }

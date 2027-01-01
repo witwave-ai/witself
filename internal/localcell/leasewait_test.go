@@ -327,8 +327,9 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_attempts_linux.go:(updateStore).readUpdateAttemptsWith":        "checkUpdateAttemptPreparation checkUpdateAttemptPreparation observeUpdateAttempts readUpdatePermits updateProcessHolds updateProcessHolds withUpdateOperation",
 	"update_attempts_linux.go:(updateStore).checkUpdateAttemptPreparation": "readUpdatePreparationSet readUpdateStoreBytes",
 	"update_attempts_linux.go:(updateStore).observeUpdateAttempts":         "look runUpdatePass runUpdatePass",
-	"process_census_linux.go:(*processSurvey).excludeFamily":               "look",
-	"process_census_linux.go:(*processSurvey).pass":                        "look",
+	updatePrivatePGOriginSite:                                "checkUpdateAttemptPreparation checkUpdateAttemptPreparation look readUpdatePermits updateProcessHolds updateProcessHolds withUpdateOperation",
+	"process_census_linux.go:(*processSurvey).excludeFamily": "look",
+	"process_census_linux.go:(*processSurvey).pass":          "look",
 
 	"service_adapter_admission.go:serviceAdapterAdmission":        "serviceAdapterAdmissionForStep",
 	"service_adapter_admission.go:serviceAdapterRemovalAdmission": "serviceAdapterAdmissionForStep",
@@ -745,6 +746,7 @@ var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\
 		"\tif operation, ok := ctx.Value(bindOperationKey{}).(context.Context); ok {\n\t\treturn operation\n\t}\n\treturn ctx\n}\n"}
 
 const leaseWaitUpdateContextFile = "update_context_linux.go"
+const updatePrivatePGOriginSite = updatePrivatePGOriginFile + ":" + updatePrivatePGOriginOwner
 
 // List the immediate destination of every OPERATION read in source order.
 var leaseWaitUpdateContextReaders = map[string]string{
@@ -770,6 +772,7 @@ var leaseWaitUpdateContextReaders = map[string]string{
 	"update_port_linux.go:(*Cell).WithCommandUpdate":                 "scope.checkCommandScope(updateOperation(ctx))",
 	"update_port_linux.go:(*updateCommandScope).checkCommandScope":   "updateOperation(parent); s.store.checkUpdateStore(updateOperation(ctx))",
 	"update_postgres_linux.go:(updateStore).prepareUpdatePGProfile":  "dirCtx = updateOperation(ctx)",
+	updatePrivatePGOriginSite:                                        "ctx = updateOperation(ctx)",
 	"update_process_linux.go:updateProcessHolds":                     "op := updateOperation(ctx)",
 	"update_progress.go:(*Cell).settleUpdateProgress":                "ctx = updateOperation(ctx); hold.RevalidatePair(updateOperation(ctx))",
 	"update_progress.go:(updateStore).appendUpdateProgress":          "ctx = updateOperation(ctx)",
@@ -932,6 +935,19 @@ var leaseWaitUpdateContextPins = map[string][]string{
 	"update_process_linux.go:updateProcessHolds": {
 		`return s.checkUpdateStore(op) && s.hold.RevalidatePair(op, s.cell.cfg.Root) == nil && ctx.Err() == nil`,
 	},
+	updatePrivatePGOriginSite: {
+		`if ctx.Err() != nil { return 0, none }
+		ctx = updateOperation(ctx)
+		if s.cold == nil || s.cold.cell != s.cell || s.cold.hold != s.hold || s.cold.installationID != s.scope.InstallationID || !updateProcessHolds(ctx, s)`,
+		`err := s.withUpdateOperation(ctx, subject.key,`,
+		`!s.checkUpdateAttemptPreparation(ctx, dir, info, prep, subject) { return errUpdateStoreScope }`,
+		`current, err := readUpdatePermits(ctx, s.scope.Root, scope)`,
+		`seen, parent, err := survey.look(ctx, facts.full.PID)`,
+		`s.hold.mu.Lock()
+		stamp = s.hold.privatePGPermission
+		s.hold.mu.Unlock()`,
+		`if !s.checkUpdateAttemptPreparation(ctx, dir, info, prep, subject) || !updateProcessHolds(ctx, s) { return errUpdateStoreScope }`,
+	},
 	"update_process_linux.go:launchUpdateProcess": {
 		`cmd.SysProcAttr = &syscall.SysProcAttr{PidFD: &pidfd, Setpgid: true}`,
 		`binding, err := s.writeUpdatePermit(launchCtx, intent, updatePermitBinding{`,
@@ -940,6 +956,14 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		step("rechecked")
 		if launchCtx.Err() != nil { return p, errUpdateProcessUnverified }
 		grant.Permission, err = s.writeUpdatePermit(launchCtx,`,
+		`grant.Permission, err = s.writeUpdatePermit(launchCtx, intent, updatePermitPermission{Binding: binding})
+		if err != nil { return p, errUpdateProcessUnverified }
+		if isUpdatePGPermitRole(intent.Role) {
+			s.hold.mu.Lock()
+			s.hold.privatePGPermission = grant.Permission
+			s.hold.mu.Unlock()
+		}
+		step("permitted")`,
 		`step("permitted")
 		packet, _ = json.Marshal(grant)
 		if !updateProcessHolds(launchCtx, s) { return p, errUpdateStoreScope }
@@ -2252,6 +2276,7 @@ func leaseWaitUpdateAdmissionQuestions(fn ast.Node) []*ast.CallExpr {
 // Exercise the source checks on a fresh in-memory copy of each edited file.
 // Every transformation preserves Go syntax and the types of the changed expressions.
 func TestLeaseWaitUpdateContextRows(t *testing.T) {
+	const privatePGContext = "lease_wait_update_context:" + updatePrivatePGOriginSite
 	sources := leaseWaitNormalize(admissionReadSources(t))
 	check := func(t *testing.T, name, edited string, want ...string) {
 		t.Helper()
@@ -2346,6 +2371,26 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			"grant.Permission", []string{"lease_wait_update_context:update_process_linux.go:launchUpdateProcess"}},
 		{"pre_grant", "update_process_linux.go", "if !updateProcessHolds(launchCtx, s) {\n\t\treturn p, errUpdateStoreScope\n\t}\n\tif n, err := permit.Write(packet)",
 			"if n, err := permit.Write(packet)", []string{"lease_wait_update_context:update_process_linux.go:launchUpdateProcess"}},
+		{"private_pg_admission_detached", updatePrivatePGOriginFile, "if ctx.Err() != nil", "if context.WithoutCancel(ctx).Err() != nil",
+			[]string{privatePGContext}},
+		{"private_pg_entry_hold_detached", updatePrivatePGOriginFile, "\n\t\t!updateProcessHolds(ctx, s)",
+			"\n\t\t!updateProcessHolds(context.WithoutCancel(ctx), s)", []string{privatePGContext}},
+		{"private_pg_operation_detached", updatePrivatePGOriginFile, "s.withUpdateOperation(ctx, subject.key,",
+			"s.withUpdateOperation(context.WithoutCancel(ctx), subject.key,", []string{privatePGContext}},
+		{"private_pg_first_scope_detached", updatePrivatePGOriginFile, "!s.checkUpdateAttemptPreparation(ctx, dir, info, prep, subject) {",
+			"!s.checkUpdateAttemptPreparation(context.WithoutCancel(ctx), dir, info, prep, subject) {", []string{privatePGContext}},
+		{"private_pg_permits_detached", updatePrivatePGOriginFile, "readUpdatePermits(ctx, s.scope.Root, scope)",
+			"readUpdatePermits(context.WithoutCancel(ctx), s.scope.Root, scope)", []string{privatePGContext}},
+		{"private_pg_process_detached", updatePrivatePGOriginFile, "survey.look(ctx, facts.full.PID)",
+			"survey.look(context.WithoutCancel(ctx), facts.full.PID)", []string{privatePGContext}},
+		{"private_pg_final_scope_detached", updatePrivatePGOriginFile, "!s.checkUpdateAttemptPreparation(ctx, dir, info, prep, subject) ||",
+			"!s.checkUpdateAttemptPreparation(context.WithoutCancel(ctx), dir, info, prep, subject) ||", []string{privatePGContext}},
+		{"private_pg_final_hold_detached", updatePrivatePGOriginFile, "|| !updateProcessHolds(ctx, s)",
+			"|| !updateProcessHolds(context.WithoutCancel(ctx), s)", []string{privatePGContext}},
+		{"private_pg_stamp_read_unlocked", updatePrivatePGOriginFile, "s.hold.mu.Lock()\n\t\tstamp = s.hold.privatePGPermission\n\t\ts.hold.mu.Unlock()",
+			"stamp = s.hold.privatePGPermission", []string{privatePGContext}},
+		{"private_pg_stamp_write_unlocked", "update_process_linux.go", "s.hold.mu.Lock()\n\t\ts.hold.privatePGPermission = grant.Permission\n\t\ts.hold.mu.Unlock()",
+			"s.hold.privatePGPermission = grant.Permission", []string{"lease_wait_update_context:update_process_linux.go:launchUpdateProcess"}},
 		{"pre_dial", "update_postgres_linux.go", "if err := ctx.Err(); err != nil {\n\t\treturn nil, id, err\n\t}\n\tconn, err := dialer",
 			"conn, err := dialer", []string{"lease_wait_update_context:update_postgres_linux.go:dialUpdatePG"}},
 		{"pre_handoff", "update_postgres_linux.go", "used.Swap(true) || ctx.Err() != nil", "used.Swap(true)",

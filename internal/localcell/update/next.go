@@ -96,6 +96,8 @@ type NextCount uint8
 // covers fresh exclusion and barrier checks.
 // An exact reserve is this operation's own disk space, whole or partly released.
 // Reserve pending means an exact release has been authorized after exhaustion.
+// PGLaunchedHere is exact for the current acquisition's own live permission and
+// absent for a proved surviving private server from another acquisition.
 // On abort, the ticket precedes durable absence, even if no candidate existed.
 // An implicit first reference can count as a durable original reference.
 type NextFacts struct {
@@ -106,6 +108,7 @@ type NextFacts struct {
 	Events                                   NextCount
 	Abort, TerminalAbort, TerminalForward    NextProof
 	Programs                                 NextPrograms
+	PGLaunchedHere                           NextProof
 	Candidate                                NextCandidate
 	SQL, Settings, Ticket                    NextProof
 	Layout                                   NextLayout
@@ -361,6 +364,8 @@ func (f NextFacts) nextAbort(count int) (NextStep, NextReason) {
 
 func (f NextFacts) nextForward(count int) (NextStep, NextReason) {
 	cleanWithoutSQL := f.Candidate == NextClean && f.SQL == NextAbsent
+	liveWithoutSQL := f.Programs == NextPrivatePG && f.SQL == NextAbsent
+	dirtyRecovery := f.Candidate == NextDirty && (f.Programs == NextRecoveryPending || f.Programs == NextDeparted && f.Layout == NextSourceLayout)
 	return nextFirst(
 		nextRule{f.Layout == "" || f.Candidate == "", NextUnfinished, nextLayout}, // 27–32c, 49d
 		nextRule{f.Layout != NextSourceLayout && f.Layout != NextFirstMove && f.Layout != NextSecondMove, NextHold, nextLayout},
@@ -370,12 +375,18 @@ func (f NextFacts) nextForward(count int) (NextStep, NextReason) {
 		nextRule{f.Programs == "" || f.Programs == NextDepartureUnproved, NextUnfinished, nextPrograms}, // 27–28e, 49e, M626.B
 		nextRule{f.Layout != NextSourceLayout && f.Programs != NextDeparted, NextHold, nextPrograms},
 		nextRule{f.Programs == NextRestricted, NextEndRestricted, nextPrograms},
+		nextRule{dirtyRecovery && f.SQL == 0, NextUnfinished, nextSQL},
+		nextRule{dirtyRecovery && f.SQL != 0 && f.SQL != NextAbsent && f.SQL != NextExact, NextHold, nextSQL},
 		nextRule{f.Programs == NextRecoveryPending && f.Candidate == NextClean && f.SQL == 0, NextUnfinished, nextSQL},
 		nextRule{f.Programs == NextRecoveryPending && (f.Candidate != NextClean || cleanWithoutSQL), NextRecoverCandidate, nextPrograms},
 		nextRule{f.Programs != NextPrivatePG && f.Programs != NextDeparted, NextHold, nextPrograms},
 		nextRule{f.Programs == NextDeparted && f.Layout == NextSourceLayout && (f.Candidate == NextDirty || cleanWithoutSQL), NextRecoverCandidate, nextCandidate},
 		nextRule{f.SQL == 0, NextUnfinished, nextSQL},
-		nextRule{f.Programs == NextPrivatePG && f.SQL == NextAbsent, NextPersistSQL, nextSQL},
+		nextRule{liveWithoutSQL && count != 17, NextHold, nextSQL},
+		nextRule{liveWithoutSQL && f.PGLaunchedHere == NextExact, NextPersistSQL, nextSQL},
+		nextRule{liveWithoutSQL && f.PGLaunchedHere == NextAbsent, NextEndPrivatePG, nextPrograms},
+		nextRule{liveWithoutSQL && f.PGLaunchedHere == 0, NextUnfinished, nextPrograms},
+		nextRule{liveWithoutSQL, NextHold, nextPrograms},
 		nextRule{f.SQL != NextExact, NextHold, nextSQL},
 		nextRule{f.Programs == NextPrivatePG, NextEndPrivatePG, nextPrograms},
 		nextRule{f.Layout != NextSecondMove && f.Candidate != NextClean || f.Layout == NextSecondMove && f.Candidate != NextNoCandidate, NextHold, nextCandidate}, // 28f–28h

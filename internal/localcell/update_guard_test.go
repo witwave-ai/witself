@@ -185,7 +185,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
-			"update_sql_history_linux.go", "update_attempts_linux.go",
+			"update_sql_history_linux.go", "update_attempts_linux.go", updatePrivatePGOriginFile,
 			"update_recovery_source_linux.go", "update_context_linux.go", updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
@@ -377,6 +377,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			})
 		}
 		for _, declaration := range file.Decls {
+			violations = append(violations, updatePrivatePGOriginViolations(name, declaration, nextRefs)...)
 			violations = append(violations, updateExitProofViolations(name, declaration)...)
 			violations = append(violations, updateLandingProofViolations(name, declaration)...)
 			violations = append(violations, updateRemovalFoundationViolations(name, declaration)...)
@@ -770,6 +771,60 @@ func isUpdateFilePresent(sources map[string]*ast.File) bool {
 		}
 	}
 	return false
+}
+
+// Inspect the origin's members before the ordinary helper inventory exemption.
+// The classifier name collector does not include fields.
+func updatePrivatePGOriginViolations(name string, declaration ast.Decl, nextRefs map[*ast.Ident]bool) []string {
+	var violations []string
+	referencesDeclarations(declaration, func(owner string, node ast.Node) {
+		_, function := node.(*ast.FuncDecl)
+		origin := function && name == updatePrivatePGOriginFile && owner == updatePrivatePGOriginOwner
+		setter := function && name == "update_process_linux.go" && owner == "launchUpdateProcess"
+		var stampAccess *ast.Ident
+		if spec, ok := node.(*ast.TypeSpec); ok && name == "update_hold_linux.go" && owner == "UpdateHold" {
+			if fields, ok := spec.Type.(*ast.StructType); ok {
+				for _, field := range fields.Fields.List {
+					if len(field.Names) == 1 && field.Names[0].Name == "privatePGPermission" && types.ExprString(field.Type) == "string" {
+						stampAccess = field.Names[0]
+					}
+				}
+			}
+		}
+		ast.Inspect(node, func(child ast.Node) bool {
+			if literal, ok := child.(*ast.CompositeLit); ok && literal.Type != nil && len(literal.Elts) != 0 &&
+				types.ExprString(literal.Type) == "UpdateHold" {
+				if _, keyed := literal.Elts[0].(*ast.KeyValueExpr); !keyed {
+					violations = append(violations, name+": "+owner+" initializes an update hold positionally")
+				}
+			}
+			if assignment, ok := child.(*ast.AssignStmt); ok && stampAccess == nil && len(assignment.Lhs) == 1 && len(assignment.Rhs) == 1 {
+				var stamp ast.Expr
+				switch {
+				case setter && assignment.Tok == token.ASSIGN && types.ExprString(assignment.Rhs[0]) == "grant.Permission":
+					stamp = assignment.Lhs[0]
+				case origin && assignment.Tok == token.ASSIGN && types.ExprString(assignment.Lhs[0]) == "stamp":
+					stamp = assignment.Rhs[0]
+				}
+				if stamp != nil && types.ExprString(stamp) == "s.hold.privatePGPermission" {
+					stampAccess = referencesIdentifier(stamp)
+				}
+			}
+			if identifier, ok := child.(*ast.Ident); ok {
+				switch {
+				case identifier.Name == "privatePGPermission" && identifier != stampAccess:
+					violations = append(violations, name+": "+owner+" uses the private PostgreSQL permission stamp outside its approved access")
+				case identifier.Name == "PGLaunchedHere" && !origin:
+					violations = append(violations, name+": "+owner+" uses the private PostgreSQL origin fact")
+				case name == updatePrivatePGOriginFile && nextRefs[identifier] &&
+					!updateNextPrivatePGReference("internal/localcell/"+name, owner, identifier.Name):
+					violations = append(violations, name+": "+owner+" references classifier name "+identifier.Name)
+				}
+			}
+			return true
+		})
+	})
+	return violations
 }
 
 // Only the attempt sweep can author a proof of departure. Its result may
@@ -1347,6 +1402,66 @@ func TestUpdateFoundationGuardPairHoldType(t *testing.T) {
 					}
 				} else if len(violations) != 0 {
 					t.Fatalf("reviewed UpdateHold type was refused: %v", violations)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateFoundationGuardPrivatePGOrigin(t *testing.T) {
+	const stampViolation = " uses the private PostgreSQL permission stamp outside its approved access"
+	const factViolation = " uses the private PostgreSQL origin fact"
+	const reader = "package localcell\nimport \"" + updateNextImport + `"
+func (s updateStore) updatePrivatePGOrigin() update.NextProof {
+	var stamp string
+	stamp = s.hold.privatePGPermission
+	if stamp == "" { return update.NextAbsent }
+	return update.NextExact
+}
+`
+	const setter = `package localcell
+func launchUpdateProcess(s updateStore, grant updateProcessGrant) {
+	s.hold.privatePGPermission = grant.Permission
+}
+`
+	for _, row := range []struct{ name, file, source, want string }{
+		{"admitted", updatePrivatePGOriginFile, reader, ""},
+		{"second_setter", "update_permit.go", "package localcell\nfunc (s updateStore) writeUpdatePermit(grant updateProcessGrant) { s.hold.privatePGPermission = grant.Permission }",
+			"update_permit.go: (updateStore).writeUpdatePermit" + stampViolation},
+		{"same_setter_twice", "update_process_linux.go", strings.Replace(setter, "\n}", "\n\ts.hold.privatePGPermission = grant.Permission\n}", 1),
+			"update_process_linux.go: launchUpdateProcess" + stampViolation},
+		{"setter_in_reader", updatePrivatePGOriginFile, strings.Replace(reader, "\n\tstamp =", "\n\ts.hold.privatePGPermission = \"\"\n\tstamp =", 1),
+			updatePrivatePGOriginFile + ": " + updatePrivatePGOriginOwner + stampViolation},
+		{"stamp_literal", "update_permit.go", `package localcell; var forgedHold = &UpdateHold{privatePGPermission: "forged"}`,
+			"update_permit.go: forgedHold" + stampViolation},
+		{"positional_stamp_literal", "update_permit.go", `package localcell; var forgedHold = &UpdateHold{"forged"}`,
+			"update_permit.go: forgedHold initializes an update hold positionally"},
+		{"second_fact_producer", "update_permit.go", `package localcell; func (updateStore) writeUpdatePermit() { facts.PGLaunchedHere = proof }`,
+			"update_permit.go: (updateStore).writeUpdatePermit" + factViolation},
+		{"fact_literal", "update_permit.go", `package localcell; func (updateStore) writeUpdatePermit() { _ = update.NextFacts{PGLaunchedHere: proof} }`,
+			"update_permit.go: (updateStore).writeUpdatePermit" + factViolation},
+		{"another_reader_in_the_same_file", updatePrivatePGOriginFile, reader + "\nfunc (s updateStore) otherOrigin() update.NextProof { return 0 }\n",
+			updatePrivatePGOriginFile + ": (updateStore).otherOrigin references classifier name NextProof"},
+		{"other_classifier_name_in_reader", updatePrivatePGOriginFile, strings.Replace(reader, "return update.NextExact", "return update.NextHold", 1),
+			updatePrivatePGOriginFile + ": " + updatePrivatePGOriginOwner + " references classifier name NextHold"},
+		{"shipped_fact_selector", "shipped.go", `package localcell; func shipped() { _ = facts.PGLaunchedHere }`,
+			"shipped.go: shipped" + factViolation},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go":         "package localcell\nfunc maintenanceFixture() {}\n",
+				"update_hold_linux.go":    "package localcell\ntype UpdateHold struct{ privatePGPermission string }\n",
+				"update_process_linux.go": setter,
+				updatePrivatePGOriginFile: reader,
+			}
+			sources[row.file] = row.source
+			var want []string
+			if row.want != "" {
+				want = []string{row.want}
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+					t.Fatalf("origin guard with %q = %v, want %v", ending, got, want)
 				}
 			}
 		})

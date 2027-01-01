@@ -64,6 +64,10 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:commandCapacityProbe:observeUpdateCapacityVolume"}},
 	{"update_next_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryNext() { _ = update.NextUpdateStep }\n"}},
 		[]string{"ref:update_selector.go:ordinaryNext:github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep"}},
+	{"update_private_pg_origin_saved_method", [][4]string{{"update_store.go", "append", "", "\nvar savedPrivatePGOrigin = (updateStore).updatePrivatePGOrigin\n"}},
+		[]string{"ref:update_store.go:savedPrivatePGOrigin:" + updatePrivatePGOriginOwner}},
+	{"update_private_pg_origin_pidfd_info_omitted", [][4]string{{updatePrivatePGOriginFile, "replace", `info, err := os.ReadFile("/proc/self/fdinfo/" + strconv.FormatUint(uint64(fd), 10))`, "info, err := []byte(nil), error(nil)"}},
+		[]string{"ref:" + updatePrivatePGOriginFile + ":" + updatePrivatePGOriginOwner + ":os.ReadFile"}},
 	{"update_evidence_ordinary_reference", [][4]string{{"update_evidence.go", "append", "", "\nvar ordinaryEvidence = (*Cell).readUpdateEvidence\n"}},
 		[]string{"ref:update_evidence.go:ordinaryEvidence:(*Cell).readUpdateEvidence"}},
 	{"update_evidence_status_settlement", [][4]string{{"update_evidence.go", "append", "", "\nvar unheldSettlement = (*Cell).settleUpdateProgress\n"}},
@@ -408,11 +412,13 @@ func TestPackageReferencesSourceContract(t *testing.T) {
 }
 
 const (
-	updateNextSource  = "update/next.go"
-	updateNextPackage = "internal/localcell/update"
-	updateNextFile    = updateNextPackage + "/next.go"
-	updateNextImport  = "github.com/witwave-ai/witself/" + updateNextPackage
-	updateFactImport  = updateNextImport + "/bridge"
+	updateNextSource           = "update/next.go"
+	updateNextPackage          = "internal/localcell/update"
+	updateNextFile             = updateNextPackage + "/next.go"
+	updateNextImport           = "github.com/witwave-ai/witself/" + updateNextPackage
+	updateFactImport           = updateNextImport + "/bridge"
+	updatePrivatePGOriginFile  = "update_private_pg_linux.go"
+	updatePrivatePGOriginOwner = "(updateStore).updatePrivatePGOrigin"
 )
 
 // Reserve the classifier's declarations in both source guards.
@@ -519,6 +525,13 @@ func updateNextMarkReference(path, owner, name string) bool {
 	}
 }
 
+func updateNextPrivatePGReference(path, owner, name string) bool {
+	if path != "internal/localcell/"+updatePrivatePGOriginFile || owner != updatePrivatePGOriginOwner {
+		return false
+	}
+	return slices.Contains([]string{"NextProof", "NextExact", "NextAbsent", "NextOther"}, name)
+}
+
 func TestUpdateMarkNextReferenceFixtures(t *testing.T) {
 	const file = "internal/localcell/update_mark.go"
 	const read = "(*Cell).readUpdateMark"
@@ -538,6 +551,30 @@ func TestUpdateMarkNextReferenceFixtures(t *testing.T) {
 		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
 			if got := updateNextMarkReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("mark classifier reference allowed = %v, want %v", got, row.allowed)
+			}
+		})
+	}
+}
+
+func TestUpdatePrivatePGNextReferenceFixtures(t *testing.T) {
+	const file = "internal/localcell/" + updatePrivatePGOriginFile
+	for _, row := range []struct {
+		path, owner, name string
+		allowed           bool
+	}{
+		{file, updatePrivatePGOriginOwner, "NextProof", true},
+		{file, updatePrivatePGOriginOwner, "NextExact", true},
+		{file, updatePrivatePGOriginOwner, "NextAbsent", true},
+		{file, updatePrivatePGOriginOwner, "NextOther", true},
+		{file, updatePrivatePGOriginOwner, "NextPending", false},
+		{file, updatePrivatePGOriginOwner, "NextFacts", false},
+		{file, "(*updateStore).updatePrivatePGOrigin", "NextProof", false},
+		{file, "(updateStore).otherOrigin", "NextExact", false},
+		{"internal/localcell/update_permit.go", updatePrivatePGOriginOwner, "NextProof", false},
+	} {
+		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+			if got := updateNextPrivatePGReference(row.path, row.owner, row.name); got != row.allowed {
+				t.Fatalf("private PostgreSQL classifier reference allowed = %v, want %v", got, row.allowed)
 			}
 		})
 	}
@@ -1242,7 +1279,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 								path == reader && owner == "UpdateObservation" || path == namesReader && slices.Contains([]string{"(UpdateObservation).ObserveNames", "(*updateSession).observeNames", "readUpdateNames"}, owner)) ||
 							path == namesReader && owner == "updateNameVersion" && slices.Contains([]string{"NextVersion", "NextOriginal", "NextResult", "NextMissingVersion", "NextNotApplicable", "NextOtherVersion"}, id.Name)
 						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) &&
-							!updateNextMarkReference(path, owner, id.Name) ||
+							!updateNextMarkReference(path, owner, id.Name) && !updateNextPrivatePGReference(path, owner, id.Name) ||
 							updateSweepProductionReference(path, owner, id.Name) || updateInputProductionReference(path, owner, id.Name)
 					}
 					if referenced {

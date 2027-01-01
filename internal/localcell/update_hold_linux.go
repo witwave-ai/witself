@@ -31,6 +31,8 @@ type UpdateHold struct {
 	unproved    bool
 
 	commandReserved bool
+
+	privatePGPermission string
 }
 
 // HoldUpdate makes one attempt to take the complete, existing operation lock
