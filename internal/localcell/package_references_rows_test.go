@@ -86,6 +86,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:startUpdateProbe:(*Cell).WithStartingUpdate"}},
 	{"opening_normalization_ordinary_reference", [][4]string{{"process_linux.go", "append", "", "\nvar openUpdateProbe = (*updateCommandScope).normalizeCommandOpening\n"}},
 		[]string{"ref:process_linux.go:openUpdateProbe:(*updateCommandScope).normalizeCommandOpening"}},
+	{"command_switch_ordinary_reference", [][4]string{{"process_linux.go", "append", "", "\nvar switchProbe = (*updateCommandScope).readCommandSwitch\n"}},
+		[]string{"ref:process_linux.go:switchProbe:(*updateCommandScope).readCommandSwitch"}},
 	{"command_scope_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandScopeProbe = (*updateCommandScope).withCommandRead\n"}},
 		[]string{"ref:process_linux.go:commandScopeProbe:(*updateCommandScope).withCommandRead"}},
 	{"command_copy_start_escape", [][4]string{{"process_linux.go", "append", "", "\nvar copyStartProbe = (*updateCommandScope).startCommandCopy\n"}},
@@ -3060,6 +3062,8 @@ const (
 	updateOpeningTest       = "internal/localcell/update_prefix_linux_test.go"
 	updatePhysicalFile      = "internal/localcell/" + updatePhysicalSourceFile
 	updatePhysicalTest      = "internal/localcell/update_physical_read_linux_test.go"
+	updateCommandSwitchFile = "internal/localcell/" + updateDiscardFile
+	updateCommandSwitchTest = "internal/localcell/update_discard_linux_test.go"
 	updateStartingEntryName = "WithStartingUpdate"
 	updateStartingFile      = "internal/localcell/update_start_hold_linux.go"
 	updateStartingTest      = "internal/localcell/update_start_hold_linux_test.go"
@@ -3132,6 +3136,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 	allowedImport := path == updateCommandFile || path == updateCommandTest || path == updateStartingFile || path == updateStartingTest ||
 		path == updateAdmissionFile || path == updateAdmissionTest ||
 		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" || path == updateOpeningFile || path == updateOpeningTest ||
+		path == updateCommandSwitchFile || path == updateCommandSwitchTest ||
 		path == updateNormalizeFile || path == updateNormalizeTest ||
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
 		path == updatePhysicalFile || path == updatePhysicalTest || path == updateRunFactsFile || path == updateRunFactsTest ||
@@ -3264,6 +3269,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"physical_renamed_port_import", updatePhysicalFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"run_facts_port_import", updateRunFactsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_facts_test_port_import", updateRunFactsTest, "import \"" + updateCommandPort + "\"", ""},
+		{"switch_import", updateCommandSwitchFile, "import \"" + updateCommandPort + "\"", ""},
+		{"switch_test_import", updateCommandSwitchTest, "import \"" + updateCommandPort + "\"", ""},
+		{"switch_renamed_import", updateCommandSwitchFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"normalize_port_import", updateNormalizeFile, "import \"" + updateCommandPort + "\"", ""},
 		{"normalize_test_port_import", updateNormalizeTest, "import \"" + updateCommandPort + "\"", ""},
 		{"normalize_renamed_port_import", updateNormalizeFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},

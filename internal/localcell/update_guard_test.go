@@ -203,7 +203,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			"update_admit_cold_linux.go", updateAdmissionSourceFile, "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go", "update_target_linux.go", "update_forward_pg_linux.go",
-			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", "update_copy_port_linux.go", "update_abort_linux.go", "update_remainder_linux.go", updateStartingHoldFile, updatePrefixFile, updatePhysicalSourceFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile, "update_versions_linux.go":
+			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", "update_copy_port_linux.go", "update_abort_linux.go", "update_remainder_linux.go", updateStartingHoldFile, updatePrefixFile, updatePhysicalSourceFile, updateDiscardFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile, "update_versions_linux.go":
 			return true
 		default:
 			return false
@@ -579,6 +579,7 @@ const (
 	updateLandStepOwner        = "(updateStore).landUpdateOperation"
 	updateLandStepMark         = "s.cell.readUpdateMark(ctx)"
 	updatePrefixFile           = "update_prefix_linux.go"
+	updateDiscardFile          = "update_discard_linux.go"
 	updateOpeningMark          = "c.readUpdateMark(ctx)"
 	updatePhysicalSourceFile   = "update_physical_read_linux.go"
 	updatePhysicalObserveOwner = "(*updateCommandScope).observeCommandPhysical"
@@ -2124,7 +2125,7 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_stage_port_linux.go", "update_copy_port_linux.go", "update_context_linux.go", "update_event_linux.go", updateStartingHoldFile, updateLandStepFile, updatePrefixFile, updatePhysicalSourceFile} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_stage_port_linux.go", "update_copy_port_linux.go", "update_context_linux.go", "update_event_linux.go", updateStartingHoldFile, updateLandStepFile, updatePrefixFile, updatePhysicalSourceFile, updateDiscardFile} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -2553,7 +2554,7 @@ func updateProgressObservationReferences(t *testing.T, sources map[string]string
 	var row sourceParses
 	defer row.close()
 	bodies := map[string][]ast.Node{}
-	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go"} {
+	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go", updateDiscardFile} {
 		if _, ok := sources[name]; !ok {
 			continue
 		}
@@ -3239,6 +3240,7 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 		{portFile, "readCommandVolume", "observeUpdateCapacityVolume", "*updateStore", "spendUpdateGeneration"},
 		{updateAdmissionSourceFile, "readUpdateSource", "currentUpdateReference", "updateStore", "reapUpdatePreparations"},
 		{updatePrefixFile, "readUpdateOpening", "observeUpdateProgressPrefix", "*Cell", "settleUpdateProgress"},
+		{updateDiscardFile, "readCommandSwitch", "observeUpdateProgressPrefix", "*Cell", "settleUpdateProgress"},
 	} {
 		t.Run(row.root+"/"+row.writer, func(t *testing.T) {
 			source := strings.ReplaceAll(sources[row.file], "\r\n", "\n")

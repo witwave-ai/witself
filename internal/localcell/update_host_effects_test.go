@@ -51,6 +51,7 @@ var hostEffectRefusals = []hostEffectCheck{
 	{hostEffectName{"update_copy_port_linux.go", "copyCommandCold"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_copy_port_linux.go", "finishCommandCopy"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_copy_port_linux.go", "startCommandCopy"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
+	{hostEffectName{updateDiscardFile, "readCommandSwitch"}, "s.store.heldByStartingHost()", "port.Switch{}, errUpdateStartingHost"},
 	{hostEffectName{"update_health_linux.go", "withUpdateHealth"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_log.go", "acknowledgeUpdateMaintenance"}, "s.heldByStartingHost()", "updateFenceAcknowledgment{}, errUpdateStartingHost"},
 	{hostEffectName{"update_log.go", "openUpdateLog"}, "s.heldByStartingHost()", "updateLog{}, errUpdateStartingHost"},
@@ -239,6 +240,7 @@ var hostEffectOpenByFile = map[string]string{
 		removeUpdatePGSettings
 	`,
 	"update_prefix_linux.go":     "readUpdateOpening normalizeCommandOpening settleCommandOpening",
+	updateDiscardFile:            "readCommandSwitchPreparation",
 	"update_private_pg_linux.go": "updatePrivatePGOrigin updatePrivatePGLaunchedHere",
 	"update_process_linux.go":    "updateProcessHolds",
 	"update_progress.go":         "settleUpdateProgress",
@@ -368,7 +370,7 @@ var hostEffectProofCallers = map[hostEffectName]string{
 var hostEffectCommandAssembly = hostEffectName{"update_port_linux.go", "WithCommandUpdate"}
 
 var hostEffectCommandMembers = map[string]bool{
-	"readUpdateSource": true, "admitUpdateCold": true, "reapCommandPreparations": true,
+	"readUpdateSource": true, "admitUpdateCold": true, "reapCommandPreparations": true, "readCommandSwitch": true,
 	"startCommandCopy": true, "copyCommandCold": true, "finishCommandCopy": true,
 	"writeCommandStageClaim": true, "issueCommandStageTicket": true, "settleCommandStageTicket": true,
 	"sweepCommandStageRecord": true, "consumeCommandStageClaim": true, "advanceCommandStageTicket": true,
@@ -810,6 +812,9 @@ func (s updateStore) hostEffectProofCaller(ctx context.Context, start updatePGSt
 		{name: "migration_coordinator_check", file: "update_migrate_linux.go",
 			before:  "\tif s.heldByStartingHost() {\n\t\treturn updateMigrationProofLogin{}, errUpdateStartingHost\n\t}\n",
 			failure: "update_migrate_linux.go:runUpdateMigration: first statement must be"},
+		{name: "command_switch_check", file: updateDiscardFile,
+			before:  "\tif s.store.heldByStartingHost() {\n\t\treturn port.Switch{}, errUpdateStartingHost\n\t}\n",
+			failure: updateDiscardFile + ":readCommandSwitch: first statement must be"},
 		{name: "progress_any_17_or_18", file: "update_progress.go",
 			before:  "event.link.revision != 17 && event.link.revision != 18 && s.heldByStartingHost()",
 			after:   "(event.link.revision != 17 || event.link.revision != 18) && s.heldByStartingHost()",

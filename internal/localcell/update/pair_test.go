@@ -724,7 +724,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"SweepPlace":            {claim, claimStore, sweep},
 		"AtTicket":              {claim, sweep},
 		"PayloadTemporary":      {claim, sweep, stage},
-		"HostMember":            {binding, plan, session, trustProjection, "internal/localcell/trust/update_names_linux.go", "internal/localcell/trust/update_host_linux.go", "internal/localcell/trust/update_read.go"},
+		"HostMember":            {binding, plan, session, trustProjection, localPort, "internal/localcell/trust/update_names_linux.go", "internal/localcell/trust/update_host_linux.go", "internal/localcell/trust/update_read.go"},
 		"EntryIdentity":         {binding, bridge, plan, trustSelection},
 		"EntryText":             {binding, plan, trustProjection},
 		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_reference.go", "internal/localcell/update_transaction.go", fault},

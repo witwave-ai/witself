@@ -338,6 +338,14 @@ func TestCommandUpdateNormalize(t *testing.T) {
 			if got.Subject != subject || got.Fence != update.NextFenceAbsent || got.Changed {
 				t.Fatal("command port did not read the prepared opening")
 			}
+			if local.ReadSwitch == nil {
+				t.Fatal("command port has no switch reader")
+			}
+			switchImage, err := local.ReadSwitch(ctx, port.Subject{})
+			updateHoldCheck(t, err)
+			if switchImage.Subject != subject {
+				t.Fatal("command switch reader did not report the prepared subject")
+			}
 			for range 2 {
 				got, err = local.Normalize(ctx, subject)
 				updateHoldCheck(t, err)

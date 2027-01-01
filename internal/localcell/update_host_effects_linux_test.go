@@ -232,6 +232,11 @@ func TestStartingUpdateFirstEffectChecks(t *testing.T) {
 			}
 			return err
 		}},
+		{"readCommandSwitch", func(t *testing.T) error {
+			got, err := scope.readCommandSwitch(t.Context(), updateOpeningObservation{}.Subject)
+			assertStartingUpdateZero(t, got)
+			return err
+		}},
 		{"admitUpdateCold", func(t *testing.T) error {
 			return scope.admitUpdateCold(t.Context(), nil, nil)
 		}},

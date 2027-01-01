@@ -62,6 +62,18 @@ type Physical struct {
 	Cause error // The first error from a single reader, for reporting only.
 }
 
+// Switch holds what one open update recorded about its two journal replacements.
+type Switch struct {
+	Subject             Subject
+	Before              string // The exact saved journal image.
+	Source, Target      string
+	Document, Installed string // The target anchor.
+	Member              update.HostMember
+	Limit, Count        uint64 // Count includes only complete events.
+	Later               bool   // A later record is not proved absent.
+	Binding             update.Binding
+}
+
 // Local provides the local observations and effects scoped to one command callback.
 type Local struct {
 	Recovery
@@ -71,6 +83,7 @@ type Local struct {
 	// An error of the call means that the whole reading failed and there are no facts.
 	// A single fact that could not be read is no error of the call.
 	ReadPhysical       func(context.Context, Subject, update.NextSelection) (Physical, error)
+	ReadSwitch         func(context.Context, Subject) (Switch, error)
 	ReadClaims         func(context.Context) (map[string]update.StageMember, error)
 	ReadVolume         func(context.Context) (Volume, error)
 	ReadSource         func(context.Context, Source) (Layouts, error)
