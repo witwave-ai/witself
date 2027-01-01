@@ -170,7 +170,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
-			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go":
+			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go":
 			return true
 		default:
 			return false
@@ -658,7 +658,9 @@ func updateExitProofViolations(name string, declaration ast.Decl) []string {
 		}
 		postgresRecovery := name == "update_postgres_linux.go" && (owner == "(updateStore).recoverUpdatePostgres" || owner == "(updateStore).runUpdatePostgres")
 		disposal := name == "update_dispose_linux.go" && owner == "(*updateDisposalSession).publishUpdateDisposal"
-		if postgresRecovery || disposal {
+		ticket := name == "update_ticket_linux.go" && (owner == "(updateStore).prepareUpdateMoveTicket" ||
+			owner == "(updateStore).prepareUpdateMoveTicketAt" || owner == "(updateStore).proveUpdateTicket")
+		if postgresRecovery || disposal || ticket {
 			// These steps borrow the proof through one parameter. The return
 			// type and body may never make one.
 			for _, field := range node.(*ast.FuncDecl).Type.Params.List {
@@ -1038,6 +1040,8 @@ func (s updateStore) proveUpdateExitWithMode() updateExitResult { return updateE
 		{"disposal_consumer", "update_dispose_linux.go", "package localcell\nfunc (*updateDisposalSession) publishUpdateDisposal(gone *updateAllGone) {}\n", ""},
 		{"disposal_constructor", "update_dispose_linux.go", "package localcell\nfunc (*updateDisposalSession) publishUpdateDisposal(gone *updateAllGone) { _ = new(updateAllGone) }\n", "update_dispose_linux.go: (*updateDisposalSession).publishUpdateDisposal can author an update departure proof"},
 		{"disposal_result", "update_dispose_linux.go", "package localcell\nfunc (*updateDisposalSession) publishUpdateDisposal(gone *updateAllGone) *updateAllGone { return gone }\n", "update_dispose_linux.go: (*updateDisposalSession).publishUpdateDisposal can author an update departure proof"},
+		{"ticket_consumer", "update_ticket_linux.go", "package localcell\nfunc (updateStore) proveUpdateTicket(gone *updateAllGone) {}\n", ""},
+		{"ticket_constructor", "update_ticket_linux.go", "package localcell\nfunc (updateStore) proveUpdateTicket(gone *updateAllGone) { _ = new(updateAllGone) }\n", "update_ticket_linux.go: (updateStore).proveUpdateTicket can author an update departure proof"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			sources := map[string]string{"update_fence.go": "package localcell\ntype maintenanceFence struct{}\n", "update_exit_linux.go": clean}
@@ -1154,6 +1158,10 @@ func TestUpdateWitnessFoundationGuard(t *testing.T) {
 		{"update_cold_linux.go", "updateStore", "rebuildUpdateCopyPlan"},
 		{"update_cold_linux.go", "updateStore", "checkUpdateColdBeforeSwitch"},
 		{"update_store.go", "*updateCopySession", "writeUpdateCopyWitness"},
+		{"update_ticket_linux.go", "updateStore", "prepareUpdateMoveTicket"},
+		{"update_witness_linux.go", "updateStore", "verifyUpdateTicketTrees"},
+		{"update_cold_linux.go", "*Cell", "verifyUpdateTicketCold"},
+		{"update_store.go", "updateStore", "saveUpdatePrivateRecord"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
@@ -1165,6 +1173,24 @@ func TestUpdateWitnessFoundationGuard(t *testing.T) {
 				want := []string{"shipped.go: Start references update helper " + row.name, "shipped.go: Start selects update helper " + row.name}
 				if got := updateFoundationViolations(sources); !slices.Equal(got, want) {
 					t.Fatalf("want the shipped witness reference refused, got %v", got)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateLandTreeFoundationGuard(t *testing.T) {
+	for _, name := range []string{"digestUpdateLandTree", "walkUpdateTree"} {
+		t.Run(name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				sources := referencesEnding(map[string]string{
+					"update_fence.go":      "package localcell\nfunc maintenanceFixture() {}\n",
+					"update_land_linux.go": "package localcell\nfunc " + name + "() {}\n",
+					"shipped.go":           "package localcell\nfunc Start() { " + name + "() }\n",
+				}, ending)
+				want := []string{"shipped.go: Start references update helper " + name}
+				if got := updateFoundationViolations(sources); !slices.Equal(got, want) {
+					t.Fatalf("want only the shipped tree read refused, got %v", got)
 				}
 			}
 		})

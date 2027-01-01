@@ -1209,6 +1209,10 @@ func TestUpdateStoreSQLRecoveryRecords(t *testing.T) {
 	if _, err := s.readUpdateSQL(t.Context(), key, foreign.Start, true); err != errUpdateStoreRecord {
 		t.Fatal("wrong start read the durable final record")
 	}
+	foreign.Start.Started = 0
+	if _, err := s.readUpdateSQL(t.Context(), key, foreign.Start, true); err != errUpdateStoreRecord {
+		t.Fatal("unmeasured live start read the durable final record")
+	}
 	next := first
 	next.Start.Attempt, next.Start.PID, next.Start.Birth, next.Start.Started = "attempt_bbbbbbbbbbbbbbbb", 62, p.Barrier.BootID+":81", first.Start.Started+1000000
 	next.Reading.Backend = 63

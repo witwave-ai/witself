@@ -656,6 +656,24 @@ func TestFileIdentitySourceContractUpdateWitness(t *testing.T) {
 	}
 }
 
+func TestFileIdentitySourceContractUpdateLandTree(t *testing.T) {
+	sources := fileIdentityReadSources(t)
+	for _, row := range []struct{ name, file, check string }{
+		{"member_descriptor", "update_land_linux.go", "openUpdateCapacityEntry(parent, leaf, unix.O_PATH)"},
+		{"owner", "update_land_linux.go", "before.Uid != uint32(os.Geteuid())"},
+		{"pinned_open", "update_land_linux.go", `unix.Openat2(unix.AT_FDCWD, fmt.Sprintf("/proc/self/fd/%d", held.Fd()), &unix.OpenHow{`},
+		{"stable_read", "update_land_linux.go", "unix.Fstat(fd, &after) != nil || !sameUpdateCopySource(before, after)"},
+		{"no_links_or_mounts", "update_capacity.go", "unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			source := strings.ReplaceAll(string(sources[row.file]), "\r\n", "\n")
+			if strings.Count(source, row.check) != 1 {
+				t.Fatal("tree identity check must match once")
+			}
+		})
+	}
+}
+
 func TestFileIdentitySourceContractDrillCopyMutations(t *testing.T) {
 	sources := fileIdentityReadSources(t)
 	record := strings.ReplaceAll(string(sources[drillCopyRecordFile]), "\r\n", "\n")

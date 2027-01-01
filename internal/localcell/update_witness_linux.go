@@ -233,6 +233,35 @@ func (s updateStore) verifyUpdateSourceBytes(ctx context.Context, key updateTxnK
 	return s.verifyWitnessedBytes(ctx, key, w, true)
 }
 
+func (s updateStore) verifyUpdateTicketTrees(ctx context.Context, key updateTxnKey, source, candidate *os.File) (string, error) {
+	witness, err := s.rebuildUpdateCopyPlan(ctx, key)
+	if err != nil {
+		return "", errUpdateTicketSource
+	}
+	err = s.withUpdateCopyReader(ctx, key, witness, func(c *updateCopySession) error {
+		if c.dir == nil {
+			return errUpdateTicketUnreadable
+		}
+		inventory, err := c.readWitnessedCopy()
+		if err != nil {
+			return errUpdateTicketUnreadable
+		}
+		if err := s.cell.verifyUpdateTicketCold(ctx, c.dir, candidate, inventory, witness.initial.pg.control.system); err != nil {
+			return err
+		}
+		root := s.hold.directories[0]
+		if !updateCopyNamed(root, "pg", source, true) || c.compareCopyTree(inventory, true) != nil ||
+			!updateCopyNamed(root, "pg", source, true) {
+			return errUpdateTicketSource
+		}
+		return c.checkCopyHolds()
+	})
+	if err != nil {
+		return "", err
+	}
+	return witness.initial.pg.control.system, nil
+}
+
 func (s updateStore) verifyWitnessedBytes(ctx context.Context, key updateTxnKey, w updateColdWitness, source bool) error {
 	return s.withUpdateCopyReader(ctx, key, w, func(c *updateCopySession) error {
 		if c.dir == nil {

@@ -453,49 +453,31 @@ func walkUpdateColdPG(ctx context.Context, root string, statFile func(int, *sysc
 		return errUpdatePGLayout
 	}
 	defer func() { _ = held.Close() }()
-	var walk func(string) error
-	walk = func(name string) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		fd, err := unix.Openat2(int(held.Fd()), name, &unix.OpenHow{
-			Flags:   unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NONBLOCK | unix.O_NOATIME | unix.O_NOCTTY,
-			Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,
-		})
-		if err != nil {
-			return errUpdatePGLayout
-		}
-		f := os.NewFile(uintptr(fd), name)
-		defer func() { _ = f.Close() }()
+	err = walkUpdateTree(ctx, held, "pg", "pg", func(f *os.File, _ unix.Stat_t) error {
 		var stat syscall.Stat_t
-		if statFile(fd, &stat) != nil || stat.Uid != uint32(os.Geteuid()) ||
+		if statFile(int(f.Fd()), &stat) != nil || stat.Uid != uint32(os.Geteuid()) ||
 			(stat.Mode != syscall.S_IFDIR|0o700 && (stat.Mode != syscall.S_IFREG|0o600 || stat.Nlink != 1)) {
 			return errUpdatePGLayout
 		}
-		if err := visit(f, &stat); err != nil {
-			return err
-		}
-		if stat.Mode&syscall.S_IFMT == syscall.S_IFDIR {
-			names, err := f.Readdirnames(-1)
-			if len(names) != 0 && name == "pg/pg_twophase" {
-				return errUpdatePGPrepared
-			}
-			if err != nil || (len(names) != 0 && name == "pg/pg_tblspc") {
+		if stat.Mode&syscall.S_IFMT == syscall.S_IFDIR && (f.Name() == "pg/pg_twophase" || f.Name() == "pg/pg_tblspc") {
+			if names, err := f.Readdirnames(1); len(names) != 0 || err != io.EOF {
+				if f.Name() == "pg/pg_twophase" && len(names) != 0 {
+					return errUpdatePGPrepared
+				}
 				return errUpdatePGLayout
 			}
-			slices.Sort(names)
-			for _, child := range names {
-				if err := walk(name + "/" + child); err != nil {
-					return err
-				}
-			}
 		}
+		return visit(f, &stat)
+	}, func(f *os.File, _ unix.Stat_t) error {
 		if flush != nil && flush(f) != nil {
 			return errUpdatePGSync
 		}
 		return nil
+	})
+	if err == errUpdateLandDirectory || err == errUpdateLandIdentity {
+		return errUpdatePGLayout
 	}
-	return walk("pg")
+	return err
 }
 
 func (p updateColdPG) syncUpdateColdPG(ctx context.Context) error {
@@ -509,6 +491,25 @@ func (p updateColdPG) syncUpdateColdPG(ctx context.Context) error {
 
 func (c *Cell) readUpdateColdPG(ctx context.Context) (updateColdPG, error) {
 	return c.readUpdateColdPGWithStat(ctx, syscall.Fstat)
+}
+
+func (c *Cell) verifyUpdateTicketCold(ctx context.Context, copyDir, candidate *os.File, inventory checkpointInventory, system string) error {
+	cfg := c.cfg
+	cfg.Root = "/proc/self/fd/" + strconv.FormatUint(uint64(copyDir.Fd()), 10) + "/."
+	pg, err := (&Cell{cfg: cfg}).readUpdateColdPG(ctx)
+	var stat syscall.Stat_t
+	if err != nil || pg.control.system != system || syscall.Fstat(int(candidate.Fd()), &stat) != nil ||
+		pg.directory != stat.Ino || !updateCopyNamed(copyDir, "pg", candidate, true) {
+		return errUpdateTicketCandidate
+	}
+	reader := updateCopySession{ctx: ctx, dir: candidate}
+	for _, name := range [...]string{updatePGMain, "postgresql.auto.conf", updatePGHBA, updatePGIdent} {
+		data, err := reader.readCopyMember(name, drillConfigMax, nil)
+		if err != nil && err != os.ErrNotExist || !updatePGInventoryMatches(inventory, name, data) {
+			return errUpdateTicketCandidate
+		}
+	}
+	return nil
 }
 
 func (c *Cell) readUpdateColdPGWithStat(ctx context.Context, statFile func(int, *syscall.Stat_t) error) (updateColdPG, error) {

@@ -54,6 +54,62 @@ func assertUpdateWitnessRefused(t *testing.T, f updateCopyTestFixture) {
 	}
 }
 
+func TestUpdateTicketProofReadsRetainedSourceBytes(t *testing.T) {
+	f := completeUpdateWitnessFixture(t)
+	publishUpdateWitnessFixture(t, f)
+	store, err := f.store.underUpdateColdSource(f.witness.initial.source)
+	updateHoldCheck(t, err)
+	source, err := openUpdateLandDir(nil, store.cell.path("pg"))
+	updateHoldCheck(t, err)
+	defer func() { _ = source.Close() }()
+	candidate, err := openUpdateLandDir(nil, filepath.Join(f.copyDir, "pg"))
+	updateHoldCheck(t, err)
+	defer func() { _ = candidate.Close() }()
+	updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, updateCopyTestRelation), []byte("advanced candidate"), 0o600))
+	got, err := store.verifyUpdateTicketTrees(t.Context(), f.key, source, candidate)
+	updateHoldCheck(t, err)
+	if got != f.witness.initial.pg.control.system {
+		t.Fatal("verified data trees did not supply the shared system identifier")
+	}
+	foreignPath := filepath.Join(t.TempDir(), "pg")
+	updateHoldCheck(t, os.Mkdir(foreignPath, 0o700))
+	for _, name := range [...]string{updatePGMain, "postgresql.auto.conf", updatePGHBA, updatePGIdent} {
+		data, err := os.ReadFile(filepath.Join(f.copyDir, "pg", name))
+		updateHoldCheck(t, err)
+		updateHoldCheck(t, os.WriteFile(filepath.Join(foreignPath, name), data, 0o600))
+	}
+	foreign, err := openUpdateLandDir(nil, foreignPath)
+	updateHoldCheck(t, err)
+	defer func() { _ = foreign.Close() }()
+	for _, row := range []struct {
+		name              string
+		source, candidate *os.File
+		cause             error
+	}{
+		{"source", foreign, candidate, errUpdateTicketSource},
+		{"candidate", source, foreign, errUpdateTicketCandidate},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if got, err := store.verifyUpdateTicketTrees(t.Context(), f.key, row.source, row.candidate); got != "" || err != row.cause {
+				t.Fatalf("foreign data handle proof = %v, want %v", err, row.cause)
+			}
+		})
+	}
+	relation := store.cell.path(updateCopyTestRelation)
+	info, err := os.Stat(relation)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(relation, []byte("changed!"), 0o600))
+	updateHoldCheck(t, os.Chtimes(relation, info.ModTime(), info.ModTime()))
+	// The metadata witness still agrees. Only a full comparison of relation
+	// content can detect this change to the retained source.
+	_, err = store.rebuildUpdateCopyPlan(t.Context(), f.key)
+	updateHoldCheck(t, err)
+	got, err = store.verifyUpdateTicketTrees(t.Context(), f.key, source, candidate)
+	if got != "" || err != errUpdateTicketSource {
+		t.Fatalf("changed source proof = %v, want source differs", err)
+	}
+}
+
 func TestUpdateCopyWitnessCustody(t *testing.T) {
 	f := completeUpdateWitnessFixture(t)
 	dir := f.store.cell.path("journal", "updates", f.key.operation)

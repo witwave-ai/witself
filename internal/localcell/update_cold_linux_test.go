@@ -2,6 +2,7 @@ package localcell
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,6 +22,78 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
+
+func TestUpdateTicketCandidateProof(t *testing.T) {
+	for _, row := range []struct {
+		name, member, value string
+		clean               bool
+	}{
+		{"clean", "base/100", "candidate changed its relation after the copy", true},
+		{"starting_up", "", "starting up", false},
+		{"shutting_down", "", "shutting down", false},
+		{"in_production", "", "in production", false},
+		{"in_crash_recovery", "", "in crash recovery", false},
+		{"in_archive_recovery", "", "in archive recovery", false},
+		{"shut_down_in_recovery", "", "shut down in recovery", false},
+		{"unknown_control", "", "unknown", false},
+		{"wrong_system", "", "7161146583039329446", false},
+		{"wrong_major", "PG_VERSION", "15\n", false},
+		{"postmaster_pid", "postmaster.pid", "still present", false},
+		{"two_phase", "pg_twophase/prepared", "", false},
+		{"tablespace", "pg_tblspc/foreign", "", false},
+		{"main_config", updatePGMain, "# another main config\n", false},
+		{"auto_config", "postgresql.auto.conf", "# another auto config\n", false},
+		{"auto_absent", "postgresql.auto.conf", "", true},
+		{"auto_added", "postgresql.auto.conf", "", false},
+		{"auto_removed", "postgresql.auto.conf", "", false},
+		{"hba", updatePGHBA, "# another access config\n", false},
+		{"ident", updatePGIdent, "# another identity config\n", false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := completeUpdateWitnessFixture(t)
+			cell := f.store.cell
+			raw, err := os.ReadFile(filepath.Join(f.copyDir, checkpointInventoryName))
+			updateHoldCheck(t, err)
+			var inventory checkpointInventory
+			updateHoldCheck(t, json.Unmarshal(raw, &inventory))
+			parent, err := openUpdateLandDir(nil, f.copyDir)
+			updateHoldCheck(t, err)
+			defer func() { _ = parent.Close() }()
+			pg, err := openUpdateLandDir(parent, "pg")
+			updateHoldCheck(t, err)
+			defer func() { _ = pg.Close() }()
+			system := f.witness.initial.pg.control.system
+			switch row.name {
+			case "auto_absent", "auto_added":
+				inventory.Entries = slices.DeleteFunc(inventory.Entries, func(entry checkpointInventoryEntry) bool {
+					return entry.Path == "pg/"+row.member
+				})
+			}
+			switch {
+			case row.name == "auto_absent" || row.name == "auto_removed":
+				updateHoldCheck(t, os.Remove(filepath.Join(f.copyDir, "pg", row.member)))
+			case row.member != "":
+				updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "pg", row.member), []byte(row.value), 0o600))
+			default:
+				tool := filepath.Join(cell.cfg.Binaries.PostgresDir, "pg_controldata")
+				script, err := os.ReadFile(tool)
+				updateHoldCheck(t, err)
+				old := "shut down"
+				if row.name == "wrong_system" {
+					old = system
+				}
+				updateHoldCheck(t, os.WriteFile(tool, []byte(strings.Replace(string(script), old, row.value, 1)), 0o700))
+			}
+			want := error(errUpdateTicketCandidate)
+			if row.clean {
+				want = nil
+			}
+			if got := cell.verifyUpdateTicketCold(t.Context(), parent, pg, inventory, system); got != want {
+				t.Fatalf("candidate proof = %v, want %v", got, want)
+			}
+		})
+	}
+}
 
 const (
 	updateStoppedInstallation = "stopped-fixture"

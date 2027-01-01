@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/update"
@@ -24,6 +25,224 @@ const (
 	updateLandOldPayload = "database A"
 	updateLandNewPayload = "database B"
 )
+
+func updateLandTreeDigest(t *testing.T, root string) string {
+	t.Helper()
+	dir, err := os.Open(root)
+	updateHoldCheck(t, err)
+	defer func() { updateHoldCheck(t, dir.Close()) }()
+	digest, err := digestUpdateLandTree(t.Context(), dir)
+	updateHoldCheck(t, err)
+	return digest
+}
+
+func TestUpdateLandTreeDigestCanonical(t *testing.T) {
+	root := t.TempDir()
+	updateHoldCheck(t, os.Chmod(root, 0o700))
+	updateHoldCheck(t, os.Mkdir(filepath.Join(root, "a"), 0o700))
+	updateHoldCheck(t, os.WriteFile(filepath.Join(root, "a", "x"), []byte("three"), 0o600))
+	updateHoldCheck(t, os.WriteFile(filepath.Join(root, "a-b"), nil, 0o600))
+	empty, payload := sha256.Sum256(nil), sha256.Sum256([]byte("three"))
+	canonical := fmt.Sprintf("%q 16384 700 0 %x\n%q 16384 700 0 %x\n%q 32768 600 0 %x\n%q 32768 600 5 %x\n",
+		".", empty, "a", empty, "a-b", empty, "a/x", payload)
+	if updateLandTreeDigest(t, root) != updateLandFixtureDigest([]byte(canonical)) {
+		t.Fatal("canonical tree record differs")
+	}
+}
+
+func TestUpdateLandTreeDigestMembers(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		before string
+		alter  func(string) error
+	}{
+		{"name", "same", func(file string) error { return os.Rename(file, file+" moved") }},
+		{"mode", "same", func(file string) error { return os.Chmod(file, 0o600) }},
+		{"kind", "", func(file string) error {
+			if err := os.Remove(file); err != nil {
+				return err
+			}
+			return os.Mkdir(file, 0o700)
+		}},
+		{"size", "same", func(file string) error { return os.Truncate(file, 5) }},
+		{"bytes", "same", func(file string) error { return os.WriteFile(file, []byte("else"), 0o700) }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root := t.TempDir()
+			file := filepath.Join(root, "member")
+			updateHoldCheck(t, os.WriteFile(file, []byte(row.before), 0o700))
+			before := updateLandTreeDigest(t, root)
+			updateHoldCheck(t, row.alter(file))
+			if updateLandTreeDigest(t, root) == before {
+				t.Fatal("changed member kept the original digest")
+			}
+		})
+	}
+}
+
+func TestUpdateLandTreeDigestStable(t *testing.T) {
+	parent := t.TempDir()
+	root, renamed, copied := filepath.Join(parent, "root"), filepath.Join(parent, "renamed"), filepath.Join(parent, "copy")
+	updateLandFixtureTree(t, root, updateLandOldPayload)
+	want := updateLandTreeDigest(t, root)
+	held, err := os.Open(root)
+	updateHoldCheck(t, err)
+	defer func() { updateHoldCheck(t, held.Close()) }()
+	updateHoldCheck(t, os.Rename(root, renamed))
+	updateLandFixtureTree(t, root, updateLandNewPayload)
+	got, err := digestUpdateLandTree(t.Context(), held)
+	updateHoldCheck(t, err)
+	if got != want {
+		t.Fatal("digest followed the reused name of an opened tree")
+	}
+	if updateLandTreeDigest(t, renamed) != want {
+		t.Fatal("rename changed the tree digest")
+	}
+	updateLandFixtureTree(t, copied, updateLandOldPayload)
+	if updateLandTreeDigest(t, copied) != want {
+		t.Fatal("independent copy changed the tree digest")
+	}
+}
+
+func TestUpdateLandTreeDigestIgnoresTimestamps(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "pg")
+	updateLandFixtureTree(t, root, updateLandOldPayload)
+	want := updateLandTreeDigest(t, root)
+	past := time.Unix(100, 0)
+	updateHoldCheck(t, os.Chtimes(filepath.Join(root, "payload"), past, past))
+	updateHoldCheck(t, os.Chtimes(root, past, past))
+	if updateLandTreeDigest(t, root) != want {
+		t.Fatal("new times changed the tree digest")
+	}
+}
+
+func TestUpdateLandTreeRejectsUnsafeMembers(t *testing.T) {
+	for _, kind := range []string{"symbolic link", "second link", "FIFO", "foreign owner", "mount"} {
+		t.Run(kind, func(t *testing.T) {
+			outside := filepath.Join(t.TempDir(), "outside")
+			updateHoldCheck(t, os.WriteFile(outside, nil, 0o600))
+			root := t.TempDir()
+			member := filepath.Join(root, "member")
+			switch kind {
+			case "symbolic link":
+				updateHoldCheck(t, os.WriteFile(filepath.Join(root, "inside"), nil, 0o600))
+				updateHoldCheck(t, os.Symlink("inside", member))
+			case "second link":
+				updateHoldCheck(t, os.Link(outside, member))
+			case "FIFO":
+				updateHoldCheck(t, unix.Mkfifo(member, 0o600))
+			case "foreign owner":
+				updateHoldCheck(t, os.WriteFile(member, nil, 0o600))
+				uid := 65534
+				if uid == os.Geteuid() {
+					uid--
+				}
+				if err := os.Chown(member, uid, -1); err != nil {
+					t.Skip("requires permission to change file owner")
+				}
+			case "mount":
+				updateHoldCheck(t, os.WriteFile(member, nil, 0o600))
+				if err := unix.Mount(outside, member, "", unix.MS_BIND, ""); err != nil {
+					t.Skip("requires permission to bind mount a test file")
+				}
+				t.Cleanup(func() { updateHoldCheck(t, unix.Unmount(member, 0)) })
+			}
+			dir, err := os.Open(root)
+			updateHoldCheck(t, err)
+			defer func() { updateHoldCheck(t, dir.Close()) }()
+			if _, err := digestUpdateLandTree(t.Context(), dir); err != errUpdateLandDirectory {
+				t.Fatal("unsafe member did not refuse")
+			}
+		})
+	}
+}
+
+func TestUpdateLandTreeReadChange(t *testing.T) {
+	root := t.TempDir()
+	file := filepath.Join(root, "member")
+	updateHoldCheck(t, os.WriteFile(file, []byte("same"), 0o600))
+	old := time.Unix(100, 0)
+	updateHoldCheck(t, os.Chtimes(file, old, old))
+	dir, err := os.Open(root)
+	updateHoldCheck(t, err)
+	defer func() { updateHoldCheck(t, dir.Close()) }()
+	err = walkUpdateTree(t.Context(), dir, ".", ".", nil, func(f *os.File, _ unix.Stat_t) error {
+		if f.Name() == "member" {
+			if _, err := io.Copy(io.Discard, f); err != nil {
+				return err
+			}
+			return os.WriteFile(file, []byte("else"), 0o600)
+		}
+		return nil
+	})
+	if err != errUpdateLandIdentity {
+		t.Fatal("change during member read did not refuse")
+	}
+}
+
+func TestUpdateLandTreeSyncAndCancellation(t *testing.T) {
+	root := t.TempDir()
+	updateHoldCheck(t, os.Mkdir(filepath.Join(root, "a"), 0o700))
+	updateHoldCheck(t, os.WriteFile(filepath.Join(root, "a", "x"), nil, 0o600))
+	updateHoldCheck(t, os.WriteFile(filepath.Join(root, "b"), nil, 0o600))
+	dir, err := os.Open(root)
+	updateHoldCheck(t, err)
+	defer func() { updateHoldCheck(t, dir.Close()) }()
+	t.Run("sync children first", func(t *testing.T) {
+		var synced []string
+		updateHoldCheck(t, walkUpdateTree(t.Context(), dir, ".", ".", nil, func(f *os.File, _ unix.Stat_t) error {
+			synced = append(synced, f.Name())
+			return f.Sync()
+		}))
+		if !slices.Equal(synced, []string{"a/x", "a", "b", "."}) {
+			t.Fatal("members were not synced before their parents")
+		}
+	})
+	t.Run("sync failure", func(t *testing.T) {
+		err := walkUpdateTree(t.Context(), dir, ".", ".", nil, func(f *os.File, _ unix.Stat_t) error {
+			if f.Name() != "a/x" {
+				t.Fatal("continued after the failed sync")
+			}
+			return unix.ENOSPC
+		})
+		if err != unix.ENOSPC {
+			t.Fatal("sync failure did not refuse")
+		}
+	})
+	t.Run("cancellation between files", func(t *testing.T) {
+		b := filepath.Join(root, "b")
+		updateHoldCheck(t, os.Remove(b))
+		updateHoldCheck(t, unix.Mkfifo(b, 0o600))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := walkUpdateTree(ctx, dir, ".", ".", nil, func(f *os.File, _ unix.Stat_t) error {
+			if f.Name() == "a" {
+				cancel()
+			}
+			return f.Sync()
+		})
+		if err != context.Canceled {
+			t.Fatal("cancellation did not end the walk")
+		}
+	})
+	t.Run("cancellation before sync", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		nested, err := os.Open(filepath.Join(root, "a"))
+		updateHoldCheck(t, err)
+		defer func() { updateHoldCheck(t, nested.Close()) }()
+		err = walkUpdateTree(ctx, nested, ".", ".", nil, func(f *os.File, _ unix.Stat_t) error {
+			if f.Name() != "x" {
+				t.Fatal("sync after cancellation")
+			}
+			cancel()
+			return f.Sync()
+		})
+		if err != context.Canceled {
+			t.Fatal("cancellation did not refuse sync")
+		}
+	})
+}
 
 type updateLandFixture struct {
 	store       updateStore

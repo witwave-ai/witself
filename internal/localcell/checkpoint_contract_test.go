@@ -1678,6 +1678,7 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"update_postgres_linux.go:updatePGInventoryMatches:checkpointInventoryEntry": 1,
 		"update_postgres_linux.go:removeUpdatePGSettings:checkpointInventory":        1,
 		"update_postgres_linux.go:removeUpdatePGProfile:checkpointInventory":         1,
+		"update_cold_linux.go:verifyUpdateTicketCold:checkpointInventory":            1,
 
 		// Read the copy or its source projection with the same bounded control-data parser.
 		"update_cold_linux.go:readUpdatePGControl:checkpointControlOutput": 1,

@@ -1,0 +1,784 @@
+//go:build linux
+
+package localcell
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
+	"golang.org/x/sys/unix"
+)
+
+type updateTicketFixture struct {
+	updateCopyTestFixture
+	preparation updatePreparation
+	plan        updatePlan
+	target      update.SQLEvidence
+	gone        *updateAllGone
+}
+
+func newUpdateTicketFixture(t *testing.T, cell *Cell, working uint64, version int) *updateTicketFixture {
+	t.Helper()
+	copyFixture := newUpdateCopyTestFixture(t, cell, working, func(prep *updatePreparationInput) {
+		prep.plan.SchemaTo.Core++
+		prep.plan.Migration = updatePlanMigration{Digest: strings.Repeat("c", 64)}
+		prep.plan.TargetPostgreSQL = "16." + strconv.Itoa(version%10000)
+	})
+	updateHoldCheck(t, copyFixture.store.copyUpdateCold(t.Context(), copyFixture.key, copyFixture.witness))
+	publishUpdateWitnessFixture(t, copyFixture)
+	prep, plan, err := copyFixture.store.readUpdatePreparationSet(t.Context(), filepath.Dir(copyFixture.copyDir))
+	updateHoldCheck(t, err)
+	f := &updateTicketFixture{updateCopyTestFixture: copyFixture, preparation: prep, plan: plan}
+	f.bind(t)
+	if cell == nil {
+		path := filepath.Join(f.candidate(), "base", "100")
+		updateHoldCheck(t, os.WriteFile(path, []byte("candidate has worked"), 0o600))
+		start := update.SQLStart{
+			Attempt: "attempt_aaaaaaaaaaaaaaaa", Birth: updateExitOldBoot + ":12", PID: 51, Started: 1700000001000000,
+		}
+		f.seedSQL(t, start, 52, version)
+		f.depart(t)
+	}
+	return f
+}
+
+func (f *updateTicketFixture) seedSQL(t *testing.T, start update.SQLStart, backend, version int) {
+	t.Helper()
+	f.target = update.SQLEvidence{
+		Version: 1, Operation: f.key.operation, Generation: uint64(f.key.generation), Candidate: f.preparation.Data,
+		Start: start, From: f.plan.SchemaFrom, Previous: f.preparation.BindingPlan, Migration: f.plan.Migration.Digest,
+		Reading: update.SQLReading{
+			Version: version, System: f.witness.initial.pg.control.system, Marker: updateSQLMarker(f.permitScope()),
+			Directory: f.candidate(), Backend: backend, Account: f.plan.Account, Schemas: f.plan.SchemaTo, ProofOID: 1234,
+			Principals: [8]int{127, 0, 1, 1, 1, 1, 1, 1}, Settings: [5]int{100, 8, 10, 0, 64},
+		},
+	}
+	f.permit(t, start, false)
+	updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, f.target, func() bool { return true }))
+	final := updateSQLStoreFinal(t, f.target)
+	updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, final, func() bool { return true }))
+}
+
+func (f *updateTicketFixture) bind(t *testing.T) {
+	t.Helper()
+	var err error
+	f.store, err = f.store.underUpdateColdSource(f.witness.initial.source)
+	updateHoldCheck(t, err)
+}
+
+func (f *updateTicketFixture) fresh(t *testing.T) {
+	t.Helper()
+	f.updateCopyTestFixture.fresh(t)
+	f.bind(t)
+	f.depart(t)
+}
+
+func (f *updateTicketFixture) permit(t *testing.T, start update.SQLStart, recovery bool) {
+	t.Helper()
+	boot := linuxRecordBoot(start.Birth)
+	namespace := updateTicketTestNamespace(t)
+	intent := updatePermitIntent{
+		Scope: f.permitScope(), Role: updatePGPermitRole(recovery), Program: "private/postgres",
+		ProgramDigest: strings.Repeat("a", 64), Endpoint: "private/socket", Boot: boot,
+		Namespace: namespace, Attempt: start.Attempt, ParentPID: 46, ParentIdentity: boot + ":10",
+	}
+	permitUpdateExitChild(t, f.store, intent, updateExitChild{pid: start.PID, birth: start.Birth})
+}
+
+func (f *updateTicketFixture) permitScope() updatePermitScope {
+	return updatePermitScope{f.key.installation, f.key.operation, f.key.generation, f.preparation.Data}
+}
+
+func (f *updateTicketFixture) depart(t *testing.T) {
+	t.Helper()
+	fake := newCensusFake()
+	fake.namespace = updateTicketTestNamespace(t)
+	survey := &processSurvey{proc: fake, root: filepath.Dir(f.copyDir), uid: censusFakeUser, self: censusFakeSelf}
+	result := f.store.proveUpdateExitWith(t.Context(), f.permitScope(), updateExitCommit,
+		[]updateExitExpectation{{f.target.Start.Attempt, updatePGPermitRole(false), updatePermitPermitted}},
+		nil, survey, nil, 0, true)
+	if result.allGone == nil || !result.restrictedGone {
+		t.Fatalf("fixture could not establish departure: state %d", result.state)
+	}
+	f.gone = result.allGone
+}
+
+func updateTicketTestNamespace(t *testing.T) string {
+	t.Helper()
+	namespace, err := os.Readlink("/proc/self/ns/pid")
+	updateHoldCheck(t, err)
+	return namespace
+}
+
+func (f *updateTicketFixture) progress(t *testing.T, count int) {
+	t.Helper()
+	p := &updateProgressFixture{
+		updateStore: f.store, dir: filepath.Dir(f.copyDir), preparation: f.preparation,
+		events: updateTxnFixture(updateTxnEventLimit).progress.entries,
+	}
+	p.events[0].previous.id = f.plan.IntentID
+	for i := range p.events {
+		p.events[i].subject = updateTxnSubject{f.plan.IntentID, f.key, f.preparation.updateTxnOwner()}
+		p.events[i].proof = ""
+	}
+	if len(updateLogObserve(t, p.cell).lines) == 0 {
+		updateHoldCheck(t, os.Remove(p.cell.path("journal", "maintenance.json")))
+	}
+	for event := len(updateLogObserve(t, p.cell).lines); event < count; event++ {
+		updateHoldCheck(t, p.append(t, p.events[event], progressTestLine(p.events[event])))
+	}
+}
+
+func (f *updateTicketFixture) candidate() string { return filepath.Join(f.copyDir, "pg") }
+
+func (f *updateTicketFixture) source() string { return f.store.cell.path("pg") }
+
+func (f *updateTicketFixture) ticketPath() string {
+	return filepath.Join(filepath.Dir(f.copyDir), "move.json")
+}
+
+func (f *updateTicketFixture) finalPath() string {
+	return filepath.Join(filepath.Dir(f.copyDir), "sql-final-"+f.target.Start.Attempt+".json")
+}
+
+func (f *updateTicketFixture) missing(t *testing.T) {
+	t.Helper()
+	if _, err := os.Lstat(f.ticketPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("refusal published a move ticket")
+	}
+}
+
+var updateTicketVersions = [3]string{"postgres (PostgreSQL) 16.10", "witself-server v2", "witself-worker v2"}
+
+func afterUpdateTicketTestEffect(t *testing.T, after func(string) error) func() {
+	t.Helper()
+	prior := updateTicketEffect
+	updateTicketEffect = func(site string, effect func() error) error {
+		if err := prior(site, effect); err != nil {
+			return err
+		}
+		return after(site)
+	}
+	restore := func() { updateTicketEffect = prior }
+	t.Cleanup(restore)
+	return restore
+}
+
+func (f *updateTicketFixture) prepare(t *testing.T) (update.MoveTicket, error) {
+	t.Helper()
+	return f.store.prepareUpdateMoveTicket(t.Context(), f.key, f.gone, updateTicketVersions)
+}
+
+func (f *updateTicketFixture) ready(t *testing.T) update.MoveTicket {
+	t.Helper()
+	ticket, err := f.prepare(t)
+	updateHoldCheck(t, err)
+	raw, err := os.ReadFile(f.ticketPath())
+	updateHoldCheck(t, err)
+	want, err := ticket.Canonical()
+	updateHoldCheck(t, err)
+	info, err := os.Lstat(f.ticketPath())
+	updateHoldCheck(t, err)
+	if info.Mode() != 0o600 || !bytes.Equal(want, raw) {
+		t.Fatal("ticket was not published as the canonical private record")
+	}
+	return ticket
+}
+
+func TestUpdateMoveTicketProofs(t *testing.T) {
+	t.Run("committed_event", func(t *testing.T) {
+		f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+		f.progress(t, 16)
+		if ticket, err := f.prepare(t); err == nil || ticket != (update.MoveTicket{}) {
+			t.Fatal("an intent without durable event 17 acquired a move ticket")
+		}
+		f.missing(t)
+		f.progress(t, 17)
+		f.ready(t)
+	})
+	t.Run("committed_proof", func(t *testing.T) {
+		f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+		f.progress(t, 17)
+		updateHoldCheck(t, os.Remove(filepath.Join(filepath.Dir(f.copyDir), updateProgressName("proof", 17))))
+		if ticket, err := f.prepare(t); !errors.Is(err, errUpdateTicketUnreadable) || ticket != (update.MoveTicket{}) {
+			t.Fatalf("commit journal bytes without their proof acquired a move ticket: %v", err)
+		}
+		f.missing(t)
+	})
+	for _, row := range []struct {
+		name string
+		want error
+		edit func(*testing.T, *updateTicketFixture)
+	}{
+		{"missing_departure", errUpdateTicketCandidate, func(_ *testing.T, f *updateTicketFixture) { f.gone = nil }},
+		{"abort_departure", errUpdateTicketCandidate, func(_ *testing.T, f *updateTicketFixture) { f.gone.reason = updateExitAbort }},
+		{"foreign_departure", errUpdateTicketCandidate, func(_ *testing.T, f *updateTicketFixture) { f.gone.scope.Candidate = "foreign" }},
+		{"stale_departure", errUpdateTicketCandidate, func(t *testing.T, f *updateTicketFixture) {
+			start := update.SQLStart{
+				Attempt: "attempt_bbbbbbbbbbbbbbbb", Birth: updateExitOldBoot + ":18", PID: 58, Started: f.target.Start.Started + 100,
+			}
+			f.permit(t, start, true)
+		}},
+		{"missing_evidence", errUpdateTicketEvidence, func(t *testing.T, f *updateTicketFixture) {
+			updateHoldCheck(t, os.Remove(f.finalPath()))
+		}},
+		{"different_evidence", errUpdateTicketUnreadable, func(t *testing.T, f *updateTicketFixture) {
+			final := updateSQLStoreFinal(t, f.target)
+			final.Reading.Schemas.Sync++
+			writeUpdateTicketEvidence(t, f.finalPath(), final)
+		}},
+		{"different_predecessor", errUpdateTicketUnreadable, func(t *testing.T, f *updateTicketFixture) {
+			final := updateSQLStoreFinal(t, f.target)
+			final.Previous = strings.Repeat("d", 64)
+			writeUpdateTicketEvidence(t, f.finalPath(), final)
+		}},
+		{"wrong_system", errUpdateTicketUnreadable, func(t *testing.T, f *updateTicketFixture) {
+			target := f.target
+			target.Reading.System = "9876"
+			writeUpdateTicketEvidence(t, filepath.Join(filepath.Dir(f.copyDir), updateSQLTargetName), target)
+			writeUpdateTicketEvidence(t, f.finalPath(), updateSQLStoreFinal(t, target))
+		}},
+		{"wrong_marker", errUpdateTicketUnreadable, func(t *testing.T, f *updateTicketFixture) {
+			foreign := f.permitScope()
+			foreign.Generation++
+			target := f.target
+			target.Reading.Marker = updateSQLMarker(foreign)
+			writeUpdateTicketEvidence(t, filepath.Join(filepath.Dir(f.copyDir), updateSQLTargetName), target)
+			writeUpdateTicketEvidence(t, f.finalPath(), updateSQLStoreFinal(t, target))
+		}},
+		{"different_candidate", errUpdateTicketUnreadable, func(t *testing.T, f *updateTicketFixture) {
+			final := updateSQLStoreFinal(t, f.target)
+			final.Candidate = "foreign"
+			writeUpdateTicketEvidence(t, f.finalPath(), final)
+		}},
+		{"different_attempt", errUpdateTicketUnreadable, func(t *testing.T, f *updateTicketFixture) {
+			final := updateSQLStoreFinal(t, f.target)
+			final.Start.Attempt = "attempt_bbbbbbbbbbbbbbbb"
+			final.Start.PID += 10
+			final.Start.Birth = updateExitOldBoot + ":13"
+			writeUpdateTicketEvidence(t, f.finalPath(), final)
+		}},
+		{"source_changed", errUpdateTicketSource, func(t *testing.T, f *updateTicketFixture) {
+			updateHoldCheck(t, os.WriteFile(filepath.Join(f.source(), "base", "100"), []byte("changed!"), 0o600))
+		}},
+		{"source_lost", errUpdateTicketSource, func(t *testing.T, f *updateTicketFixture) {
+			updateHoldCheck(t, os.Rename(f.source(), f.source()+".gone"))
+		}},
+		{"candidate_config", errUpdateTicketCandidate, func(t *testing.T, f *updateTicketFixture) {
+			updateHoldCheck(t, os.WriteFile(filepath.Join(f.candidate(), "postgresql.conf"), []byte("# b\n"), 0o600))
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			row.edit(t, f)
+			ticket, err := f.prepare(t)
+			if !errors.Is(err, row.want) || ticket != (update.MoveTicket{}) {
+				t.Fatalf("ticket proof returned %v, want %v", err, row.want)
+			}
+			f.missing(t)
+		})
+	}
+}
+
+func writeUpdateTicketEvidence(t *testing.T, path string, evidence update.SQLEvidence) {
+	t.Helper()
+	raw, err := evidence.Bytes()
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
+}
+
+func TestUpdateMoveTicketLatestAttempt(t *testing.T) {
+	for _, row := range []string{"after_postmaster", "newer_ticks", "different_earlier_boots"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			if row != "after_postmaster" {
+				earlier := updateSQLStoreFinal(t, f.target)
+				earlier.Start = update.SQLStart{
+					Attempt: "attempt_2222222222222222", Birth: updateExitOldBoot + ":17", PID: 57, Started: f.target.Start.Started + 100,
+				}
+				f.permit(t, earlier.Start, true)
+				updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, earlier, func() bool { return true }))
+			}
+			late := updateSQLStoreFinal(t, f.target)
+			boot := updateExitOldBoot
+			if row != "newer_ticks" {
+				boot = "linux:1eb5cd35-512c-4b69-8699-29829ab7b8be"
+			}
+			late.Start = update.SQLStart{
+				Attempt: "attempt_2345672345672345", Birth: boot + ":19", PID: 59, Started: f.target.Start.Started + 200,
+			}
+			f.permit(t, late.Start, true)
+			f.depart(t)
+			if row == "different_earlier_boots" {
+				updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, late, func() bool { return true }))
+				if ticket, err := f.prepare(t); !errors.Is(err, errUpdateTicketCandidate) || ticket != (update.MoveTicket{}) {
+					t.Fatalf("permitted recoveries on different earlier boots established an order: %v", err)
+				}
+				f.missing(t)
+				return
+			}
+			if ticket, err := f.prepare(t); !errors.Is(err, errUpdateTicketEvidence) || ticket != (update.MoveTicket{}) {
+				t.Fatalf("earlier final evidence substituted for the last launch: %v", err)
+			}
+			f.missing(t)
+			updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, late, func() bool { return true }))
+			f.ready(t)
+		})
+	}
+}
+
+func TestUpdateMoveTicketLanding(t *testing.T) {
+	f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+	f.progress(t, 17)
+	source, candidate := []byte("relation"), []byte("the candidate has worked")
+	path := filepath.Join("base", "100")
+	updateHoldCheck(t, os.WriteFile(filepath.Join(f.candidate(), path), candidate, 0o600))
+	copyDigest := updateLandTreeDigest(t, f.candidate())
+	oldDigest := updateLandTreeDigest(t, f.source())
+	ticket := f.ready(t)
+	want := update.MoveTicket{
+		Version: 1, InstallationID: f.key.installation, Root: f.store.scope.Root, OperationID: f.key.operation,
+		Generation: f.key.generation, Lineage: f.preparation.Initial.Lineage, OldData: f.preparation.Initial.Data, NewData: f.preparation.Data,
+		OldInventory: oldDigest, NewInventory: copyDigest,
+		OldMove: update.DataMove{From: "pg", To: "source/pg"}, NewMove: update.DataMove{From: "copy/pg", To: "pg"},
+		Target: update.ManifestTuple{
+			PostgreSQLVersion: updateTicketVersions[0], ServerVersion: updateTicketVersions[1], WorkerVersion: updateTicketVersions[2],
+			LastVerifiedSchemaVersion: f.plan.SchemaTo.Core,
+		},
+	}
+	if ticket != want {
+		t.Fatal("ticket did not bind the measured manifest and both prepared data identities and trees")
+	}
+	info, err := os.Stat(f.ticketPath())
+	updateHoldCheck(t, err)
+	assertTicket := func(arrangement string) {
+		t.Helper()
+		f.gone = nil
+		if again, err := f.prepare(t); err != nil || again != ticket {
+			t.Fatalf("%s arrangement did not return the existing ticket: %v", arrangement, err)
+		}
+		seen, err := os.Stat(f.ticketPath())
+		updateHoldCheck(t, err)
+		if !os.SameFile(seen, info) {
+			t.Fatal("repeated preparation replaced the existing ticket")
+		}
+	}
+	f.fresh(t)
+	assertTicket("unmoved")
+	for _, cut := range []string{"source-sync", "second-root-sync"} {
+		hit := false
+		err := f.land(t, ticket, updateLandHooks{apply: func(site string, work func() error) error {
+			if err := work(); err != nil {
+				return err
+			}
+			if site == cut {
+				hit = true
+				return errors.New("cut while syncing renamed tree")
+			}
+			return nil
+		}})
+		if !hit || !errors.Is(err, errUpdateLandSync) {
+			t.Fatalf("landing did not stop at %s: %v", cut, err)
+		}
+		f.fresh(t)
+		assertTicket(cut)
+	}
+	updateHoldCheck(t, f.land(t, ticket, updateLandHooks{}))
+	for path, want := range map[string][]byte{
+		filepath.Join(f.source(), path):                              candidate,
+		filepath.Join(filepath.Dir(f.copyDir), "source", "pg", path): source,
+	} {
+		got, err := os.ReadFile(path)
+		updateHoldCheck(t, err)
+		if !bytes.Equal(got, want) {
+			t.Fatal("landed ticket did not put the two databases in their expected places")
+		}
+	}
+}
+
+func (f *updateTicketFixture) land(t *testing.T, ticket update.MoveTicket, hooks updateLandHooks) error {
+	t.Helper()
+	return f.store.landUpdateData(t.Context(), ticket, func(dir *os.File) (string, error) {
+		return digestUpdateLandTree(t.Context(), dir)
+	}, hooks)
+}
+
+func TestUpdateMoveTicketRechecksUnmovedTrees(t *testing.T) {
+	for _, side := range []string{"source", "candidate"} {
+		t.Run(side, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			updateHoldCheck(t, os.WriteFile(filepath.Join(f.candidate(), "base", "100"), []byte("changed"), 0o600))
+			f.ready(t)
+			path := f.source()
+			want := errUpdateTicketSource
+			if side == "candidate" {
+				path = f.candidate()
+				want = errUpdateTicketCandidate
+			}
+			updateHoldCheck(t, os.WriteFile(filepath.Join(path, "base", "100"), []byte("damaged"), 0o600))
+			if ticket, err := f.prepare(t); !errors.Is(err, want) || ticket != (update.MoveTicket{}) {
+				t.Fatalf("readback did not refuse the changed unmoved tree: %v", err)
+			}
+		})
+	}
+}
+
+func TestUpdateMoveTicketRepeatSyncs(t *testing.T) {
+	for _, site := range []string{"record-sync", "directory-sync"} {
+		t.Run(site, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			want := f.ready(t)
+			var seen []string
+			restore := afterUpdateTicketTestEffect(t, func(effect string) error {
+				seen = append(seen, effect)
+				if effect == site {
+					return errors.New("interrupted readback sync")
+				}
+				return nil
+			})
+			ticket, err := f.prepare(t)
+			if err == nil || ticket != (update.MoveTicket{}) || len(seen) == 0 || seen[len(seen)-1] != site || seen[0] != "record-sync" {
+				t.Fatalf("unmoved ticket readback did not sync the file before its directory: %v, %v", seen, err)
+			}
+			restore()
+			if _, err := f.prepare(t); !errors.Is(err, errUpdateTicketHeld) {
+				t.Fatalf("same hold accepted failed ticket readback: %v", err)
+			}
+			f.fresh(t)
+			if f.ready(t) != want {
+				t.Fatal("next hold did not recover the immutable ticket")
+			}
+		})
+	}
+}
+
+func TestUpdateMoveTicketForeignRecord(t *testing.T) {
+	for _, row := range []string{"foreign_bytes", "foreign_operation"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			data := []byte("occupied name")
+			if row == "foreign_operation" {
+				ticket := f.ready(t)
+				ticket.OperationID = "other-operation"
+				var err error
+				data, err = ticket.Canonical()
+				updateHoldCheck(t, err)
+			}
+			updateHoldCheck(t, os.WriteFile(f.ticketPath(), data, 0o600))
+			if ticket, err := f.prepare(t); !errors.Is(err, errUpdateTicketUnreadable) || ticket != (update.MoveTicket{}) {
+				t.Fatalf("occupied ticket name was accepted: %v", err)
+			}
+			got, err := os.ReadFile(f.ticketPath())
+			updateHoldCheck(t, err)
+			if !bytes.Equal(got, data) {
+				t.Fatal("foreign ticket was replaced")
+			}
+		})
+	}
+}
+
+func TestUpdateMoveTicketKeepsSyncedFile(t *testing.T) {
+	for _, row := range []struct {
+		name, effect, leaf string
+		repeat             bool
+	}{
+		{"pending_before_rename", "record-sync", ".pending-move.json", false},
+		{"published_after_parent_sync", "directory-sync", "move.json", false},
+		{"readback_after_file_sync", "record-sync", "move.json", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			if row.repeat {
+				f.ready(t)
+			}
+			hit := false
+			afterUpdateTicketTestEffect(t, func(site string) error {
+				if site != row.effect {
+					return nil
+				}
+				file := filepath.Join(filepath.Dir(f.ticketPath()), row.leaf)
+				raw, err := os.ReadFile(file)
+				updateHoldCheck(t, err)
+				replacement := file + ".exchanged"
+				updateHoldCheck(t, os.WriteFile(replacement, raw, 0o600))
+				updateHoldCheck(t, os.Rename(replacement, file))
+				hit = true
+				return nil
+			})
+			ticket, err := f.prepare(t)
+			if !hit || !errors.Is(err, errUpdateTicketUnreadable) || ticket != (update.MoveTicket{}) {
+				t.Fatalf("ticket acknowledged a same-byte replacement of the synced inode: %v", err)
+			}
+			if row.leaf == ".pending-move.json" {
+				f.missing(t)
+			}
+		})
+	}
+}
+
+func TestUpdateMoveTicketPublicationCuts(t *testing.T) {
+	for _, site := range []string{"candidate-sync", "copy-sync", "operation-sync", "record-create", "record-write", "record-sync", "record-rename", "directory-sync"} {
+		t.Run(site, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			updateHoldCheck(t, os.WriteFile(filepath.Join(f.candidate(), "base", "100"), []byte("worked"), 0o600))
+			hit := false
+			restore := afterUpdateTicketTestEffect(t, func(effect string) error {
+				if effect == site {
+					hit = true
+					return errors.New("interrupted ticket effect")
+				}
+				return nil
+			})
+			ticket, err := f.prepare(t)
+			if !hit || err == nil || ticket != (update.MoveTicket{}) {
+				t.Fatalf("interrupted %s appeared successful: %v", site, err)
+			}
+			restore()
+			if ticket, err := f.prepare(t); !errors.Is(err, errUpdateTicketHeld) || ticket != (update.MoveTicket{}) {
+				t.Fatalf("same hold could proceed after %s: %v", site, err)
+			}
+			if site != "record-rename" && site != "directory-sync" {
+				f.missing(t)
+			}
+			f.fresh(t)
+			f.ready(t)
+		})
+	}
+}
+
+func TestUpdateMoveTicketDigestsOnceAfterSync(t *testing.T) {
+	f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+	f.progress(t, 17)
+	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, unix.Close(fd)) })
+	// The cold candidate proof reads PG configuration and control files. Only
+	// the digest reads relation bytes here. Watch close events too, so Linux
+	// cannot coalesce two successive reads from separate opens.
+	_, err = unix.InotifyAddWatch(fd, filepath.Join(f.candidate(), "base", "100"), unix.IN_ACCESS|unix.IN_CLOSE_NOWRITE)
+	updateHoldCheck(t, err)
+	remaining := map[string]int{"operation-sync": 0, "record-create": 1, "directory-sync": 0}
+	afterUpdateTicketTestEffect(t, func(site string) error {
+		want, tracked := remaining[site]
+		if !tracked {
+			return nil
+		}
+		delete(remaining, site)
+		var count int
+		var events [1024]byte
+		for {
+			n, err := unix.Read(fd, events[:])
+			if errors.Is(err, unix.EAGAIN) {
+				break
+			}
+			updateHoldCheck(t, err)
+			for at := 0; at+unix.SizeofInotifyEvent <= n; {
+				if binary.NativeEndian.Uint32(events[at+4:])&unix.IN_ACCESS != 0 {
+					count++
+				}
+				at += unix.SizeofInotifyEvent + int(binary.NativeEndian.Uint32(events[at+12:]))
+			}
+		}
+		if count != want {
+			t.Fatalf("candidate relation was digested %d times at %s, want %d", count, site, want)
+		}
+		return nil
+	})
+	f.ready(t)
+	if len(remaining) != 0 {
+		t.Fatal("ticket did not reach each expected digest observation")
+	}
+}
+
+func TestUpdateMoveTicketProvesTreesAfterSync(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		want error
+	}{
+		{"candidate", errUpdateTicketCandidate},
+		{"source", errUpdateTicketSource},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			file := filepath.Join(f.candidate(), "postgresql.conf")
+			if row.name == "source" {
+				file = filepath.Join(f.source(), "base", "100")
+			}
+			afterUpdateTicketTestEffect(t, func(site string) error {
+				if site == "operation-sync" {
+					updateHoldCheck(t, os.WriteFile(file, []byte("# changed at sync\n"), 0o600))
+				}
+				return nil
+			})
+			if ticket, err := f.prepare(t); err != row.want || ticket != (update.MoveTicket{}) {
+				t.Fatalf("change at the final sync returned %v, want %v", err, row.want)
+			}
+			f.missing(t)
+		})
+	}
+}
+
+func TestUpdateMoveTicketFreshProofAfterCut(t *testing.T) {
+	f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+	f.progress(t, 17)
+	hit := false
+	restore := afterUpdateTicketTestEffect(t, func(site string) error {
+		if site == "record-write" {
+			hit = true
+			return errors.New("interrupted ticket write")
+		}
+		return nil
+	})
+	if _, err := f.prepare(t); !hit || err == nil {
+		t.Fatal("fixture did not interrupt the record write")
+	}
+	f.missing(t)
+	restore()
+	f.fresh(t)
+	config := filepath.Join(f.candidate(), "postgresql.conf")
+	original, err := os.ReadFile(config)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(config, []byte("# differs\n"), 0o600))
+	if _, err := f.prepare(t); !errors.Is(err, errUpdateTicketCandidate) {
+		t.Fatalf("a surviving pending ticket skipped the candidate proof: %v", err)
+	}
+	f.missing(t)
+	updateHoldCheck(t, os.WriteFile(config, original, 0o600))
+	hit = false
+	restore = afterUpdateTicketTestEffect(t, func(site string) error {
+		if site == "pending-remove" {
+			hit = true
+			return errors.New("interrupted pending record removal")
+		}
+		return nil
+	})
+	if _, err := f.prepare(t); !hit || err == nil {
+		t.Fatal("fixture did not interrupt the pending-record cleanup")
+	}
+	restore()
+	f.fresh(t)
+	f.ready(t)
+}
+
+func TestUpdateMoveTicketHoldLostBeforeWrite(t *testing.T) {
+	f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+	f.progress(t, 17)
+	lost := false
+	f.store.installation = updateStoreTestInstallation(func(ctx context.Context, _ string) error {
+		if lost {
+			return errUpdateStoreScope
+		}
+		return ctx.Err()
+	})
+	afterUpdateTicketTestEffect(t, func(site string) error {
+		if site == "operation-sync" {
+			lost = true
+		}
+		if strings.HasPrefix(site, "record-") {
+			t.Fatal("ticket writer ran after losing the installation hold")
+		}
+		return nil
+	})
+	if ticket, err := f.prepare(t); !lost || !errors.Is(err, errUpdateTicketHeld) || ticket != (update.MoveTicket{}) {
+		t.Fatalf("ticket publication crossed a lost hold: %v", err)
+	}
+	f.missing(t)
+}
+
+func TestUpdateMoveTicketHoldLostAfterWrite(t *testing.T) {
+	f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+	f.progress(t, 17)
+	lost := false
+	f.store.installation = updateStoreTestInstallation(func(ctx context.Context, _ string) error {
+		if lost {
+			return errUpdateStoreScope
+		}
+		return ctx.Err()
+	})
+	restore := afterUpdateTicketTestEffect(t, func(site string) error {
+		if site == "directory-sync" {
+			lost = true
+		}
+		return nil
+	})
+	if ticket, err := f.prepare(t); !lost || err == nil || ticket != (update.MoveTicket{}) {
+		t.Fatalf("ticket acknowledged after the final hold was lost: %v", err)
+	}
+	restore()
+	f.fresh(t)
+	f.ready(t)
+}
+
+// The owner invokes this row on a native PostgreSQL 16 host.
+func TestUpdateMoveTicketNativePostgres(t *testing.T) {
+	binaries := updateColdNativeBin(t, os.Getenv("WITSELF_LOCALCELL_PGBIN"), "postgres", "pg_controldata", "initdb", "pg_ctl", "psql")
+	c, m := unitCell(t)
+	c.cfg.Binaries.PostgresDir = binaries
+	c.cfg.Timeout = 15 * time.Second
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	source := c.path("pg")
+	if updateColdNativeCommand(ctx, c, "initdb", "--no-locale", "--encoding=UTF8", "--auth=trust", "--username=postgres", "-D", source) != nil {
+		t.Fatal("cannot initialize the native move-ticket fixture")
+	}
+	updateHoldCheck(t, c.configurePostgres(m))
+	socket := t.TempDir()
+	stopSource := startUpdateCopyNative(ctx, t, c, source, socket, "ticket-source")
+	updateCopyNativeSQL(ctx, t, c, socket, m.Ports.Postgres, "CREATE TABLE move_ticket_proof (v int); INSERT INTO move_ticket_proof VALUES (41);")
+	version, err := strconv.Atoi(updateCopyNativeSQL(ctx, t, c, socket, m.Ports.Postgres, "SHOW server_version_num;"))
+	updateHoldCheck(t, err)
+	stopSource()
+	f := newUpdateTicketFixture(t, c, 96<<20, version)
+	stopCandidate := startUpdateCopyNative(ctx, t, c, f.candidate(), socket, "ticket-candidate")
+	got := updateCopyNativeSQL(ctx, t, c, socket, m.Ports.Postgres, "UPDATE move_ticket_proof SET v = v + 1 RETURNING v;")
+	if got != "42" {
+		t.Fatal("candidate did not start with the copied data")
+	}
+	raw, err := os.ReadFile(filepath.Join(f.candidate(), "postmaster.pid"))
+	updateHoldCheck(t, err)
+	pidLine, _, _ := strings.Cut(string(raw), "\n")
+	pid, err := strconv.Atoi(pidLine)
+	updateHoldCheck(t, err)
+	birth, alive, err := processIdentity(pid)
+	updateHoldCheck(t, err)
+	if !alive {
+		t.Fatal("the private PostgreSQL fixture has no live identity")
+	}
+	startMicros, err := strconv.ParseInt(updateCopyNativeSQL(ctx, t, c, socket, m.Ports.Postgres,
+		"SELECT (extract(epoch FROM pg_postmaster_start_time()) * 1000000)::bigint;"), 10, 64)
+	updateHoldCheck(t, err)
+	backend, err := strconv.Atoi(updateCopyNativeSQL(ctx, t, c, socket, m.Ports.Postgres, "SELECT pg_backend_pid();"))
+	updateHoldCheck(t, err)
+	f.seedSQL(t, update.SQLStart{Attempt: "attempt_aaaaaaaaaaaaaaaa", Birth: birth, PID: pid, Started: startMicros}, backend, version)
+	stopCandidate()
+	f.depart(t)
+	f.progress(t, 17)
+	versions := updateTicketVersions
+	versions[0] = "postgres (PostgreSQL) 16." + strconv.Itoa(version%10000)
+	ticket, err := f.store.prepareUpdateMoveTicket(ctx, f.key, f.gone, versions)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, f.land(t, ticket, updateLandHooks{}))
+	stopLanded := startUpdateCopyNative(ctx, t, c, source, socket, "ticket-landed")
+	got = updateCopyNativeSQL(ctx, t, c, socket, m.Ports.Postgres, "SELECT v::text || '|' || current_setting('data_directory') FROM move_ticket_proof;")
+	if got != "42|"+source {
+		t.Fatal("selected PostgreSQL did not start at the installed PGDATA with the candidate's write")
+	}
+	stopLanded()
+}

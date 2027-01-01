@@ -54,6 +54,38 @@ type updateAllGone struct {
 	hold     *UpdateHold
 	reason   updateExitReason
 	postgres []updatePermitObservation
+	permits  map[string]updatePermitObservation
+	lastPG   updatePermitObservation
+}
+
+// Kernel start ticks order attempts within a boot. Recovery follows the
+// original launch, but distinct earlier recovery boots have no recorded order.
+func lastUpdatePostgres(postgres []updatePermitObservation, boot string) updatePermitObservation {
+	if len(postgres) == 0 {
+		return updatePermitObservation{}
+	}
+	compare := func(a, b updatePermitObservation) int {
+		if rank := cmp.Compare(a.Intent.Role, b.Intent.Role); rank != 0 {
+			return rank // The recovery role sorts after the original postmaster.
+		}
+		switch {
+		case a.Intent.Boot == b.Intent.Boot:
+			x, _ := strconv.ParseUint(strings.TrimPrefix(a.Binding.Identity, a.Intent.Boot+":"), 10, 64)
+			y, _ := strconv.ParseUint(strings.TrimPrefix(b.Binding.Identity, b.Intent.Boot+":"), 10, 64)
+			return cmp.Compare(x, y)
+		case boot == a.Intent.Boot:
+			return 1
+		case boot == b.Intent.Boot:
+			return -1
+		default:
+			return 0
+		}
+	}
+	last := slices.MaxFunc(postgres, compare)
+	if slices.ContainsFunc(postgres, func(p updatePermitObservation) bool { return p != last && compare(last, p) <= 0 }) {
+		return updatePermitObservation{}
+	}
+	return last
 }
 
 type updateExitResult struct {
@@ -310,12 +342,13 @@ func (s updateStore) proveUpdateExitWithMode(ctx context.Context, scope updatePe
 	proof, ok = s.proveUpdateExitStage(ctx, attempts[firstPG:], permits, boot, reason, final, &full, send, bound, mode)
 	proof.restrictedGone = true
 	if ok {
-		proof.allGone = &updateAllGone{scope: scope, attempts: attempts, hold: s.hold, reason: reason}
+		proof.allGone = &updateAllGone{scope: scope, attempts: attempts, hold: s.hold, reason: reason, permits: permits}
 		for _, attempt := range attempts[firstPG:] {
 			if p := permits[attempt]; p.State == updatePermitPermitted {
 				proof.allGone.postgres = append(proof.allGone.postgres, p)
 			}
 		}
+		proof.allGone.lastPG = lastUpdatePostgres(proof.allGone.postgres, boot)
 	}
 	return proof
 }

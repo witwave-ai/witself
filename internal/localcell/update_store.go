@@ -441,14 +441,14 @@ func (s updateStore) readUpdateDisposalRecords(ctx context.Context, parent *os.F
 var afterUpdateDisposalRecordEffect func(string, string) error
 
 func (s updateStore) writeUpdateDisposalRecord(ctx context.Context, parent *os.File, name string, record any, check func() bool) error {
-	return s.saveUpdateDisposalRecord(ctx, parent, name, record, check, true)
+	return s.saveUpdatePrivateRecord(ctx, parent, name, updateDisposalRecordBytes(record), check, true)
 }
 
 func (s updateStore) syncUpdateDisposalRecord(ctx context.Context, parent *os.File, name string, record any, check func() bool) error {
-	return s.saveUpdateDisposalRecord(ctx, parent, name, record, check, false)
+	return s.saveUpdatePrivateRecord(ctx, parent, name, updateDisposalRecordBytes(record), check, false)
 }
 
-func (s updateStore) saveUpdateDisposalRecord(ctx context.Context, parent *os.File, name string, record any, check func() bool, publish bool) (err error) {
+func (s updateStore) saveUpdatePrivateRecord(ctx context.Context, parent *os.File, name string, next []byte, check func() bool, publish bool) (err error) {
 	if s.cold == nil {
 		return errUpdateStoreScope
 	}
@@ -457,8 +457,8 @@ func (s updateStore) saveUpdateDisposalRecord(ctx context.Context, parent *os.Fi
 	}
 	defer activeUpdateLogWriters.Delete(s.hold)
 	pinned := "/proc/self/fd/" + strconv.FormatUint(uint64(parent.Fd()), 10)
-	path, next := filepath.Join(pinned, name), updateDisposalRecordBytes(record)
-	prior, readErr := readUpdateStoreBytes(ctx, path)
+	path := filepath.Join(pinned, name)
+	prior, priorInfo, readErr := readUpdateStoreFile(ctx, path)
 	touched := false
 	defer func() {
 		if touched {
@@ -474,7 +474,9 @@ func (s updateStore) saveUpdateDisposalRecord(ctx context.Context, parent *os.Fi
 			return
 		}
 		touched = true
-		if effect() != nil || afterUpdateDisposalRecordEffect != nil && afterUpdateDisposalRecordEffect(name, site) != nil {
+		if name == updateMoveTicketName {
+			err = updateTicketEffect(site, effect)
+		} else if effect() != nil || afterUpdateDisposalRecordEffect != nil && afterUpdateDisposalRecordEffect(name, site) != nil {
 			err = errUpdateStoreRecord
 		}
 	}
@@ -494,13 +496,27 @@ func (s updateStore) saveUpdateDisposalRecord(ctx context.Context, parent *os.Fi
 				return unix.Unlinkat(int(parent.Fd()), pending, 0)
 			})
 		}
-		publishUpdatePrivateRecord(pinned, name, next, parent.Sync, run, pending)
-	} else if readErr == nil && bytes.Equal(prior, next) {
+		priorInfo = publishUpdatePrivateRecord(pinned, name, next, parent.Sync, run, pending)
+	} else if readErr == nil && bytes.Equal(prior, next) && (!publish || name != updateMoveTicketName) {
+		if name == updateMoveTicketName {
+			run("record-sync", func() error {
+				f, err := openUpdateCapacityEntry(parent, name, unix.O_RDONLY|unix.O_NONBLOCK)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = f.Close() }()
+				if info, err := f.Stat(); err != nil || !privateUpdateLockFile(info) || !sameUpdateLogFile(priorInfo, info) {
+					return errUpdateStoreRecord
+				}
+				return f.Sync()
+			})
+		}
 		run("directory-sync", parent.Sync)
 	} else {
 		return errUpdateStoreRecord
 	}
-	if raw, readErr := readUpdateStoreBytes(ctx, path); err != nil || readErr != nil || !bytes.Equal(raw, next) || !check() || !updateProcessHolds(ctx, s) {
+	if raw, info, readErr := readUpdateStoreFile(ctx, path); err != nil || readErr != nil || !bytes.Equal(raw, next) ||
+		!sameUpdateLogFile(priorInfo, info) || !check() || !updateProcessHolds(ctx, s) {
 		return errUpdateStoreRecord
 	}
 	return nil
@@ -552,19 +568,19 @@ func (s updateStore) checkUpdateSQLRecord(ctx context.Context, dir string, prep 
 		permit.Binding.PID == e.Start.PID && permit.Binding.Identity == e.Start.Birth
 }
 
-func (s updateStore) readUpdateSQL(ctx context.Context, key updateTxnKey, start update.SQLStart, final bool) (update.SQLEvidence, error) {
-	return s.useUpdateSQL(ctx, key, start, final, nil, nil)
+func (s updateStore) readUpdateSQL(ctx context.Context, key updateTxnKey, start update.SQLStart, final bool, permitOnly ...bool) (update.SQLEvidence, error) {
+	return s.useUpdateSQL(ctx, key, start, final, nil, nil, len(permitOnly) == 1 && permitOnly[0])
 }
 
 func (s updateStore) publishUpdateSQL(ctx context.Context, key updateTxnKey, evidence update.SQLEvidence, live func() bool) error {
 	if s.cold == nil || live == nil {
 		return errUpdateStoreRecord
 	}
-	_, err := s.useUpdateSQL(ctx, key, evidence.Start, evidence.Final, &evidence, live)
+	_, err := s.useUpdateSQL(ctx, key, evidence.Start, evidence.Final, &evidence, live, false)
 	return err
 }
 
-func (s updateStore) useUpdateSQL(ctx context.Context, key updateTxnKey, start update.SQLStart, final bool, next *update.SQLEvidence, live func() bool) (evidence update.SQLEvidence, err error) {
+func (s updateStore) useUpdateSQL(ctx context.Context, key updateTxnKey, start update.SQLStart, final bool, next *update.SQLEvidence, live func() bool, permitOnly bool) (evidence update.SQLEvidence, err error) {
 	name := updateSQLTargetName
 	if final {
 		if !update.ValidAttemptIdentifier(start.Attempt) {
@@ -587,6 +603,9 @@ func (s updateStore) useUpdateSQL(ctx context.Context, key updateTxnKey, start u
 			raw, err = e.Bytes()
 		} else if readErr != nil {
 			return readErr
+		}
+		if permitOnly && next == nil && final && start.Started == 0 {
+			start.Started = e.Start.Started // Departure permits identify the kernel incarnation.
 		}
 		if err != nil || e.Final != final || (final || start != (update.SQLStart{})) && e.Start != start ||
 			!s.checkUpdateSQLRecord(ctx, dir, prep, e) || !check() {
@@ -830,10 +849,16 @@ func publishUpdateReserveRecord(dir string, data []byte, syncDir func() error, e
 	publishUpdatePrivateRecord(dir, updateReserveRecordName, data, syncDir, effect)
 }
 
-func publishUpdatePrivateRecord(dir, name string, data []byte, syncDir func() error, effect func(string, func() error), pending ...string) {
-	publishUpdateRecordTemp(dir, data, syncDir, effect, func(path string, _ os.FileInfo) error {
+func publishUpdatePrivateRecord(dir, name string, data []byte, syncDir func() error, effect func(string, func() error), pending ...string) (published os.FileInfo) {
+	publishUpdateRecordTemp(dir, data, syncDir, effect, func(path string, synced os.FileInfo) error {
+		info, err := updateLockNamedFile(path)
+		if err != nil || !sameUpdateLogFile(synced, info) {
+			return errUpdateStoreRecord
+		}
+		published = synced
 		return unix.Renameat2(unix.AT_FDCWD, path, unix.AT_FDCWD, filepath.Join(dir, name), unix.RENAME_NOREPLACE)
 	}, pending...)
+	return published
 }
 
 func publishUpdateRecordTemp(dir string, data []byte, syncDir func() error, effect func(string, func() error), rename func(string, os.FileInfo) error, pending ...string) {

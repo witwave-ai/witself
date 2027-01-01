@@ -2,8 +2,15 @@ package localcell
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"io"
+	"maps"
 	"os"
+	"path"
+	"slices"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
@@ -28,6 +35,88 @@ type updateLanding struct {
 	check     func(context.Context) error
 	hooks     updateLandHooks
 	parents   [4]*os.File
+}
+
+// Reopen only inspected descriptors and visit children before their parent.
+func walkUpdateTree(ctx context.Context, parent *os.File, leaf, name string, beforeVisit, afterVisit func(*os.File, unix.Stat_t) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	held, err := openUpdateCapacityEntry(parent, leaf, unix.O_PATH)
+	if err != nil {
+		return errUpdateLandDirectory
+	}
+	defer func() { _ = held.Close() }()
+	var before, after unix.Stat_t
+	if unix.Fstat(int(held.Fd()), &before) != nil || before.Uid != uint32(os.Geteuid()) {
+		return errUpdateLandDirectory
+	}
+	directory := before.Mode&unix.S_IFMT == unix.S_IFDIR
+	if !directory && (leaf == "." || before.Mode&unix.S_IFMT != unix.S_IFREG || before.Nlink != 1 || before.Size < 0) {
+		return errUpdateLandDirectory
+	}
+	fd, err := unix.Openat2(unix.AT_FDCWD, fmt.Sprintf("/proc/self/fd/%d", held.Fd()), &unix.OpenHow{
+		Flags: unix.O_RDONLY | unix.O_CLOEXEC | unix.O_NOATIME | unix.O_NONBLOCK,
+	})
+	if err != nil {
+		return errUpdateLandDirectory
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer func() { _ = f.Close() }()
+	if beforeVisit != nil {
+		if err := beforeVisit(f, before); err != nil {
+			return err
+		}
+	}
+	if directory {
+		names, err := f.Readdirnames(-1)
+		if err != nil {
+			return errUpdateLandDirectory
+		}
+		slices.Sort(names)
+		for _, child := range names {
+			if err := walkUpdateTree(ctx, f, child, path.Join(name, child), beforeVisit, afterVisit); err != nil {
+				return err
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if afterVisit != nil {
+		if err := afterVisit(f, before); err != nil {
+			return err
+		}
+	}
+	if unix.Fstat(fd, &after) != nil || !sameUpdateCopySource(before, after) {
+		return errUpdateLandIdentity
+	}
+	return nil
+}
+
+func digestUpdateLandTree(ctx context.Context, dir *os.File) (string, error) {
+	members := make(map[string]string)
+	err := walkUpdateTree(ctx, dir, ".", ".", nil, func(f *os.File, stat unix.Stat_t) error {
+		kind, mode := stat.Mode&unix.S_IFMT, stat.Mode&^unix.S_IFMT
+		var size int64 // Directories have no logical byte stream.
+		contents := sha256.New()
+		if kind == unix.S_IFREG {
+			size = stat.Size
+			if _, err := io.CopyN(contents, f, size); err != nil {
+				return errUpdateLandIdentity
+			}
+		}
+		members[f.Name()] = fmt.Sprintf("%q %d %o %d %x\n", f.Name(), kind, mode, size, contents.Sum(nil))
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	digest := sha256.New()
+	for _, name := range slices.Sorted(maps.Keys(members)) {
+		_, _ = io.WriteString(digest, members[name])
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
 func openUpdateLandDir(parent *os.File, name string) (*os.File, error) {
