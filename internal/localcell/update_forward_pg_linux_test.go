@@ -3,6 +3,7 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,8 +12,10 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"golang.org/x/sys/unix"
 )
 
 type updateForwardPGFixture struct {
@@ -409,5 +412,404 @@ func TestUpdateForwardPGInputs(t *testing.T) {
 				f.refuse(t, stop, errUpdatePGRecoveryLayout)
 			}
 		})
+	}
+}
+
+type updateForwardPGNativeFixture struct {
+	updatePGNativeFixture
+	target update.SQLEvidence
+	digest string
+}
+
+type updateForwardPGNativeLaunch struct {
+	start   updatePGStart
+	process updateLaunchedProcess
+	inc     updatePGIncarnation
+}
+
+func newUpdateForwardPGNativeFixture(t *testing.T) *updateForwardPGNativeFixture {
+	t.Helper()
+	f := newUpdatePGNativeFixtureWithCopy(t, []updatePGRole{updatePGBootstrap, updatePGProof}, func(*updatePlan) {}, true)
+	f.ctx = WithUpdateOperation(f.ctx, f.ctx)
+	target, digest := f.prepareDepartureHealth(t)
+	f.selectDeparture(t, update.HandoffCommitted)
+	return &updateForwardPGNativeFixture{updatePGNativeFixture: f, target: target, digest: digest}
+}
+
+func (f *updateForwardPGNativeFixture) key() updateTxnKey {
+	return f.progress.events[0].subject.key
+}
+
+func (f *updateForwardPGNativeFixture) selection(t *testing.T) func(context.Context) (updateTxnSelection, error) {
+	t.Helper()
+	progress, _ := f.settledDepartureProgress(t)
+	return f.departureSelection(t, progress)
+}
+
+func (f *updateForwardPGNativeFixture) finalPath(attempt string) string {
+	return filepath.Join(f.progress.dir, "sql-final-"+attempt+".json")
+}
+
+func (f *updateForwardPGNativeFixture) original() updateForwardPGNativeLaunch {
+	return updateForwardPGNativeLaunch{f.start, f.process, f.inc}
+}
+
+func (f *updateForwardPGNativeFixture) persist(ctx context.Context, t *testing.T) error {
+	t.Helper()
+	return f.persistLaunch(ctx, t, f.original())
+}
+
+func (f *updateForwardPGNativeFixture) persistLaunch(ctx context.Context, t *testing.T, launch updateForwardPGNativeLaunch) error {
+	t.Helper()
+	return f.store.persistUpdateForwardSQL(ctx, f.key(), f.selection(t), launch.start, launch.process, launch.inc)
+}
+
+func (f *updateForwardPGNativeFixture) depart(t *testing.T, retained *updateForwardPGNativeLaunch, wantState updateExitState, wantRecovery bool) updatePGDepartureResult {
+	t.Helper()
+	var process *updateLaunchedProcess
+	var incarnation *updatePGIncarnation
+	if retained != nil {
+		process, incarnation = &retained.process, &retained.inc
+	}
+	result, err := f.store.departUpdatePostgres(f.ctx, f.departureInput(t, f.digest), process, incarnation)
+	if err != nil {
+		t.Fatalf("committed PostgreSQL could not depart after the final SQL step: %v", err)
+	}
+	if result.stopped.state != wantState || result.stopped.allGone == nil || result.needsRecovery != wantRecovery {
+		t.Fatal("PostgreSQL departure did not prove the expected stop and recovery disposition")
+	}
+	return result
+}
+
+func (f *updateForwardPGNativeFixture) recover(t *testing.T, stopped updatePGStopResult) updateForwardPGNativeLaunch {
+	t.Helper()
+	start, process, inc, err := f.store.recoverUpdateForwardPG(f.ctx, f.key(), f.selection(t), stopped)
+	f.register(process)
+	updateHoldCheck(t, err)
+	return updateForwardPGNativeLaunch{start, process, inc}
+}
+
+func (f *updateForwardPGNativeFixture) kill(t *testing.T, launch updateForwardPGNativeLaunch) {
+	t.Helper()
+	updateHoldCheck(t, unix.PidfdSendSignal(int(launch.process.Handle.Fd()), unix.SIGKILL, nil, 0))
+	waitUpdateSQLNativeBackend(f.ctx, t, launch.process.PID)
+}
+
+func (f *updateForwardPGNativeFixture) requireFinal(t *testing.T, launch updateForwardPGNativeLaunch) []byte {
+	t.Helper()
+	final, err := f.store.readUpdateFinalSQL(f.ctx, f.key(), launch.process.Attempt)
+	want := update.SQLStart{Attempt: launch.process.Attempt, Birth: launch.inc.Birth, PID: launch.inc.PID, Started: launch.inc.Started}
+	if err != nil || final.Start != want || !final.Final || !final.Follows(f.target) {
+		t.Fatal("the final SQL record did not follow the target for this exact start")
+	}
+	waitUpdateSQLNativeBackend(f.ctx, t, final.Reading.Backend)
+	raw, err := os.ReadFile(f.finalPath(launch.process.Attempt))
+	updateHoldCheck(t, err)
+	return raw
+}
+
+func (f *updateForwardPGNativeFixture) finish(t *testing.T, result updatePGDepartureResult, last updateForwardPGNativeLaunch, count int, ticket bool) {
+	t.Helper()
+	gone := result.stopped.allGone
+	if len(gone.postgres) != count || len(gone.permits) != count+len(updateAttemptFixtureExpected)-1 ||
+		result.last.Intent.Number != count || result.last.Intent.Attempt != last.process.Attempt {
+		t.Fatal("settlement did not retain the exact number and order of PostgreSQL launches")
+	}
+	raw := f.requireFinal(t, last)
+	if _, process, _, err := f.store.recoverUpdateForwardPG(f.ctx, f.key(), f.selection(t), result.stopped); err != errUpdateForwardPG || process.Handle != nil {
+		f.register(process)
+		t.Fatal("clean departure with exact final SQL admitted another recovery")
+	}
+	updateHoldCheck(t, f.store.settleUpdateCustody(f.ctx, f.key(), result.stopped))
+	for _, path := range []string{f.profileDir, filepath.Join(f.progress.dir, "postgres.log"), filepath.Join(filepath.Dir(f.copyDir), "run"), filepath.Join(f.copyDir, "postmaster.opts")} {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("custody settlement left a private PostgreSQL artifact")
+		}
+	}
+	if !ticket {
+		return
+	}
+	versions := updateTicketVersions
+	versions[0] = "postgres (PostgreSQL) " + f.plan.TargetPostgreSQL
+	move, err := f.store.prepareUpdateMoveTicket(f.ctx, f.key(), gone, versions, func(context.Context) error { return nil })
+	updateHoldCheck(t, err)
+	durable, err := os.ReadFile(filepath.Join(f.progress.dir, updateMoveTicketName))
+	updateHoldCheck(t, err)
+	read, err := update.ReadMoveTicket(durable)
+	if err != nil || read != move || move.Final.Attempt != last.process.Attempt || move.Final.Digest != update.Digest(raw) {
+		t.Fatal("the durable ticket did not bind the exact last SQL record")
+	}
+}
+
+func TestUpdateForwardPGNativeSQLSettlement(t *testing.T) {
+	f := newUpdateForwardPGNativeFixture(t)
+	first := f.original()
+	if err := f.persist(f.ctx, t); err != nil {
+		t.Fatalf("the launching acquisition could not remove the proof login and persist final SQL: %v", err)
+	}
+	requireUpdateForwardPGNativeProofLogin(t, f, false)
+	result := f.depart(t, &first, updatePGStopClean, false)
+	f.finish(t, result, first, 1, true)
+}
+
+func TestUpdateForwardPGNativeSQLCuts(t *testing.T) {
+	ran := false
+	for _, row := range []struct {
+		name, firstCut, recoveryCut string
+		firstStop                   updateExitState
+		starts                      int
+	}{
+		{"after_login", "login", "", updatePGStopClean, 2},
+		{"record_write", "write", "", updatePGStopClean, 2},
+		{"after_record", "final", "", updatePGStopClean, 1},
+		{"killed_after_record", "final", "", updatePGStopDirty, 2},
+		{"recovery_killed_before_record", "final", "before", updatePGStopDirty, 3},
+		{"recovery_killed_after_record", "final", "after", updatePGStopDirty, 3},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateForwardPGNativeFixture(t)
+			ran = true
+			first := f.original()
+			earlier := make(map[string][]byte)
+			switch row.firstCut {
+			case "login":
+				updateHoldCheck(t, f.store.removeUpdateProofRole(f.ctx, f.start, f.process, f.inc, func() bool { return true }))
+				requireUpdateForwardPGNativeProofLogin(t, f, false)
+				requireUpdateForwardPGNativeNoFinal(t, f)
+			case "write":
+				pending := filepath.Join(f.progress.dir, ".pending-"+filepath.Base(f.finalPath(f.process.Attempt)))
+				earlier[pending] = f.cutFinalWrite(t, pending)
+			case "final":
+				updateHoldCheck(t, f.persist(f.ctx, t))
+				earlier[f.finalPath(first.process.Attempt)] = f.requireFinal(t, first)
+			}
+			if row.firstStop == updatePGStopDirty {
+				f.kill(t, first)
+			}
+			f.reacquire(t)
+			result := f.depart(t, nil, row.firstStop, row.starts > 1)
+			last := first
+			if row.starts > 1 {
+				last = f.recover(t, result.stopped)
+				if row.recoveryCut != "" {
+					if row.recoveryCut == "after" {
+						updateHoldCheck(t, f.persistLaunch(f.ctx, t, last))
+						earlier[f.finalPath(last.process.Attempt)] = f.requireFinal(t, last)
+					} else {
+						path := f.finalPath(last.process.Attempt)
+						if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+							t.Fatal("the first recovery already had final SQL before its cut")
+						}
+						earlier[path] = nil
+					}
+					f.kill(t, last)
+					f.reacquire(t)
+					result = f.depart(t, nil, updatePGStopDirty, true)
+					last = f.recover(t, result.stopped)
+				}
+				if err := f.persistLaunch(f.ctx, t, last); err != nil {
+					t.Fatalf("the returned recovery start could not persist its own final SQL: %v", err)
+				}
+				result = f.depart(t, &last, updatePGStopClean, false)
+			}
+			f.finish(t, result, last, row.starts, false)
+			for path, before := range earlier {
+				after, err := os.ReadFile(path)
+				if before == nil && !errors.Is(err, os.ErrNotExist) || before != nil && (err != nil || !bytes.Equal(before, after)) {
+					t.Fatal("recovery changed previously written SQL evidence")
+				}
+			}
+			if row.firstCut != "final" {
+				requireUpdateForwardPGNativeNoFinal(t, f)
+			}
+		})
+	}
+	if !ran {
+		t.Skip("no native final SQL cut row could run")
+	}
+}
+
+func (f *updateForwardPGNativeFixture) cutFinalWrite(t *testing.T, pending string) []byte {
+	t.Helper()
+	previous := afterUpdateSQLEffect
+	defer func() { afterUpdateSQLEffect = previous }()
+	cut := false
+	afterUpdateSQLEffect = func(site string) error {
+		if site == "record-write" {
+			cut = true
+			return errUpdateStoreRecord
+		}
+		return nil
+	}
+	if err := f.persist(f.ctx, t); err != errUpdateSQL || !cut {
+		t.Fatal("the final SQL fixture did not cut after the pending record write")
+	}
+	requireUpdateForwardPGNativeNoFinal(t, f)
+	raw, err := os.ReadFile(pending)
+	updateHoldCheck(t, err)
+	if len(raw) == 0 {
+		t.Fatal("the final SQL cut did not leave the pending write")
+	}
+	return raw
+}
+
+func requireUpdateForwardPGNativeNoFinal(t *testing.T, f *updateForwardPGNativeFixture) {
+	t.Helper()
+	if _, err := os.Lstat(f.finalPath(f.process.Attempt)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the original PostgreSQL had an unexpected final SQL record")
+	}
+}
+
+func requireUpdateForwardPGNativeProofLogin(t *testing.T, f *updateForwardPGNativeFixture, present bool) {
+	t.Helper()
+	session := updateSQLNativeBootstrap(f.ctx, t, f.start, f.process, f.socketDir)
+	defer closeUpdateSQLNativeBootstrap(f.ctx, t, session)
+	const reading = `SELECT COALESCE((SELECT rolcanlogin::text FROM pg_catalog.pg_roles WHERE rolname='witself_update_proof'),'absent')`
+	if got := updateProofNativeValue(f.ctx, t, session, reading); present && got != "true" || !present && got != "absent" {
+		t.Fatal("the proof login did not have the expected state")
+	}
+	if present && updateProofNativeOID(f.ctx, t, session) != f.target.Reading.ProofOID {
+		t.Fatal("the original proof login OID changed after refusal")
+	}
+}
+
+func TestUpdateForwardPGNativeSQLAdmission(t *testing.T) {
+	ran := false
+	t.Run("foreign_acquisition", func(t *testing.T) {
+		f := newUpdateForwardPGNativeFixture(t)
+		ran = true
+		f.reacquire(t)
+		if err := f.persist(f.ctx, t); err != errUpdateForwardPG {
+			t.Fatal("a retained launch from another acquisition was admitted")
+		}
+		requireUpdateForwardPGNativeNoFinal(t, f)
+		requireUpdateForwardPGNativeProofLogin(t, f, true)
+	})
+	t.Run("different_target", func(t *testing.T) {
+		f := newUpdateForwardPGNativeFixture(t)
+		ran = true
+		target := f.target
+		target.Reading.Backend++
+		writeUpdateTicketEvidence(t, filepath.Join(filepath.Dir(f.copyDir), updateSQLTargetName), target)
+		got, err := f.store.readUpdateSQL(f.ctx, f.key(), update.SQLStart{}, false)
+		if err != nil || got != target {
+			t.Fatal("the replacement target must pass the SQL record reader")
+		}
+		if err := f.persist(f.ctx, t); err != errUpdateProgress {
+			t.Fatal("the final SQL step accepted a target different from complete event 16")
+		}
+		requireUpdateForwardPGNativeNoFinal(t, f)
+		requireUpdateForwardPGNativeProofLogin(t, f, true)
+	})
+	if !ran {
+		t.Skip("no native SQL admission row could run")
+	}
+}
+
+func TestUpdateForwardPGNativeSQLDepartureDuringPublication(t *testing.T) {
+	f := newUpdateForwardPGNativeFixture(t)
+	previous := afterUpdateSQLEffect
+	defer func() { afterUpdateSQLEffect = previous }()
+	var child updateExitChild
+	afterUpdateSQLEffect = func(site string) error {
+		if site == "record-create" {
+			child = startUpdateExitChild(t, "ordinary")
+			intent := f.process.intent
+			intent.Attempt, intent.Role, intent.Number = "attempt_ffffffffffffffff", "server", 0
+			permitUpdateExitChild(t, f.store, intent, child)
+		}
+		return nil
+	}
+	err := f.persist(f.ctx, t)
+	if child.pid == 0 {
+		t.Fatal("the fixture did not reach final SQL publication")
+	}
+	if birth, alive, err := processIdentity(child.pid); err != nil || !alive || birth != child.birth {
+		t.Fatal("the final SQL step acted on the restricted child")
+	}
+	if err != errUpdateSQL {
+		t.Fatal("publication kept a stale proof that the restricted programs were gone")
+	}
+	requireUpdateForwardPGNativeNoFinal(t, f)
+}
+
+func TestUpdateForwardPGNativeSQLLimits(t *testing.T) {
+	ran := false
+	for _, row := range []struct {
+		name, lockTable string
+		want            error
+	}{
+		{"login", "pg_catalog.pg_authid", errUpdateProofRole},
+		{"record", "public.accounts", errUpdateSQL},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateForwardPGNativeFixture(t)
+			ran = true
+			ctx := WithUpdateOperation(f.ctx, f.ctx)
+			if row.want == errUpdateSQL {
+				updateHoldCheck(t, f.store.removeUpdateProofRole(ctx, f.start, f.process, f.inc, func() bool { return true }))
+			}
+			blocker := updateSQLNativeBootstrap(ctx, t, f.start, f.process, f.socketDir)
+			defer func() { _ = blocker.Close(ctx) }()
+			updateSQLNativeExec(ctx, t, blocker, "BEGIN; LOCK TABLE "+row.lockTable+" IN ACCESS EXCLUSIVE MODE")
+
+			timeout := f.store.cell.cfg.Timeout
+			stepLimit := timeout / 10
+			f.store.cell.cfg.Timeout = stepLimit
+			defer func() { f.store.cell.cfg.Timeout = timeout }()
+			key := f.key()
+			selected, err := f.selection(t)(ctx)
+			updateHoldCheck(t, err)
+			selection := func(context.Context) (updateTxnSelection, error) { return selected, nil }
+			work, cancel := context.WithTimeout(ctx, 6*stepLimit)
+			done := make(chan error, 1)
+			go func() {
+				defer close(done)
+				done <- f.store.persistUpdateForwardSQL(work, key, selection, f.start, f.process, f.inc)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+
+			// Observe that the attempt is blocked by this session before
+			// checking its deadline, so an early refusal cannot pass the row.
+			blocked := "SELECT EXISTS(SELECT FROM pg_catalog.pg_locks WHERE NOT granted AND relation='" +
+				row.lockTable + "'::regclass AND pg_backend_pid()=ANY(pg_catalog.pg_blocking_pids(pid)))"
+			tick := time.NewTicker(10 * time.Millisecond)
+			defer tick.Stop()
+			for !updateProofBool(work, blocker, blocked) {
+				select {
+				case <-done:
+					t.Fatal("the SQL effect returned before reaching its fixture lock")
+				case <-work.Done():
+					t.Fatal("the fixture did not observe the waiting SQL effect")
+				case <-tick.C:
+				}
+			}
+			if err := <-done; work.Err() != nil || err != row.want {
+				t.Fatal("the SQL effect did not stop at its own limit")
+			}
+			requireUpdateForwardPGNativeNoFinal(t, f)
+			if !updateProcessHolds(work, f.store) {
+				t.Fatal("the SQL limit ended the operation hold")
+			}
+			f.store.cell.cfg.Timeout = timeout
+			updateSQLNativeExec(ctx, t, blocker, "ROLLBACK")
+			closeUpdateSQLNativeBootstrap(ctx, t, blocker)
+
+			// Closing the client cannot cancel a PostgreSQL connection
+			// waiting on the lock. It can still be present briefly here.
+			for f.persist(work, t) != nil {
+				select {
+				case <-work.Done():
+					t.Fatal("the same hold could not finish after the fixture lock was released")
+				case <-tick.C:
+				}
+			}
+		})
+	}
+	if !ran {
+		t.Skip("no native SQL limit row could run")
 	}
 }

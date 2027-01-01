@@ -147,3 +147,9 @@ func (s updateStore) updatePrivatePGOrigin(ctx context.Context, subject updateTx
 		return update.NextExact, last
 	}
 }
+
+func (s updateStore) updatePrivatePGLaunchedHere(ctx context.Context, subject updateTxnSubject, progress updateProgressObservation,
+	facts updateAttemptFacts, retained *updateLaunchedProcess) bool {
+	origin, _ := s.updatePrivatePGOrigin(ctx, subject, progress, facts, retained)
+	return origin == update.NextExact
+}

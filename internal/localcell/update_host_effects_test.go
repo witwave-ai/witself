@@ -182,7 +182,7 @@ var hostEffectOpenByFile = map[string]string{
 		proveUpdateExitStage
 		observeUpdateExitAttempt
 	`,
-	"update_forward_pg_linux.go": "withUpdateForwardPG recoverUpdateForwardPG readUpdateForwardPassword",
+	"update_forward_pg_linux.go": "withUpdateForwardPG persistUpdateForwardSQL recoverUpdateForwardPG readUpdateForwardPassword",
 	"update_health_linux.go":     "readUpdateHealthBinding",
 	"update_land_step_linux.go":  "landUpdateOperation",
 	"update_log.go": `
@@ -239,7 +239,7 @@ var hostEffectOpenByFile = map[string]string{
 		removeUpdatePGSettings
 	`,
 	"update_prefix_linux.go":     "readUpdateOpening normalizeCommandOpening settleCommandOpening",
-	"update_private_pg_linux.go": "updatePrivatePGOrigin",
+	"update_private_pg_linux.go": "updatePrivatePGOrigin updatePrivatePGLaunchedHere",
 	"update_process_linux.go":    "updateProcessHolds",
 	"update_progress.go":         "settleUpdateProgress",
 	"update_prole_linux.go":      "withUpdateProofAdmin removeUpdateProofRole",
@@ -340,6 +340,7 @@ type hostEffectEdge struct {
 
 var hostEffectOpenEdges = []hostEffectEdge{
 	{hostEffectName{"update_event_linux.go", "continueUpdateProgress"}, "appendUpdateProgress"},
+	{hostEffectName{"update_forward_pg_linux.go", "persistUpdateForwardSQL"}, "recordUpdateSQL"},
 	{hostEffectName{"update_postgres_linux.go", "startUpdatePostgres"}, "runUpdatePostgres"},
 	{hostEffectName{"update_postgres_linux.go", "recoverUpdatePostgres"}, "runUpdatePostgres"},
 	{hostEffectName{"update_port_linux.go", "readCommandClaims"}, "readUpdateStageClaims"},

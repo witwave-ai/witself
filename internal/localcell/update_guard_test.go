@@ -1538,14 +1538,19 @@ func TestUpdateSQLHistoryFoundationEntryStaysUnwired(t *testing.T) {
 }
 
 func TestUpdateForwardPGFoundationEntriesStayUnwired(t *testing.T) {
-	for _, name := range []string{"recoverUpdateForwardPG", "withUpdateForwardPG"} {
-		t.Run(name, func(t *testing.T) {
+	for _, row := range []struct{ file, name string }{
+		{"update_forward_pg_linux.go", "recoverUpdateForwardPG"},
+		{"update_forward_pg_linux.go", "withUpdateForwardPG"},
+		{"update_forward_pg_linux.go", "persistUpdateForwardSQL"},
+		{updatePrivatePGOriginFile, "updatePrivatePGLaunchedHere"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
 			sources := map[string]string{
-				"update_fence.go":            "package localcell\nfunc maintenanceFixture() {}\n",
-				"update_forward_pg_linux.go": "package localcell\nfunc (updateStore) " + name + "() {}\n",
-				"shipped.go":                 "package localcell\nfunc shipped(s updateStore) { _ = s." + name + " }\n",
+				"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+				row.file:          "package localcell\nfunc (updateStore) " + row.name + "() {}\n",
+				"shipped.go":      "package localcell\nfunc shipped(s updateStore) { _ = s." + row.name + " }\n",
 			}
-			want := []string{"shipped.go: shipped references update helper " + name, "shipped.go: shipped selects update helper " + name}
+			want := []string{"shipped.go: shipped references update helper " + row.name, "shipped.go: shipped selects update helper " + row.name}
 			for _, ending := range []string{"\n", "\r\n"} {
 				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
 					t.Fatalf("shipped forward PostgreSQL reference with %q yielded %v, want %v", ending, got, want)
@@ -1889,6 +1894,7 @@ func (s updateStore) proveUpdateExitWithMode() updateExitResult { return updateE
 		{"custody_constructor", "update_custody_linux.go", "package localcell\nfunc (updateStore) settleUpdateCustody(stop updatePGStopResult) { _ = new(updateAllGone) }\n", "update_custody_linux.go: (updateStore).settleUpdateCustody can author an update departure proof"},
 		{"target_constructor", "update_target_linux.go", "package localcell\nfunc (updateStore) withUpdateTargetPostgres() { _ = new(updateAllGone) }\n", "update_target_linux.go: (updateStore).withUpdateTargetPostgres can author an update departure proof"},
 		{"forward_pg_constructor", "update_forward_pg_linux.go", "package localcell\nfunc (updateStore) recoverUpdateForwardPG(stop updatePGStopResult) { _ = new(updateAllGone) }\n", "update_forward_pg_linux.go: (updateStore).recoverUpdateForwardPG can author an update departure proof"},
+		{"forward_sql_constructor", "update_forward_pg_linux.go", "package localcell\nfunc (updateStore) persistUpdateForwardSQL() { _ = new(updateAllGone) }\n", "update_forward_pg_linux.go: (updateStore).persistUpdateForwardSQL can author an update departure proof"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			sources := map[string]string{"update_fence.go": "package localcell\ntype maintenanceFence struct{}\n", "update_exit_linux.go": clean}

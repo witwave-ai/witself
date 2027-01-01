@@ -22,7 +22,7 @@ const (
 // clean with final SQL, settle custody and seal the ticket, which answers
 // subsequent SQL questions.
 func (s updateStore) withUpdateForwardPG(ctx context.Context, key updateTxnKey, readSelection func(context.Context) (updateTxnSelection, error),
-	step func(*os.File, updatePreparation, updateProgressObservation, updateAttemptFacts, update.SQLEvidence) error) error {
+	step func(*os.File, updatePreparation, updateTxnSubject, updateProgressObservation, updateAttemptFacts, update.SQLEvidence) error) error {
 	entered := false
 	err := s.withUpdateOperation(ctx, key, func(parent *os.File, prep updatePreparation) error {
 		entered = true
@@ -56,7 +56,7 @@ func (s updateStore) withUpdateForwardPG(ctx context.Context, key updateTxnKey, 
 		if err != nil {
 			return err
 		}
-		return step(parent, prep, progress, attempts, target)
+		return step(parent, prep, subject, progress, attempts, target)
 	})
 	if !entered {
 		return errUpdateForwardPG
@@ -64,12 +64,38 @@ func (s updateStore) withUpdateForwardPG(ctx context.Context, key updateTxnKey, 
 	return err
 }
 
+func (s updateStore) persistUpdateForwardSQL(ctx context.Context, key updateTxnKey, readSelection func(context.Context) (updateTxnSelection, error),
+	start updatePGStart, process updateLaunchedProcess, inc updatePGIncarnation) error {
+	return s.withUpdateForwardPG(ctx, key, readSelection, func(_ *os.File, _ updatePreparation, subject updateTxnSubject,
+		progress updateProgressObservation, attempts updateAttemptFacts, _ update.SQLEvidence) error {
+		if !s.updatePrivatePGLaunchedHere(ctx, subject, progress, attempts, &process) {
+			return errUpdateForwardPG
+		}
+		departed := func() bool {
+			current, err := s.readUpdateAttempts(ctx, subject, progress, true)
+			return err == nil && current.state == updateAttemptPostgresLive
+		}
+		{
+			loginCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+			err := s.removeUpdateProofRole(loginCtx, start, process, inc, departed)
+			cancel()
+			if err != nil {
+				return err
+			}
+		}
+		recordCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+		defer cancel()
+		_, err := s.recordUpdateSQL(recordCtx, start, process, inc, true, departed)
+		return err
+	})
+}
+
 // An error after launch ends this holder's run, and the next holder ends any
 // surviving server as a launch of another acquisition.
 func (s updateStore) recoverUpdateForwardPG(ctx context.Context, key updateTxnKey, readSelection func(context.Context) (updateTxnSelection, error),
 	stop updatePGStopResult) (start updatePGStart, process updateLaunchedProcess, inc updatePGIncarnation, err error) {
-	err = s.withUpdateForwardPG(ctx, key, readSelection, func(parent *os.File, prep updatePreparation, progress updateProgressObservation,
-		_ updateAttemptFacts, target update.SQLEvidence) error {
+	err = s.withUpdateForwardPG(ctx, key, readSelection, func(parent *os.File, prep updatePreparation, _ updateTxnSubject,
+		progress updateProgressObservation, _ updateAttemptFacts, target update.SQLEvidence) error {
 		gone := stop.allGone
 		if gone == nil || stop.state != updatePGStopClean && stop.state != updatePGStopDirty {
 			return errUpdateForwardPG

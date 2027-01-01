@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -803,6 +804,11 @@ func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...upd
 
 func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan func(*updatePlan)) updatePGNativeFixture {
 	t.Helper()
+	return newUpdatePGNativeFixtureWithCopy(t, roles, plan, false)
+}
+
+func newUpdatePGNativeFixtureWithCopy(t *testing.T, roles []updatePGRole, plan func(*updatePlan), witnessed bool) updatePGNativeFixture {
+	t.Helper()
 	bin := updateColdNativeBin(t, os.Getenv("WITSELF_LOCALCELL_PGBIN"), "initdb", "postgres", "pg_controldata")
 	if os.Geteuid() == 0 {
 		t.Skip("the native PostgreSQL lifecycle requires an ordinary user")
@@ -927,8 +933,13 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 		updatePGIdent:          "invalid identity fixture\n",
 		"postgresql.auto.conf": "# inert configuration from the source\n",
 	}
-	for name, data := range poison {
-		updateHoldCheck(t, os.WriteFile(filepath.Join(copyDir, name), []byte(data), 0o600))
+	var witnessDigest string
+	if witnessed {
+		witnessDigest = writeUpdatePGNativeCopyWitness(t, store, progress.events[0].subject.key, prep.updatePreparation, filepath.Dir(copyDir), fixturePassword)
+	} else {
+		for name, data := range poison {
+			updateHoldCheck(t, os.WriteFile(filepath.Join(copyDir, name), []byte(data), 0o600))
+		}
 	}
 	image, err := os.ReadFile(filepath.Join(bin, "postgres"))
 	updateHoldCheck(t, err)
@@ -992,12 +1003,56 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 	}
 	for number := 1; number <= 11; number++ {
 		kind, body := progressTestBody(uint64(number))
+		if number == 10 && witnessed {
+			kind, body = updateTicketProgressBody(10, witnessDigest)
+		}
 		f.appendProgress(t, number, kind, body)
 	}
 	f.process, f.inc, err = store.startUpdatePostgres(ctx, start)
 	register(f.process)
 	updateHoldCheck(t, err)
 	return f
+}
+
+func writeUpdatePGNativeCopyWitness(t *testing.T, store updateStore, key updateTxnKey, prep updatePreparation, copyDir, password string) string {
+	t.Helper()
+	updateHoldCheck(t, os.Mkdir(filepath.Join(copyDir, "run"), 0o700))
+	updateHoldCheck(t, os.WriteFile(filepath.Join(copyDir, "run", "postgres.password"), []byte(password+"\n"), 0o600))
+	inventory := checkpointInventory{Format: 1, CheckpointID: key.operation}
+	session := updateCopySession{store: store, key: key, prep: prep}
+	updateHoldCheck(t, filepath.WalkDir(copyDir, func(name string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil || name == copyDir {
+			return walkErr
+		}
+		rel, err := filepath.Rel(copyDir, name)
+		if err != nil {
+			return err
+		}
+		member := checkpointInventoryEntry{Path: rel, Type: "dir"}
+		if !entry.IsDir() {
+			raw, err := os.ReadFile(name)
+			if err != nil {
+				return err
+			}
+			size := int64(len(raw))
+			member.Type, member.Size, member.SHA256 = "file", &size, update.Digest(raw)
+			if rel == "pg/global/pg_control" {
+				session.witness.initial.pg.controlDigest = sha256.Sum256(raw)
+			}
+		}
+		inventory.Entries = append(inventory.Entries, member)
+		return nil
+	}))
+	slices.SortFunc(inventory.Entries, func(a, b checkpointInventoryEntry) int { return strings.Compare(a.Path, b.Path) })
+	_, _, total, err := checkpointInventoryShape(inventory)
+	updateHoldCheck(t, err)
+	raw, err := json.Marshal(inventory)
+	updateHoldCheck(t, err)
+	raw = append(raw, '\n')
+	updateHoldCheck(t, os.WriteFile(filepath.Join(copyDir, checkpointInventoryName), raw, 0o600))
+	_, witness := session.copyWitnessBytes(raw, total)
+	updateHoldCheck(t, os.WriteFile(filepath.Join(copyDir, checkpointWitnessName), witness, 0o600))
+	return update.Digest(witness)
 }
 
 func TestUpdatePostgresNativeLifecycle(t *testing.T) {

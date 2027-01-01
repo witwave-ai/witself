@@ -194,7 +194,7 @@ updatePermitNextNumber (updateStore).readUpdateFinalSQL updateSQLPrincipals
 (updateStore).recoverUpdatePostgres (updateStore).removeUpdateProofRole
 (updateStore).readUpdateAttempts (updateStore).readUpdateAttemptsWith (updateStore).checkUpdateAttemptPreparation updateAttemptExpectations
 (updateStore).observeUpdateAttempts compareUpdateExitExpectations
-(updateStore).updatePrivatePGOrigin
+(updateStore).updatePrivatePGOrigin (updateStore).updatePrivatePGLaunchedHere
 (updateStore).checkUpdatePGDeparture (updatePGDeparture).recheckUpdatePGDeparture
 (updatePGDeparture).readUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld
 (updateLaunchedProcess).sendUpdateMigrationGrant (updateLaunchedProcess).waitUpdateNaturalExit (updateStore).observeUpdateMigrationExit
@@ -1038,6 +1038,7 @@ update_forward_pg_linux.go
 	import context errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update os strings
 	(updateStore).withUpdateForwardPG (*Cell).readUpdateLog (updateStore).checkUpdatePGDeparture (updateStore).readUpdateAttempts (updateStore).readUpdateTicketProgress (updateStore).withUpdateOperation
 	(updateStore).recoverUpdateForwardPG (updateStore).readUpdateFinalSQL (updateStore).recoverUpdatePostgres updatePGPermitRole
+	(updateStore).persistUpdateForwardSQL (updateStore).readUpdateAttempts (updateStore).removeUpdateProofRole (updateStore).updatePrivatePGLaunchedHere
 	(updateStore).readUpdateForwardPassword (*updateCopySession).readCopyMember (*updateCopySession).readUpdateTicketInventory
 update_dispose_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os reflect
@@ -1287,6 +1288,7 @@ update_migrate_linux.go
 update_private_pg_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update maps os reflect slices strconv strings
 	(updateStore).updatePrivatePGOrigin (*Cell).processSurvey (*processSurvey).isUpdatePostgres (*processSurvey).look (updateStore).checkUpdateAttemptPreparation x2 (updateStore).withUpdateOperation compareUpdateExitExpectations isUpdatePGPermitRole x2 os.ReadFile readUpdatePermits updateAttemptExpectations updateOperation updatePGPermitRole updateProcessHolds x2 updateTxnScan
+	(updateStore).updatePrivatePGLaunchedHere (updateStore).updatePrivatePGOrigin
 update_process_linux.go
 	import context crypto/sha256 encoding/hex encoding/json github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os os/exec path/filepath runtime strconv strings syscall time unicode/utf8
 	(updateMigrationLine).receiveUpdateMigrationAnswer (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).ReceiveMigrationAnswer

@@ -124,6 +124,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_selector.go:ordinaryNext:github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep"}},
 	{"update_private_pg_origin_saved_method", [][4]string{{"update_store.go", "append", "", "\nvar savedPrivatePGOrigin = (updateStore).updatePrivatePGOrigin\n"}},
 		[]string{"ref:update_store.go:savedPrivatePGOrigin:" + updatePrivatePGOriginOwner}},
+	{"update_private_pg_launched_here_saved_method", [][4]string{{"update_store.go", "append", "", "\nvar savedPrivatePGLaunch = (updateStore).updatePrivatePGLaunchedHere\n"}},
+		[]string{"ref:update_store.go:savedPrivatePGLaunch:" + updatePrivatePGLaunchOwner}},
 	{"update_private_pg_origin_pidfd_info_omitted", [][4]string{{updatePrivatePGOriginFile, "replace", `info, err := os.ReadFile("/proc/self/fdinfo/" + strconv.FormatUint(uint64(fd), 10))`, "info, err := []byte(nil), error(nil)"}},
 		[]string{"ref:" + updatePrivatePGOriginFile + ":" + updatePrivatePGOriginOwner + ":os.ReadFile"}},
 	{"update_evidence_ordinary_reference", [][4]string{{"update_evidence.go", "append", "", "\nvar ordinaryEvidence = (updateStore).readUpdateEvidence\n"}},
@@ -549,6 +551,7 @@ const (
 	updateFactImport           = updateNextImport + "/bridge"
 	updatePrivatePGOriginFile  = "update_private_pg_linux.go"
 	updatePrivatePGOriginOwner = "(updateStore).updatePrivatePGOrigin"
+	updatePrivatePGLaunchOwner = "(updateStore).updatePrivatePGLaunchedHere"
 	updateLandStepPath         = "internal/localcell/" + updateLandStepFile
 	updatePGDepartureFile      = "update_pgdepart_linux.go"
 	updatePGDepartureFinal     = "(updatePGDeparture).checkUpdatePGDepartureFinal"
@@ -714,10 +717,17 @@ func updateNextPrivatePGReference(path, owner, name string) bool {
 	if path == updateMigrationAttemptPath && owner == "(updateStore).checkHeldUpdateProgress" {
 		return name == "NextExact"
 	}
-	if path != "internal/localcell/"+updatePrivatePGOriginFile || owner != updatePrivatePGOriginOwner {
+	if path != "internal/localcell/"+updatePrivatePGOriginFile {
 		return false
 	}
-	return slices.Contains([]string{"NextProof", "NextExact", "NextAbsent", "NextOther"}, name)
+	switch owner {
+	case updatePrivatePGLaunchOwner:
+		return name == "NextExact"
+	case updatePrivatePGOriginOwner:
+		return slices.Contains([]string{"NextProof", "NextExact", "NextAbsent", "NextOther"}, name)
+	default:
+		return false
+	}
 }
 
 // The departure callback may compare the origin reader's result. It must
@@ -867,6 +877,9 @@ func TestUpdatePrivatePGNextReferenceFixtures(t *testing.T) {
 		{file, updatePrivatePGOriginOwner, "NextOther", true},
 		{file, updatePrivatePGOriginOwner, "NextPending", false},
 		{file, updatePrivatePGOriginOwner, "NextFacts", false},
+		{file, updatePrivatePGLaunchOwner, "NextExact", true},
+		{file, updatePrivatePGLaunchOwner, "NextAbsent", false},
+		{"internal/localcell/update_forward_pg_linux.go", "(updateStore).persistUpdateForwardSQL", "NextExact", false},
 		{file, "(*updateStore).updatePrivatePGOrigin", "NextProof", false},
 		{updateMigrationAttemptPath, "(updateStore).checkHeldUpdateProgress", "NextExact", true},
 		{updateMigrationAttemptPath, "(updateStore).checkHeldUpdateProgress", "NextAbsent", false},

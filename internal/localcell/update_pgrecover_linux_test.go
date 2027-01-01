@@ -228,13 +228,11 @@ func (f *updatePGNativeFixture) selectDeparture(t *testing.T, meaning update.Han
 	return image
 }
 
-func (f *updatePGNativeFixture) departureInput(t *testing.T, digest string) updatePGDepartureInput {
+func (f *updatePGNativeFixture) departureSelection(t *testing.T, seen updateProgressObservation) func(context.Context) (updateTxnSelection, error) {
 	t.Helper()
-	seen, log := f.settledDepartureProgress(t)
-	subject := f.progress.events[0].subject
 	prep := f.progress.preparation
 	reader := updateEventTestReader(t, f.store.cell, false, nil)
-	selectHeld := func(ctx context.Context) (updateTxnSelection, error) {
+	return func(ctx context.Context) (updateTxnSelection, error) {
 		image := reader.selection(ctx, 0, updatePreparationInput{}, seen)
 		selection, ok := updateTxnAdmitSelection(f.plan.updatePlanIntent(prep).handoff, image)
 		if !ok {
@@ -242,12 +240,18 @@ func (f *updatePGNativeFixture) departureInput(t *testing.T, digest string) upda
 		}
 		return selection, nil
 	}
+}
+
+func (f *updatePGNativeFixture) departureInput(t *testing.T, digest string) updatePGDepartureInput {
+	t.Helper()
+	seen, log := f.settledDepartureProgress(t)
+	subject := f.progress.events[0].subject
 	committed := seen.progress.head.revision == 17
 	attempts, err := f.store.readUpdateAttempts(f.ctx, subject, seen, committed)
 	updateHoldCheck(t, err)
 	in := updatePGDepartureInput{
-		prep: prep, plan: f.plan, subject: subject, progress: seen, log: log,
-		readSelection: selectHeld, observer: updateTxnFresh{}, attempts: attempts,
+		prep: f.progress.preparation, plan: f.plan, subject: subject, progress: seen, log: log,
+		readSelection: f.departureSelection(t, seen), observer: updateTxnFresh{}, attempts: attempts,
 	}
 	updateHoldCheck(t, f.store.withUpdateOperation(f.ctx, subject.key, func(parent *os.File, prep updatePreparation) error {
 		session := updateDisposalSession{ctx: f.ctx, store: f.store, parent: parent, prep: prep}
