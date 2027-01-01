@@ -83,6 +83,14 @@ type Switch struct {
 	Binding             update.Binding
 }
 
+// Final is the last reading after the last step of a command.
+type Final struct {
+	Opening   Opening
+	Direction update.NextOperation // Only for a closed update.
+	Switch    Switch               // Only for a closed update.
+	Stopped   error                // Nil if every recorded program is proved gone.
+}
+
 // Preparation supplies the admitted selection and the measured space budget.
 type Preparation struct {
 	Journal                                      string
@@ -134,6 +142,7 @@ type Programs struct{ PostgreSQL, Server, Worker Program }
 type Local struct {
 	Recovery
 	ReadSwitch func(context.Context, Subject) (Switch, error)
+	ReadFinal  func(context.Context) (Final, error)
 	// Each abort step asks its judge to compare freshly settled facts with the
 	// already durable journal. The judge runs inside the step's scope and
 	// cannot call another port member.

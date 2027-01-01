@@ -754,7 +754,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"ReadDiscard":           {discard, discardRun},
 		"OperationForDiscard":   {discard},
 		"matchesDiscard":        {discard},
-		"FinalUpdateResult":     {result},
+		"FinalUpdateResult":     {result, "internal/localcell/update/run/result.go"},
 		"MeasureMigration":      {migration, migrateAttempt},
 		"MigrationProgress":     {migration, migrateAttempt},
 		"ClassifyStageClaim":    {claim, claimStore, sweep, stage},

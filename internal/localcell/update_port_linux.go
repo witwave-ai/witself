@@ -57,6 +57,7 @@ func (c *Cell) WithCommandUpdate(
 				UseTarget:          scope.useCommandTarget,
 			},
 			ReadSwitch:          scope.readCommandSwitch,
+			ReadFinal:           scope.readCommandFinal,
 			DecideAbort:         scope.decideCommandAbort,
 			BackOut:             scope.backOutCommandAbort,
 			DisposeAbortReserve: scope.releaseCommandAbort,

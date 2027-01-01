@@ -208,7 +208,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			"update_admit_cold_linux.go", updateAdmissionSourceFile, "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", updatePreparationSourceFile, updateQuiesceSourceFile, updateCandidateSourceFile, "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go", "update_target_linux.go", "update_forward_pg_linux.go",
-			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", "update_copy_port_linux.go", "update_abort_linux.go", "update_remainder_linux.go", updateStartingHoldFile, updatePrefixFile, updatePhysicalSourceFile, updateDiscardFile, updateStatusSourceFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile, "update_versions_linux.go":
+			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", "update_copy_port_linux.go", "update_abort_linux.go", "update_remainder_linux.go", updateStartingHoldFile, updatePrefixFile, updatePhysicalSourceFile, updateDiscardFile, updateStatusSourceFile, updateFinalFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile, "update_versions_linux.go":
 			return true
 		default:
 			return false
@@ -590,6 +590,7 @@ const (
 	updatePrefixFile           = "update_prefix_linux.go"
 	updateDiscardFile          = "update_discard_linux.go"
 	updateStatusSourceFile     = "update_status_linux.go"
+	updateFinalFile            = "update_final_linux.go"
 	updateOpeningMark          = "c.readUpdateMark(ctx)"
 	updatePhysicalSourceFile   = "update_physical_read_linux.go"
 	updatePhysicalObserveOwner = "(*updateCommandScope).observeCommandPhysical"
@@ -2153,7 +2154,7 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_stage_port_linux.go", "update_copy_port_linux.go", "update_context_linux.go", "update_event_linux.go", updateStartingHoldFile, updateLandStepFile, updatePrefixFile, updatePhysicalSourceFile, updateDiscardFile, updateCandidateSourceFile, updateStatusSourceFile} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_stage_port_linux.go", "update_copy_port_linux.go", "update_context_linux.go", "update_event_linux.go", updateStartingHoldFile, updateLandStepFile, updatePrefixFile, updatePhysicalSourceFile, updateDiscardFile, updateCandidateSourceFile, updateStatusSourceFile, updateFinalFile} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -2617,7 +2618,7 @@ func updateProgressObservationReferences(t *testing.T, sources map[string]string
 	bodies := map[string][]ast.Node{}
 	// readUpdateFinalSQL admits no new record. Leave its file out of this
 	// bare-name walk, which would otherwise follow the writing branch of useUpdateSQL.
-	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePreparationSourceFile, "update_budget_linux.go", updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go", updateDiscardFile, updateCandidateSourceFile, "update_ticket_linux.go", "update_pgstop_linux.go", "update_recovery_source_linux.go", "update_custody_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_target_linux.go", "update_witness_linux.go", "update_postgres_linux.go", "update_cold_linux.go", "update_process_linux.go", "update_reserve_linux.go", "update_mark.go", "update_permit.go", updateStatusSourceFile} {
+	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile, updatePreparationSourceFile, "update_budget_linux.go", updatePrefixFile, updatePhysicalSourceFile, "update_dispose_linux.go", updateDiscardFile, updateCandidateSourceFile, updateFinalFile, "update_ticket_linux.go", "update_pgstop_linux.go", "update_recovery_source_linux.go", "update_custody_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_target_linux.go", "update_witness_linux.go", "update_postgres_linux.go", "update_cold_linux.go", "update_process_linux.go", "update_reserve_linux.go", "update_mark.go", "update_permit.go", updateStatusSourceFile} {
 		if _, ok := sources[name]; !ok {
 			continue
 		}
@@ -3416,6 +3417,35 @@ func TestUpdatePhysicalObservationReachability(t *testing.T) {
 						t.Fatalf("writer mutant reached %v, want %v", effects, want)
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestUpdateFinalObservationReachability(t *testing.T) {
+	const root, settlement, writer = "readCommandFinal", "settleUpdateProgress", "writeUpdateStoreRecord"
+	sources := admissionReadSources(t)
+	source := strings.ReplaceAll(sources[updateFinalFile], "\r\n", "\n")
+	const entrance = "\t\tc := s.store.cell\n"
+	if strings.Count(source, entrance) != 1 {
+		t.Fatalf("missing observation %s", root)
+	}
+	for _, row := range []struct{ name, ending string }{{"LF", "\n"}, {"CRLF", "\r\n"}} {
+		t.Run(row.name, func(t *testing.T) {
+			ended := referencesEnding(sources, row.ending)
+			references, effects := updateProgressObservationReferences(t, ended, root)
+			for _, reader := range []string{"readUpdateOpening", "observeUpdateStoppedProcesses", "readClosedUpdateDirection", "readUpdateTerminal", "readCommandSwitchPreparation"} {
+				if !references[reader] {
+					t.Errorf("final observation must reach %s", reader)
+				}
+			}
+			if !slices.Equal(effects, []string{settlement}) {
+				t.Fatalf("want only %s, got effects %v", settlement, effects)
+			}
+			mutated := strings.Replace(source, entrance, entrance+"\t\t_ = (updateStore)."+writer+"\n", 1)
+			ended[updateFinalFile] = strings.ReplaceAll(mutated, "\n", row.ending)
+			if _, effects := updateProgressObservationReferences(t, ended, root); !slices.Equal(effects, []string{settlement, writer}) {
+				t.Fatalf("writer mutant reached %v, want %s and %s", effects, settlement, writer)
 			}
 		})
 	}

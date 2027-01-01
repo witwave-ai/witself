@@ -196,6 +196,7 @@ var hostEffectOpenByFile = map[string]string{
 		proveUpdateExitStage
 		observeUpdateExitAttempt
 	`,
+	updateFinalFile:              "readCommandFinal",
 	"update_forward_pg_linux.go": "withUpdateForwardPG persistUpdateForwardSQL recoverUpdateForwardPG readUpdateForwardPassword",
 	"update_health_linux.go":     "readUpdateHealthBinding",
 	"update_land_step_linux.go":  "landUpdateOperation",

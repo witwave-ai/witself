@@ -102,7 +102,7 @@ func (s *updateCommandScope) readCommandSwitch(ctx context.Context, subject port
 		return nil
 	})
 	if err != nil {
-		return port.Switch{}, err
+		return port.Switch{}, updateReadingRefusal(err)
 	}
 	return result, nil
 }

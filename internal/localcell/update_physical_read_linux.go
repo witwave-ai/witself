@@ -44,7 +44,7 @@ func (s *updateCommandScope) observeCommandPhysical(ctx context.Context, subject
 		return physical, nil
 	}
 	if opening.Closed {
-		facts.Operation, physical.Cause = s.readClosedUpdateDirection(ctx, opening)
+		facts.Operation, _, _, physical.Cause = s.readClosedUpdateDirection(ctx, opening)
 	} else {
 		if opening.Fence != update.NextFenceExact {
 			return physical, nil
@@ -399,27 +399,27 @@ func (s updateStore) readUpdatePhysicalReserve(ctx context.Context, key updateTx
 	return update.NextExact, short, nil
 }
 
-func (s *updateCommandScope) readClosedUpdateDirection(ctx context.Context, opening updateOpeningObservation) (update.NextOperation, error) {
+func (s *updateCommandScope) readClosedUpdateDirection(ctx context.Context, opening updateOpeningObservation) (update.NextOperation, updateTxnSubject, updateProgressObservation, error) {
 	store := s.store
 	cell := store.cell
 	dir := cell.path("journal", "updates", opening.Subject.ID)
 	prep, plan, err := store.readUpdatePreparationSet(ctx, dir)
 	if err != nil {
-		return "", err
+		return "", updateTxnSubject{}, updateProgressObservation{}, err
 	}
 	subject := updateTxnSubject{plan.IntentID, updateTxnKey{store.scope.InstallationID, prep.OperationID, prep.Initial.Counter}, prep.updateTxnOwner()}
 	progress, _, err := cell.settleUpdateProgress(ctx, store.hold, opening.log, subject, s.store)
 	if err != nil {
-		return "", err
+		return "", updateTxnSubject{}, updateProgressObservation{}, err
 	}
 	record, _, err := readUpdateTerminal(ctx, cell.path("journal", "updates", prep.OperationID, "terminal.json"), *progress.preparation, progress.progress.head, "")
 	if err != nil {
-		return "", err
+		return "", updateTxnSubject{}, updateProgressObservation{}, err
 	}
 	if record.Direction == updateTerminalCommitted {
-		return update.NextClosedForward, nil
+		return update.NextClosedForward, subject, progress, nil
 	}
-	return update.NextClosedAbort, nil
+	return update.NextClosedAbort, subject, progress, nil
 }
 
 func (d *updateDisposalSession) readUpdatePhysicalTerminal(ctx context.Context, head updateTxnLink) (abort, forward update.NextProof, err error) {

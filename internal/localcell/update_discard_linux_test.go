@@ -4,6 +4,7 @@ package localcell
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"os"
@@ -237,7 +238,7 @@ func TestReadCommandSwitch(t *testing.T) {
 				f.seedPrefix(t, 0)
 				got, err := read(t, row.subject)
 				if row.wantErr {
-					if err != errUpdatePartialState || got != (port.Switch{}) {
+					if !errors.Is(err, errUpdatePartialState) || got != (port.Switch{}) {
 						t.Fatal("switch read accepted a foreign subject or returned evidence on refusal")
 					}
 					return
@@ -263,12 +264,31 @@ func TestReadCommandSwitch(t *testing.T) {
 		t.Run("without_open_update", func(t *testing.T) {
 			f.seedPrefix(t, 0)
 			repairSeed(t, f.cell, "")
-			if got, err := read(t, port.Subject{}); err != errUpdatePartialState || got != (port.Switch{}) {
-				t.Fatal("switch reader returned evidence without an open update")
-			}
+			got, err := read(t, port.Subject{})
+			switchTestRefused(t, got, err, update.ReasonRecordsNotReadable, errUpdatePartialState)
 		})
 		return nil
 	}))
+}
+
+func TestReadCommandSwitchClosedPair(t *testing.T) {
+	f := newCommandSwitchTestFixture(t)
+	store := bindStoppedUpdateStore(t, f.updateStore)
+	scope := updateCommandScope{store: &store, ctx: t.Context()}
+	updateHoldCheck(t, f.hold.Close())
+	got, err := scope.readCommandSwitch(t.Context(), port.Subject{})
+	switchTestRefused(t, got, err, update.ReasonLockLost, errUpdateStoreScope)
+}
+
+func switchTestRefused(t *testing.T, got port.Switch, err error, reason update.ResultReason, cause error) {
+	t.Helper()
+	var refusal *update.Refusal
+	if !errors.As(err, &refusal) || refusal.Token != update.ResultUnfinished || refusal.Reason != reason {
+		t.Fatalf("switch refusal = %v, want unfinished with %s", err, reason)
+	}
+	if !errors.Is(err, cause) || got != (port.Switch{}) {
+		t.Fatal("switch refusal lost its cause or returned evidence")
+	}
 }
 
 func assertCommandSwitch(t *testing.T, got, want port.Switch, err error) {
@@ -366,33 +386,42 @@ func newDiscardTestFixture(t *testing.T, state string) discardTestFixture {
 	commitment := update.BindingCommitment(binding)
 	f.image, err = trust.HandoffUpdateIntent(before, predecessor, target, commitment)
 	updateHoldCheck(t, err)
-	switch state {
-	case "activating":
-	case "faulted":
-		f.image, err = trust.HandoffUpdateFault(f.image, predecessor, target, commitment)
-		updateHoldCheck(t, err)
-	case "activated":
-		host := c.path("payload", target, member.Role, filepath.FromSlash(member.Path))
-		info, err := os.Stat(host)
-		updateHoldCheck(t, err)
-		stat := info.Sys().(*syscall.Stat_t)
-		receipt := trust.ActivationReceipt{
-			Version: 1, Generation: target, Host: host, ActivatedAt: clock.Now,
-			Identity: trust.HostIdentity{Device: stat.Dev, Inode: stat.Ino, Size: info.Size(), Digest: member.Digest},
-		}
-		signed := trust.HandoffHostMember{
-			Generation: target, Document: anchor.Document, Path: member.Path,
-			Role: member.Role, Size: member.Size, Digest: member.Digest,
-		}
-		f.image, err = trust.HandoffUpdateCommit(f.image, predecessor, target, commitment, c.cfg.Root, receipt, signed)
-		updateHoldCheck(t, err)
-	default:
-		t.Fatal("unknown discard fixture image")
-	}
+	f.image = switchTestImage(t, c, state, f.image, predecessor, f.switchAt)
 	raw, err := trust.HandoffCanonical(f.image)
 	updateHoldCheck(t, err)
 	updateHoldCheck(t, os.WriteFile(f.journalPath(), []byte(raw), 0o600))
 	return f
+}
+
+// switchTestImage takes the bound intent to the image that a row needs.
+func switchTestImage(t *testing.T, c *Cell, state string, image trust.HandoffJournal, predecessor trust.HandoffPredecessor, seen port.Switch) trust.HandoffJournal {
+	t.Helper()
+	commitment := update.BindingCommitment(seen.Binding)
+	var err error
+	switch state {
+	case "activating":
+	case "faulted":
+		image, err = trust.HandoffUpdateFault(image, predecessor, seen.Target, commitment)
+	case "activated":
+		member := seen.Member
+		host := c.path("payload", seen.Target, member.Role, filepath.FromSlash(member.Path))
+		info, statErr := os.Stat(host)
+		updateHoldCheck(t, statErr)
+		stat := info.Sys().(*syscall.Stat_t)
+		receipt := trust.ActivationReceipt{
+			Version: 1, Generation: seen.Target, Host: host, ActivatedAt: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+			Identity: trust.HostIdentity{Device: stat.Dev, Inode: stat.Ino, Size: info.Size(), Digest: member.Digest},
+		}
+		signed := trust.HandoffHostMember{
+			Generation: seen.Target, Document: seen.Document, Path: member.Path,
+			Role: member.Role, Size: member.Size, Digest: member.Digest,
+		}
+		image, err = trust.HandoffUpdateCommit(image, predecessor, seen.Target, commitment, c.cfg.Root, receipt, signed)
+	default:
+		t.Fatal("unknown discard fixture image")
+	}
+	updateHoldCheck(t, err)
+	return image
 }
 
 func (f discardTestFixture) journalPath() string { return f.cell.path("payload", "handoff.json") }
@@ -1460,4 +1489,338 @@ func TestCommandAbortRejectsReentrantRead(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+const (
+	finishTestSourceTag = "v1.2.3"
+	finishTestTargetTag = "v1.2.4"
+)
+
+// newFinishTestFixture has a real journal and sixteen recorded events of the same update. Its manifest carries
+// the two versions that both generations are signed with.
+func newFinishTestFixture(t *testing.T, state string) commandSwitchTestFixture {
+	t.Helper()
+	f := newCommandSwitchTestFixture(t)
+	f.editManifest(t, func(m *Manifest) { m.PostgreSQLVersion, m.LastVerifiedSchemaVersion = "postgres (PostgreSQL) 16.4", 1 })
+	seen := f.want
+	seen.Binding = f.seedIntent(t)
+	predecessor := trust.HandoffPredecessor{Generation: seen.Source, Revision: f.journal.Generations[seen.Source].Revision}
+	intent, err := trust.HandoffUpdateIntent(f.journal, predecessor, seen.Target, update.BindingCommitment(seen.Binding))
+	updateHoldCheck(t, err)
+	raw, err := trust.HandoffCanonical(switchTestImage(t, f.cell, state, intent, predecessor, seen))
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(f.cell.path("payload", "handoff.json"), []byte(raw), 0o600))
+	return f
+}
+
+func (f commandSwitchTestFixture) editManifest(t *testing.T, edit func(*Manifest)) {
+	t.Helper()
+	manifest, err := readManifest(t.Context(), f.cell.cfg.Root)
+	updateHoldCheck(t, err)
+	edit(manifest)
+	raw, err := json.Marshal(manifest)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(f.cell.path("manifest.json"), raw, 0o600))
+}
+
+// newFinishTestClosed closes the aborted update and writes both names in an earlier session.
+func newFinishTestClosed(t *testing.T) commandSwitchTestFixture {
+	t.Helper()
+	f := newFinishTestFixture(t, "faulted")
+	store := bindStoppedUpdateStore(t, f.updateStore)
+	var removal updateTerminalRemoval
+	for step := updateTerminalStep(0); step != updateTerminalClosed; {
+		var err error
+		step, err = store.advanceUpdateTerminal(t.Context(), f.preparation, f.events[0].subject,
+			updateSettled{operationID: f.preparation.OperationID}, updateTerminalAborted, &removal)
+		updateHoldCheck(t, err)
+	}
+	updateHoldCheck(t, trust.WithUpdateSession(t.Context(), f.marker, f.hold, f.marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		observed, err := session.Observe()
+		updateHoldCheck(t, err)
+		return session.RestoreIdleNames(observed.Journal)
+	}))
+	return f
+}
+
+// finishTestCalls keeps the calls of one answer, and which settlement questions did not say yes.
+type finishTestCalls struct {
+	trace, absent []string
+}
+
+// finish gives the answer over the hand-made scope. Every other member of the session ends the test.
+func (f commandSwitchTestFixture) finish(scopeContext, operation context.Context, t *testing.T, ending run.Ending,
+	change func(*port.Local, *trust.UpdateSession)) (run.Answer, finishTestCalls) {
+	t.Helper()
+	var answer run.Answer
+	var calls finishTestCalls
+	call := func(name string) { calls.trace = append(calls.trace, name) }
+	absent := func(name string, yes bool) {
+		if !yes {
+			calls.absent = append(calls.absent, name)
+		}
+	}
+	updateHoldCheck(t, trust.WithUpdateSession(operation, f.marker, f.hold, f.marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		store, err := f.underUpdateColdSource(updateColdSource{
+			cell: f.cell, hold: f.hold, installationID: f.marker.ID(), hostSession: session.HostSession,
+		})
+		updateHoldCheck(t, err)
+		scope := &updateCommandScope{store: &store, ctx: scopeContext}
+		var local port.Local
+		local.ReadFinal, local.ReadSwitch, local.ReadSource = scope.readCommandFinal, scope.readCommandSwitch, scope.readUpdateSource
+		wrapped := session
+		if change != nil {
+			change(&local, &wrapped)
+		}
+		final, readSwitch, source := local.ReadFinal, local.ReadSwitch, local.ReadSource
+		local.ReadFinal = func(ctx context.Context) (port.Final, error) {
+			call("ReadFinal")
+			got, err := final(ctx)
+			absent("programs", err != nil || got.Stopped == nil)
+			return got, err
+		}
+		local.ReadSwitch = func(ctx context.Context, subject port.Subject) (port.Switch, error) {
+			call("ReadSwitch")
+			return readSwitch(ctx, subject)
+		}
+		local.ReadSource = func(ctx context.Context, want port.Source) (port.Layouts, error) {
+			call("ReadSource")
+			got, err := source(ctx, want)
+			absent("database", err == nil)
+			return got, err
+		}
+		inner := wrapped
+		members := reflect.ValueOf(&wrapped).Elem()
+		for i := range members.NumField() {
+			name, field := members.Type().Field(i).Name, members.Field(i)
+			if field.Kind() == reflect.Func {
+				field.Set(reflect.MakeFunc(field.Type(), func([]reflect.Value) []reflect.Value {
+					t.Fatalf("the last readings called %s", name)
+					return nil
+				}))
+			}
+		}
+		var first *trust.UpdateObservation
+		wrapped.Observe = func() (trust.UpdateObservation, error) {
+			call("Observe")
+			got, err := inner.Observe()
+			if first == nil {
+				first = &got
+			} else if err == nil {
+				absent("activating", got.Activating == "")
+				absent("selection", got.Activated == first.Activated && reflect.DeepEqual(got.Journal, first.Journal))
+			}
+			return got, err
+		}
+		wrapped.SettleHandoff = func(o trust.UpdateObservation) trust.UpdateHandoffSettlement {
+			call("SettleHandoff")
+			return inner.SettleHandoff(o)
+		}
+		wrapped.LookIdleNames = func(journal trust.HandoffJournal) (bool, error) {
+			call("LookIdleNames")
+			exact, err := inner.LookIdleNames(journal)
+			absent("names", err == nil && exact)
+			return exact, err
+		}
+		wrapped.ReadUpdateSelection = func(o trust.UpdateObservation) (trust.UpdateSelectionInput, error) {
+			call("ReadUpdateSelection")
+			got, err := inner.ReadUpdateSelection(o)
+			absent("database", err == nil)
+			return got, err
+		}
+		wrapped.Revalidate = func(journal trust.HandoffJournal) error {
+			call("Revalidate")
+			return inner.Revalidate(journal)
+		}
+		before := updateHoldTree(t, f.cell)
+		answer = run.Finish(operation, local, wrapped, ending)
+		updateHoldUnchanged(t, f.cell, before)
+		return nil
+	}))
+	return answer, calls
+}
+
+func (f commandSwitchTestFixture) finishTestAnswer(token update.ResultToken, reason update.ResultReason, success bool) run.Answer {
+	return run.Answer{Token: token, Reason: reason, Success: success, Operation: f.want.Subject.ID,
+		Installed: finishTestSourceTag, Target: finishTestTargetTag}
+}
+
+func (f commandSwitchTestFixture) finishTestDiscarded() run.Ending {
+	return run.Ending{Command: update.ResultDiscard, Operation: f.want.Subject.ID, Discarded: true}
+}
+
+var (
+	finishTestOpenTrace   = []string{"ReadFinal", "ReadSwitch", "Observe", "SettleHandoff", "Revalidate"}
+	finishTestClosedTrace = []string{"ReadFinal", "Observe", "SettleHandoff", "Observe", "LookIdleNames", "ReadUpdateSelection", "ReadSource", "Revalidate"}
+)
+
+func TestFinishOverOpenUpdate(t *testing.T) {
+	for _, row := range []struct {
+		state  string
+		token  update.ResultToken
+		reason update.ResultReason
+	}{
+		{"activating", update.ResultHeld, update.ReasonActivationPending},
+		{"activated", update.ResultUpdatedNotReady, update.ReasonSettlementUnfinished},
+		{"faulted", update.ResultNotUpdatedNotReady, update.ReasonDiscarded},
+	} {
+		t.Run(row.state, func(t *testing.T) {
+			f := newFinishTestFixture(t, row.state)
+			answer, calls := f.finish(t.Context(), t.Context(), t, run.Ending{Command: update.ResultApply, Operation: f.want.Subject.ID}, nil)
+			if want := f.finishTestAnswer(row.token, row.reason, false); answer != want {
+				t.Errorf("answer = %+v, want %+v", answer, want)
+			}
+			if !slices.Equal(calls.trace, finishTestOpenTrace) {
+				t.Errorf("last readings = %v, want %v", calls.trace, finishTestOpenTrace)
+			}
+		})
+	}
+}
+
+// Each row breaks one thing, and only the one question named in absent says no.
+func TestFinishOverClosedAbort(t *testing.T) {
+	for _, row := range []struct{ name, absent string }{
+		{"complete", ""},
+		{"entry_missing", "names"},
+		{"source_byte_changed", "database"},
+		{"other_core_version", "database"},
+		{"living_program", "programs"},
+		{"other_journal_revision", "selection"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newFinishTestClosed(t)
+			var change func(*port.Local, *trust.UpdateSession)
+			trace := finishTestClosedTrace
+			switch row.name {
+			case "entry_missing":
+				updateHoldCheck(t, os.Remove(f.cell.path("witself-service-host")))
+			case "source_byte_changed":
+				trace = slices.DeleteFunc(slices.Clone(trace), func(name string) bool { return name == "ReadSource" })
+				path := f.cell.path("payload", f.want.Source, "worker", "bin", "worker")
+				raw, err := os.ReadFile(path)
+				updateHoldCheck(t, err)
+				info, err := os.Stat(path)
+				updateHoldCheck(t, err)
+				raw[0] ^= 1
+				updateHoldCheck(t, os.Chmod(path, 0o700))
+				updateHoldCheck(t, os.WriteFile(path, raw, 0o700))
+				updateHoldCheck(t, os.Chmod(path, info.Mode().Perm()))
+			case "other_core_version":
+				f.editManifest(t, func(m *Manifest) { m.LastVerifiedSchemaVersion++ })
+			case "living_program":
+				birth, live, err := updateColdProcessIdentity(os.Getpid())
+				updateHoldCheck(t, err)
+				if !live {
+					t.Fatal("test process has no live identity")
+				}
+				updateHoldCheck(t, writeAtomic(f.cell.path("run", "postgres.json"), ProcessRecord{Root: f.cell.cfg.Root,
+					Component: "postgres", InstallationID: f.scope.InstallationID, PID: os.Getpid(), StartTime: birth}, nil))
+			case "other_journal_revision":
+				change = finishTestOtherRevision
+			}
+			answer, calls := f.finish(t.Context(), t.Context(), t, f.finishTestDiscarded(), change)
+			want := f.finishTestAnswer(update.ResultNotUpdated, update.ReasonDiscarded, true)
+			var absent []string
+			if row.absent != "" {
+				want.Token, want.Success, absent = update.ResultNotUpdatedNotReady, false, []string{row.absent}
+			}
+			if answer != want {
+				t.Errorf("answer = %+v, want %+v", answer, want)
+			}
+			if !slices.Equal(calls.absent, absent) {
+				t.Errorf("questions that said no = %v, want %v", calls.absent, absent)
+			}
+			if !slices.Equal(calls.trace, trace) {
+				t.Errorf("last readings = %v, want %v", calls.trace, trace)
+			}
+		})
+	}
+}
+
+// Only the second observation shows another revision. Every later question gets the real values back.
+func finishTestOtherRevision(_ *port.Local, session *trust.UpdateSession) {
+	inner, count := *session, 0
+	var seen trust.UpdateObservation
+	session.Observe = func() (trust.UpdateObservation, error) {
+		got, err := inner.Observe()
+		seen = got
+		if count++; count == 2 {
+			got.Journal.Revision++
+		}
+		return got, err
+	}
+	session.LookIdleNames = func(trust.HandoffJournal) (bool, error) { return inner.LookIdleNames(seen.Journal) }
+	session.ReadUpdateSelection = func(trust.UpdateObservation) (trust.UpdateSelectionInput, error) {
+		return inner.ReadUpdateSelection(seen)
+	}
+	session.Revalidate = func(trust.HandoffJournal) error { return inner.Revalidate(seen.Journal) }
+}
+
+func TestFinishUnprovedReadings(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		closed bool
+		change func(*port.Local, *trust.UpdateSession)
+		reason update.ResultReason
+		tags   bool
+		trace  []string
+	}{
+		{"empty_settlement", false, func(_ *port.Local, session *trust.UpdateSession) {
+			session.SettleHandoff = func(trust.UpdateObservation) trust.UpdateHandoffSettlement { return trust.UpdateHandoffSettlement{} }
+		}, update.ReasonRecordsNotReadable, true, finishTestOpenTrace},
+		{"first_observation_failed", false, finishTestObserveFails(1), update.ReasonRecordsNotReadable, false, finishTestOpenTrace[:3]},
+		{"second_observation_failed", true, finishTestObserveFails(2), update.ReasonRecordsNotReadable, false, finishTestClosedTrace[:4]},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var f commandSwitchTestFixture
+			if row.closed {
+				f = newFinishTestClosed(t)
+			} else {
+				f = newFinishTestFixture(t, "faulted")
+			}
+			answer, calls := f.finish(t.Context(), t.Context(), t, f.finishTestDiscarded(), row.change)
+			want := f.finishTestAnswer(update.ResultUnfinished, row.reason, false)
+			if !row.tags {
+				want.Installed, want.Target = "", ""
+			}
+			if answer != want {
+				t.Errorf("answer = %+v, want %+v", answer, want)
+			}
+			if !slices.Equal(calls.trace, row.trace) {
+				t.Errorf("last readings = %v, want %v", calls.trace, row.trace)
+			}
+		})
+	}
+}
+
+func finishTestObserveFails(at int) func(*port.Local, *trust.UpdateSession) {
+	return func(_ *port.Local, session *trust.UpdateSession) {
+		observe, revalidate, count := session.Observe, session.Revalidate, 0
+		session.Observe = func() (trust.UpdateObservation, error) {
+			if count++; count == at {
+				return trust.UpdateObservation{}, errors.New("observation failed")
+			}
+			return observe()
+		}
+		// A failed observation ends the real session.
+		session.Revalidate = func(journal trust.HandoffJournal) error {
+			if count >= at {
+				return errors.New("session ended")
+			}
+			return revalidate(journal)
+		}
+	}
+}
+
+// The work has ended, as after Ctrl-C. The context of the operation still gives the proved answer.
+func TestFinishAfterTheWorkEnded(t *testing.T) {
+	f := newFinishTestClosed(t)
+	work, _, operation, endWork, _ := updateCancellationContexts(t)
+	endWork()
+	ending := f.finishTestDiscarded()
+	ending.Canceled = true
+	answer, _ := f.finish(work, operation, t, ending, nil)
+	if want := f.finishTestAnswer(update.ResultNotUpdated, update.ReasonDiscarded, true); answer != want {
+		t.Errorf("answer after the work ended = %+v, want %+v", answer, want)
+	}
 }

@@ -229,7 +229,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).readUpdateOpening", "(*updateCommandScope).normalizeCommandOpening", "(*updateCommandScope).settleCommandOpening",
 	"(*updateCommandScope).readCommandPhysical", "(*updateCommandScope).observeCommandPhysical", "(*updateCommandScope).readClosedUpdateDirection", "(*updateDisposalSession).readUpdatePhysicalTerminal",
 	"(*updateCommandScope).readCommandSwitch", "(updateStore).readCommandSwitchPreparation",
-	"(*Cell).ReadUpdateStatus", "(*Cell).readUpdateStatusOnce", "(*Cell).readUpdateStatusRecords", "(*Cell).updateStatusServer",
+	"(*Cell).ReadUpdateStatus", "(*Cell).readUpdateStatusOnce", "(*Cell).readUpdateStatusRecords", "(*Cell).updateStatusServer", "(*updateCommandScope).readCommandFinal",
 	"(*updateDisposalSession).readUpdatePhysicalData", "(*updateDisposalSession).readUpdatePhysicalLayout", "(*updateDisposalSession).readUpdatePhysicalCandidate",
 	"(*updateDisposalSession).readUpdatePhysicalSQL", "(*updateDisposalSession).readUpdatePhysicalSettings", "(*updateDisposalSession).readUpdatePhysicalReference",
 	"(*updateDisposalSession).readUpdatePhysicalNames",
@@ -700,6 +700,7 @@ var leaseWaitServiceCalls = map[string]string{
 	updateStatusSourceFile + ":(*Cell).readUpdateStatusOnce":                     "cleanupInterruption readMaintenanceFence readUpdateLog readUpdateLog readUpdateMark readUpdateStatusRecords",
 	updateStatusSourceFile + ":(*Cell).readUpdateStatusRecords":                  "observeUpdateEvidence observeUpdateProgressPrefix readCommandSwitchPreparation readUpdateEvidenceScope readUpdateTerminal updateStatusServer",
 	updateStatusSourceFile + ":(*Cell).updateStatusServer":                       "readUpdatePermits",
+	updateFinalFile + ":(*updateCommandScope).readCommandFinal":                  "observeUpdateStoppedProcesses readClosedUpdateDirection readCommandSwitchPreparation readUpdateOpening readUpdateOpening withCommandRead",
 	updateDiscardFile + ":(*updateCommandScope).decideCommandAbort":              "withCommandAbortStep",
 	updateDiscardFile + ":(*updateCommandScope).backOutCommandAbort":             "withCommandAbortStep",
 	updateDiscardFile + ":(*updateCommandScope).releaseCommandAbort":             "withCommandAbortStep",
@@ -1309,7 +1310,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 			return use(port.Local{ Recovery: port.Recovery{
 				ReadPrefix: scope.readCommandPrefix, Normalize: scope.normalizeCommandOpening, ReadPhysical: scope.readCommandPhysical,
 				ReadTargetVersions: scope.readCommandTargetVersions, UseTarget: scope.useCommandTarget,
-			}, ReadSwitch: scope.readCommandSwitch,
+			}, ReadSwitch: scope.readCommandSwitch, ReadFinal: scope.readCommandFinal,
 				DecideAbort: scope.decideCommandAbort, BackOut: scope.backOutCommandAbort, DisposeAbortReserve: scope.releaseCommandAbort,
 				ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, ReadSource: scope.readUpdateSource,
 				WriteStageClaim: scope.writeCommandStageClaim, IssueStageTicket: scope.issueCommandStageTicket, SettleStageTicket: scope.settleCommandStageTicket,
@@ -1876,7 +1877,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
-	"update_port_linux.go:(*Cell).WithCommandUpdate":                 35,
+	"update_port_linux.go:(*Cell).WithCommandUpdate":                 36,
 	updateDiscardFile + ":(*updateCommandScope).decideCommandAbort":  1,
 	updateDiscardFile + ":(*updateCommandScope).backOutCommandAbort": 1,
 	updateDiscardFile + ":(*updateCommandScope).releaseCommandAbort": 1,
@@ -3846,6 +3847,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	t.Run("update_opening", func(t *testing.T) { checkDetached(t, updatePrefixFile) })
 	t.Run("update_command_switch", func(t *testing.T) { checkDetached(t, updateDiscardFile) })
 	t.Run("update_status", func(t *testing.T) { checkDetached(t, updateStatusSourceFile) })
+	t.Run("update_command_final", func(t *testing.T) { checkDetached(t, updateFinalFile) })
 	t.Run("update_command_preparation", func(t *testing.T) { checkDetached(t, updatePreparationSourceFile) })
 	t.Run("update_command_quiesce", func(t *testing.T) { checkDetached(t, updateQuiesceSourceFile) })
 	t.Run("update_command_copy", func(t *testing.T) { checkDetached(t, "update_copy_port_linux.go") })

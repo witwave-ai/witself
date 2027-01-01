@@ -702,7 +702,14 @@ func updateNextMarkReference(path, owner, name string) bool {
 }
 
 func updateDiscardRunReference(path, owner, name string) bool {
-	if path != updateDiscardRunFile {
+	switch {
+	case path == updateRunFinishFile && owner == "Finish":
+		return slices.Contains([]string{"UpdateSession", "LookIdleNames", "ReadUpdateSelection", "NextOperation", "NextClosedAbort", "NextClosedForward"}, name)
+	case path == updateRunResultFile && owner == "finalReadings":
+		return name == "NextOperation"
+	case path == updateRunResultFile && owner == "finish":
+		return name == "NextOpen" || name == "NextFenceAbsent"
+	case path != updateDiscardRunFile:
 		return false
 	}
 	switch owner {
@@ -728,6 +735,10 @@ func updateNextPhysicalReference(path, owner, name string) bool {
 		return name == "NextFacts"
 	case path == updateRecoveryPortFile && owner == "Recovery":
 		return name == "NextSelection"
+	case path == updateCommandPortLocal && owner == "Final":
+		return name == "NextOperation"
+	case path == updateCommandFinalFile && owner == "(*updateCommandScope).readCommandFinal":
+		return name == "NextAbsent" || name == "NextFenceAbsent"
 	case path == updateRunFactsFile && owner == "readPhysical":
 		return name == "NextFacts" || name == "NextSelection"
 	case path == updatePhysicalFile && owner == "(*updateCommandScope).readCommandPhysical":
@@ -876,6 +887,22 @@ func TestUpdateDiscardRunReferenceRows(t *testing.T) {
 		{updateDiscardRunFile, "Discard", "NextUpdateStep", false},
 		{updateDiscardRunFile, "ReadDiscarded", "FaultBound", false},
 		{updateStageRunFile, "Discard", "FaultBound", false},
+		{updateRunFinishFile, "Finish", "UpdateSession", true},
+		{updateRunFinishFile, "Finish", "LookIdleNames", true},
+		{updateRunFinishFile, "Finish", "ReadUpdateSelection", true},
+		{updateRunFinishFile, "Finish", "NextOperation", true},
+		{updateRunFinishFile, "Finish", "NextClosedAbort", true},
+		{updateRunFinishFile, "Finish", "NextClosedForward", true},
+		{updateRunFinishFile, "Finish", "RestoreIdleNames", false},
+		{updateRunFinishFile, "Finish", "ProjectEntry", false},
+		{updateRunFinishFile, "Finish", "ProjectBinding", false},
+		{updateRunFinishFile, "Finish", "FaultBound", false},
+		{updateRunFinishFile, "finish", "LookIdleNames", false},
+		{updateRunResultFile, "Finish", "LookIdleNames", false},
+		{updateRunResultFile, "finalReadings", "NextOperation", true},
+		{updateRunResultFile, "finish", "NextOpen", true},
+		{updateRunResultFile, "finish", "NextFenceAbsent", true},
+		{updateRunResultFile, "finish", "NextUpdateStep", false},
 	} {
 		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateDiscardRunReference(row.path, row.owner, row.name); got != row.allowed {
@@ -1746,7 +1773,10 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != session || owner != "settleManagedUpdateRecord" && owner != "settleObservedUpdateRecord")
 					case "ProjectEntry", "ProjectBinding":
 						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
-					case "LookIdleNames", "RestoreIdleNames":
+					case "LookIdleNames":
+						referenced = (path != session || owner != "WithUpdateSession" && owner != "UpdateSession") &&
+							(path != updateRunAdmissionFile || owner != "admitUpdate") && !updateDiscardRunReference(path, owner, id.Name)
+					case "RestoreIdleNames":
 						referenced = (path != session || owner != "WithUpdateSession" && owner != "UpdateSession") &&
 							(path != updateRunAdmissionFile || owner != "admitUpdate")
 					case "projectEntry", "projectBinding":
@@ -2072,7 +2102,7 @@ func checkUpdateSelectionReferences(report func(string, ...any), fset *token.Fil
 				case "ReadUpdateSelection":
 					forbidden = !wiring[id] && (path != session || owner != "UpdateSession") &&
 						(path != updateStageCandidateFile || owner != "StageCandidate") &&
-						(path != updateRunAdmissionFile || owner != "admitUpdate")
+						(path != updateRunAdmissionFile || owner != "admitUpdate") && !updateDiscardRunReference(path, owner, id.Name)
 				case "UpdateSelectionInput":
 					forbidden = !selectionRead && !selectionCollect && (path != session || owner != "UpdateSession") &&
 						(path != updateSelectionFile || owner != id.Name) && (path != updateRunAdmissionFile || owner != "admissionAnswer")
@@ -3228,6 +3258,8 @@ const (
 	updateCommandSwitchTest = "internal/localcell/update_discard_linux_test.go"
 	updateCandidateFile     = "internal/localcell/" + updateCandidateSourceFile
 	updateCandidateTest     = "internal/localcell/update_candidate_linux_test.go"
+	updateCommandFinalFile  = "internal/localcell/" + updateFinalFile
+	updateCommandFinalTest  = "internal/localcell/update_final_linux_test.go"
 	updateReserveTest       = "internal/localcell/update_reserve_linux_test.go"
 	updateStatusFile        = "internal/localcell/" + updateStatusSourceFile
 	updateStatusTest        = "internal/localcell/update_status_linux_test.go"
@@ -3245,6 +3277,9 @@ const (
 	updateNormalizeTest     = updateRunPath + "normalize_test.go"
 	updateDiscardRunFile    = updateRunPath + "discard_linux.go"
 	updateDiscardRunTest    = updateRunPath + "discard_linux_test.go"
+	updateRunResultFile     = updateRunPath + "result.go"
+	updateRunResultTest     = updateRunPath + "result_test.go"
+	updateRunFinishFile     = updateRunPath + "result_linux.go"
 	updateRunAdmissionFile  = updateRunPath + "admission_linux.go"
 	updateRunAdmissionTest  = updateRunPath + "admission_linux_amd64_test.go"
 	updateRunPrepareFile    = updateRunPath + "prepare_linux.go"
@@ -3343,7 +3378,9 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateAdmissionFile || path == updateAdmissionTest || path == updatePreparationFile || path == updatePreparationTest ||
 		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" || path == updateOpeningFile || path == updateOpeningTest ||
 		path == updateCommandSwitchFile || path == updateCommandSwitchTest || path == updateCandidateFile || path == updateCandidateTest || path == updateStatusFile || path == updateStatusTest ||
+		path == updateCommandFinalFile || path == updateCommandFinalTest ||
 		path == updateDiscardRunFile || path == updateDiscardRunTest ||
+		path == updateRunResultFile || path == updateRunResultTest || path == updateRunFinishFile ||
 		path == updateNormalizeFile || path == updateNormalizeTest ||
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
@@ -3492,6 +3529,14 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"status_port_import", updateStatusFile, "import \"" + updateCommandPort + "\"", ""},
 		{"status_test_port_import", updateStatusTest, "import \"" + updateCommandPort + "\"", ""},
 		{"status_renamed_port_import", updateStatusFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"final_import", updateCommandFinalFile, "import \"" + updateCommandPort + "\"", ""},
+		{"final_test_import", updateCommandFinalTest, "import \"" + updateCommandPort + "\"", ""},
+		{"final_run_import", updateCommandFinalFile, "import \"" + updateRunPackage + "\"", "update run import"},
+		{"final_test_run_import", updateCommandFinalTest, "import \"" + updateRunPackage + "\"", "update run import"},
+		{"result_port_import", updateRunResultFile, "import \"" + updateCommandPort + "\"", ""},
+		{"result_test_port_import", updateRunResultTest, "import \"" + updateCommandPort + "\"", ""},
+		{"finish_port_import", updateRunFinishFile, "import \"" + updateCommandPort + "\"", ""},
+		{"finish_renamed_port_import", updateRunFinishFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"discard_port_import", updateDiscardRunFile, "import \"" + updateCommandPort + "\"", ""},
 		{"discard_test_port_import", updateDiscardRunTest, "import \"" + updateCommandPort + "\"", ""},
 		{"discard_renamed_port_import", updateDiscardRunFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
