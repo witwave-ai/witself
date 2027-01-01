@@ -20,6 +20,7 @@ type forwardTestCell struct {
 	effects      []update.NextStep
 	rounds       int
 	cutCall      int
+	callLimit    int
 	cutStep      update.NextStep
 	observedAt   int
 	opening      port.Opening
@@ -56,6 +57,9 @@ func longestForwardTestCell(t *testing.T) *forwardTestCell {
 func (c *forwardTestCell) record(ctx context.Context, name string) error {
 	c.t.Helper()
 	c.trace = append(c.trace, name)
+	if len(c.trace) == c.callLimit {
+		c.t.Fatal("recovery reached its eightieth call")
+	}
 	if ctx != c.ctx {
 		c.t.Errorf("%s did not receive the original operation context", name)
 	}
@@ -68,7 +72,8 @@ func (c *forwardTestCell) record(ctx context.Context, name string) error {
 func (c *forwardTestCell) normalizeStep(ctx context.Context, subject port.Subject) (port.Opening, error) {
 	name := "read"
 	opening := port.Opening{Operation: c.facts.Operation, Fence: c.facts.Fence, Mark: c.facts.Mark,
-		Events: c.facts.Events, Prefix: c.facts.Prefix, Suffix: c.facts.Suffix, Closed: c.facts.Operation == update.NextClosedForward}
+		Events: c.facts.Events, Prefix: c.facts.Prefix, Suffix: c.facts.Suffix,
+		Closed: c.facts.Operation == update.NextClosedForward || c.facts.Operation == update.NextClosedAbort}
 	if opening.Operation == update.NextOpen || opening.Closed {
 		opening.Subject = c.subject
 		if opening.Closed {

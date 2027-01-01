@@ -94,7 +94,8 @@ func (s *updateCommandScope) readCommandSwitch(ctx context.Context, subject port
 		if err != nil {
 			return err
 		}
-		if seen.subject == (updateTxnSubject{}) || subject != (port.Subject{}) && subject != seen.Subject {
+		if (seen.subject == (updateTxnSubject{}) && (!seen.Closed || subject == (port.Subject{}))) ||
+			subject != (port.Subject{}) && subject != seen.Subject {
 			return errUpdatePartialState
 		}
 		dir := c.path("journal", "updates", seen.Subject.ID)
@@ -104,6 +105,11 @@ func (s *updateCommandScope) readCommandSwitch(ctx context.Context, subject port
 		}
 		prefix := seen.log
 		prefix.tornTail = false
+		if seen.Closed {
+			seen.subject = updateTxnSubject{input.plan.IntentID,
+				updateTxnKey{s.store.scope.InstallationID, input.OperationID, input.Initial.Counter}, input.updateTxnOwner()}
+			prefix.pending = &Interruption{Operation: "update"}
+		}
 		progress, err := c.observeUpdateProgressPrefix(ctx, prefix, seen.subject, true)
 		if err != nil {
 			return err
@@ -113,7 +119,7 @@ func (s *updateCommandScope) readCommandSwitch(ctx context.Context, subject port
 			return errUpdateProgress
 		}
 		result = commandSwitch(seen.Subject, input, scan)
-		result.Later = updateSwitchLater(dir)
+		result.Later = seen.Closed || updateSwitchLater(dir)
 		return nil
 	})
 	if err != nil {

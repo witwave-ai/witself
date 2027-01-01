@@ -406,6 +406,7 @@ var hostEffectProofCallers = map[hostEffectName]string{
 }
 
 var hostEffectCommandAssembly = hostEffectName{"update_port_linux.go", "WithCommandUpdate"}
+var hostEffectStartingAssembly = hostEffectName{updateStartingHoldFile, "WithStartingUpdate"}
 
 var hostEffectCommandMembers = map[string]bool{
 	"readUpdateSource": true, "admitUpdateCold": true, "reapCommandPreparations": true, "readCommandRoom": true, "readCommandSwitch": true,
@@ -483,9 +484,10 @@ func hostEffectCarriers(files map[string]*ast.File) map[string]bool {
 }
 
 type hostEffectReference struct {
-	name string
-	pos  token.Pos
-	call *ast.CallExpr
+	name       string
+	pos        token.Pos
+	call       *ast.CallExpr
+	portMember bool
 }
 
 type hostEffectBody struct {
@@ -494,15 +496,15 @@ type hostEffectBody struct {
 	appends            int
 }
 
-func scanHostEffectBody(body ast.Node, tracked, carriers map[string]bool) hostEffectBody {
+func scanHostEffectBody(body ast.Node, tracked, carriers map[string]bool, portMembers map[*ast.Ident]bool) hostEffectBody {
 	var got hostEffectBody
 	calls := map[ast.Expr]*ast.CallExpr{}
-	add := func(name string, use ast.Expr) {
-		if !tracked[name] {
+	add := func(name *ast.Ident, use ast.Expr) {
+		if !tracked[name.Name] {
 			return
 		}
-		got.refs = append(got.refs, hostEffectReference{name, use.Pos(), calls[use]})
-		if name == "newUpdateStore" || hostEffectJournalWriters[name] || hostEffectRecordWriters[name] {
+		got.refs = append(got.refs, hostEffectReference{name.Name, use.Pos(), calls[use], portMembers[name]})
+		if name.Name == "newUpdateStore" || hostEffectJournalWriters[name.Name] || hostEffectRecordWriters[name.Name] {
 			got.store = true
 		}
 	}
@@ -520,7 +522,7 @@ func scanHostEffectBody(body ast.Node, tracked, carriers map[string]bool) hostEf
 				}
 			}
 		case *ast.SelectorExpr:
-			add(node.Sel.Name, node)
+			add(node.Sel, node)
 		case *ast.Ident:
 			if len(stack) != 0 {
 				if selector, ok := stack[len(stack)-1].(*ast.SelectorExpr); ok && node == selector.Sel {
@@ -528,7 +530,7 @@ func scanHostEffectBody(body ast.Node, tracked, carriers map[string]bool) hostEf
 				}
 			}
 			if node.Obj == nil || node.Obj.Kind == ast.Fun {
-				add(node.Name, node)
+				add(node, node)
 			}
 		case *ast.CompositeLit:
 			if id, ok := ast.Unparen(node.Type).(*ast.Ident); ok {
@@ -634,7 +636,9 @@ func (r *hostEffectReview) checkReference(owner hostEffectName, ref hostEffectRe
 			r.openEdges[edge]++
 		}
 	case (target == hostEffectLimited || target == hostEffectRefused) && class == "":
-		if owner != hostEffectCommandAssembly || !hostEffectCommandMembers[ref.name] {
+		commandMember := owner == hostEffectCommandAssembly && hostEffectCommandMembers[ref.name]
+		startingMember := owner == hostEffectStartingAssembly && ref.portMember
+		if !commandMember && !startingMember {
 			r.record(owner, fmt.Sprintf("unclassified use of %s", ref.name))
 		}
 	case ref.name == "heldByStartingHost" && class != hostEffectLimited && class != hostEffectRefused:
@@ -726,7 +730,8 @@ func hostEffectViolations(sources map[string]string, extraOpen hostEffectName) [
 				owner := hostEffectName{fileName, decl.Name.Name}
 				body := hostEffectBody{}
 				if decl.Body != nil {
-					body = scanHostEffectBody(decl.Body, tracked, carriers)
+					portMembers := updateCommandAbortEntries("internal/localcell/"+fileName, "(*Cell)."+decl.Name.Name, decl)
+					body = scanHostEffectBody(decl.Body, tracked, carriers, portMembers)
 				}
 				carries := hostEffectNamesCarrier(decl.Type, carriers) ||
 					decl.Recv != nil && hostEffectNamesCarrier(decl.Recv, carriers)
@@ -763,7 +768,7 @@ func hostEffectViolations(sources map[string]string, extraOpen hostEffectName) [
 				for _, raw := range decl.Specs {
 					spec := raw.(*ast.ValueSpec)
 					owner := hostEffectName{fileName, spec.Names[0].Name}
-					body := scanHostEffectBody(spec, tracked, carriers)
+					body := scanHostEffectBody(spec, tracked, carriers, nil)
 					if body.store || body.carrierFunc || spec.Type != nil && hostEffectNamesCarrier(spec.Type, carriers) {
 						review.record(owner, "package variable carries the update store")
 						continue
@@ -861,6 +866,12 @@ func (s updateStore) hostEffectProofCaller(ctx context.Context, start updatePGSt
 		{name: "candidate_switch_check", file: updateSwitchPortSourceFile,
 			before:  "\tif s.store.heldByStartingHost() {\n\t\treturn errUpdateStartingHost\n\t}\n",
 			failure: updateSwitchPortSourceFile + ":proveCommandCandidate: first statement must be"},
+		{name: "starting_abort_call", file: updateStartingHoldFile, before: "\t\treturn use(port.Recovery{",
+			after:   "\t\t_ = scope.decideCommandAbort(ctx, port.Subject{}, nil)\n\t\treturn use(port.Recovery{",
+			failure: updateStartingHoldFile + ":WithStartingUpdate: unclassified use of decideCommandAbort"},
+		{name: "starting_abort_other_field", file: updateStartingHoldFile,
+			before: "DecideAbort:         scope.decideCommandAbort", after: "DecideAbort:         scope.backOutCommandAbort",
+			failure: updateStartingHoldFile + ":WithStartingUpdate: unclassified use of backOutCommandAbort"},
 		{name: "progress_any_17_or_18", file: "update_progress.go",
 			before:  "event.link.revision != 17 && event.link.revision != 18 && s.heldByStartingHost()",
 			after:   "(event.link.revision != 17 || event.link.revision != 18) && s.heldByStartingHost()",

@@ -1448,7 +1448,7 @@ update_stage_port_linux.go
 	(*updateCommandScope).writeCommandStageClaim (*updateCommandScope).withCommandRead (updateStore).writeUpdateStageClaim
 update_start_hold_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update/port
-	(*Cell).WithStartingUpdate (*Cell).withUpdateStore (*startingUpdateHold).RevalidateHostSession (*startingUpdateHold).RevalidateInstallation (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).readCommandPhysical x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).settleCommandUpdate x2 (*updateCommandScope).forwardCommandUpdate x2 (*updateCommandScope).useCommandTarget x2
+	(*Cell).WithStartingUpdate (*Cell).withUpdateStore (*startingUpdateHold).RevalidateHostSession (*startingUpdateHold).RevalidateInstallation (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).backOutCommandAbort x2 (*updateCommandScope).decideCommandAbort x2 (*updateCommandScope).readCommandPhysical x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).releaseCommandAbort x2 (*updateCommandScope).settleCommandUpdate x2 (*updateCommandScope).forwardCommandUpdate x2 (*updateCommandScope).useCommandTarget x2
 	(*startingUpdateHold).RevalidateHostSession (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 	(*startingUpdateHold).RevalidateInstallation (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 update_store.go

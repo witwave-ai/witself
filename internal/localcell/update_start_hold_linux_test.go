@@ -94,6 +94,48 @@ func TestStartingUpdateUseTarget(t *testing.T) {
 	updateHoldUnchanged(t, c, before)
 }
 
+func TestStartingUpdateAbortMembers(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, guard, pair := newStartingUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	before := updateHoldTree(t, c)
+	subject := port.Subject{ID: "absent_update", Generation: 1}
+	var saved port.Recovery
+	updateHoldCheck(t, c.WithStartingUpdate(ctx, pair, guard, commandAuthorityFirst, func(recovery port.Recovery) error {
+		saved = recovery
+		t.Run("absent", func(t *testing.T) {
+			checkAbortRecoveryMembers(ctx, t, recovery, subject, errUpdateStartingHost)
+		})
+		return nil
+	}))
+	t.Run("closed_callback", func(t *testing.T) {
+		checkAbortRecoveryMembers(ctx, t, saved, subject, errUpdateStartingHost)
+	})
+	updateHoldUnchanged(t, c, before)
+}
+
+func TestStartingUpdateDecideAbort(t *testing.T) {
+	f := newCommandSwitchTestFixture(t)
+	ctx := t.Context()
+	updateHoldCheck(t, os.WriteFile(f.cell.path("journal", "maintenance.json"), updateMaintenanceBytes(f.preparation.Fence), 0o600))
+	store, guard := startingUpdateTestStore(t, f.updateStore, nil, false)
+	before := updateHoldTree(t, f.cell)
+	updateHoldCheck(t, f.cell.WithStartingUpdate(ctx, store.hold, guard, store.scope.InstallationID, func(recovery port.Recovery) error {
+		if recovery.DecideAbort == nil {
+			t.Fatal("starting port has no abort decision member")
+		}
+		judge := func(port.Switch) (update.HandoffSelection, error) {
+			t.Fatal("starting abort decision asked for a selection")
+			return update.HandoffSelection{}, nil
+		}
+		if err := recovery.DecideAbort(ctx, f.want.Subject, judge); err != errUpdateStartingHost {
+			t.Fatalf("starting abort decision = %v, want %v", err, errUpdateStartingHost)
+		}
+		return nil
+	}))
+	updateHoldUnchanged(t, f.cell, before)
+}
+
 func TestStartingUpdateRefusesInvalidEntrance(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	type arguments struct {

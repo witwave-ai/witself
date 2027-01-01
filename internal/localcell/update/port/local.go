@@ -92,7 +92,7 @@ type Forwarded struct {
 	Held     bool     // Not even the whole remaining reserve makes room for the step.
 }
 
-// Switch holds what one open update recorded about its two journal replacements.
+// Switch holds what one update recorded about its two journal replacements.
 type Switch struct {
 	Subject             Subject
 	Before              string // The exact saved journal image.
@@ -100,7 +100,7 @@ type Switch struct {
 	Document, Installed string // The target anchor.
 	Member              update.HostMember
 	Limit, Count        uint64 // Count includes only complete events.
-	Later               bool   // A later record is not proved absent.
+	Later               bool   // Used by discard. True for a closed update or when a later record is not proved absent.
 	Binding             update.Binding
 }
 
@@ -182,23 +182,17 @@ type Round struct {
 // Local provides the local observations and effects scoped to one command callback.
 type Local struct {
 	Recovery
-	ReadSwitch func(context.Context, Subject) (Switch, error)
-	ReadFinal  func(context.Context) (Final, error)
-	// Each abort step asks its judge to compare freshly settled facts with the
-	// already durable journal. The judge runs inside the step's scope and
-	// cannot call another port member.
-	DecideAbort         func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
-	BackOut             func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
-	DisposeAbortReserve func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
-	ReadClaims          func(context.Context) (map[string]update.StageMember, error)
-	ReadVolume          func(context.Context) (Volume, error)
-	ReadSource          func(context.Context, Source) (Layouts, error)
-	WriteStageClaim     func(context.Context, update.StageClaim) error
-	IssueStageTicket    func(context.Context, []update.StageClaim, update.StageObservation) error
-	SettleStageTicket   func(context.Context, string) (update.StageMember, error)
-	SweepStageRecord    func(context.Context, string, update.StageObservation) error
-	ConsumeStageClaim   func(context.Context, update.StageClaim, update.StageObservation) error
-	AdvanceStageTicket  func(context.Context, string, update.StageObservation) error
+	ReadSwitch         func(context.Context, Subject) (Switch, error)
+	ReadFinal          func(context.Context) (Final, error)
+	ReadClaims         func(context.Context) (map[string]update.StageMember, error)
+	ReadVolume         func(context.Context) (Volume, error)
+	ReadSource         func(context.Context, Source) (Layouts, error)
+	WriteStageClaim    func(context.Context, update.StageClaim) error
+	IssueStageTicket   func(context.Context, []update.StageClaim, update.StageObservation) error
+	SettleStageTicket  func(context.Context, string) (update.StageMember, error)
+	SweepStageRecord   func(context.Context, string, update.StageObservation) error
+	ConsumeStageClaim  func(context.Context, update.StageClaim, update.StageObservation) error
+	AdvanceStageTicket func(context.Context, string, update.StageObservation) error
 	// AdmitCold checks the stopped source after the caller has admitted its pair.
 	// The registration reader reports two empty paths for proved absence.
 	AdmitCold func(context.Context, func(context.Context) (string, string, error)) error

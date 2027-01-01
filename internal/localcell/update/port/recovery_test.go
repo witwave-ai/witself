@@ -17,6 +17,9 @@ func TestPortRecoveryDeclarations(t *testing.T) {
 			"ReadPhysical func(context.Context, Subject, update.NextSelection, Shortage) (Physical, error)",
 			"Settle func(context.Context, Subject, update.NextFacts) (Settlement, error)",
 			"Forward func(context.Context, Subject, update.NextFacts, Shortage, func(Switch) (update.HandoffSelection, error)) (Forwarded, error)",
-			"ReadTargetVersions func(context.Context) (Versions, error)", "UseTarget func(context.Context, Target) error"},
+			"ReadTargetVersions func(context.Context) (Versions, error)", "UseTarget func(context.Context, Target) error",
+			"DecideAbort func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error",
+			"BackOut func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error",
+			"DisposeAbortReserve func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error"},
 	})
 }

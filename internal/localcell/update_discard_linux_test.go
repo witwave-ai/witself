@@ -282,6 +282,78 @@ func TestReadCommandSwitchClosedPair(t *testing.T) {
 	switchTestRefused(t, got, err, update.ReasonLockLost, errUpdateStoreScope)
 }
 
+func TestReadCommandSwitchClosedUpdate(t *testing.T) {
+	for _, row := range []struct {
+		direction string
+		events    int
+	}{
+		{updateTerminalCommitted, 18},
+		{updateTerminalAborted, 16},
+	} {
+		t.Run(row.direction, func(t *testing.T) {
+			f := newCommandSwitchTestFixture(t)
+			f.seedIntent(t)
+			f.seedPrefix(t, row.events)
+			scope := normalizeTestScope(t, f.updateStore)
+			open, err := scope.readCommandSwitch(t.Context(), f.want.Subject)
+			updateHoldCheck(t, err)
+			if open.Count != uint64(row.events) || !open.Binding.ValidHealth() {
+				t.Fatal("open switch fixture did not supply the expected progress")
+			}
+			var removal updateTerminalRemoval
+			for _, want := range []updateTerminalStep{updateTerminalWritten, updateTerminalFenceRemoved, updateTerminalClosed} {
+				got, err := scope.store.advanceUpdateTerminal(t.Context(), f.preparation, f.events[0].subject,
+					updateSettled{operationID: f.preparation.OperationID}, row.direction, &removal)
+				if err != nil || got != want {
+					t.Fatalf("closing step = %v with %v, want %v", got, err, want)
+				}
+			}
+			closed := open.Subject
+			closed.Generation = 0
+			want := open
+			want.Subject, want.Later = closed, true
+			read := func(t *testing.T, subject port.Subject) (port.Switch, error) {
+				t.Helper()
+				before := updateHoldTree(t, f.cell)
+				syncs := countUpdateRecoverySyncs(t, nil)
+				got, err := scope.readCommandSwitch(t.Context(), subject)
+				updateHoldUnchanged(t, f.cell, before)
+				if *syncs != (updateRecoverySyncCount{}) {
+					t.Error("closed switch reading made a sync")
+				}
+				return got, err
+			}
+			t.Run("closed", func(t *testing.T) {
+				got, err := read(t, closed)
+				assertCommandSwitch(t, got, want, err)
+			})
+			for _, wrong := range []struct {
+				name    string
+				subject port.Subject
+			}{
+				{"other_operation", port.Subject{ID: "update_different"}},
+				{"preparation_generation", open.Subject},
+				{"zero_subject", port.Subject{}},
+			} {
+				t.Run(wrong.name, func(t *testing.T) {
+					got, err := read(t, wrong.subject)
+					switchTestRefused(t, got, err, update.ReasonRecordsNotReadable, errUpdatePartialState)
+				})
+			}
+			t.Run("ordinary_work_changed_owner", func(t *testing.T) {
+				updateHoldCheck(t, f.hold.Close())
+				f.editManifest(t, func(m *Manifest) { m.CreatedAt = m.CreatedAt.Add(time.Second) })
+				scope = normalizeTestScope(t, openUpdateStoreFixture(t, f.cell))
+				if scope.store.owner == f.preparation.Owner.Evidence() {
+					t.Fatal("fixture did not change the owner's evidence")
+				}
+				got, err := read(t, closed)
+				assertCommandSwitch(t, got, want, err)
+			})
+		})
+	}
+}
+
 func switchTestRefused(t *testing.T, got port.Switch, err error, reason update.ResultReason, cause error) {
 	t.Helper()
 	var refusal *update.Refusal

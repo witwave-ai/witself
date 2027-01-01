@@ -736,6 +736,54 @@ func (f commandSwitchTestFixture) withCommandAbortTestPort(ctx context.Context, 
 	})
 }
 
+func checkAbortRecoveryMembers(ctx context.Context, t *testing.T, recovery port.Recovery, subject port.Subject, want error) {
+	t.Helper()
+	for _, row := range []struct {
+		name string
+		step func(context.Context, port.Subject, func(port.Switch) (update.HandoffSelection, error)) error
+	}{
+		{"DecideAbort", recovery.DecideAbort},
+		{"BackOut", recovery.BackOut},
+		{"DisposeAbortReserve", recovery.DisposeAbortReserve},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if row.step == nil {
+				t.Fatal("recovery port has no member")
+			}
+			judge := func(port.Switch) (update.HandoffSelection, error) {
+				t.Fatal("refused abort step asked for a selection")
+				return update.HandoffSelection{}, nil
+			}
+			if err := row.step(ctx, subject, judge); err != want {
+				t.Fatalf("abort step returned %v, want %v", err, want)
+			}
+		})
+	}
+}
+
+func TestCommandUpdateAbortMembers(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	subject := port.Subject{ID: "absent_update", Generation: 1}
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		before := updateHoldTree(t, c)
+		var saved port.Recovery
+		updateHoldCheck(t, c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			saved = local.Recovery
+			t.Run("absent", func(t *testing.T) {
+				checkAbortRecoveryMembers(ctx, t, saved, subject, errUpdateReserveInvalid)
+			})
+			return nil
+		}))
+		t.Run("closed_callback", func(t *testing.T) {
+			checkAbortRecoveryMembers(ctx, t, saved, subject, errUpdateCommandUnavailable)
+		})
+		updateHoldUnchanged(t, c, before)
+		return nil
+	}))
+}
+
 func TestCommandUpdateDecideAbort(t *testing.T) {
 	f := newCommandSwitchTestFixture(t)
 	ctx := t.Context()
@@ -746,10 +794,11 @@ func TestCommandUpdateDecideAbort(t *testing.T) {
 	selection := evidence.selection(update.HandoffPreStaged, false, updateProgressObservation{})
 	updateHoldCheck(t, trust.WithUpdateSession(ctx, f.marker, f.hold, f.marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
 		return f.cell.WithCommandUpdate(ctx, f.hold, f.marker, session.HostSession, func(local port.Local) error {
-			if local.DecideAbort == nil {
+			recovery := local.Recovery
+			if recovery.DecideAbort == nil {
 				t.Fatal("command port has no abort decision member")
 			}
-			if err := local.DecideAbort(ctx, f.want.Subject, func(image port.Switch) (update.HandoffSelection, error) {
+			if err := recovery.DecideAbort(ctx, f.want.Subject, func(image port.Switch) (update.HandoffSelection, error) {
 				assertCommandSwitch(t, image, f.want, nil)
 				return selection, nil
 			}); err != nil {

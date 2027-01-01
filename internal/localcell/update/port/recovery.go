@@ -33,7 +33,7 @@ type Versions struct {
 }
 
 // Recovery provides the shared prefix reader, opening settlement, physical facts
-// and the forward and closing steps for a command and for a starting host.
+// and the forward, abort and closing steps for a command and for a starting host.
 type Recovery struct {
 	ReadPrefix func(context.Context) (Prefix, error)
 	// Normalize reads with a zero subject or performs one due normalization
@@ -65,4 +65,10 @@ type Recovery struct {
 	// four values may be passed again. The version lines may all be empty until
 	// the first issue of the ticket and may be filled together once.
 	UseTarget func(context.Context, Target) error
+	// Each abort step asks its judge to compare freshly settled facts with the
+	// already durable journal. The judge runs inside the step's scope and
+	// cannot call another port member.
+	DecideAbort         func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
+	BackOut             func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
+	DisposeAbortReserve func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error
 }

@@ -63,6 +63,9 @@ func (c *forwardRunCalls) local(f discardTestFixture) port.Local {
 		c.targets = append(c.targets, target)
 		return c.portCall(ctx, "UseTarget")
 	}
+	local.ReadTargetVersions = func(ctx context.Context) (port.Versions, error) {
+		return port.Versions(forwardRunLines), c.portCall(ctx, "ReadTargetVersions")
+	}
 	local.Forward = func(ctx context.Context, subject port.Subject, facts update.NextFacts, shortage port.Shortage,
 		judge func(port.Switch) (update.HandoffSelection, error)) (port.Forwarded, error) {
 		if subject != f.switchAt.Subject || shortage != (port.Shortage{}) {
@@ -139,16 +142,38 @@ func (c *forwardRunCalls) finish(f discardTestFixture, configure func(*port.Loca
 	c.t.Helper()
 	var result run.ForwardResult
 	var runErr error
-	marker, hold := commandUpdateTestHolds(c.t, f.cell)
-	updateHoldCheck(c.t, trust.WithUpdateSession(c.operation, marker, hold, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
-		local, wrapped := c.local(f), c.wrap(session)
+	updateHoldCheck(c.t, c.withSession(f, func(local port.Local, wrapped, session trust.UpdateSession) {
 		if configure != nil {
 			configure(&local, &wrapped, session)
 		}
 		result, runErr = run.FinishCommitted(c.operation, local, wrapped, forwardRunLines)
-		return nil
 	}))
 	return result, runErr
+}
+
+func (c *forwardRunCalls) reconcile(f discardTestFixture, configure func(*port.Local, *trust.UpdateSession, trust.UpdateSession)) (run.Reconciled, error) {
+	c.t.Helper()
+	var result run.Reconciled
+	var runErr error
+	sessionErr := c.withSession(f, func(local port.Local, wrapped, session trust.UpdateSession) {
+		if configure != nil {
+			configure(&local, &wrapped, session)
+		}
+		result, runErr = run.Reconcile(c.operation, local, wrapped)
+	})
+	if !errors.Is(sessionErr, runErr) {
+		updateHoldCheck(c.t, sessionErr)
+	}
+	return result, runErr
+}
+
+func (c *forwardRunCalls) withSession(f discardTestFixture, body func(port.Local, trust.UpdateSession, trust.UpdateSession)) error {
+	c.t.Helper()
+	marker, hold := commandUpdateTestHolds(c.t, f.cell)
+	return trust.WithUpdateSession(c.operation, marker, hold, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		body(c.local(f), c.wrap(session), session)
+		return nil
+	})
 }
 
 func (c *forwardRunCalls) wantTrace(want ...string) {
@@ -495,5 +520,209 @@ func TestFinishCommittedProjectsNamesAfterWorkEnded(t *testing.T) {
 		"ReadUpdateSelection", "UseTarget", "Revalidate", "Forward",
 		"Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Settle", "ProjectEntry",
 		"Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Settle", "ProjectBinding",
+		"Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Settle")
+}
+
+func TestReconcileChoosesAbortMember(t *testing.T) {
+	for _, row := range []struct {
+		name, image, member string
+		step                update.NextStep
+		selection           update.NextSelection
+		meaning             update.HandoffMeaning
+	}{
+		{"staged", "staged", "DecideAbort", update.NextRecordAbort, update.NextStaged, update.HandoffOwnStaged},
+		{"faulted", "faulted", "DecideAbort", update.NextRecordAbort, update.NextDiscarded, update.HandoffFaulted},
+		{"back_out", "faulted", "BackOut", update.NextEndRestricted, update.NextDiscarded, update.HandoffFaulted},
+		{"reserve", "faulted", "DisposeAbortReserve", update.NextDisposeReserve, update.NextDiscarded, update.HandoffFaulted},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newDiscardTestFixture(t, row.image)
+			if row.image == "staged" {
+				old := f.image
+				old.Generations = maps.Clone(old.Generations)
+				delete(old.Generations, f.switchAt.Target)
+				old.Revision--
+				saved, err := trust.HandoffCanonical(old)
+				updateHoldCheck(t, err)
+				f.switchAt.Before = saved
+			}
+			calls := forwardRunCalls{t: t, operation: t.Context()}
+			failure := errors.New("fixture abort step failed")
+			calls.take = func(port.Switch, func(port.Switch) (update.HandoffSelection, error)) (port.Forwarded, error) {
+				return port.Forwarded{Step: row.step}, nil
+			}
+			result, err := calls.reconcile(f, func(local *port.Local, _ *trust.UpdateSession, _ trust.UpdateSession) {
+				member := func(name string) func(context.Context, port.Subject, func(port.Switch) (update.HandoffSelection, error)) error {
+					return func(ctx context.Context, subject port.Subject, judge func(port.Switch) (update.HandoffSelection, error)) error {
+						updateHoldCheck(t, calls.portCall(ctx, name))
+						if subject != f.switchAt.Subject {
+							t.Fatal("the abort member received a different subject")
+						}
+						got, err := judge(f.switchAt)
+						updateHoldCheck(t, err)
+						if got.Meaning != row.meaning || got.Revision != f.image.Revision || got.Count != 16 {
+							t.Fatal("the abort judge did not return the exact settled image")
+						}
+						return failure
+					}
+				}
+				local.DecideAbort = member("DecideAbort")
+				local.BackOut = member("BackOut")
+				local.DisposeAbortReserve = member("DisposeAbortReserve")
+			})
+			if err != failure || result.Selection != row.selection || result.Forwarded.Step != row.step {
+				t.Fatalf("the run lost the abort member's error, selection or step: %v", err)
+			}
+			calls.wantTrace("Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Forward", row.member)
+		})
+	}
+}
+
+func TestReconcileReadsTargetVersions(t *testing.T) {
+	for _, name := range []string{"measured", "measurement_error"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDiscardTestFixture(t, "activated")
+			calls := forwardRunCalls{t: t, operation: t.Context()}
+			want := port.Target{Control: forwardRunControl(), PostgreSQL: forwardRunLines.PostgreSQL,
+				Server: forwardRunLines.Server, Worker: forwardRunLines.Worker}
+			if name == "measurement_error" {
+				calls.failAt, calls.failure = "ReadTargetVersions", errors.New("fixture version measurement failed")
+				want = port.Target{Control: forwardRunControl()}
+			}
+			calls.take = func(port.Switch, func(port.Switch) (update.HandoffSelection, error)) (port.Forwarded, error) {
+				if len(calls.facts) == 1 {
+					return port.Forwarded{Step: update.NextAppendCommit, Changed: true}, nil
+				}
+				return port.Forwarded{Step: update.NextHold}, nil
+			}
+			result, err := calls.reconcile(f, nil)
+			if err != nil {
+				t.Fatalf("target reading stopped reconciliation: %v", err)
+			}
+			if result.Target != calls.failure || result.Selection != update.NextCommit || result.Forwarded.Step != update.NextHold {
+				t.Fatal("the run lost the target error or failed to continue the commit")
+			}
+			if !slices.Equal(calls.targets, []port.Target{want}) {
+				t.Fatal("UseTarget did not receive the digest and the version lines exactly once")
+			}
+			calls.wantTrace("Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "ObserveNames",
+				"ReadUpdateSelection", "ReadTargetVersions", "UseTarget", "Revalidate", "Forward",
+				"Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Forward")
+		})
+	}
+}
+
+func TestReconcileClosedNames(t *testing.T) {
+	for _, name := range []string{"lagging", "later_revision"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDiscardTestFixture(t, "activated")
+			subject := port.Subject{ID: f.switchAt.Subject.ID}
+			f.switchAt.Subject, f.switchAt.Count, f.switchAt.Later = subject, 18, true
+			opening := port.Opening{Subject: subject, Closed: true,
+				Mark: update.NextAbsent, Prefix: update.NextExact, Fence: update.NextFenceAbsent}
+			_, source := commandSwitchTestGeneration(t, f.cell.cfg.Root, f.switchAt.Source)
+			updateHoldCheck(t, os.Symlink(source.EntryText(f.switchAt.Source), f.cell.path("witself-service-host")))
+			if name == "later_revision" {
+				f.image.Revision++
+				raw, err := trust.HandoffCanonical(f.image)
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(f.journalPath(), []byte(raw), 0o600))
+			}
+			calls := forwardRunCalls{t: t, operation: t.Context()}
+			result, err := calls.reconcile(f, func(local *port.Local, wrapped *trust.UpdateSession, session trust.UpdateSession) {
+				local.Normalize = func(ctx context.Context, got port.Subject) (port.Opening, error) {
+					if got != (port.Subject{}) && got != subject {
+						t.Fatal("Normalize received a different closed subject")
+					}
+					return opening, calls.portCall(ctx, "Normalize")
+				}
+				local.ReadSwitch = func(ctx context.Context, got port.Subject) (port.Switch, error) {
+					if got != subject {
+						t.Fatal("ReadSwitch did not receive the closed subject")
+					}
+					return f.switchAt, calls.portCall(ctx, "ReadSwitch")
+				}
+				steps := []update.NextStep{update.NextWriteEntry, update.NextWriteBinding, update.NextDone}
+				local.Settle = func(ctx context.Context, got port.Subject, facts update.NextFacts) (port.Settlement, error) {
+					updateHoldCheck(t, calls.portCall(ctx, "Settle"))
+					if got != subject || facts.Selection != update.NextCommit || len(steps) == 0 {
+						t.Fatal("Settle did not receive the closed subject and committed selection in its round")
+					}
+					step := steps[0]
+					steps = steps[1:]
+					return port.Settlement{Step: step}, nil
+				}
+				project := func(name string, write func(trust.HandoffJournal, string, string, update.ProjectionSide, ...update.HostMember) error) func(trust.HandoffJournal, string, string, update.ProjectionSide, ...update.HostMember) error {
+					return func(j trust.HandoffJournal, source, target string, side update.ProjectionSide, member ...update.HostMember) error {
+						updateHoldCheck(t, calls.call(name))
+						if !reflect.DeepEqual(j, f.image) || source != f.switchAt.Source || target != f.switchAt.Target ||
+							side != update.ProjectionTarget || !slices.Equal(member, []update.HostMember{f.switchAt.Member}) {
+							t.Fatalf("%s did not receive the settled journal, generations, side and signed member", name)
+						}
+						return write(j, source, target, side, member...)
+					}
+				}
+				wrapped.ProjectEntry = project("ProjectEntry", session.ProjectEntry)
+				wrapped.ProjectBinding = project("ProjectBinding", session.ProjectBinding)
+			})
+			if err != nil {
+				t.Fatalf("the closed update refused: %v", err)
+			}
+			if name == "later_revision" {
+				if result.Selection != update.NextOtherSelection || result.NamesMoved {
+					t.Fatal("the later activation did not keep ownership of the names")
+				}
+				calls.wantTrace("Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch")
+				return
+			}
+			if result.Settlement.Step != update.NextDone || !result.NamesMoved || result.Selection != update.NextCommit {
+				t.Fatal("the closed update did not report its corrected names")
+			}
+			calls.wantTrace("Normalize", "Normalize",
+				"Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Settle", "ProjectEntry",
+				"Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Settle", "ProjectBinding",
+				"Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Settle")
+		})
+	}
+}
+
+func TestReconcileUsesOperationAfterWorkEnded(t *testing.T) {
+	f := newDiscardTestFixture(t, "faulted")
+	operation := context.WithoutCancel(t.Context())
+	work, cancelWork := context.WithCancel(operation)
+	cancelWork()
+	if !errors.Is(work.Err(), context.Canceled) {
+		t.Fatal("the fixture work is still live")
+	}
+	calls := forwardRunCalls{t: t, operation: operation}
+	steps := []update.NextStep{update.NextRecordAbort, update.NextEndRestricted, update.NextDisposeReserve, update.NextRemoveFence}
+	calls.take = func(port.Switch, func(port.Switch) (update.HandoffSelection, error)) (port.Forwarded, error) {
+		if len(calls.facts) > len(steps) {
+			t.Fatal("the run continued past the closing step")
+		}
+		return port.Forwarded{Step: steps[len(calls.facts)-1]}, nil
+	}
+	result, err := calls.reconcile(f, func(local *port.Local, _ *trust.UpdateSession, _ trust.UpdateSession) {
+		abort := func(name string) func(context.Context, port.Subject, func(port.Switch) (update.HandoffSelection, error)) error {
+			return func(ctx context.Context, _ port.Subject, _ func(port.Switch) (update.HandoffSelection, error)) error {
+				return calls.portCall(ctx, name)
+			}
+		}
+		local.DecideAbort = abort("DecideAbort")
+		local.BackOut = abort("BackOut")
+		local.DisposeAbortReserve = abort("DisposeAbortReserve")
+		local.Settle = func(ctx context.Context, _ port.Subject, _ update.NextFacts) (port.Settlement, error) {
+			return port.Settlement{Step: update.NextRemoveFence, Closed: true}, calls.portCall(ctx, "Settle")
+		}
+	})
+	updateHoldCheck(t, err)
+	if !result.Settlement.Closed {
+		t.Fatal("the abort did not close after its work ended")
+	}
+	calls.wantTrace(
+		"Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Forward", "DecideAbort",
+		"Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Forward", "BackOut",
+		"Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Forward", "DisposeAbortReserve",
+		"Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Forward",
 		"Observe", "SettleHandoff", "ReadSwitch", "ObserveNames", "Revalidate", "Settle")
 }

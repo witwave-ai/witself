@@ -2985,6 +2985,7 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 		roots     [][]string
 	}{
 		{"decision", "./update", storeForbidden, [][]string{{"nextAbort", "NextRecordAbort", "NextSettleRemainder"}, {"nextSettlement", "nextAbort", "NextDisposeReserve"}}},
+		{"run", "./update/run", storeForbidden, [][]string{{"reconcile", "DecideAbort", "BackOut", "DisposeAbortReserve"}}},
 		{"store", ".", storeForbidden, [][]string{
 			{"decideCommandAbort", "withCommandAbortStep", "decideUpdateAbort"},
 			{"backOutCommandAbort", "withCommandAbortStep", "backOutUpdate"},
@@ -3020,6 +3021,27 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 			}
 		})
 	}
+	t.Run("reconcile_with_staging", func(t *testing.T) {
+		const dir, file = "./update/run", "reconcile.go"
+		const root = "func reconcile(ctx context.Context, calls reconcileCalls) (Reconciled, error) {"
+		data, err := os.ReadFile(filepath.Join(dir, file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := strings.ReplaceAll(string(data), "\r\n", "\n")
+		if strings.Count(source, root) != 1 {
+			t.Fatal("reversal must match the reconcile declaration")
+		}
+		mutant := strings.Replace(source, "import (", "import (\n\t\"github.com/witwave-ai/witself/internal/localcell/trust\"", 1)
+		mutant = strings.Replace(mutant, root, root+"\n\t_, _ = (trust.UpdateSession{}).PublishStage(trust.UpdateObservation{}, trust.HandoffAnchor{}, nil)", 1)
+		for _, ending := range []string{"\n", "\r\n"} {
+			index := indexUpdateAbortSources(updateAbortTypedSources(t, dir, referencesEnding(map[string]string{file: mutant}, ending)))
+			_, effects := index.reachable("reconcile", storeForbidden)
+			if !slices.Equal(effects, []string{"PublishStage"}) {
+				t.Fatalf("reconcile with line ending %q reached %v, want only PublishStage", ending, effects)
+			}
+		}
+	})
 	const effect = "settleUpdateStageOpener"
 	sources := admissionReadSources(t)
 	for _, row := range []struct {

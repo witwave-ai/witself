@@ -628,10 +628,14 @@ func updateNextReferences(path string, file *ast.File, names map[string]bool) ma
 		return nil
 	}
 	sibling := filepath.ToSlash(filepath.Dir(path)) == updateNextPackage
+	return updateNamedReferences(file, names, updateNextImport, sibling)
+}
+
+func updateNamedReferences(file *ast.File, names map[string]bool, importedPackage string, sibling bool) map[*ast.Ident]bool {
 	qualifiers := map[string]bool{}
 	for _, imported := range file.Imports {
-		if path, _ := strconv.Unquote(imported.Path.Value); path == updateNextImport {
-			qualifier := "update"
+		if path, _ := strconv.Unquote(imported.Path.Value); path == importedPackage {
+			qualifier := filepath.Base(importedPackage)
 			if imported.Name != nil {
 				qualifier = imported.Name.Name
 			}
@@ -729,8 +733,12 @@ func updateStatusNameReference(path, owner, name string) bool {
 func updateDiscardRunReference(path, owner, name string) bool {
 	switch {
 	case path == updateRunForwardLinux && owner == "FinishCommitted":
+		return name == "UpdateSession"
+	case path == updateRunForwardLinux && owner == "commandForwardCalls":
 		return slices.Contains([]string{"UpdateSession", "UpdateHandoffSettlement", "SettledHandoff", "ObserveNames",
 			"ReadUpdateSelection", "ProjectEntry", "ProjectBinding", "Selection", "NextFacts", "NextOtherSelection", "NextCommit", "NextExact", "NextCommand"}, name)
+	case path == updateRunReconcileLinux && owner == "Reconcile":
+		return name == "UpdateSession"
 	case path == updateRunFinishFile && owner == "Finish":
 		return slices.Contains([]string{"UpdateSession", "LookIdleNames", "ReadUpdateSelection", "NextOperation", "NextClosedAbort", "NextClosedForward"}, name)
 	case path == updateRunResultFile && owner == "finalReadings":
@@ -850,6 +858,15 @@ func updateNextForwardReference(path, owner, name string) bool {
 	case path == updateRunForwardFile && owner == "forward":
 		return slices.Contains([]string{"NextOpen", "NextReleaseReserve", "NextCommit", "NextDisposeReserve", "NextPublishForwardTerminal",
 			"NextRemoveFence", "NextWriteEntry", "NextWriteBinding"}, name)
+	case path == updateRunReconcileFile && owner == "Reconciled":
+		return name == "NextSelection"
+	case path == updateRunReconcileFile && owner == "reconcileCalls":
+		return name == "NextFacts"
+	case path == updateRunReconcileFile && owner == "reconcile":
+		return slices.Contains([]string{"NextFacts", "NextVersion", "NextExact", "NextOtherSelection", "NextOriginal", "NextResult",
+			"NextUntouched", "NextPrestaged", "NextStaged", "NextDiscarded", "NextRecordAbort", "NextEndRestricted", "NextEndPrivatePG",
+			"NextPublishDisposal", "NextRemoveCandidate", "NextSyncDisposal", "NextCompleteDisposal", "NextSettleRemainder",
+			"NextDisposeReserve", "NextWriteEntry", "NextWriteBinding", "NextPublishAbortTerminal", "NextRemoveFence"}, name)
 	default:
 		return false
 	}
@@ -1005,11 +1022,11 @@ func TestUpdateDiscardRunReferenceRows(t *testing.T) {
 	for _, name := range []string{"UpdateSession", "UpdateHandoffSettlement", "SettledHandoff", "ObserveNames",
 		"ReadUpdateSelection", "ProjectEntry", "ProjectBinding", "Selection", "NextFacts", "NextOtherSelection", "NextCommit", "NextExact", "NextCommand"} {
 		t.Run("forward_"+name, func(t *testing.T) {
-			if !updateDiscardRunReference(updateRunForwardLinux, "FinishCommitted", name) {
-				t.Fatalf("FinishCommitted cannot use %s", name)
+			if !updateDiscardRunReference(updateRunForwardLinux, "commandForwardCalls", name) {
+				t.Fatalf("commandForwardCalls cannot use %s", name)
 			}
 			if updateDiscardRunReference(updateRunForwardLinux, "otherFunction", name) ||
-				updateDiscardRunReference(updateDiscardRunFile, "FinishCommitted", name) {
+				updateDiscardRunReference(updateDiscardRunFile, "commandForwardCalls", name) {
 				t.Fatalf("%s is admitted for a foreign owner or file", name)
 			}
 		})
@@ -1036,6 +1053,12 @@ func TestUpdateDiscardRunReferenceRows(t *testing.T) {
 		{updateDiscardRunFile, "settleDiscardHandoff", "SettleHandoff", true},
 		{updateDiscardRunFile, "settleDiscardHandoff", "SettledHandoff", true},
 		{updateDiscardRunFile, "switchHandoff", "DecodeSavedHandoff", true},
+		{updateRunForwardLinux, "FinishCommitted", "UpdateSession", true},
+		{updateRunForwardLinux, "FinishCommitted", "ObserveNames", false},
+		{updateRunReconcileLinux, "Reconcile", "UpdateSession", true},
+		{updateRunReconcileLinux, "Reconcile", "ObserveNames", false},
+		{updateRunReconcileLinux, "otherFunction", "UpdateSession", false},
+		{updateRunReconcileFile, "Reconcile", "UpdateSession", false},
 		{updateDiscardRunFile, "Discard", "NextUpdateStep", false},
 		{updateDiscardRunFile, "ReadDiscarded", "FaultBound", false},
 		{updateStageRunFile, "Discard", "FaultBound", false},
@@ -1209,6 +1232,13 @@ func TestUpdateForwardNextReferenceFixtures(t *testing.T) {
 		{updateRunForwardFile, "forward", "NextUpdateStep", false},
 		{updateRunForwardFile, "otherFunction", "NextReleaseReserve", false},
 		{updateRunSettleFile, "forward", "NextReleaseReserve", false},
+		{updateRunReconcileFile, "Reconciled", "NextSelection", true},
+		{updateRunReconcileFile, "reconcileCalls", "NextFacts", true},
+		{updateRunReconcileFile, "reconcile", "NextRecordAbort", true},
+		{updateRunReconcileFile, "reconcile", "NextDisposeReserve", true},
+		{updateRunReconcileFile, "reconcile", "NextUpdateStep", false},
+		{updateRunReconcileFile, "otherFunction", "NextRecordAbort", false},
+		{updateRunForwardFile, "reconcile", "NextRecordAbort", false},
 	} {
 		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextForwardReference(row.path, row.owner, row.name); got != row.allowed {
@@ -1703,7 +1733,9 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != updateStatusFile || owner != "(*Cell).ReadUpdateStatus" || !isFunction || id != function.Name) &&
 							(path != updateStatusInstallFile || owner != "UpdateStatus")
 					case "DecideAbort", "BackOut", "DisposeAbortReserve":
-						referenced = !abortPortEntries[id] && (path != updateCommandPortLocal || owner != "Local")
+						referenced = !abortPortEntries[id] && (path != updateRecoveryPortFile || owner != "Recovery") &&
+							(path != updateRunReconcileFile || owner != "reconcile" && owner != "reconcileCalls") &&
+							(path != updateRunReconcileLinux || owner != "Reconcile")
 					case updateStartingEntryName:
 						referenced = path != updateStartingFile || owner != "(*Cell).WithStartingUpdate" || !isFunction || id != function.Name
 					case "WithUpdateOperation":
@@ -2400,6 +2432,8 @@ func TestUpdateInputProductionReferenceRows(t *testing.T) {
 func checkUpdateSelectionReferences(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
 	const session = "internal/localcell/trust/update_session_linux.go"
 	const bridge = "internal/localcell/trust/handoff_bridge.go"
+	runSibling := filepath.ToSlash(filepath.Dir(path))+"/" == updateRunPath
+	reconcileRefs := updateNamedReferences(file, map[string]bool{"Reconcile": true, "reconcile": true}, updateRunPackage, runSibling)
 	for _, declaration := range file.Decls {
 		referencesDeclarations(declaration, func(owner string, node ast.Node) {
 			if path == updateSelectionFile {
@@ -2425,6 +2459,11 @@ func checkUpdateSelectionReferences(report func(string, ...any), fset *token.Fil
 				switch id.Name {
 				case "FinishCommitted":
 					forbidden = path != updateRunForwardLinux || owner != id.Name || !definition
+				case "Reconcile":
+					forbidden = reconcileRefs[id] && (path != updateRunReconcileLinux || owner != id.Name || !definition)
+				case "reconcile":
+					forbidden = reconcileRefs[id] && (path != updateRunReconcileFile || !definition) &&
+						(path != updateRunReconcileLinux || owner != "Reconcile")
 				case "ReadUpdateSelection":
 					forbidden = !wiring[id] && (path != session || owner != "UpdateSession") &&
 						(path != updateStageCandidateFile || owner != "StageCandidate") &&
@@ -2484,6 +2523,12 @@ func TestUpdateSelectionProductionReferenceRows(t *testing.T) {
 		{"shipped_forward_caller", "cmd/witself/selection.go",
 			"package main; func command() { _ = run.FinishCommitted }",
 			"production reference to FinishCommitted in command"},
+		{"shipped_reconcile_caller", "cmd/witself/selection.go",
+			"package main; import updateRun \"" + updateRunPackage + "\"; func command() { _ = updateRun.Reconcile }",
+			"production reference to Reconcile in command"},
+		{"shipped_reconcile_sibling", updateRunForwardLinux,
+			"package run; func command() { _ = reconcile }",
+			"production reference to reconcile in command"},
 		{"host_method_value", "internal/localcell/trust/update_host_linux.go",
 			"//go:build plan9\n\npackage trust; func withUpdateHost(s *updateSession) { _ = s.readUpdateSelection }",
 			"production reference to readUpdateSelection in withUpdateHost"},
@@ -3680,6 +3725,9 @@ const (
 	updateRunForwardTest    = updateRunPath + "forward_test.go"
 	updateRunForwardLinux   = updateRunPath + "forward_linux.go"
 	updateForwardWiringTest = "internal/localcell/update_forward_run_linux_test.go"
+	updateRunReconcileFile  = updateRunPath + "reconcile.go"
+	updateRunReconcileLinux = updateRunPath + "reconcile_linux.go"
+	updateRunReconcileTest  = updateRunPath + "reconcile_test.go"
 	updateDiscardRunFile    = updateRunPath + "discard_linux.go"
 	updateDiscardRunTest    = updateRunPath + "discard_linux_test.go"
 	updateRunResultFile     = updateRunPath + "result.go"
@@ -3751,7 +3799,8 @@ func updateCommandPortDeclaration(path, owner string, node ast.Node) map[*ast.Id
 }
 
 func updateCommandAbortEntries(path, owner string, node ast.Node) map[*ast.Ident]bool {
-	if path != updateCommandFile || owner != "(*Cell).WithCommandUpdate" {
+	if (path != updateCommandFile || owner != "(*Cell).WithCommandUpdate") &&
+		(path != updateStartingFile || owner != "(*Cell).WithStartingUpdate") {
 		return nil
 	}
 	methods := map[string]string{
@@ -3762,7 +3811,7 @@ func updateCommandAbortEntries(path, owner string, node ast.Node) map[*ast.Ident
 	allowed := make(map[*ast.Ident]bool, len(methods))
 	ast.Inspect(node, func(node ast.Node) bool {
 		literal, ok := node.(*ast.CompositeLit)
-		if !ok || types.ExprString(literal.Type) != "port.Local" {
+		if !ok || types.ExprString(literal.Type) != "port.Recovery" {
 			return true
 		}
 		for _, element := range literal.Elts {
@@ -3770,8 +3819,11 @@ func updateCommandAbortEntries(path, owner string, node ast.Node) map[*ast.Ident
 			if !ok {
 				continue
 			}
-			if name, ok := field.Key.(*ast.Ident); ok && methods[name.Name] == types.ExprString(field.Value) {
+			name, named := field.Key.(*ast.Ident)
+			method, selected := field.Value.(*ast.SelectorExpr)
+			if named && selected && methods[name.Name] == types.ExprString(method) {
 				allowed[name] = true
+				allowed[method.Sel] = true
 			}
 		}
 		return false
@@ -3791,6 +3843,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateNormalizeFile || path == updateNormalizeTest ||
 		path == updateRunSettleFile || path == updateRunSettleTest ||
 		path == updateRunForwardFile || path == updateRunForwardTest || path == updateRunForwardLinux || path == updateForwardWiringTest ||
+		path == updateRunReconcileFile || path == updateRunReconcileLinux || path == updateRunReconcileTest ||
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
 		path == updateRunQuiesceFile || path == updateRunQuiesceTest ||
@@ -3974,6 +4027,10 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"run_forward_port_import", updateRunForwardFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_forward_test_port_import", updateRunForwardTest, "import \"" + updateCommandPort + "\"", ""},
 		{"run_forward_linux_port_import", updateRunForwardLinux, "import \"" + updateCommandPort + "\"", ""},
+		{"run_reconcile_port_import", updateRunReconcileFile, "import \"" + updateCommandPort + "\"", ""},
+		{"run_reconcile_linux_port_import", updateRunReconcileLinux, "import \"" + updateCommandPort + "\"", ""},
+		{"run_reconcile_test_port_import", updateRunReconcileTest, "import \"" + updateCommandPort + "\"", ""},
+		{"run_reconcile_renamed_port_import", updateRunReconcileLinux, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"forward_wiring_test_port_import", updateForwardWiringTest, "import \"" + updateCommandPort + "\"", ""},
 		{"forward_wiring_renamed_port_import", updateForwardWiringTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"forward_wiring_test_run_import", updateForwardWiringTest, "import \"" + updateRunPackage + "\"", ""},

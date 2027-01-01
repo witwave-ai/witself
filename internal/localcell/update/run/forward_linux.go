@@ -18,12 +18,20 @@ type ProgramLines struct{ PostgreSQL, Server, Worker string }
 // WithCommandUpdate. Open the session with operation so its checks still work
 // when the command's work ends after the commit. The caller owns the holds.
 func FinishCommitted(operation context.Context, local port.Local, session trust.UpdateSession, lines ProgramLines) (ForwardResult, error) {
+	var targetErr error
+	calls, _ := commandForwardCalls(local, session, func(context.Context) (ProgramLines, error) { return lines, nil }, &targetErr)
+	result, err := forward(operation, calls)
+	result.Target = targetErr
+	return result, err
+}
+
+func commandForwardCalls(local port.Local, session trust.UpdateSession, readLines func(context.Context) (ProgramLines, error),
+	targetErr *error) (forwardCalls, func(context.Context, port.Subject) (update.NextFacts, error)) {
 	var observed trust.UpdateObservation
 	var settled trust.UpdateHandoffSettlement
 	var journal trust.HandoffJournal
 	var seen port.Switch
 	var source trust.HandoffHostMember
-	var targetErr error
 	errSettlement := errors.New("update forward handoff is unsettled")
 	readTarget := func(ctx context.Context) error {
 		selected, err := session.ReadUpdateSelection(observed)
@@ -34,9 +42,17 @@ func FinishCommitted(operation context.Context, local port.Local, session trust.
 		if selected.Generation.Name != seen.Target || control == "" {
 			return errors.New("update forward target is unproved")
 		}
-		return local.UseTarget(ctx, port.Target{Control: control, PostgreSQL: lines.PostgreSQL, Server: lines.Server, Worker: lines.Worker})
+		lines, linesErr := readLines(ctx)
+		if linesErr != nil {
+			lines = ProgramLines{}
+		}
+		bindErr := local.UseTarget(ctx, port.Target{Control: control, PostgreSQL: lines.PostgreSQL, Server: lines.Server, Worker: lines.Worker})
+		if linesErr != nil {
+			return linesErr
+		}
+		return bindErr
 	}
-	observe := func(ctx context.Context) (facts update.NextFacts, err error) {
+	observe := func(ctx context.Context, subject port.Subject) (facts update.NextFacts, err error) {
 		if observed, err = session.Observe(); err != nil {
 			return facts, err
 		}
@@ -44,9 +60,9 @@ func FinishCommitted(operation context.Context, local port.Local, session trust.
 			return facts, err
 		}
 		if source.Generation == "" {
-			seen, source, err = readDiscardSwitch(ctx, local, port.Subject{}, observed)
+			seen, source, err = readDiscardSwitch(ctx, local, subject, observed)
 		} else {
-			seen, err = local.ReadSwitch(ctx, port.Subject{})
+			seen, err = local.ReadSwitch(ctx, subject)
 		}
 		if err != nil {
 			return facts, err
@@ -57,6 +73,9 @@ func FinishCommitted(operation context.Context, local port.Local, session trust.
 		}
 		selection, reason := bridge.Selection(plan, observed, evidence, settled)
 		facts.Selection = selection
+		if subject != (port.Subject{}) && selection == update.NextOtherSelection {
+			return facts, nil
+		}
 		if selection != update.NextOtherSelection {
 			if reason != "" {
 				return facts, errSettlement
@@ -65,8 +84,8 @@ func FinishCommitted(operation context.Context, local port.Local, session trust.
 				return facts, err
 			}
 		}
-		if selection == update.NextCommit && readTarget != nil {
-			targetErr = readTarget(ctx)
+		if subject == (port.Subject{}) && selection == update.NextCommit && readTarget != nil {
+			*targetErr = readTarget(ctx)
 			readTarget = nil
 		}
 		if err := session.Revalidate(journal); err != nil {
@@ -86,10 +105,13 @@ func FinishCommitted(operation context.Context, local port.Local, session trust.
 		}
 		return compared.Projection(), nil
 	}
-	result, err := forward(operation, forwardCalls{
+	return forwardCalls{
 		Normalize: local.Normalize, Forward: local.Forward, Judge: judge,
 		settleCalls: settleCalls{
-			Settle: local.Settle, Observe: observe,
+			Settle: local.Settle,
+			Observe: func(ctx context.Context) (update.NextFacts, error) {
+				return observe(ctx, port.Subject{})
+			},
 			Entry: func(_ context.Context, side update.ProjectionSide) error {
 				return session.ProjectEntry(journal, seen.Source, seen.Target, side, seen.Member)
 			},
@@ -97,9 +119,7 @@ func FinishCommitted(operation context.Context, local port.Local, session trust.
 				return session.ProjectBinding(journal, seen.Source, seen.Target, side, seen.Member)
 			},
 		},
-	})
-	result.Target = targetErr
-	return result, err
+	}, observe
 }
 
 // The inventory path is the PostgreSQL program layout in hostentry/mapping.go.
