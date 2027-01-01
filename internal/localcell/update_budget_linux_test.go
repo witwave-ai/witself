@@ -729,6 +729,10 @@ func TestApproveUpdateBudgetHeldObservation(t *testing.T) {
 		if !ok {
 			t.Fatal("fixture witness invalid")
 		}
+		foreign := witness
+		if barrier.Method == updateBarrierCensus {
+			witness = barrier.Observer // The process that took the census prepares the update.
+		}
 		prep := updatePreparation{
 			Initial: updateRetainedReference{Scope: scope.store.scope, Counter: 2}, Owner: owner,
 			OperationID: updateCopyEstimateOperation, StopEpoch: 7, Witness: witness, Barrier: barrier,
@@ -774,6 +778,14 @@ func TestApproveUpdateBudgetHeldObservation(t *testing.T) {
 			got, reason, err := scope.approveUpdateBudget(work, coldAdmissionInstallation, pair, rejected, measure)
 			if err != nil || reason != want || got.plan.ReservedBytes != 0 {
 				t.Fatalf("refusal = %s, %v, want %s without a layout", reason, err, want)
+			}
+		}
+		if barrier.Method == updateBarrierCensus {
+			other := input
+			other.Witness = foreign
+			got, reason, err := scope.approveUpdateBudget(work, coldAdmissionInstallation, pair, other, measure)
+			if err != errUpdateColdChanged || reason != update.BudgetUnknown || got.plan.ReservedBytes != 0 || calls != 1 {
+				t.Fatalf("a plan of another process than the census observer was approved: %s, %v", reason, err)
 			}
 		}
 		stage.trust = updatePlanJournalMaxBytes + 1
