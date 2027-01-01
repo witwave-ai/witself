@@ -154,6 +154,11 @@ func LandedProgress(ticket string) (kind string, body []byte, err error) {
 	return encodeProgressEvidence(18, landingProgressEvidence{Version: 1, Ticket: ticket})
 }
 
+// CopyProgress returns the canonical proof body for the finished copy and stage.
+func CopyProgress(witness string) (kind string, body []byte, err error) {
+	return encodeProgressEvidence(10, copyProgressEvidence{Version: 1, Witness: witness})
+}
+
 func encodeProgressEvidence(number int, evidence any) (string, []byte, error) {
 	kind := ProgressEvidenceKind(number)
 	body, err := json.Marshal(evidence)

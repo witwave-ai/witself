@@ -241,6 +241,9 @@ func TestStartingUpdateFirstEffectChecks(t *testing.T) {
 		{"copyCommandCold", func(t *testing.T) error {
 			return scope.copyCommandCold(t.Context())
 		}},
+		{"finishCommandCopy", func(t *testing.T) error {
+			return scope.finishCommandCopy(t.Context(), "")
+		}},
 		{"writeCommandStageClaim", func(t *testing.T) error {
 			return scope.writeCommandStageClaim(t.Context(), update.StageClaim{})
 		}},

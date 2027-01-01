@@ -92,6 +92,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:copyStartProbe:(*updateCommandScope).startCommandCopy"}},
 	{"command_cold_copy_escape", [][4]string{{"process_linux.go", "append", "", "\nvar coldCopyProbe = (*updateCommandScope).copyCommandCold\n"}},
 		[]string{"ref:process_linux.go:coldCopyProbe:(*updateCommandScope).copyCommandCold"}},
+	{"command_copy_progress_escape", [][4]string{{"update_copy_port_linux.go", "append", "", "\nvar copyProgressProbe = update.CopyProgress\n"}},
+		[]string{"ref:update_copy_port_linux.go:copyProgressProbe:" + updateNextImport + ".CopyProgress"}},
 	{"command_cold_unit_reader_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandUnitProbe = (*systemdUserAdapter).ownedUnit\n"}},
 		[]string{"ref:process_linux.go:commandUnitProbe:(*systemdUserAdapter).ownedUnit"}},
 	{"budget_extra_owner", [][4]string{{"update_budget_linux.go", "append", "", "\nvar budgetExtraOwner = measureUpdateCopy\n"}},
@@ -966,6 +968,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const migrationEvidence = "internal/localcell/update/migration.go"
 	const progressEvidence = "internal/localcell/update/progress_evidence.go"
 	const progressEvent = "internal/localcell/update_event_linux.go"
+	const copyPort = "internal/localcell/update_copy_port_linux.go"
 	const reserve = "internal/localcell/update_reserve_linux.go"
 	const identifier = "internal/localcell/update/identifier.go"
 	const discard = "internal/localcell/update/discard.go"
@@ -1096,10 +1099,11 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != markReader || owner != "(*Cell).readUpdateMark") &&
 							(path != recoverySource || owner != "(*updateDisposalSession).observeUpdateRecoveryTicket") &&
 							(path != "internal/localcell/update_ticket_linux.go" || owner != "(updateStore).prepareUpdateMoveTicketAt")
-					case "CommitProgress", "LandedProgress":
+					case "CommitProgress", "LandedProgress", "CopyProgress":
 						declaration := path == progressEvidence && owner == id.Name && isFunction && function.Recv == nil && id == function.Name
 						consumer := path == progressEvent && (id.Name == "CommitProgress" && owner == "(updateStore).continueUpdateProgress" ||
-							id.Name == "LandedProgress" && owner == "(updateStore).readUpdateEventLanding")
+							id.Name == "LandedProgress" && owner == "(updateStore).readUpdateEventLanding") ||
+							path == copyPort && owner == "(*updateCommandScope).finishCommandCopy" && id.Name == "CopyProgress"
 						referenced = !declaration && !consumer
 					case "AdmitServiceRegistration":
 						declaration := path == startGuard && owner == "(*Cell).AdmitServiceRegistration" && isFunction && id == function.Name
@@ -1173,7 +1177,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "UpdateSwitchUnproved", "UpdateSwitchReplaced":
 						referenced = (path != publicationEvidence || owner != id.Name) &&
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication") &&
-							(path != updateStageFile || owner != "(*updateSession).publishStage")
+							(path != updateStageFile || owner != "(*updateSession).publishStage") &&
+							(path != updateStageCandidateFile || owner != "finishStage" || id.Name != "UpdateSwitchReplaced")
 					case "UpdateSwitchNotReplaced":
 						referenced = (path != publicationEvidence || owner != id.Name) &&
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication" &&
@@ -1363,7 +1368,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "InstallationHold":
 						referenced = path != record && id != retainedHoldType
 					case "UpdateSession":
-						referenced = (path != session || owner != "WithUpdateSession" && owner != "UpdateSession") && !updateStageRunReference(path, owner, id.Name)
+						referenced = (path != session || owner != "WithUpdateSession" && owner != "UpdateSession") &&
+							!updateStageRunReference(path, owner, id.Name) && (path != updateStageCandidateFile || owner != "StageCandidate")
 					case "readUpdateTrust":
 						referenced = (path != switchStep || owner != "(*updateSession).issueSwitchObservation") && (path != host || owner != "withUpdateHost") &&
 							(path != updateSweepFile || owner != "(*updateSession).generationCapacity")
@@ -1807,7 +1813,8 @@ func checkUpdateSelectionReferences(report func(string, ...any), fset *token.Fil
 				var forbidden bool
 				switch id.Name {
 				case "ReadUpdateSelection":
-					forbidden = !wiring[id] && (path != session || owner != "UpdateSession")
+					forbidden = !wiring[id] && (path != session || owner != "UpdateSession") &&
+						(path != updateStageCandidateFile || owner != "StageCandidate")
 				case "UpdateSelectionInput":
 					forbidden = !selectionRead && !selectionCollect && (path != session || owner != "UpdateSession") &&
 						(path != updateSelectionFile || owner != id.Name)
@@ -1956,7 +1963,7 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 	case "StageUpdate", "PublishStage":
 		return (path != session || owner != "UpdateSession" && owner != "WithUpdateSession") && !updateStageRunReference(path, owner, name)
 	case "MeasureUpdateStage":
-		return true
+		return path != updateStageCandidateFile || owner != "StageCandidate"
 	case "measureUpdateStage":
 		return path != updateStageFile || owner != stageMeasurementOwner || !definition
 	case "measureStageCensus":
@@ -1967,7 +1974,8 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 		return path != updateStageFile || owner != "measureUpdateStageTree" && owner != "(*updateSession).writeStageMetadata" && (owner != name || !definition)
 	case "UpdateStageMeasurementRequest", "UpdateStageMeasurement":
 		return (path != session || owner != "UpdateSession") &&
-			(path != updateStageFile || owner != name && owner != stageMeasurementOwner && owner != stageCensusMeasurementOwner)
+			(path != updateStageFile || owner != name && owner != stageMeasurementOwner && owner != stageCensusMeasurementOwner) &&
+			(path != updateStageCandidateFile || owner != "StageCandidate" || name != "UpdateStageMeasurementRequest")
 	case "UpdateStageRequest":
 		return (path != session || owner != "UpdateSession") && path != updateStageFile && !updateStageRunReference(path, owner, name)
 	case "stageUpdate":
@@ -1985,7 +1993,8 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 		return (path != updateStageFile || owner != stageCensusMeasurementOwner) &&
 			(path != idleNames || owner != "(idleServiceBinding).stageRevisions" || !definition)
 	case "CheckRoom":
-		return path != updateStageFile || owner != "UpdateStageRequest" && owner != "(*updateSession).stageUpdate"
+		return (path != updateStageFile || owner != "UpdateStageRequest" && owner != "(*updateSession).stageUpdate") &&
+			(path != updateStageCandidateFile || owner != "StageCandidate")
 	case "publishStage":
 		return (path != updateStageFile || owner != "(*updateSession).publishStage") && (path != session || owner != "WithUpdateSession")
 	case "publishHandoff":
@@ -2112,6 +2121,8 @@ func TestUpdateSweepProductionReferenceRows(t *testing.T) {
 		{updateStageFile, "(*updateSession).stageUpdate", "UpdateStageMeasurement"},
 		{updateStageFile, "(*updateSession).stageUpdate", "UpdateStageMeasurementRequest"},
 		{updateStageFile, "(*updateSession).publishStage", "CheckRoom"},
+		{updateStageCandidateFile, "finishStage", "CheckRoom"},
+		{updateStageCandidateFile, "finishStage", "MeasureUpdateStage"},
 		{updateStageFile, "(*updateSession).publishStage", "checkStageInput"},
 		{updateStageFile, "(*updateSession).publishStage", "examineStageCensus"},
 		{updateStageFile, "(*updateSession).publishStage", "stageDescriptor"},
@@ -2958,6 +2969,9 @@ const (
 	updateRunCopyFile       = updateRunPath + "copy.go"
 	updateRunCopyTest       = updateRunPath + "copy_test.go"
 	updateStagePortTest     = "internal/localcell/update_stage_port_linux_test.go"
+
+	updateStageCandidateFile = updateRunPath + "stage_linux.go"
+	updateStageCandidateTest = updateRunPath + "stage_linux_test.go"
 )
 
 func updateStartingGuardSelector(path, owner string, function *ast.FuncDecl) *ast.Ident {
@@ -3010,6 +3024,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateNormalizeFile || path == updateNormalizeTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
+		path == updateStageCandidateFile || path == updateStageCandidateTest ||
 		path == updateRunCopyFile || path == updateRunCopyTest
 	allowedRunImport := path == updateCommandTest || path == updateStagePortTest
 	for _, spec := range file.Imports {
@@ -3137,6 +3152,8 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"stage_record_import", updateStageRecordsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_record_test_import", updateStageRecordsTest, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_run_port_import", updateStageRunFile, "import \"" + updateCommandPort + "\"", ""},
+		{"stage_candidate_port_import", updateStageCandidateFile, "import \"" + updateCommandPort + "\"", ""},
+		{"stage_candidate_test_port_import", updateStageCandidateTest, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_port_test_import", updateStagePortTest, "import \"" + updateCommandPort + "\"", ""},
 		{"command_port_test_run_import", updateCommandTest, "import \"" + updateRunPackage + "\"", ""},
 		{"stage_port_test_run_import", updateStagePortTest, "import \"" + updateRunPackage + "\"", ""},

@@ -99,6 +99,29 @@ func commandCopyPGTree(t *testing.T, c *Cell) map[string]updateHoldTreeEntry {
 	return tree
 }
 
+func startCommandCopyFixture(t *testing.T, c *Cell, scope *updateCommandScope, copyCold bool) commandCopyFixture {
+	t.Helper()
+	f := prepareCommandCopyFixture(t, c, scope, nil)
+	updateHoldCheck(t, scope.startCommandCopy(t.Context()))
+	if copyCold {
+		updateHoldCheck(t, scope.copyCommandCold(t.Context()))
+	}
+	return f
+}
+
+func freshCommandCopyScope(t *testing.T, c *Cell, original *updateCommandScope) *updateCommandScope {
+	t.Helper()
+	ctx := t.Context()
+	store, err := newUpdateStore(ctx, c, original.store.hold)
+	updateHoldCheck(t, err)
+	store.installation = original.store.installation
+	store, err = store.underUpdateColdSource(*original.store.cold)
+	updateHoldCheck(t, err)
+	cold := *original.sourceAdmission.cold
+	cold.source = store.cold
+	return &updateCommandScope{store: &store, ctx: ctx, sourceAdmission: &updateSourceAdmission{cold: &cold}}
+}
+
 func TestCommandCopySuccess(t *testing.T) {
 	withColdAdmissionScope(t, nil, func(c *Cell, scope *updateCommandScope) {
 		f := prepareCommandCopyFixture(t, c, scope, nil)
@@ -198,20 +221,13 @@ func TestCommandCopyFreshHolder(t *testing.T) {
 				if step == "copy" {
 					updateHoldCheck(t, original.startCommandCopy(ctx))
 				}
-				store, err := newUpdateStore(ctx, c, original.store.hold)
-				updateHoldCheck(t, err)
-				store.installation = original.store.installation
-				store, err = store.underUpdateColdSource(*original.store.cold)
-				updateHoldCheck(t, err)
-				cold := *original.sourceAdmission.cold
-				cold.source = store.cold
-				fresh := &updateCommandScope{store: &store, ctx: ctx, sourceAdmission: &updateSourceAdmission{cold: &cold}}
+				fresh := freshCommandCopyScope(t, c, original)
 				call := fresh.startCommandCopy
 				if step == "copy" {
 					call = fresh.copyCommandCold
 				}
 				before := updateHoldTree(t, c)
-				err = call(ctx)
+				err := call(ctx)
 				updateHoldUnchanged(t, c, before)
 				if !errors.Is(err, errUpdateStoreScope) {
 					t.Fatalf("fresh holder used an operation it did not spend: %v", err)
@@ -371,5 +387,161 @@ func TestCommandCopyRoom(t *testing.T) {
 				updateHoldUnchanged(t, c, tree)
 			})
 		}
+	})
+}
+
+func TestCommandFinishCopy(t *testing.T) {
+	withColdAdmissionScope(t, nil, func(c *Cell, scope *updateCommandScope) {
+		f := startCommandCopyFixture(t, c, scope, true)
+		ctx := t.Context()
+		updateHoldCheck(t, scope.finishCommandCopy(ctx, f.input.Generation))
+
+		log := updateLogObserve(t, c)
+		if len(log.lines) != 10 || log.tornTail {
+			t.Fatal("copy completion did not leave exactly ten complete progress lines")
+		}
+		seen, err := c.observeUpdateProgress(ctx, log, f.subject)
+		updateHoldCheck(t, err)
+		event := seen.progress.entries[9]
+		if seen.progress.head != event.link || event.link.revision != 10 || !strings.HasPrefix(event.link.id, "event_") ||
+			event.link.id == event.previous.id || event.previous != seen.progress.entries[8].link ||
+			event.kind != updateTxnCompleted || event.state != updateRecoveryVerified {
+			t.Fatal("line ten did not carry a fresh, linked copy completion event")
+		}
+		var proof updateProgressProof
+		_, err = readUpdateProgressRecord(ctx, filepath.Join(f.dir, updateProgressName("proof", 10)), &proof)
+		updateHoldCheck(t, err)
+		if proof.Event != event.link.id || proof.Kind != "copy-witness" {
+			t.Fatal("copy completion proof did not name its event and kind")
+		}
+		witness := updateEventTestRead(t, filepath.Join(f.dir, "copy", "witness.json"))
+		want := fmt.Sprintf(`{"version":1,"witness":"%x"}`, sha256.Sum256(witness))
+		if string(proof.Body) != want {
+			t.Fatal("copy completion proof body did not identify the durable copy witness")
+		}
+	})
+}
+
+func TestCommandFinishCopyRefuses(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		want error
+	}{
+		{"no_witness", nil},
+		{"wrong_generation", errUpdateProgress},
+		{"fresh_holder", errUpdateStoreScope},
+		{"abort_record", errUpdateProgress},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withColdAdmissionScope(t, nil, func(c *Cell, scope *updateCommandScope) {
+				f := startCommandCopyFixture(t, c, scope, row.name != "no_witness")
+				generation := f.input.Generation
+				switch row.name {
+				case "wrong_generation":
+					generation = "stable-2-ffffffffffffffff"
+				case "fresh_holder":
+					digest := scope.copyWitnessDigest
+					scope = freshCommandCopyScope(t, c, scope)
+					scope.copyWitnessDigest = digest
+				case "abort_record":
+					updateHoldCheck(t, os.WriteFile(filepath.Join(f.dir, updateAbortName), []byte("{}"), 0o600))
+				}
+				before := updateHoldTree(t, c)
+				err := scope.finishCommandCopy(t.Context(), generation)
+				log := updateLogObserve(t, c)
+				if len(log.lines) != 9 || log.tornTail {
+					t.Error("refused copy completion changed the nine complete progress lines")
+				}
+				updateHoldUnchanged(t, c, before)
+				if err == nil || (row.want != nil && !errors.Is(err, row.want)) {
+					t.Fatalf("copy completion refusal returned %v", err)
+				}
+			})
+		})
+	}
+}
+
+func TestCommandRecheckSource(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		want error
+	}{
+		{"good", nil},
+		{"changed", errUpdateColdChanged},
+		{"foreign_source", errUpdateColdChanged},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withColdAdmissionScope(t, nil, func(c *Cell, scope *updateCommandScope) {
+				f := startCommandCopyFixture(t, c, scope, true)
+				ctx := t.Context()
+				updateHoldCheck(t, scope.finishCommandCopy(ctx, f.input.Generation))
+				switch row.name {
+				case "changed":
+					file, err := os.OpenFile(c.path("pg", "base", "100"), os.O_WRONLY|os.O_APPEND, 0)
+					updateHoldCheck(t, err)
+					_, writeErr := file.WriteString("x")
+					updateHoldCheck(t, errors.Join(writeErr, file.Close()))
+				case "foreign_source":
+					cold := scope.sourceAdmission.cold
+					source := *cold.source
+					cold.source = &source
+				}
+				before := updateHoldTree(t, c)
+				if err := scope.recheckCommandSource(ctx); err != row.want {
+					t.Errorf("cold-source recheck returned %v, want %v", err, row.want)
+				}
+				updateHoldUnchanged(t, c, before)
+			})
+		})
+	}
+}
+
+func TestCommandSweptAndMigrationRoom(t *testing.T) {
+	withColdAdmissionScope(t, nil, func(c *Cell, scope *updateCommandScope) {
+		f := startCommandCopyFixture(t, c, scope, true)
+		work, _, _, _, _ := updateCancellationContexts(t)
+		for _, row := range []struct {
+			name          string
+			blocks, names uint64
+			want          error
+		}{
+			{"swept_fits", 1, 1, nil},
+			{"swept_blocks", 1 << 40, 1, errUpdateReserveInsufficient},
+			{"swept_inodes", 1, 1 << 50, errUpdateReserveInsufficient},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				before := updateHoldTree(t, c)
+				calls := 0
+				err := scope.checkCommandSweptRoom(work, func(ctx context.Context, unit uint64) (uint64, uint64, error) {
+					calls++
+					if ctx != work || unit != f.input.plan.ReserveBlockSize {
+						t.Fatal("post-sweep measurement received the wrong context or allocation unit")
+					}
+					return row.blocks, row.names, nil
+				})
+				if err != row.want {
+					t.Errorf("post-sweep room returned %v, want %v", err, row.want)
+				}
+				if calls != 1 {
+					t.Errorf("post-sweep room measured the staging tree %d times, want one", calls)
+				}
+				updateHoldUnchanged(t, c, before)
+			})
+		}
+		t.Run("migration_before_event_ten", func(t *testing.T) {
+			before := updateHoldTree(t, c)
+			if err := scope.checkCommandMigrationRoom(work); err != errUpdateProgress {
+				t.Errorf("migration room before event ten returned %v", err)
+			}
+			updateHoldUnchanged(t, c, before)
+		})
+		updateHoldCheck(t, scope.finishCommandCopy(work, f.input.Generation))
+		t.Run("migration_after_event_ten", func(t *testing.T) {
+			before := updateHoldTree(t, c)
+			if err := scope.checkCommandMigrationRoom(work); err != nil {
+				t.Errorf("migration room after event ten returned %v", err)
+			}
+			updateHoldUnchanged(t, c, before)
+		})
 	})
 }

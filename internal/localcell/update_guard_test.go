@@ -160,7 +160,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		helpers[name] = true
 	}
 	helpers["BindingCommitment"] = true
-	for _, name := range []string{"ProgressEvidence", "ProgressEvidenceKind", "DecodeProgressEvidence", "CommitProgress", "LandedProgress", "MigratedProgress", "ProgramsProgress", "HealthProgress"} {
+	for _, name := range []string{"ProgressEvidence", "ProgressEvidenceKind", "DecodeProgressEvidence", "CommitProgress", "LandedProgress", "CopyProgress", "MigratedProgress", "ProgramsProgress", "HealthProgress"} {
 		helpers[name] = true
 	}
 	for _, name := range []string{"HostMember", "EntryIdentity", "EntryText", "CustodyIdentifier", "ValidHealth"} {
@@ -1410,6 +1410,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_progress_kind", `var result = update.ProgressEvidenceKind`, "", true},
 		{"shipped_progress_decoder", `var result = update.DecodeProgressEvidence`, "", true},
 		{"shipped_progress_evidence", `var result = update.ProgressEvidence{}`, "", true},
+		{"shipped_copy_progress", `var result = update.CopyProgress`, "", true},
 		{"shipped_programs_progress", `var result = update.ProgramsProgress`, "", true},
 		{"shipped_health_progress", `var result = update.HealthProgress`, "", true},
 		{"shipped_update_host_member", `var result = update.HostMember{}`, "", true},
@@ -2514,7 +2515,7 @@ var updateProgressWriteEffects = []string{
 	"settleUpdateStageTicket", "settleUpdateStageOpener",
 	"writeCommandStageClaim", "issueCommandStageTicket", "settleCommandStageTicket",
 	"sweepCommandStageRecord", "consumeCommandStageClaim", "advanceCommandStageTicket",
-	"startCommandCopy", "copyCommandCold",
+	"startCommandCopy", "copyCommandCold", "finishCommandCopy",
 	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "syncUpdateStoreDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
 	"updateTxnEvaluate", "updateTxnSelect", "updateTxnSelectObserved",
 }
@@ -3208,6 +3209,7 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateCommandScope", "advanceCommandStageTicket"},
 		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateCommandScope", "startCommandCopy"},
 		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateCommandScope", "copyCommandCold"},
+		{portFile, "readCommandClaims", "readUpdateStageClaims", "*updateCommandScope", "finishCommandCopy"},
 		{portFile, "readCommandVolume", "observeUpdateCapacityVolume", "*updateStore", "spendUpdateGeneration"},
 		{updateAdmissionSourceFile, "readUpdateSource", "currentUpdateReference", "updateStore", "reapUpdatePreparations"},
 		{updatePrefixFile, "readUpdateOpening", "observeUpdateProgressPrefix", "*Cell", "settleUpdateProgress"},

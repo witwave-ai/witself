@@ -51,7 +51,11 @@ func TestPortLocalDeclarations(t *testing.T) {
 			"StartCopy func(context.Context) error",
 			"CheckCopyRoom func(context.Context, func(context.Context, uint64, bool) (uint64, uint64, error)) error",
 			"CopyCold func(context.Context) error",
-			"CheckStageRoom func(context.Context, func(context.Context, uint64, bool) (uint64, uint64, error)) error"},
+			"CheckStageRoom func(context.Context, func(context.Context, uint64, bool) (uint64, uint64, error)) error",
+			"CheckSweptRoom func(context.Context, func(context.Context, uint64) (uint64, uint64, error)) error",
+			"FinishCopy func(context.Context, string) error",
+			"CheckMigrationRoom func(context.Context) error",
+			"CheckColdSource func(context.Context) error"},
 	})
 }
 

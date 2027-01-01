@@ -740,6 +740,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"HealthProgress":         {progressEvidence, health},
 		"CommitProgress":         {progressEvidence, progressEvent},
 		"LandedProgress":         {progressEvidence, progressEvent},
+		"CopyProgress":           {progressEvidence, "internal/localcell/update_copy_port_linux.go"},
 	}
 	for _, name := range strings.Fields(`
 		MoveTicket DataMove ManifestTuple ReadMoveTicket DecideLanding

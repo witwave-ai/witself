@@ -301,3 +301,28 @@ func TestLandedProgress(t *testing.T) {
 		}
 	})
 }
+
+func TestCopyProgress(t *testing.T) {
+	witness := strings.Repeat("a", 64)
+	t.Run("canonical", func(t *testing.T) {
+		want := fmt.Sprintf(`{"version":1,"witness":%q}`, witness)
+		kind, body, err := CopyProgress(witness)
+		if err != nil || kind != "copy-witness" || string(body) != want {
+			t.Fatal("builder did not return the canonical copy progress")
+		}
+	})
+	for _, row := range []struct {
+		name, witness string
+	}{
+		{"empty", ""},
+		{"short", witness[:63]},
+		{"uppercase", strings.ToUpper(witness)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			kind, body, err := CopyProgress(row.witness)
+			if err == nil || kind != "" || body != nil {
+				t.Fatal("builder returned progress with an invalid copy witness")
+			}
+		})
+	}
+}

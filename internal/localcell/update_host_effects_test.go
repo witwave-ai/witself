@@ -48,6 +48,7 @@ var hostEffectRefusals = []hostEffectCheck{
 	{hostEffectName{"update_claim.go", "writeUpdateStageTicket"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_copy_linux.go", "copyUpdateCold"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_copy_port_linux.go", "copyCommandCold"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
+	{hostEffectName{"update_copy_port_linux.go", "finishCommandCopy"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_copy_port_linux.go", "startCommandCopy"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_health_linux.go", "withUpdateHealth"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_log.go", "acknowledgeUpdateMaintenance"}, "s.heldByStartingHost()", "updateFenceAcknowledgment{}, errUpdateStartingHost"},
@@ -131,8 +132,16 @@ var hostEffectOpenByFile = map[string]string{
 		fullTree
 		inventoryPrefix
 	`,
-	"update_copy_port_linux.go": "readCommandCopyEvent checkCommandCopyRoom checkCommandStageRoom checkCommandRoom",
-	"update_custody_linux.go":   "settleUpdateCustody settleUpdateCopyCustody",
+	"update_copy_port_linux.go": `
+		readCommandCopyEvent
+		checkCommandCopyRoom
+		checkCommandStageRoom
+		checkCommandSweptRoom
+		checkCommandMigrationRoom
+		checkCommandRoom
+		recheckCommandSource
+	`,
+	"update_custody_linux.go": "settleUpdateCustody settleUpdateCopyCustody",
 	"update_dispose_linux.go": `
 		withUpdateDisposal
 		disposalHeld
@@ -351,7 +360,7 @@ var hostEffectCommandAssembly = hostEffectName{"update_port_linux.go", "WithComm
 
 var hostEffectCommandMembers = map[string]bool{
 	"readUpdateSource": true, "admitUpdateCold": true,
-	"startCommandCopy": true, "copyCommandCold": true,
+	"startCommandCopy": true, "copyCommandCold": true, "finishCommandCopy": true,
 	"writeCommandStageClaim": true, "issueCommandStageTicket": true, "settleCommandStageTicket": true,
 	"sweepCommandStageRecord": true, "consumeCommandStageClaim": true, "advanceCommandStageTicket": true,
 }

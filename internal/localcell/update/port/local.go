@@ -85,4 +85,9 @@ type Local struct {
 	CheckCopyRoom  func(context.Context, func(context.Context, uint64, bool) (uint64, uint64, error)) error
 	CopyCold       func(context.Context) error
 	CheckStageRoom func(context.Context, func(context.Context, uint64, bool) (uint64, uint64, error)) error
+	// CheckSweptRoom measures the staging tree after the sweep with WORK and the allocation unit.
+	CheckSweptRoom     func(context.Context, func(context.Context, uint64) (uint64, uint64, error)) error
+	FinishCopy         func(context.Context, string) error
+	CheckMigrationRoom func(context.Context) error
+	CheckColdSource    func(context.Context) error
 }

@@ -145,6 +145,7 @@ WithUpdateOperation updateOperation
 (*updateCommandScope).writeCommandStageClaim (*updateCommandScope).issueCommandStageTicket (*updateCommandScope).settleCommandStageTicket
 (*updateCommandScope).sweepCommandStageRecord (*updateCommandScope).consumeCommandStageClaim (*updateCommandScope).advanceCommandStageTicket
 (*updateCommandScope).startCommandCopy (*updateCommandScope).checkCommandCopyRoom (*updateCommandScope).copyCommandCold (*updateCommandScope).checkCommandStageRoom (*updateCommandScope).checkCommandRoom (*updateCommandScope).readCommandCopyEvent
+(*updateCommandScope).checkCommandSweptRoom (*updateCommandScope).finishCommandCopy (*updateCommandScope).checkCommandMigrationRoom (*updateCommandScope).recheckCommandSource
 (*updateCommandScope).admitCommandCold (*updateCommandScope).recheckCommandCold
 (*updateCommandScope).readUpdateRecoverySource (*updateCommandScope).measureUpdateBudget
 (*updateCommandScope).approveUpdateBudget (*updateCommandScope).measureUpdateBudgetWith makeUpdateBudgetObservation (*updateRecordBudgetUse).add calculateUpdateBudgetShortage
@@ -223,7 +224,7 @@ github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep
 github.com/witwave-ai/witself/internal/localcell/update.DecodeProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidenceKind
 github.com/witwave-ai/witself/internal/localcell/update.MeasureMigration github.com/witwave-ai/witself/internal/localcell/update.MigratedProgress github.com/witwave-ai/witself/internal/localcell/update.MigrationFirstAttemptDeparted
 github.com/witwave-ai/witself/internal/localcell/update.ProgramsProgress github.com/witwave-ai/witself/internal/localcell/update.HealthProgress
-github.com/witwave-ai/witself/internal/localcell/update.CommitProgress github.com/witwave-ai/witself/internal/localcell/update.LandedProgress github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket
+github.com/witwave-ai/witself/internal/localcell/update.CommitProgress github.com/witwave-ai/witself/internal/localcell/update.LandedProgress github.com/witwave-ai/witself/internal/localcell/update.CopyProgress github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket
 github.com/witwave-ai/witself/internal/store.VerifySyncPrincipalCatalog
 installerOwnerCatalogSQL installerMigratorCatalogSQL installerStartupGrantsSQL installerStartupAccessGrantSQL
 (updateStore).copyUpdateCold (updateStore).readUpdateCopy (updateStore).withUpdateCopy (updateStore).withUpdateCopyReader (*updateCopySession).admitCopyEffects
@@ -1017,10 +1018,14 @@ update_copy_linux.go
 update_copy_port_linux.go
 	import context github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update os
 	(*updateCommandScope).checkCommandCopyRoom (*updateCommandScope).checkCommandRoom
+	(*updateCommandScope).checkCommandMigrationRoom (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead (updateStore).readUpdateBudgetRoom measureUpdateCapacityTree
 	(*updateCommandScope).checkCommandRoom (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead (updateStore).readUpdateBudgetRoom
 	(*updateCommandScope).checkCommandStageRoom (*updateCommandScope).checkCommandRoom
+	(*updateCommandScope).checkCommandSweptRoom (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead (updateStore).readUpdateBudgetRoom
 	(*updateCommandScope).copyCommandCold (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead (updateStore).copyUpdateCold (updateStore).createUpdateReserve (updateStore).shrinkUpdateReserve
+	(*updateCommandScope).finishCommandCopy (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead (updateStore).appendUpdateProgress github.com/witwave-ai/witself/internal/localcell/update.CopyProgress newUpdateEventLine
 	(*updateCommandScope).readCommandCopyEvent (*Cell).observeUpdateProgress (updateStore).readUpdateEventStart (updateStore).withUpdateOperation
+	(*updateCommandScope).recheckCommandSource (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead
 	(*updateCommandScope).startCommandCopy (*updateCommandScope).readCommandCopyEvent (*updateCommandScope).withCommandRead (updateStore).appendUpdateProgress github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidenceKind newUpdateEventLine
 update_custody_linux.go
 	import context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path slices strings
@@ -1153,7 +1158,7 @@ update_plan.go
 	decodeUpdatePlan (updatePlan).updatePlanBytes
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
-	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).checkCommandCopyRoom x2 (*updateCommandScope).checkCommandStageRoom x2 (*updateCommandScope).copyCommandCold x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).startCommandCopy x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
+	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).normalizeCommandOpening x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).checkCommandCopyRoom x2 (*updateCommandScope).checkCommandMigrationRoom x2 (*updateCommandScope).checkCommandStageRoom x2 (*updateCommandScope).checkCommandSweptRoom x2 (*updateCommandScope).copyCommandCold x2 (*updateCommandScope).finishCommandCopy x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).recheckCommandSource x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).startCommandCopy x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
 	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
 	(*updateCommandScope).checkCommandScope (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2

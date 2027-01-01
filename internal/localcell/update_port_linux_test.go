@@ -372,6 +372,10 @@ func TestCommandUpdateCopyMembers(t *testing.T) {
 				{"checkCommandCopyRoom", local.CheckCopyRoom},
 				{"copyCommandCold", local.CopyCold},
 				{"checkCommandStageRoom", local.CheckStageRoom},
+				{"checkCommandSweptRoom", local.CheckSweptRoom},
+				{"finishCommandCopy", local.FinishCopy},
+				{"checkCommandMigrationRoom", local.CheckMigrationRoom},
+				{"recheckCommandSource", local.CheckColdSource},
 			} {
 				fn := runtime.FuncForPC(reflect.ValueOf(member.value).Pointer())
 				if fn == nil || !strings.HasSuffix(fn.Name(), "(*updateCommandScope)."+member.method+"-fm") {
@@ -385,6 +389,12 @@ func TestCommandUpdateCopyMembers(t *testing.T) {
 			if err := local.CopyCold(ctx); err != errUpdateColdChanged {
 				t.Fatalf("unspent command CopyCold = %v, want cold admission refusal", err)
 			}
+			if err := local.FinishCopy(ctx, ""); err != errUpdateStoreScope {
+				t.Fatalf("unspent command FinishCopy = %v, want store scope refusal", err)
+			}
+			if err := local.CheckColdSource(ctx); err != errUpdateColdChanged {
+				t.Fatalf("unspent command CheckColdSource = %v, want cold admission refusal", err)
+			}
 			updateHoldUnchanged(t, c, before)
 			return nil
 		}))
@@ -392,6 +402,10 @@ func TestCommandUpdateCopyMembers(t *testing.T) {
 		updateHoldCheck(t, session.HostSession.RevalidateHostSession(ctx, c.cfg.Root))
 		measure := func(context.Context, uint64, bool) (uint64, uint64, error) {
 			t.Fatal("escaped member called the room measurement")
+			return 0, 0, nil
+		}
+		measureSwept := func(context.Context, uint64) (uint64, uint64, error) {
+			t.Fatal("escaped member called the swept room measurement")
 			return 0, 0, nil
 		}
 		before := updateHoldTree(t, c)
@@ -403,6 +417,10 @@ func TestCommandUpdateCopyMembers(t *testing.T) {
 			{"CheckCopyRoom", saved.CheckCopyRoom(ctx, measure)},
 			{"CopyCold", saved.CopyCold(ctx)},
 			{"CheckStageRoom", saved.CheckStageRoom(ctx, measure)},
+			{"CheckSweptRoom", saved.CheckSweptRoom(ctx, measureSwept)},
+			{"FinishCopy", saved.FinishCopy(ctx, "")},
+			{"CheckMigrationRoom", saved.CheckMigrationRoom(ctx)},
+			{"CheckColdSource", saved.CheckColdSource(ctx)},
 		} {
 			if member.err != errUpdateCommandUnavailable {
 				t.Fatalf("escaped %s = %v, want command unavailable", member.name, member.err)
