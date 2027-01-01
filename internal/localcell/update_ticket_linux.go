@@ -22,18 +22,20 @@ const (
 	errUpdateTicketCandidate          fixedCause = "update_ticket_candidate_not_clean"
 	errUpdateTicketHeld               fixedCause = "update_ticket_held"
 	errUpdateTicketUnreadable         fixedCause = "update_ticket_unreadable"
+	errUpdateTicketCustody            fixedCause = "update_ticket_custody"
+	errUpdateTicketRoom               fixedCause = "update_ticket_room"
 	errUpdateLandOldControlUnreadable fixedCause = "update_land_old_control_unreadable"
 	errUpdateLandOldControlDiffers    fixedCause = "update_land_old_control_differs"
 )
 
 var updateTicketEffect = func(_ string, effect func() error) error { return effect() }
 
-func (s updateStore) prepareUpdateMoveTicket(ctx context.Context, key updateTxnKey, gone *updateAllGone, versions [3]string) (ticket update.MoveTicket, err error) {
+func (s updateStore) prepareUpdateMoveTicket(ctx context.Context, key updateTxnKey, gone *updateAllGone, versions [3]string, room func(context.Context) error) (ticket update.MoveTicket, err error) {
 	if s.cold == nil || !updateProcessHolds(ctx, s) {
 		return ticket, errUpdateTicketHeld
 	}
 	err = s.withUpdateOperation(ctx, key, func(parent *os.File, prep updatePreparation) error {
-		ticket, err = s.prepareUpdateMoveTicketAt(ctx, parent, prep, gone, versions)
+		ticket, err = s.prepareUpdateMoveTicketAt(ctx, parent, prep, gone, versions, room)
 		return err
 	})
 	if err != nil && err != errUpdateTicketUnreadable && !updateProcessHolds(ctx, s) {
@@ -41,14 +43,14 @@ func (s updateStore) prepareUpdateMoveTicket(ctx context.Context, key updateTxnK
 	}
 	switch err {
 	case nil, errUpdateTicketEvidence, errUpdateTicketSource, errUpdateTicketCandidate, errUpdateTicketHeld, errUpdateTicketUnreadable,
-		errUpdateLandOldControlUnreadable, errUpdateLandOldControlDiffers:
+		errUpdateTicketCustody, errUpdateTicketRoom, errUpdateLandOldControlUnreadable, errUpdateLandOldControlDiffers:
 		return ticket, err
 	default:
 		return update.MoveTicket{}, errUpdateTicketUnreadable
 	}
 }
 
-func (s updateStore) prepareUpdateMoveTicketAt(ctx context.Context, parent *os.File, prep updatePreparation, gone *updateAllGone, versions [3]string) (update.MoveTicket, error) {
+func (s updateStore) prepareUpdateMoveTicketAt(ctx context.Context, parent *os.File, prep updatePreparation, gone *updateAllGone, versions [3]string, room func(context.Context) error) (update.MoveTicket, error) {
 	ticket := update.MoveTicket{
 		Version: 1, InstallationID: s.scope.InstallationID, OperationID: prep.OperationID, Generation: prep.Fence.Generation, Root: s.scope.Root,
 		Lineage: prep.Initial.Lineage, OldData: prep.Initial.Data, NewData: prep.Data,
@@ -119,6 +121,15 @@ func (s updateStore) prepareUpdateMoveTicketAt(ctx context.Context, parent *os.F
 			updateCopyNamed(parent, "copy", copyDir, true) && updateCopyNamed(copyDir, "pg", candidate, true)
 	}
 	if !repeat {
+		if room == nil {
+			return update.MoveTicket{}, errUpdateTicketUnreadable
+		}
+		if err := room(ctx); err != nil || ctx.Err() != nil {
+			if err == errUpdateTicketRoom && ctx.Err() == nil {
+				return update.MoveTicket{}, err
+			}
+			return update.MoveTicket{}, errUpdateTicketUnreadable
+		}
 		target, err := s.proveUpdateTicket(ctx, parent, prep, gone, source, candidate, copyDir, &ticket)
 		if err != nil {
 			return update.MoveTicket{}, err
@@ -174,6 +185,9 @@ func (s updateStore) proveUpdateTicket(ctx context.Context, parent *os.File, pre
 	}
 	if !updateProcessHolds(ctx, s) {
 		return 0, errUpdateTicketHeld
+	}
+	if absent, err := readUpdateCustody(parent, copyDir); err != nil || !absent {
+		return 0, errUpdateTicketCustody
 	}
 	system, err := s.proveUpdateTicketData(ctx, prep, key, seen, source, candidate, copyDir, ticket)
 	if err != nil {
@@ -256,22 +270,30 @@ func readUpdateLandOldControl(ctx context.Context, dir *os.File, want string) ([
 	return data, nil
 }
 
-func (s updateStore) proveUpdateTicketData(ctx context.Context, prep updatePreparation, key updateTxnKey, seen updateProgressObservation, source, candidate, copyDir *os.File, ticket *update.MoveTicket) (string, error) {
-	c := updateCopySession{ctx: ctx, store: s, key: key, prep: prep, dir: copyDir}
+func (c *updateCopySession) readUpdateTicketInventory(seen updateProgressObservation) (checkpointInventory, string, string, error) {
 	inventory, raw, total, err := c.readCopyInventory()
 	i := slices.IndexFunc(inventory.Entries, func(e checkpointInventoryEntry) bool { return e.Path == "pg/global/pg_control" })
 	if err != nil || i < 0 {
-		return "", errUpdateTicketUnreadable
+		return inventory, "", "", errUpdateTicketUnreadable
 	}
 	oldControl := inventory.Entries[i].SHA256
 	controlDigest, err := hex.DecodeString(oldControl)
 	if err != nil || len(controlDigest) != len(c.witness.initial.pg.controlDigest) {
-		return "", errUpdateTicketUnreadable
+		return inventory, "", "", errUpdateTicketUnreadable
 	}
 	copy(c.witness.initial.pg.controlDigest[:], controlDigest)
 	state, witness, err := c.readCopyWitness(raw, total)
 	if err != nil || state != updateTxnPresent || !updateTicketWitnessMatches(seen, witness) {
-		return "", errUpdateTicketUnreadable
+		return inventory, "", "", errUpdateTicketUnreadable
+	}
+	return inventory, oldControl, witness, nil
+}
+
+func (s updateStore) proveUpdateTicketData(ctx context.Context, prep updatePreparation, key updateTxnKey, seen updateProgressObservation, source, candidate, copyDir *os.File, ticket *update.MoveTicket) (string, error) {
+	c := updateCopySession{ctx: ctx, store: s, key: key, prep: prep, dir: copyDir}
+	inventory, oldControl, witness, err := c.readUpdateTicketInventory(seen)
+	if err != nil {
+		return "", err
 	}
 	ticket.Witness = witness
 	ticket.OldControl = oldControl

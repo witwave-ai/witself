@@ -41,7 +41,7 @@ func (s updateStore) landUpdateOperation(ctx context.Context, key updateTxnKey, 
 		}
 		binding := updateTxnSwitchBinding(intent, scan)
 		landing := updateLandingBinding{binding: binding, target: selection.journal.rows.target.binding}
-		ticket, err := s.prepareUpdateMoveTicketAt(ctx, parent, prep, nil, [3]string{})
+		ticket, err := s.prepareUpdateMoveTicketAt(ctx, parent, prep, nil, [3]string{}, nil)
 		if err != nil {
 			return err
 		}

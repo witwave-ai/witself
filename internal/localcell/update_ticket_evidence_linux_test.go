@@ -324,7 +324,7 @@ func TestUpdateMoveTicketPreparationAgreement(t *testing.T) {
 						t.Fatal("the pinned operation did not admit the original preparation")
 					}
 					replace()
-					ticket, err = f.store.prepareUpdateMoveTicketAt(t.Context(), parent, prep, f.gone, updateTicketVersions)
+					ticket, err = f.store.prepareUpdateMoveTicketAt(t.Context(), parent, prep, f.gone, updateTicketVersions, f.allowRoom)
 					return err
 				})
 			} else {

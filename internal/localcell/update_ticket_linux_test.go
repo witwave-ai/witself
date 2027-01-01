@@ -26,9 +26,17 @@ type updateTicketFixture struct {
 	target                      update.SQLEvidence
 	witnessDigest, targetDigest string
 	gone                        *updateAllGone
+	roomCalls                   int
 }
 
 func newUpdateTicketFixture(t *testing.T, cell *Cell, working uint64, version int) *updateTicketFixture {
+	t.Helper()
+	f := newUnsettledUpdateTicketFixture(t, cell, working, version)
+	updateHoldCheck(t, os.RemoveAll(filepath.Join(f.copyDir, "run")))
+	return f
+}
+
+func newUnsettledUpdateTicketFixture(t *testing.T, cell *Cell, working uint64, version int) *updateTicketFixture {
 	t.Helper()
 	copyFixture := newUpdateCopyTestFixture(t, cell, working, func(prep *updatePreparationInput) {
 		prep.plan.SchemaTo.Core++
@@ -235,7 +243,12 @@ func afterUpdateTicketTestEffect(t *testing.T, after func(string) error) func() 
 
 func (f *updateTicketFixture) prepare(t *testing.T) (update.MoveTicket, error) {
 	t.Helper()
-	return f.store.prepareUpdateMoveTicket(t.Context(), f.key, f.gone, updateTicketVersions)
+	return f.store.prepareUpdateMoveTicket(t.Context(), f.key, f.gone, updateTicketVersions, f.allowRoom)
+}
+
+func (f *updateTicketFixture) allowRoom(context.Context) error {
+	f.roomCalls++
+	return nil
 }
 
 func (f *updateTicketFixture) ready(t *testing.T) update.MoveTicket {
@@ -252,6 +265,114 @@ func (f *updateTicketFixture) ready(t *testing.T) update.MoveTicket {
 		t.Fatal("ticket was not published as the canonical private record")
 	}
 	return ticket
+}
+
+func TestUpdateMoveTicketCustody(t *testing.T) {
+	for _, row := range []string{"postgres", "copy/run", "postgres.log", "after_sync"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			before := updateTicketDatabases(t, f)
+			name := row
+			if row == "after_sync" {
+				name = "postgres.log"
+			}
+			path := filepath.Join(filepath.Dir(f.copyDir), name)
+			restore := func() {}
+			switch row {
+			case "after_sync":
+				restore = afterUpdateTicketTestEffect(t, func(site string) error {
+					if site == "operation-sync" {
+						return os.WriteFile(path, nil, 0o600)
+					}
+					return nil
+				})
+			case "postgres.log":
+				updateHoldCheck(t, os.WriteFile(path, nil, 0o600))
+			default:
+				updateHoldCheck(t, os.Mkdir(path, 0o700))
+			}
+			ticket, err := f.prepare(t)
+			assertUpdateTicketDataRefusal(t, f, before, ticket, err, errUpdateTicketCustody)
+			restore()
+			updateHoldCheck(t, os.Remove(path))
+			f.ready(t)
+		})
+	}
+	t.Run("repeat", func(t *testing.T) {
+		f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+		f.progress(t, 17)
+		want := f.ready(t)
+		updateHoldCheck(t, os.WriteFile(filepath.Join(filepath.Dir(f.copyDir), "postgres.log"), nil, 0o600))
+		if ticket, err := f.prepare(t); err != nil || ticket != want {
+			t.Fatalf("a private member blocked the existing ticket: %v", err)
+		}
+	})
+}
+
+func TestUpdateMoveTicketRoom(t *testing.T) {
+	t.Run("before_sync", func(t *testing.T) {
+		f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+		f.progress(t, 17)
+		var sites []string
+		afterUpdateTicketTestEffect(t, func(site string) error {
+			sites = append(sites, site)
+			return nil
+		})
+		room := func(ctx context.Context) error {
+			sites = append(sites, "room")
+			return f.allowRoom(ctx)
+		}
+		_, err := f.store.prepareUpdateMoveTicket(t.Context(), f.key, f.gone, updateTicketVersions, room)
+		updateHoldCheck(t, err)
+		if len(sites) < 2 || sites[0] != "room" || sites[1] != "candidate-sync" || f.roomCalls != 1 {
+			t.Fatal("room was not checked once before the first candidate sync")
+		}
+	})
+
+	for _, row := range []struct {
+		name  string
+		cause error
+		want  error
+	}{
+		{"shortage", errUpdateTicketRoom, errUpdateTicketRoom},
+		{"other_error", errUpdateTicketCandidate, errUpdateTicketUnreadable},
+		{"nil", nil, errUpdateTicketUnreadable},
+		{"ended_context", nil, errUpdateTicketUnreadable},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			before := updateTicketDatabases(t, f)
+			var sites []string
+			restore := afterUpdateTicketTestEffect(t, func(site string) error {
+				sites = append(sites, site)
+				return nil
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			room := func(context.Context) error {
+				f.roomCalls++
+				if row.name == "ended_context" {
+					cancel()
+				}
+				return row.cause
+			}
+			if row.name == "nil" {
+				room = nil
+			}
+			ticket, err := f.store.prepareUpdateMoveTicket(ctx, f.key, f.gone, updateTicketVersions, room)
+			assertUpdateTicketDataRefusal(t, f, before, ticket, err, row.want)
+			if len(sites) != 0 {
+				t.Fatal("room refusal reached a ticket effect")
+			}
+			if room != nil && f.roomCalls != 1 {
+				t.Fatal("the room function was not called exactly once")
+			}
+			restore()
+			f.ready(t)
+		})
+	}
 }
 
 func TestUpdateMoveTicketProofs(t *testing.T) {
@@ -568,11 +689,16 @@ func TestUpdateMoveTicketLanding(t *testing.T) {
 	}
 	info, err := os.Stat(f.ticketPath())
 	updateHoldCheck(t, err)
-	assertTicket := func(arrangement string) {
+	assertTicket := func(t *testing.T) {
 		t.Helper()
 		f.gone = nil
-		if again, err := f.prepare(t); err != nil || again != ticket {
-			t.Fatalf("%s arrangement did not return the existing ticket: %v", arrangement, err)
+		calls := f.roomCalls
+		again, err := f.prepare(t)
+		if f.roomCalls != calls {
+			t.Fatal("the existing ticket asked for room again")
+		}
+		if err != nil || again != ticket {
+			t.Fatalf("the existing ticket was not returned: %v", err)
 		}
 		seen, err := os.Stat(f.ticketPath())
 		updateHoldCheck(t, err)
@@ -581,7 +707,7 @@ func TestUpdateMoveTicketLanding(t *testing.T) {
 		}
 	}
 	f.freshForTicket(t)
-	assertTicket("unmoved")
+	t.Run("unmoved", assertTicket)
 	for _, cut := range []string{"source-sync", "second-root-sync"} {
 		hit := false
 		err := f.land(t, ticket, updateLandHooks{apply: func(site string, work func() error) error {
@@ -598,7 +724,7 @@ func TestUpdateMoveTicketLanding(t *testing.T) {
 			t.Fatalf("landing did not stop at %s: %v", cut, err)
 		}
 		f.freshForTicket(t)
-		assertTicket(cut)
+		t.Run(cut, assertTicket)
 	}
 	updateHoldCheck(t, f.land(t, ticket, updateLandHooks{}))
 	for path, want := range map[string][]byte{
@@ -1384,7 +1510,9 @@ func testUpdateMoveTicketNativePostgres(t *testing.T, row string) {
 	version, err := strconv.Atoi(updateCopyNativeSQL(ctx, t, c, socket, m.Ports.Postgres, "SHOW server_version_num;"))
 	updateHoldCheck(t, err)
 	stopSource()
-	f := newUpdateTicketFixture(t, c, 96<<20, version)
+	f := newUnsettledUpdateTicketFixture(t, c, 96<<20, version)
+	password, credentials := c.path("run", "postgres.password"), c.path("run", "credentials")
+	kept := heldTrees{password: heldTree(t, password), credentials: heldTree(t, credentials)}
 	stopCandidate := startUpdateCopyNative(ctx, t, c, f.candidate(), socket, "ticket-candidate")
 	got := updateCopyNativeSQL(ctx, t, c, socket, m.Ports.Postgres, "UPDATE move_ticket_proof SET v = v + 1 RETURNING v;")
 	if got != "42" {
@@ -1409,6 +1537,9 @@ func testUpdateMoveTicketNativePostgres(t *testing.T, row string) {
 	stopCandidate()
 	f.depart(t)
 	f.progress(t, 17)
+	addUpdateCustodyArtifacts(t, f)
+	updateHoldCheck(t, f.store.settleUpdateCustody(ctx, f.key, updatePGStopResult{state: updatePGStopClean, allGone: f.gone}))
+	updateReapAbsent(t, filepath.Join(f.candidate(), "postmaster.opts"))
 	versions := updateTicketVersions
 	versions[0] = "postgres (PostgreSQL) 16." + strconv.Itoa(version%10000)
 	if row == "source_restarted" {
@@ -1427,7 +1558,7 @@ func testUpdateMoveTicketNativePostgres(t *testing.T, row string) {
 		if system, err := f.store.proveUpdateTicketData(ctx, f.preparation, f.key, seen, old, candidate, copyDir, &partial); system != "" || err != errUpdateLandOldControlDiffers {
 			t.Fatalf("started and stopped old PostgreSQL did not fail its first control check: %v", err)
 		}
-		ticket, err := f.store.prepareUpdateMoveTicket(ctx, f.key, f.gone, versions)
+		ticket, err := f.store.prepareUpdateMoveTicket(ctx, f.key, f.gone, versions, f.allowRoom)
 		assertUpdateTicketDataRefusal(t, f, before, ticket, err, errUpdateLandOldControlDiffers)
 		return
 	}
@@ -1437,10 +1568,13 @@ func testUpdateMoveTicketNativePostgres(t *testing.T, row string) {
 		want = update.MoveSourceDiffers
 	}
 	old := updateLandTreeDigest(t, source)
-	ticket, err := f.store.prepareUpdateMoveTicket(ctx, f.key, f.gone, versions)
+	ticket, err := f.store.prepareUpdateMoveTicket(ctx, f.key, f.gone, versions, f.allowRoom)
 	updateHoldCheck(t, err)
 	if ticket.OldState != want || want == update.MoveSourceExact && ticket.OldInventory != old || want == update.MoveSourceDiffers && ticket.OldInventory != "" {
 		t.Fatal("native move ticket did not describe the old PostgreSQL state")
+	}
+	if f.roomCalls != 1 {
+		t.Fatal("first issue did not check room once")
 	}
 	updateHoldCheck(t, f.land(t, ticket, updateLandHooks{}))
 	f.checkLandedTrees(t, ticket.NewInventory, old)
@@ -1450,4 +1584,5 @@ func testUpdateMoveTicketNativePostgres(t *testing.T, row string) {
 		t.Fatal("selected PostgreSQL did not start at the installed PGDATA with the candidate's write")
 	}
 	stopLanded()
+	heldSame(t, kept)
 }

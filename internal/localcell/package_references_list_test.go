@@ -204,7 +204,8 @@ installerOwnerCatalogSQL installerMigratorCatalogSQL installerStartupGrantsSQL i
 (*updateCopySession).readCopyInventory (*updateCopySession).compareCopyTree
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
 (updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData readUpdateLandOldControl
-(updateStore).checkExistingUpdateMoveTicket (updateStore).readUpdateTicketProgress checkUpdateTicketProgress updateTicketSQLTargetMatches updateTicketWitnessMatches
+(updateStore).checkExistingUpdateMoveTicket (updateStore).readUpdateTicketProgress (*updateCopySession).readUpdateTicketInventory checkUpdateTicketProgress updateTicketSQLTargetMatches updateTicketWitnessMatches
+(updateStore).settleUpdateCustody (*updateCopySession).settleUpdateCopyCustody (updateStore).removeUpdatePGSettings readUpdateCustody updateCustodyAbsent
 (*Cell).verifyUpdateTicketCold
 openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData (updateStore).updateLandingScope (updateLanding).recheckUpdateLandTrees (updateLanding).observeUpdateLand
 (updateStore).landUpdateOperation
@@ -958,6 +959,11 @@ update_copy_linux.go
 	(updateStore).withUpdateCopyReader (updateStore).withUpdateOperation
 	planUpdateCopy readManifestBy
 	updateCopyStat openUpdateCapacityEntry
+update_custody_linux.go
+	import context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path slices strings
+	(updateStore).settleUpdateCustody (*updateCopySession).readUpdateTicketInventory (*updateCopySession).settleUpdateCopyCustody (updateStore).readUpdateFinalSQL (updateStore).readUpdateTicketProgress (updateStore).removeUpdatePGSettings (updateStore).withUpdateOperation readUpdatePermits updateProcessHolds x2 updateTicketSQLTargetMatches x2
+	(*updateCopySession).settleUpdateCopyCustody golang.org/x/sys/unix.Unlinkat x3 readUpdateCustody updateCustodyAbsent x2 updateProcessHolds
+	readUpdateCustody updateCustodyAbsent x3
 update_dispose_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os reflect
 	(*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld statUpdateDisposal
@@ -1263,10 +1269,11 @@ update_ticket_linux.go
 	(updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).withUpdateOperation updateProcessHolds x2
 	(updateStore).prepareUpdateMoveTicketAt (*Cell).updateProgressFenceAllows (updateLanding).observeUpdateLand (updateStore).checkExistingUpdateMoveTicket (updateStore).proveUpdateTicket (updateStore).saveUpdatePrivateRecord digestUpdateLandTree x3 github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket openUpdateLandDir x2 openUpdateLandParents readUpdateLandOldControl readUpdateStoreBytes updateProcessHolds
 	(updateStore).checkExistingUpdateMoveTicket (updateStore).readUpdateTicketProgress updateTicketWitnessMatches
-	(updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData (updateStore).readUpdateFinalSQL (updateStore).readUpdateTicketProgress readUpdatePermits updateProcessHolds updateTicketSQLTargetMatches x2 walkUpdateTree
+	(updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData (updateStore).readUpdateFinalSQL (updateStore).readUpdateTicketProgress readUpdateCustody readUpdatePermits updateProcessHolds updateTicketSQLTargetMatches x2 walkUpdateTree
 	(updateStore).readUpdateTicketProgress (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).readUpdatePreparationSet checkUpdateTicketProgress
 	checkUpdateTicketProgress updateTxnScan
-	(updateStore).proveUpdateTicketData (*Cell).verifyUpdateTicketCold (*updateCopySession).compareCopyTree (*updateCopySession).readCopyInventory digestUpdateLandTree os.MkdirAll os.MkdirTemp os.Remove os.WriteFile readUpdateLandOldControl updateTicketWitnessMatches
+	(*updateCopySession).readUpdateTicketInventory (*updateCopySession).readCopyInventory updateTicketWitnessMatches
+	(updateStore).proveUpdateTicketData (*Cell).verifyUpdateTicketCold (*updateCopySession).compareCopyTree (*updateCopySession).readUpdateTicketInventory digestUpdateLandTree os.MkdirAll os.MkdirTemp os.Remove os.WriteFile readUpdateLandOldControl
 	readUpdateLandOldControl (*updateCopySession).readCopyMember
 update_terminal.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update os time
