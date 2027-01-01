@@ -3,16 +3,22 @@
 package localcell
 
 import (
+	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
+	"github.com/witwave-ai/witself/internal/localcell/update/run"
 )
 
 type commandSwitchTestFixture struct {
@@ -306,4 +312,748 @@ func TestUpdateSwitchLater(t *testing.T) {
 			}
 		})
 	}
+}
+
+type discardTestFixture struct {
+	cell     *Cell
+	switchAt port.Switch
+	image    trust.HandoffJournal
+	request  run.DiscardRequest
+}
+
+func newDiscardTestFixture(t *testing.T, state string) discardTestFixture {
+	t.Helper()
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	const installation = "lc_abcdefghijklmnop"
+	c := newCommandUpdateTestCell(t, installation)
+	clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
+	source, target := stageUpdateSwitchGenerations(t, c.cfg.Root, clock)
+	before, err := trust.InspectHandoff(t.Context(), c.cfg.Root)
+	updateHoldCheck(t, err)
+	subject := port.Subject{ID: "update_discard_a", Generation: 7}
+	anchor := before.Generations[target].StagingAnchor
+	_, member := commandSwitchTestGeneration(t, c.cfg.Root, target)
+	binding := update.Binding{
+		Intent: update.Digest([]byte("discard test intent")), Installation: installation, Operation: subject.ID,
+		Generation: uint64(subject.Generation), CandidateData: update.Digest([]byte("discard test candidate")),
+		HealthLink: update.Digest([]byte("discard test link")), HealthRevision: 16, HealthProof: update.Digest([]byte("discard test proof")),
+	}
+	count := uint64(16)
+	if state == "old" {
+		// The named target has no journal row. The signed member and anchor
+		// still belong to the candidate supplied by the plan.
+		target = "stable-999-0000000000000000"
+		count = 9
+		binding = update.Binding{}
+	}
+	saved, err := os.ReadFile(c.path("payload", "handoff.json"))
+	updateHoldCheck(t, err)
+	f := discardTestFixture{
+		cell: c, image: before,
+		switchAt: port.Switch{
+			Subject: subject, Before: string(saved), Source: source, Target: target,
+			Document: anchor.Document, Installed: anchor.Installed, Member: member,
+			Limit: before.Revision + 3, Count: count, Binding: binding,
+		},
+		request: run.DiscardRequest{Operation: subject.ID, Confirmation: "discard-pending-update"},
+	}
+	if state == "old" || state == "staged" {
+		return f
+	}
+	predecessor := trust.HandoffPredecessor{Generation: source, Revision: before.Generations[source].Revision}
+	commitment := update.BindingCommitment(binding)
+	f.image, err = trust.HandoffUpdateIntent(before, predecessor, target, commitment)
+	updateHoldCheck(t, err)
+	switch state {
+	case "activating":
+	case "faulted":
+		f.image, err = trust.HandoffUpdateFault(f.image, predecessor, target, commitment)
+		updateHoldCheck(t, err)
+	case "activated":
+		host := c.path("payload", target, member.Role, filepath.FromSlash(member.Path))
+		info, err := os.Stat(host)
+		updateHoldCheck(t, err)
+		stat := info.Sys().(*syscall.Stat_t)
+		receipt := trust.ActivationReceipt{
+			Version: 1, Generation: target, Host: host, ActivatedAt: clock.Now,
+			Identity: trust.HostIdentity{Device: stat.Dev, Inode: stat.Ino, Size: info.Size(), Digest: member.Digest},
+		}
+		signed := trust.HandoffHostMember{
+			Generation: target, Document: anchor.Document, Path: member.Path,
+			Role: member.Role, Size: member.Size, Digest: member.Digest,
+		}
+		f.image, err = trust.HandoffUpdateCommit(f.image, predecessor, target, commitment, c.cfg.Root, receipt, signed)
+		updateHoldCheck(t, err)
+	default:
+		t.Fatal("unknown discard fixture image")
+	}
+	raw, err := trust.HandoffCanonical(f.image)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(f.journalPath(), []byte(raw), 0o600))
+	return f
+}
+
+func (f discardTestFixture) journalPath() string { return f.cell.path("payload", "handoff.json") }
+
+func (f discardTestFixture) journalBytes(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(f.journalPath())
+	updateHoldCheck(t, err)
+	return string(data)
+}
+
+func (f discardTestFixture) faultedBytes(t *testing.T) string {
+	t.Helper()
+	want := f.image
+	want.Generations = maps.Clone(f.image.Generations)
+	want.Revision++
+	row := want.Generations[f.switchAt.Target]
+	row.State = "faulted"
+	want.Generations[f.switchAt.Target] = row
+	raw, err := trust.HandoffCanonical(want)
+	updateHoldCheck(t, err)
+	return raw
+}
+
+func (f discardTestFixture) opening() port.Opening {
+	return port.Opening{
+		Subject: f.switchAt.Subject, Mark: update.NextAbsent, Operation: update.NextOpen,
+		Prefix: update.NextExact, Suffix: update.NextAbsent, Fence: update.NextFenceExact,
+	}
+}
+
+type discardTestCalls struct {
+	trace      []string
+	normalized []port.Subject
+	read       []port.Subject
+}
+
+func (c *discardTestCalls) local(operation context.Context, t *testing.T, f discardTestFixture) port.Local {
+	t.Helper()
+	var local port.Local
+	local.Normalize = func(ctx context.Context, subject port.Subject) (port.Opening, error) {
+		if ctx != operation {
+			t.Fatal("Normalize did not receive OPERATION")
+		}
+		c.trace = append(c.trace, "Normalize")
+		c.normalized = append(c.normalized, subject)
+		return f.opening(), nil
+	}
+	local.ReadSwitch = func(ctx context.Context, subject port.Subject) (port.Switch, error) {
+		if ctx != operation {
+			t.Fatal("ReadSwitch did not receive OPERATION")
+		}
+		c.trace = append(c.trace, "ReadSwitch")
+		c.read = append(c.read, subject)
+		return f.switchAt, nil
+	}
+	return local
+}
+
+func (c *discardTestCalls) wrap(session trust.UpdateSession) trust.UpdateSession {
+	wrapped := session
+	wrapped.Observe = func() (trust.UpdateObservation, error) {
+		c.trace = append(c.trace, "Observe")
+		return session.Observe()
+	}
+	wrapped.SettleHandoff = func(o trust.UpdateObservation) trust.UpdateHandoffSettlement {
+		c.trace = append(c.trace, "SettleHandoff")
+		return session.SettleHandoff(o)
+	}
+	wrapped.FaultBound = func(o trust.UpdateObservation, source trust.HandoffPredecessor, target string, operation update.DiscardOperation, binding update.Binding, consent update.DiscardConsent) (trust.UpdateSwitchResult, error) {
+		c.trace = append(c.trace, "FaultBound")
+		return session.FaultBound(o, source, target, operation, binding, consent)
+	}
+	return wrapped
+}
+
+func (c *discardTestCalls) wantTrace(t *testing.T, want ...string) {
+	t.Helper()
+	if !slices.Equal(c.trace, want) {
+		t.Fatalf("discard calls = %v, want %v", c.trace, want)
+	}
+}
+
+func discardTestRefusal(t *testing.T, err error, reason update.DiscardConsentReason, admission update.DiscardAdmission) {
+	t.Helper()
+	value := reflect.ValueOf(err)
+	if value.Kind() != reflect.Struct || value.Type().Name() != "discardRefusal" {
+		t.Fatalf("discard refusal error = %v, want the normalization refusal type", err)
+	}
+	if value.FieldByName("reason").Uint() != uint64(reason) || value.FieldByName("admission").Uint() != uint64(admission) {
+		t.Errorf("discard refusal reason/admission = %d/%d, want %d/%d",
+			value.FieldByName("reason").Uint(), value.FieldByName("admission").Uint(), reason, admission)
+	}
+}
+
+func discardTestUnproved(t *testing.T, err error) {
+	t.Helper()
+	if err == nil || err.Error() != "update discard evidence is unproved" {
+		t.Fatalf("discard evidence error = %v, want the fixed unproved error", err)
+	}
+}
+
+func TestDiscardRefusals(t *testing.T) {
+	for _, row := range []struct {
+		name, image string
+		changeWords func(*run.DiscardRequest)
+		reason      update.DiscardConsentReason
+		admission   update.DiscardAdmission
+		read        bool
+	}{
+		{"confirmation", "activating", func(r *run.DiscardRequest) { r.Confirmation += " " }, update.DiscardConfirmRequired, update.DiscardAdmissionNoConsent, false},
+		{"operation", "activating", func(r *run.DiscardRequest) { r.Operation = "update_discard_b" }, update.DiscardOperationRequired, update.DiscardAdmissionNoConsent, false},
+		{"old", "old", nil, update.DiscardConsentGranted, update.DiscardNothingToDiscard, true},
+		{"staged", "staged", nil, update.DiscardConsentGranted, update.DiscardNothingToDiscard, true},
+		{"faulted_same_words_again", "faulted", nil, update.DiscardConsentGranted, update.DiscardNothingToDiscard, true},
+		{"committed", "activated", nil, update.DiscardConsentGranted, update.DiscardAlreadyCommitted, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newDiscardTestFixture(t, row.image)
+			if row.changeWords != nil {
+				row.changeWords(&f.request)
+			}
+			marker, pair := commandUpdateTestHolds(t, f.cell)
+			operation := t.Context()
+			updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				var calls discardTestCalls
+				local := calls.local(operation, t, f)
+				before := updateHoldTree(t, f.cell)
+				result, err := run.Discard(t.Context(), operation, local, calls.wrap(session), f.request)
+				discardTestRefusal(t, err, row.reason, row.admission)
+				if result.Read != update.DiscardReadUnknown {
+					t.Fatal("refusal claimed a discard readback")
+				}
+				if row.read {
+					calls.wantTrace(t, "Normalize", "Observe", "ReadSwitch")
+				} else {
+					calls.wantTrace(t, "Normalize")
+				}
+				if !slices.Equal(calls.normalized, []port.Subject{{}}) {
+					t.Fatal("refusal attempted to normalize the authenticated subject")
+				}
+				updateHoldUnchanged(t, f.cell, before)
+				return nil
+			}))
+		})
+	}
+}
+
+func TestDiscardPublishesBoundFault(t *testing.T) {
+	for _, name := range []string{"present_target", "missing_target"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDiscardTestFixture(t, "activating")
+			marker, pair := commandUpdateTestHolds(t, f.cell)
+			if name == "missing_target" {
+				target := f.cell.path("payload", f.switchAt.Target)
+				updateHoldCheck(t, os.Rename(target, target+".aside"))
+				t.Cleanup(func() { updateHoldCheck(t, os.Rename(target+".aside", target)) })
+			}
+			operation := t.Context()
+			updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				var calls discardTestCalls
+				local := calls.local(operation, t, f)
+				result, err := run.Discard(t.Context(), operation, local, calls.wrap(session), f.request)
+				updateHoldCheck(t, err)
+				calls.wantTrace(t, "Normalize", "Observe", "ReadSwitch", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "FaultBound", "SettleHandoff")
+				wantSubjects := []port.Subject{{}, f.switchAt.Subject}
+				if !slices.Equal(calls.normalized, wantSubjects) || !slices.Equal(calls.read, wantSubjects) {
+					t.Error("discard did not pass the authenticated subject to the second normalization and switch reading")
+				}
+				if result.Opening != f.opening() || result.Switch != f.switchAt {
+					t.Error("discard did not keep the final opening and switch evidence")
+				}
+				if result.Publication.Outcome != trust.UpdateSwitchReplaced || result.Read != update.DiscardReadHappened {
+					t.Fatal("bound fault was not proved")
+				}
+				requireDiscardTestSettlement(t, result, f.faultedBytes(t))
+				if got := f.journalBytes(t); got != f.faultedBytes(t) {
+					t.Fatal("fault changed more than the target state and journal revision")
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func requireDiscardTestSettlement(t *testing.T, result run.DiscardResult, want string) {
+	t.Helper()
+	journal, good := result.Observed.SettledHandoff(result.Settled)
+	if !good {
+		t.Fatal("discard did not keep evidence of the settled observation")
+	}
+	got, err := trust.HandoffCanonical(journal)
+	updateHoldCheck(t, err)
+	if got != want {
+		t.Fatal("discard kept a settlement for the wrong journal")
+	}
+}
+
+func TestDiscardChecksFinalOpening(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*port.Opening)
+	}{
+		{"mark", func(o *port.Opening) { o.Mark = update.NextExact }},
+		{"operation", func(o *port.Opening) { o.Operation = update.NextForeign }},
+		{"prefix", func(o *port.Opening) { o.Prefix = update.NextPending }},
+		{"suffix", func(o *port.Opening) { o.Suffix = update.NextExact }},
+		{"fence", func(o *port.Opening) { o.Fence = update.NextFenceForeign }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newDiscardTestFixture(t, "activating")
+			marker, pair := commandUpdateTestHolds(t, f.cell)
+			operation := t.Context()
+			updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				var calls discardTestCalls
+				local := calls.local(operation, t, f)
+				normalize := local.Normalize
+				local.Normalize = func(ctx context.Context, subject port.Subject) (port.Opening, error) {
+					opening, err := normalize(ctx, subject)
+					if subject != (port.Subject{}) {
+						row.change(&opening)
+					}
+					return opening, err
+				}
+				before := f.journalBytes(t)
+				_, err := run.Discard(t.Context(), operation, local, calls.wrap(session), f.request)
+				discardTestUnproved(t, err)
+				calls.wantTrace(t, "Normalize", "Observe", "ReadSwitch", "Normalize")
+				if got := f.journalBytes(t); got != before {
+					t.Fatal("a held opening allowed a replacement")
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestDiscardRechecksSettlementAndEvidence(t *testing.T) {
+	for _, name := range []string{"settlement", "later_record", "source"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDiscardTestFixture(t, "activating")
+			marker, pair := commandUpdateTestHolds(t, f.cell)
+			operation := t.Context()
+			updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				var calls discardTestCalls
+				local, wrapped := calls.local(operation, t, f), calls.wrap(session)
+				var sourceErr error
+				switch name {
+				case "settlement":
+					settle := wrapped.SettleHandoff
+					wrapped.SettleHandoff = func(observed trust.UpdateObservation) trust.UpdateHandoffSettlement {
+						settled := settle(observed)
+						if _, ok := observed.SettledHandoff(settled); !ok {
+							t.Fatal("fixture did not really settle the activating journal")
+						}
+						return trust.UpdateHandoffSettlement{}
+					}
+				case "later_record":
+					read := local.ReadSwitch
+					local.ReadSwitch = func(ctx context.Context, subject port.Subject) (port.Switch, error) {
+						seen, err := read(ctx, subject)
+						if len(calls.read) == 2 {
+							seen.Later = true
+						}
+						return seen, err
+					}
+				case "source":
+					empty := t.TempDir()
+					_, sourceErr = trust.LoadGeneration(empty, f.switchAt.Source)
+					if sourceErr == nil {
+						t.Fatal("fixture unexpectedly supplied a source generation")
+					}
+					observe := wrapped.Observe
+					wrapped.Observe = func() (trust.UpdateObservation, error) {
+						observed, err := observe()
+						if len(calls.normalized) == 2 {
+							observed.Root = empty
+						}
+						return observed, err
+					}
+				}
+				before := f.journalBytes(t)
+				_, err := run.Discard(t.Context(), operation, local, wrapped, f.request)
+				switch name {
+				case "settlement":
+					discardTestUnproved(t, err)
+					calls.wantTrace(t, "Normalize", "Observe", "ReadSwitch", "Normalize", "Observe", "SettleHandoff")
+				case "later_record":
+					discardTestRefusal(t, err, update.DiscardConsentGranted, update.DiscardAdmissionUnknown)
+					calls.wantTrace(t, "Normalize", "Observe", "ReadSwitch", "Normalize", "Observe", "SettleHandoff", "ReadSwitch")
+				case "source":
+					if err != sourceErr {
+						t.Fatalf("missing source returned %v, want %v", err, sourceErr)
+					}
+				}
+				if slices.Contains(calls.trace, "FaultBound") || f.journalBytes(t) != before {
+					t.Fatal("failed second check allowed a bound fault")
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestDiscardWorkCancellation(t *testing.T) {
+	for _, name := range []string{"before_fault", "during_fault"} {
+		t.Run(name, func(t *testing.T) {
+			f := newDiscardTestFixture(t, "activating")
+			marker, pair := commandUpdateTestHolds(t, f.cell)
+			operation, endOperation := context.WithCancel(t.Context())
+			defer endOperation()
+			work, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				var calls discardTestCalls
+				local, wrapped := calls.local(operation, t, f), calls.wrap(session)
+				read := local.ReadSwitch
+				local.ReadSwitch = func(ctx context.Context, subject port.Subject) (port.Switch, error) {
+					seen, err := read(ctx, subject)
+					if name == "before_fault" && len(calls.read) == 2 {
+						cancel()
+					}
+					return seen, err
+				}
+				fault := wrapped.FaultBound
+				wrapped.FaultBound = func(o trust.UpdateObservation, source trust.HandoffPredecessor, target string, operation update.DiscardOperation, binding update.Binding, consent update.DiscardConsent) (trust.UpdateSwitchResult, error) {
+					if name == "during_fault" {
+						cancel()
+					}
+					return fault(o, source, target, operation, binding, consent)
+				}
+				before := f.journalBytes(t)
+				result, err := run.Discard(work, operation, local, wrapped, f.request)
+				if name == "before_fault" {
+					if err != context.Canceled || slices.Contains(calls.trace, "FaultBound") || f.journalBytes(t) != before {
+						t.Fatal("work cancellation before the fault did not prevent publication")
+					}
+				} else {
+					updateHoldCheck(t, err)
+					if work.Err() != context.Canceled || result.Read != update.DiscardReadHappened || f.journalBytes(t) != f.faultedBytes(t) {
+						t.Fatal("work cancellation inside the fault lost the proved publication")
+					}
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestDiscardPublicationJudgment(t *testing.T) {
+	first := errors.New("test publication error")
+	second := errors.New("test observation error")
+	for _, row := range []struct {
+		name               string
+		outcome            trust.UpdateSwitchOutcome
+		first, second      error
+		wantRead           update.DiscardReadback
+		wantErr            error
+		publish, omitAfter bool
+	}{
+		{"replaced_with_activating_image", trust.UpdateSwitchReplaced, nil, nil, update.DiscardReadStillBound, nil, false, false},
+		{"not_replaced", trust.UpdateSwitchNotReplaced, first, nil, update.DiscardReadStillBound, first, false, false},
+		{"not_replaced_empty_observation", trust.UpdateSwitchNotReplaced, first, nil, update.DiscardReadUnknown, first, false, true},
+		{"unproved_first_error", trust.UpdateSwitchUnproved, first, second, update.DiscardReadUnknown, first, true, false},
+		{"unproved_second_error", trust.UpdateSwitchUnproved, nil, second, update.DiscardReadUnknown, second, true, false},
+		{"unproved_no_error", trust.UpdateSwitchUnproved, nil, nil, update.DiscardReadUnknown, nil, true, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newDiscardTestFixture(t, "activating")
+			marker, pair := commandUpdateTestHolds(t, f.cell)
+			operation := t.Context()
+			updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				var calls discardTestCalls
+				local, wrapped := calls.local(operation, t, f), calls.wrap(session)
+				wrapped.FaultBound = func(o trust.UpdateObservation, source trust.HandoffPredecessor, target string, operation update.DiscardOperation, binding update.Binding, consent update.DiscardConsent) (trust.UpdateSwitchResult, error) {
+					calls.trace = append(calls.trace, "FaultBound")
+					publication := trust.UpdateSwitchResult{After: o}
+					if row.publish {
+						var err error
+						publication, err = session.FaultBound(o, source, target, operation, binding, consent)
+						updateHoldCheck(t, err)
+						if publication.Outcome != trust.UpdateSwitchReplaced {
+							t.Fatal("fixture did not write a real bound fault")
+						}
+					}
+					if row.omitAfter {
+						publication.After = trust.UpdateObservation{}
+					}
+					publication.Outcome, publication.Publication.FirstError = row.outcome, row.first
+					return publication, row.second
+				}
+				before := f.journalBytes(t)
+				result, err := run.Discard(t.Context(), operation, local, wrapped, f.request)
+				if row.wantErr == nil {
+					discardTestUnproved(t, err)
+				} else if err != row.wantErr {
+					t.Fatalf("discard error = %v, want %v", err, row.wantErr)
+				}
+				calls.wantTrace(t, "Normalize", "Observe", "ReadSwitch", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "FaultBound")
+				if result.Read != row.wantRead || result.Publication.Outcome != row.outcome || result.Consent == (update.DiscardConsent{}) {
+					t.Errorf("discard readback/outcome = %d/%d, want %d/%d with retained consent", result.Read, result.Publication.Outcome, row.wantRead, row.outcome)
+				}
+				if row.publish {
+					before = f.faultedBytes(t)
+				}
+				if f.journalBytes(t) != before {
+					t.Fatal("fixture did not leave the expected journal on disk")
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestDiscardKeepsProvedFaultWhenSettlementFails(t *testing.T) {
+	f := newDiscardTestFixture(t, "activating")
+	marker, pair := commandUpdateTestHolds(t, f.cell)
+	operation := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		var calls discardTestCalls
+		local, wrapped := calls.local(operation, t, f), calls.wrap(session)
+		settle := wrapped.SettleHandoff
+		wrapped.SettleHandoff = func(o trust.UpdateObservation) trust.UpdateHandoffSettlement {
+			if slices.Contains(calls.trace, "FaultBound") {
+				calls.trace = append(calls.trace, "SettleHandoff")
+				return trust.UpdateHandoffSettlement{}
+			}
+			return settle(o)
+		}
+		result, err := run.Discard(t.Context(), operation, local, wrapped, f.request)
+		discardTestUnproved(t, err)
+		calls.wantTrace(t, "Normalize", "Observe", "ReadSwitch", "Normalize", "Observe", "SettleHandoff", "ReadSwitch", "FaultBound", "SettleHandoff")
+		if result.Read != update.DiscardReadHappened || f.journalBytes(t) != f.faultedBytes(t) {
+			t.Fatal("failed settlement erased a proved fault")
+		}
+		return nil
+	}))
+}
+
+type discardTestCutPair struct {
+	*UpdateHold
+	beforeCheck func() error
+}
+
+func (p discardTestCutPair) RevalidatePair(ctx context.Context, root string) error {
+	if err := p.beforeCheck(); err != nil {
+		return err
+	}
+	return p.UpdateHold.RevalidatePair(ctx, root)
+}
+
+func (f discardTestFixture) publishAtCut(t *testing.T, beforeCheck func() error) (run.DiscardResult, error, error) {
+	t.Helper()
+	marker, pair := commandUpdateTestHolds(t, f.cell)
+	operation := t.Context()
+	var result run.DiscardResult
+	var discardErr error
+	sessionErr := trust.WithUpdateSession(operation, marker, discardTestCutPair{pair, beforeCheck}, marker.ID(),
+		func(session trust.UpdateSession, _ trust.TrustState) error {
+			var calls discardTestCalls
+			result, discardErr = run.Discard(t.Context(), operation, calls.local(operation, t, f), calls.wrap(session), f.request)
+			return nil
+		})
+	updateHoldCheck(t, pair.Close())
+	updateHoldCheck(t, marker.Close())
+	return result, discardErr, sessionErr
+}
+
+func TestReadDiscardedAfterUnprovedPublication(t *testing.T) {
+	t.Run("faulted_bytes", func(t *testing.T) {
+		f := newDiscardTestFixture(t, "activating")
+		want := f.faultedBytes(t)
+		cut := errors.New("test interruption before payload directory sync")
+		reached := false
+		result, discardErr, sessionErr := f.publishAtCut(t, func() error {
+			if !reached && f.journalBytes(t) == want {
+				reached = true
+				return cut
+			}
+			return nil
+		})
+		stages := result.Publication.Publication.Stages
+		if !reached || discardErr != cut || sessionErr != cut || f.journalBytes(t) != want ||
+			result.Publication.Outcome != trust.UpdateSwitchUnproved || result.Read != update.DiscardReadUnknown ||
+			!stages.Renamed || !stages.ParentOpened || stages.ParentSynced {
+			t.Fatal("fixture did not leave a renamed, unproved fault before the payload directory sync")
+		}
+		checkDiscardLaterHolder(t, f, result.Consent, update.DiscardReadHappened, want)
+	})
+	t.Run("activating_bytes", func(t *testing.T) {
+		calibration := newDiscardTestFixture(t, "activating")
+		last := 0
+		result, discardErr, sessionErr := calibration.publishAtCut(t, func() error {
+			if discardTestPending(t, calibration) {
+				last++
+			}
+			return nil
+		})
+		updateHoldCheck(t, discardErr)
+		updateHoldCheck(t, sessionErr)
+		if last == 0 || result.Read != update.DiscardReadHappened {
+			t.Fatal("calibration did not find a pending publication")
+		}
+		f := newDiscardTestFixture(t, "activating")
+		old := f.journalBytes(t)
+		checks := 0
+		result, discardErr, sessionErr = f.publishAtCut(t, func() error {
+			if discardTestPending(t, f) {
+				checks++
+				if checks == last {
+					return os.Remove(f.cell.path("payload", ".handoff.json.pending"))
+				}
+			}
+			return nil
+		})
+		updateHoldCheck(t, sessionErr)
+		stages := result.Publication.Publication.Stages
+		if checks != last || discardErr == nil || result.Publication.Outcome != trust.UpdateSwitchUnproved ||
+			result.Read != update.DiscardReadUnknown || !stages.RenameTried || stages.Renamed || f.journalBytes(t) != old {
+			t.Fatal("fixture did not leave the old bytes after an attempted, unproved rename")
+		}
+		checkDiscardLaterHolder(t, f, result.Consent, update.DiscardReadStillBound, old)
+	})
+}
+
+func discardTestPending(t *testing.T, f discardTestFixture) bool {
+	t.Helper()
+	_, err := os.Lstat(f.cell.path("payload", ".handoff.json.pending"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	updateHoldCheck(t, err)
+	return true
+}
+
+func checkDiscardLaterHolder(t *testing.T, f discardTestFixture, consent update.DiscardConsent, wantRead update.DiscardReadback, wantJournal string) {
+	t.Helper()
+	marker, pair := commandUpdateTestHolds(t, f.cell)
+	operation := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		before := updateHoldTree(t, f.cell)
+		for range 2 {
+			var calls discardTestCalls
+			result, err := run.ReadDiscarded(operation, calls.local(operation, t, f), calls.wrap(session), consent)
+			updateHoldCheck(t, err)
+			if result.Read != wantRead || result.Consent != consent {
+				t.Fatalf("later holder readback = %d, want %d with the same consent", result.Read, wantRead)
+			}
+			requireDiscardTestSettlement(t, result, wantJournal)
+			calls.wantTrace(t, "Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch")
+		}
+		updateHoldUnchanged(t, f.cell, before)
+		return nil
+	}))
+}
+
+func TestReadDiscardedChecksOpeningAndSettlement(t *testing.T) {
+	for _, row := range []struct {
+		name, image string
+		want        update.DiscardReadback
+		wantErr     bool
+	}{
+		{"empty_settlement", "faulted", update.DiscardReadUnknown, true},
+		{"foreign_consent", "faulted", update.DiscardReadUnknown, false},
+		{"committed", "activated", update.DiscardReadUnknown, false},
+		{"no_open_update", "faulted", update.DiscardReadUnknown, true},
+		{"torn_prefix", "faulted", update.DiscardReadHappened, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newDiscardTestFixture(t, row.image)
+			marker, pair := commandUpdateTestHolds(t, f.cell)
+			operation := t.Context()
+			consentOperation := update.DiscardOperation(f.switchAt.Subject)
+			if row.name == "foreign_consent" {
+				consentOperation.ID = "update_discard_b"
+			}
+			consent, reason := update.ConsentToDiscard(consentOperation.ID, f.request.Confirmation, consentOperation)
+			if reason != update.DiscardConsentGranted {
+				t.Fatal("fixture failed to acquire consent")
+			}
+			updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				var calls discardTestCalls
+				local, wrapped := calls.local(operation, t, f), calls.wrap(session)
+				switch row.name {
+				case "empty_settlement":
+					settle := wrapped.SettleHandoff
+					wrapped.SettleHandoff = func(observed trust.UpdateObservation) trust.UpdateHandoffSettlement {
+						settled := settle(observed)
+						if _, good := observed.SettledHandoff(settled); !good {
+							t.Fatal("fixture did not really settle the faulted journal")
+						}
+						return trust.UpdateHandoffSettlement{}
+					}
+				case "no_open_update", "torn_prefix":
+					normalize := local.Normalize
+					local.Normalize = func(ctx context.Context, subject port.Subject) (port.Opening, error) {
+						opening, err := normalize(ctx, subject)
+						if row.name == "no_open_update" {
+							return port.Opening{Mark: update.NextAbsent, Operation: update.NextNoOperation, Fence: update.NextFenceAbsent}, err
+						}
+						if len(calls.normalized) <= 2 {
+							opening.Prefix = update.NextPending
+							opening.Changed = subject != (port.Subject{})
+						}
+						return opening, err
+					}
+				}
+				before := updateHoldTree(t, f.cell)
+				result, err := run.ReadDiscarded(operation, local, wrapped, consent)
+				if row.wantErr {
+					discardTestUnproved(t, err)
+				} else {
+					updateHoldCheck(t, err)
+				}
+				if result.Read != row.want || slices.Contains(calls.trace, "FaultBound") {
+					t.Fatalf("later readback = %d, want %d without a publication", result.Read, row.want)
+				}
+				if row.name == "torn_prefix" {
+					if !slices.Equal(calls.normalized, []port.Subject{{}, f.switchAt.Subject, f.switchAt.Subject}) {
+						t.Fatal("later holder missed the torn-prefix settlement for the authenticated subject")
+					}
+					calls.wantTrace(t, "Normalize", "Normalize", "Normalize", "Observe", "SettleHandoff", "ReadSwitch")
+				}
+				if row.name == "no_open_update" {
+					calls.wantTrace(t, "Normalize")
+				}
+				updateHoldUnchanged(t, f.cell, before)
+				return nil
+			}))
+		})
+	}
+}
+
+func TestDiscardWithCommandSwitch(t *testing.T) {
+	f := newCommandSwitchTestFixture(t)
+	f.seedIntent(t)
+	fence := f.cell.path("journal", "maintenance.json")
+	updateHoldCheck(t, os.Remove(fence))
+	operation := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(operation, f.marker, f.hold, f.marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		store, err := f.underUpdateColdSource(updateColdSource{
+			cell: f.cell, hold: f.hold, installationID: f.marker.ID(), hostSession: session.HostSession,
+		})
+		updateHoldCheck(t, err)
+		scope := updateCommandScope{store: &store, ctx: operation}
+		var local port.Local
+		local.Normalize, local.ReadSwitch = scope.normalizeCommandOpening, scope.readCommandSwitch
+		request := run.DiscardRequest{Operation: f.want.Subject.ID, Confirmation: "discard-pending-update"}
+		result, err := run.Discard(t.Context(), operation, local, session, request)
+		updateHoldCheck(t, err)
+		if result.Read != update.DiscardReadHappened || result.Opening.Fence != update.NextFenceExact {
+			t.Fatal("discard did not restore the missing fence and prove the fault")
+		}
+		raw, err := os.ReadFile(fence)
+		updateHoldCheck(t, err)
+		if string(raw) != string(updateMaintenanceBytes(f.preparation.Fence)) {
+			t.Fatal("discard did not restore the exact operation fence")
+		}
+		journal, good := result.Observed.SettledHandoff(result.Settled)
+		if !good || journal.Generations[f.want.Target].State != "faulted" || journal.Revision != f.journal.Revision+2 {
+			t.Fatal("discard and the real switch reading did not preserve a proved fault")
+		}
+		return nil
+	}))
 }
