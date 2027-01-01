@@ -260,6 +260,8 @@ printf 'select 2;\n' > "$REPO/internal/store/migrations/0002_b.sql"
 "$REAL_GIT" -C "$REPO" tag v1.2.4
 TAG_COMMIT=$("$REAL_GIT" -C "$REPO" rev-parse 'refs/tags/v1.2.4^{commit}')
 printf 'operator checkout after release\n' > "$REPO/infra/cloudflare/control-plane/package.json"
+# Only the commit after the release holds the script that names the product's tags to GoReleaser.
+cp "$SOURCE_ROOT/scripts/goreleaser-product-tags.sh" "$REPO/scripts/"
 "$REAL_GIT" -C "$REPO" add .
 "$REAL_GIT" -C "$REPO" commit -qm post-release
 "$REAL_GIT" -C "$REPO" update-ref refs/remotes/origin/main HEAD
@@ -1060,6 +1062,25 @@ expect_rc 0
 contains "$OUT/calls" "<tag> <-a> <v1.2.4> <-m> <v1.2.4> <$TAG_COMMIT>"
 contains "$OUT/calls" '<push> <origin> <refs/tags/v1.2.4>'
 "$REAL_GIT" -C "$REPO" tag -d witself-ios-9.9.9-beta.1 v1.2.3-rc.1 v1.2.4 >/dev/null
+# A release commit that holds scripts/goreleaser-product-tags.sh names the product's tags to
+# GoReleaser in its own release.yml: an app tag on it does not refuse.
+CASE='T6 app tag on a release commit that names its product tags'
+reset_case
+"$REAL_GIT" -C "$REPO" tag witself-ios-9.9.9-beta.1 "$RO_TEST_HEAD"
+run "$TAG" 1.2.4 --commit "$RO_TEST_HEAD" --execute
+expect_rc 0
+contains "$OUT/calls" "<tag> <-a> <v1.2.4> <-m> <v1.2.4> <$RO_TEST_HEAD>"
+contains "$OUT/calls" '<push> <origin> <refs/tags/v1.2.4>'
+"$REAL_GIT" -C "$REPO" tag -d witself-ios-9.9.9-beta.1 v1.2.4 >/dev/null
+# A name that begins with v is refused there too: the deploy step would take it for a release tag.
+CASE='T6 v name on a release commit that names its product tags'
+reset_case
+"$REAL_GIT" -C "$REPO" tag vendor-9 "$RO_TEST_HEAD"
+run "$TAG" 1.2.4 --commit "$RO_TEST_HEAD" --execute
+expect_rc 1
+contains "$OUT/stdout" "release-tag: FAIL release commit ${RO_TEST_HEAD:0:8} carries a tag that is not a product tag"
+absent "$OUT/calls" 'gh '; absent "$OUT/calls" '<tag> <-a>'; absent "$OUT/calls" '<push>'
+"$REAL_GIT" -C "$REPO" tag -d vendor-9 >/dev/null
 CASE='T6 existing different commit'
 reset_case
 "$REAL_GIT" -C "$REPO" tag v1.2.4 "$TAG_COMMIT"

@@ -827,6 +827,17 @@ jobs:
       - name: Set up Homebrew
         uses: Homebrew/actions/setup-homebrew@8cb84bb24421587dec8b6428eaff69339e71b29c # 2026.12.28.1
 
+      # GoReleaser takes the nearest tag of any name as the release's tag and the one before
+      # it as the previous tag. The WitSelf app's witself-ios-* tags live on the same commits,
+      # so the product's own two tags are named here and handed to the build below alone.
+      - name: Name the product tags for GoReleaser
+        id: product-tags
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: bash scripts/goreleaser-product-tags.sh "$EVENT_NAME" "$REF_TYPE" "$REF_NAME" >> "$GITHUB_OUTPUT"
+
       # This no-publish pass deliberately uses the real GoReleaser archive
       # pipeline. It catches archive-name or target drift before the release job
       # publishes any GitHub or GHCR artifact.
@@ -841,6 +852,9 @@ jobs:
       # publish job (needs: homebrew-verify) shares this cache key family,
       # so the first green verify warms every later verify AND publish.
       - name: Build Homebrew archive contract
+        env:
+          GORELEASER_CURRENT_TAG: ${{ steps.product-tags.outputs.current }}
+          GORELEASER_PREVIOUS_TAG: ${{ steps.product-tags.outputs.previous }}
         run: >-
           goreleaser release
           --snapshot
@@ -1049,6 +1063,17 @@ jobs:
       - name: Test checksum signer integration
         run: bash scripts/test-cosign-checksums.sh
 
+      # GoReleaser takes the nearest tag of any name as the release's tag and the one before
+      # it as the previous tag. The WitSelf app's witself-ios-* tags live on the same commits,
+      # so the product's own two tags are named here and handed to the release build below alone.
+      - name: Name the product tags for GoReleaser
+        id: product-tags
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: bash scripts/goreleaser-product-tags.sh "$EVENT_NAME" "$REF_TYPE" "$REF_NAME" >> "$GITHUB_OUTPUT"
+
       - name: Refuse to rebuild a release with component set files
         if: github.event_name == 'push'
         env:
@@ -1057,6 +1082,8 @@ jobs:
 
       - name: Run GoReleaser
         env:
+          GORELEASER_CURRENT_TAG: ${{ steps.product-tags.outputs.current }}
+          GORELEASER_PREVIOUS_TAG: ${{ steps.product-tags.outputs.previous }}
           # --parallelism 1: witself-infra now includes the AWS, GCP, Azure,
           # and Kubernetes provider graph. Running two infra builds together
           # exhausted the GitHub runner during v0.0.116, so serialize builds and
