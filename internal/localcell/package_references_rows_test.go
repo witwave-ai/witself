@@ -788,6 +788,7 @@ func updateNextPhysicalReference(path, owner, name string) bool {
 }
 
 // The settling step takes the judge's answer. Only its own four steps are named.
+// The loop above it names the two steps that only a command may take.
 func updateNextSettlementReference(path, owner, name string) bool {
 	switch {
 	case path == updateCommandPortLocal && owner == "Settlement":
@@ -797,6 +798,11 @@ func updateNextSettlementReference(path, owner, name string) bool {
 	case path == updateSettlementFile && owner == updateSettlementOwner:
 		return slices.Contains([]string{"NextFacts", "NextUpdateStep", "NextCommand", "NextCommit", "NextDisposeReserve",
 			"NextPublishForwardTerminal", "NextPublishAbortTerminal", "NextRemoveFence"}, name)
+	case path == updateRunSettleFile && owner == "settleCalls":
+		return name == "NextFacts"
+	case path == updateRunSettleFile && owner == "settle":
+		return slices.Contains([]string{"NextCommand", "NextCommit", "NextOtherSelection", "NextOriginal", "NextResult",
+			"NextWriteEntry", "NextWriteBinding"}, name)
 	default:
 		return false
 	}
@@ -1073,8 +1079,21 @@ func TestUpdateSettlementNextReferenceFixtures(t *testing.T) {
 		{updateSettlementFile, entrance, "NextFacts", true},
 		{updateSettlementFile, entrance, "NextUpdateStep", false},
 		{updateCommandFile, updateSettlementOwner, "NextUpdateStep", false},
+		{updateRunSettleFile, "settleCalls", "NextFacts", true},
+		{updateRunSettleFile, "settleCalls", "NextWriteEntry", false},
+		{updateRunSettleFile, "settle", "NextCommand", true},
+		{updateRunSettleFile, "settle", "NextCommit", true},
+		{updateRunSettleFile, "settle", "NextOtherSelection", true},
+		{updateRunSettleFile, "settle", "NextOriginal", true},
+		{updateRunSettleFile, "settle", "NextResult", true},
+		{updateRunSettleFile, "settle", "NextWriteEntry", true},
+		{updateRunSettleFile, "settle", "NextWriteBinding", true},
+		{updateRunSettleFile, "settle", "NextUpdateStep", false},
+		{updateRunSettleFile, "settle", "NextDisposeReserve", false},
+		{updateRunSettleFile, "otherLoop", "NextWriteEntry", false},
+		{updateNormalizeFile, "settle", "NextWriteEntry", false},
 	} {
-		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+		t.Run(row.path+"/"+contractRowName(row.owner)+"/"+row.name, func(t *testing.T) {
 			if got := updateNextSettlementReference(row.path, row.owner, row.name); got != row.allowed {
 				t.Fatalf("settlement classifier reference allowed = %v, want %v", got, row.allowed)
 			}
@@ -3466,6 +3485,8 @@ const (
 	updateRunPackage        = "github.com/witwave-ai/witself/internal/localcell/update/run"
 	updateNormalizeFile     = updateRunPath + "normalize.go"
 	updateNormalizeTest     = updateRunPath + "normalize_test.go"
+	updateRunSettleFile     = updateRunPath + "settle.go"
+	updateRunSettleTest     = updateRunPath + "settle_test.go"
 	updateDiscardRunFile    = updateRunPath + "discard_linux.go"
 	updateDiscardRunTest    = updateRunPath + "discard_linux_test.go"
 	updateRunResultFile     = updateRunPath + "result.go"
@@ -3574,6 +3595,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateDiscardRunFile || path == updateDiscardRunTest ||
 		path == updateRunResultFile || path == updateRunResultTest || path == updateRunFinishFile ||
 		path == updateNormalizeFile || path == updateNormalizeTest ||
+		path == updateRunSettleFile || path == updateRunSettleTest ||
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
 		path == updateRunQuiesceFile || path == updateRunQuiesceTest ||
@@ -3742,6 +3764,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"normalize_port_import", updateNormalizeFile, "import \"" + updateCommandPort + "\"", ""},
 		{"normalize_test_port_import", updateNormalizeTest, "import \"" + updateCommandPort + "\"", ""},
 		{"normalize_renamed_port_import", updateNormalizeFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"run_settle_port_import", updateRunSettleFile, "import \"" + updateCommandPort + "\"", ""},
+		{"run_settle_test_port_import", updateRunSettleTest, "import \"" + updateCommandPort + "\"", ""},
+		{"run_settle_renamed_port_import", updateRunSettleFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"run_admission_port_import", updateRunAdmissionFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_admission_test_port_import", updateRunAdmissionTest, "import \"" + updateCommandPort + "\"", ""},
 		{"run_admission_renamed_port_import", updateRunAdmissionFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
