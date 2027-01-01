@@ -587,7 +587,18 @@ func updatePictureSelection(root string) (selected string, agree bool) {
 // A process is attributable by its working directory, executable or an
 // absolute argument inside the installation. Start time brackets these reads
 // so a recycled process number cannot make another process look attributable.
-func updatePictureProcesses(root string) (map[int]string, bool) {
+// On a shared host an unrelated program of this user can hide its places for a
+// moment while it starts, so an incomplete list without a finding is taken again.
+func updatePictureProcesses(root string) (found map[int]string, complete bool) {
+	for end := time.Now().Add(15 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		found, complete = listUpdatePictureProcesses(root)
+		if complete || len(found) != 0 || time.Now().After(end) {
+			return found, complete
+		}
+	}
+}
+
+func listUpdatePictureProcesses(root string) (map[int]string, bool) {
 	found := make(map[int]string)
 	dirs, err := os.ReadDir("/proc")
 	if err != nil {
