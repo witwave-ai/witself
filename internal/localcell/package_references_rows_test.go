@@ -3176,6 +3176,8 @@ const (
 	updateRunAdmissionTest  = updateRunPath + "admission_linux_amd64_test.go"
 	updateRunPrepareFile    = updateRunPath + "prepare_linux.go"
 	updateRunPrepareTest    = updateRunPath + "prepare_linux_amd64_test.go"
+	updateRunQuiesceFile    = updateRunPath + "quiesce_linux.go"
+	updateRunQuiesceTest    = updateRunPath + "quiesce_linux_test.go"
 	updateRunFactsFile      = updateRunPath + "facts.go"
 	updateRunFactsTest      = updateRunPath + "facts_test.go"
 	updateStageRecordsFile  = updateRunPath + "stage_records.go"
@@ -3241,6 +3243,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateNormalizeFile || path == updateNormalizeTest ||
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
+		path == updateRunQuiesceFile || path == updateRunQuiesceTest ||
 		path == updatePhysicalFile || path == updatePhysicalTest || path == updateRunFactsFile || path == updateRunFactsTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
@@ -3387,6 +3390,8 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"run_admission_renamed_port_import", updateRunAdmissionFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"run_prepare_port_import", updateRunPrepareFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_prepare_test_port_import", updateRunPrepareTest, "import \"" + updateCommandPort + "\"", ""},
+		{"run_quiesce_port_import", updateRunQuiesceFile, "import \"" + updateCommandPort + "\"", ""},
+		{"run_quiesce_test_port_import", updateRunQuiesceTest, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_record_import", updateStageRecordsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_record_test_import", updateStageRecordsTest, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_run_port_import", updateStageRunFile, "import \"" + updateCommandPort + "\"", ""},

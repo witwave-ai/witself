@@ -259,6 +259,12 @@ func TestStartingUpdateFirstEffectChecks(t *testing.T) {
 		{"openCommandUpdate", func(t *testing.T) error {
 			return portCause(t, scope.openCommandUpdate(t.Context()))
 		}},
+		{"beginCommandUpdate", func(t *testing.T) error {
+			return portCause(t, scope.beginCommandUpdate(t.Context()))
+		}},
+		{"quiesceCommandUpdate", func(t *testing.T) error {
+			return portCause(t, scope.quiesceCommandUpdate(t.Context()))
+		}},
 		{"startCommandCopy", func(t *testing.T) error {
 			return scope.startCommandCopy(t.Context())
 		}},

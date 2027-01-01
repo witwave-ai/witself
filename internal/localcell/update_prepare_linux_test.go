@@ -72,6 +72,17 @@ func withCommandPreparation(t *testing.T, later bool, use func(*Cell, *updateCom
 	})
 }
 
+// withOpenedCommandUpdate goes on to the durable opening line.
+func withOpenedCommandUpdate(t *testing.T, use func(*Cell, *updateCommandScope)) {
+	t.Helper()
+	withCommandPreparation(t, false, func(c *Cell, scope *updateCommandScope, values port.Preparation) {
+		_, err := scope.prepareCommandUpdate(t.Context(), values)
+		updateHoldCheck(t, err)
+		updateHoldCheck(t, scope.openCommandUpdate(t.Context()))
+		use(c, scope)
+	})
+}
+
 func assertCommandPreparationRefusal(t *testing.T, err error, token update.ResultToken, reason update.ResultReason) {
 	t.Helper()
 	refusal, ok := err.(*update.Refusal)
@@ -700,7 +711,7 @@ func TestCommandPreparationLostHolds(t *testing.T) {
 func TestCommandPreparationLastCheck(t *testing.T) {
 	withCommandPreparation(t, false, func(c *Cell, scope *updateCommandScope, _ port.Preparation) {
 		before := updateHoldTree(t, c)
-		err := scope.withCommandEffect(t.Context(), func() error { return errUpdateStoreScope })
+		err := scope.withCommandEffect(t.Context(), false, func() error { return errUpdateStoreScope })
 		assertCommandPreparationRefusal(t, err, update.ResultUnfinished, update.ReasonStateUnclear)
 		if _, err := scope.readCommandPrefix(t.Context()); err != nil {
 			t.Fatal("inner error ended the live scope")

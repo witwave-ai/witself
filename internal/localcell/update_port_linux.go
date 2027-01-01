@@ -28,6 +28,8 @@ type updateCommandScope struct {
 	copyWitnessDigest string
 	prepareAttempted  bool
 	preparation       *updatePreparationInput
+	eventHead         updateTxnLink
+	quietProfile      *updatePGConfig
 }
 
 // WithCommandUpdate borrows the caller's installation, operation and writer
@@ -73,6 +75,8 @@ func (c *Cell) WithCommandUpdate(
 			Reap:               scope.reapCommandPreparations,
 			Prepare:            scope.prepareCommandUpdate,
 			Open:               scope.openCommandUpdate,
+			Begin:              scope.beginCommandUpdate,
+			Quiesce:            scope.quiesceCommandUpdate,
 			AdmitCold: func(work context.Context, registration func(context.Context) (string, string, error)) error {
 				adapter, _ := NewServiceAdapter().(*systemdUserAdapter)
 				return scope.admitUpdateCold(work, adapter, registration)
@@ -125,6 +129,7 @@ func (c *Cell) withUpdateStore(ctx context.Context, hold *UpdateHold, installati
 		scope.closed = true
 		scope.sourceAdmission = nil
 		scope.preparation = nil
+		scope.quietProfile = nil
 		reader := scope.reader
 		scope.mu.Unlock()
 		if reader != nil {

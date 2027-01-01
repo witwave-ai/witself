@@ -320,14 +320,27 @@ func TestCommandUpdatePreparationMembers(t *testing.T) {
 				}
 				updateHoldUnchanged(t, c, before)
 			})
-			t.Run("Open", func(t *testing.T) {
-				if local.Open == nil {
-					t.Fatal("command port omitted Open")
-				}
-				before := updateHoldTree(t, c)
-				checkRefusal(t, local.Open(ctx), want)
-				updateHoldUnchanged(t, c, before)
-			})
+			for _, member := range []struct {
+				name, method string
+				call         func(context.Context) error
+			}{
+				{"Open", "openCommandUpdate", local.Open},
+				{"Begin", "beginCommandUpdate", local.Begin},
+				{"Quiesce", "quiesceCommandUpdate", local.Quiesce},
+			} {
+				t.Run(member.name, func(t *testing.T) {
+					if member.call == nil {
+						t.Fatal("command port omitted the member")
+					}
+					fn := runtime.FuncForPC(reflect.ValueOf(member.call).Pointer())
+					if fn == nil || !strings.HasSuffix(fn.Name(), "(*updateCommandScope)."+member.method+"-fm") {
+						t.Fatalf("port member does not bind directly to %s", member.method)
+					}
+					before := updateHoldTree(t, c)
+					checkRefusal(t, member.call(ctx), want)
+					updateHoldUnchanged(t, c, before)
+				})
+			}
 		}
 		var saved port.Local
 		updateHoldCheck(t, c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {

@@ -101,6 +101,9 @@ const (
 	ReasonFileSystemNotSupported  ResultReason = "file_system_not_supported"
 )
 
+// ReasonStepFailed says that a step of an open update failed in a good hold.
+const ReasonStepFailed ResultReason = "step_failed"
+
 // Refusal carries the closed answer and its private cause. Object, when set,
 // is a name relative to the installation.
 type Refusal struct {

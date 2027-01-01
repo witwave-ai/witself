@@ -115,6 +115,10 @@ type Local struct {
 	Reap      func(context.Context) error
 	Prepare   func(context.Context, Preparation) (Prepared, error)
 	Open      func(context.Context) error
+	// Begin writes event 1 and the fence, Quiesce the events 2 to 8. Behind Open
+	// every error asks the caller to read the facts again and abort.
+	Begin     func(context.Context) error
+	Quiesce   func(context.Context) error
 	StartCopy func(context.Context) error
 	// The room checks ask for outstanding demand, including the stage tree,
 	// in blocks and names. The callback gets WORK, the block size and whether

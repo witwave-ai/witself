@@ -60,6 +60,8 @@ func TestPortLocalDeclarations(t *testing.T) {
 			"Reap func(context.Context) error",
 			"Prepare func(context.Context, Preparation) (Prepared, error)",
 			"Open func(context.Context) error",
+			"Begin func(context.Context) error",
+			"Quiesce func(context.Context) error",
 			"StartCopy func(context.Context) error",
 			"CheckCopyRoom func(context.Context, func(context.Context, uint64, bool) (uint64, uint64, error)) error",
 			"CopyCold func(context.Context) error",

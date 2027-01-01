@@ -51,6 +51,7 @@ func TestResultReasons(t *testing.T) {
 		"ReasonLockLost":                "lock_lost",
 		"ReasonRecordsNotReadable":      "records_not_readable",
 		"ReasonStateUnclear":            "state_unclear",
+		"ReasonStepFailed":              "step_failed",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := declared[name]; got != string(want) {

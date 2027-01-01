@@ -4,6 +4,7 @@ package localcell
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/id"
@@ -86,7 +87,7 @@ func (s *updateCommandScope) prepareCommandUpdate(ctx context.Context, values po
 		return port.Prepared{}, &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonLockLost, Cause: errUpdateStartingHost}
 	}
 	var prepared port.Prepared
-	err := s.withCommandEffect(ctx, func() error {
+	err := s.withCommandEffect(ctx, false, func() error {
 		store := s.store
 		s.mu.Lock()
 		admission := s.sourceAdmission
@@ -168,7 +169,7 @@ func (s *updateCommandScope) openCommandUpdate(ctx context.Context) error {
 	if s.store.heldByStartingHost() {
 		return &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonLockLost, Cause: errUpdateStartingHost}
 	}
-	return s.withCommandEffect(ctx, func() error {
+	return s.withCommandEffect(ctx, false, func() error {
 		s.mu.Lock()
 		input := s.preparation
 		s.mu.Unlock()
@@ -185,8 +186,8 @@ func (s *updateCommandScope) openCommandUpdate(ctx context.Context) error {
 }
 
 // withCommandEffect keeps the effect's own result when the exit check reports
-// a cancellation or a lost scope.
-func (s *updateCommandScope) withCommandEffect(ctx context.Context, effect func() error) error {
+// a cancellation or a lost scope. Behind the opening line nothing is refused.
+func (s *updateCommandScope) withCommandEffect(ctx context.Context, opened bool, effect func() error) error {
 	var reached bool
 	var workErr error
 	err := s.withCommandRead(ctx, func() error {
@@ -194,6 +195,10 @@ func (s *updateCommandScope) withCommandEffect(ctx context.Context, effect func(
 		workErr = effect()
 		return workErr
 	})
+	return s.answerCommandEffect(ctx, opened, reached, workErr, err)
+}
+
+func (s *updateCommandScope) answerCommandEffect(ctx context.Context, opened, reached bool, workErr, err error) error {
 	s.mu.Lock()
 	lost := s.failed || s.closed
 	s.mu.Unlock()
@@ -207,8 +212,19 @@ func (s *updateCommandScope) withCommandEffect(ctx context.Context, effect func(
 	if reached && workErr == nil {
 		return nil
 	}
+	var kept *update.Refusal
+	if opened && errors.As(workErr, &kept) {
+		return kept
+	}
 	if !reached || ctx.Err() != nil {
-		return &update.Refusal{Token: update.ResultRefused, Reason: update.ReasonStopped, Cause: err}
+		token := update.ResultRefused
+		if opened {
+			token = update.ResultNotUpdated
+		}
+		return &update.Refusal{Token: token, Reason: update.ReasonStopped, Cause: err}
+	}
+	if opened {
+		return &update.Refusal{Token: update.ResultNotUpdated, Reason: update.ReasonStepFailed, Cause: workErr}
 	}
 	return &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonStateUnclear, Cause: workErr}
 }
