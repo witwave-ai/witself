@@ -372,8 +372,10 @@ func (f NextFacts) nextForward(count int) (NextStep, NextReason) {
 	liveWithoutSQL := f.Programs == NextPrivatePG && f.SQL == NextAbsent
 	dirtyRecovery := f.Candidate == NextDirty && (f.Programs == NextRecoveryPending || f.Programs == NextDeparted && f.Layout == NextSourceLayout)
 	return nextFirst(
-		nextRule{f.Layout == "" || f.Candidate == "", NextUnfinished, nextLayout}, // 27–32c, 49d
+		nextRule{f.Layout == "", NextUnfinished, nextLayout}, // 27–32c, 49d
+		// A refused layout can also leave the candidate unreadable, so it holds first.
 		nextRule{f.Layout != NextSourceLayout && f.Layout != NextFirstMove && f.Layout != NextSecondMove, NextHold, nextLayout},
+		nextRule{f.Candidate == "", NextUnfinished, nextCandidate},
 		nextRule{f.Layout == NextSourceLayout && f.Candidate != NextWhole && f.Candidate != NextDirty && f.Candidate != NextClean, NextHold, nextCandidate},
 		nextRule{count == 16 && f.Layout != NextSourceLayout, NextHold, nextLayout},
 		nextRule{count == 16, NextAppendCommit, nextProgress},                                           // 26–26a

@@ -624,6 +624,9 @@ func nextExceptionCuts() []nextCut {
 	lost = nextCommitInput()
 	lost.Events, lost.Layout = 18, NextOtherLayout
 	rows = append(rows, nextCut{"49d", lost, NextHold})
+	unread := lost
+	unread.Candidate = ""
+	rows = append(rows, nextCut{"49d/unread", unread, NextHold})
 	lost.Layout, lost.Programs = NextSourceLayout, NextDepartureUnproved
 	rows = append(rows, nextCut{"49e", lost, NextUnfinished})
 	facts.Reserve = NextPending

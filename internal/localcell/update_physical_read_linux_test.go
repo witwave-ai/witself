@@ -1341,6 +1341,10 @@ func TestReadUpdatePhysicalSettingsData(t *testing.T) {
 		if got.Facts.Layout != update.NextOtherLayout || got.Facts.Settings != 0 {
 			t.Fatalf("unsearchable copy gave layout %q and settings %d", got.Facts.Layout, got.Facts.Settings)
 		}
+		if got.Facts.Candidate != "" {
+			t.Fatalf("unsearchable copy gave candidate %q, want unread", got.Facts.Candidate)
+		}
+		physicalTestJudge(t, got.Facts, update.NextCommit, update.NextHold, false)
 		updateHoldCheck(t, os.Chmod(f.copyDir, 0o700))
 		after := updateHoldTree(t, f.store.cell)
 		// The fixture's chmod changes only the copied directory's ctime.
