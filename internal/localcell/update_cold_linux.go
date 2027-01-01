@@ -586,28 +586,11 @@ func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *sys
 	if !filepath.IsAbs(c.cfg.Binaries.PostgresDir) {
 		return p, errUpdatePGLayout
 	}
-	// The packaged tools can touch atime. Read exact bytes without access-time
-	// updates and use a private projection of the location-independent inputs.
-	var dir string
-	if witnessed == nil {
-		var err error
-		dir, err = os.MkdirTemp("/tmp", "witself-cold-")
-		if err != nil {
-			return p, errUpdatePGLayout
-		}
-		defer func() {
-			for _, name := range []string{"global/pg_control", "global", "PG_VERSION", "postgresql.conf",
-				"postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf", "."} {
-				_ = os.Remove(filepath.Join(dir, name))
-			}
-		}()
-		if os.Mkdir(filepath.Join(dir, "global"), 0o700) != nil ||
-			os.WriteFile(filepath.Join(dir, "postgresql.auto.conf"), nil, 0o600) != nil {
-			return p, errUpdatePGLayout
-		}
-	} else if witnessed.state != "shut down" {
+	if witnessed != nil && witnessed.state != "shut down" {
 		return p, errUpdatePGControl
 	}
+	// Exact bytes of the tools' inputs, read without access-time updates.
+	inputs := map[string][]byte{"postgresql.auto.conf": nil}
 	// Values give the required object type (directory or file).
 	needed := map[string]bool{
 		"pg": true, "pg/pg_twophase": true, "pg/pg_tblspc": true,
@@ -651,10 +634,10 @@ func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *sys
 		}
 		_, _ = tree.Write(digest[:])
 		_, _ = inventory.Write(digest[:])
-		if dir == "" {
-			return nil
+		if witnessed == nil {
+			inputs[strings.TrimPrefix(name, "pg/")] = data
 		}
-		return os.WriteFile(filepath.Join(dir, strings.TrimPrefix(name, "pg/")), data, 0o600)
+		return nil
 	}, nil)
 	if err != nil {
 		return p, err
@@ -664,11 +647,33 @@ func (c *Cell) readUpdateColdPGTree(ctx context.Context, statFile func(int, *sys
 	}
 	copy(p.tree[:], tree.Sum(nil))
 	copy(p.inventory[:], inventory.Sum(nil))
-	if dir == "" {
+	if witnessed != nil {
 		// The caller compares the digest containing this tuple and the raw
 		// control-file hash to its durable, admitted value.
 		p.control = *witnessed
 		return p, nil
+	}
+	// The packaged tools can touch atime, so they read a private projection of
+	// the location-independent inputs. A kill can leave it behind, so it is made
+	// only now. It stands in /tmp itself, because TMPDIR can be relative, missing
+	// or inside the cell.
+	dir, err := os.MkdirTemp("/tmp", "witself-cold-")
+	if err != nil {
+		return p, errUpdatePGLayout
+	}
+	defer func() {
+		for _, name := range []string{"global/pg_control", "global", "PG_VERSION", "postgresql.conf",
+			"postgresql.auto.conf", "pg_hba.conf", "pg_ident.conf", "."} {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}()
+	if os.Mkdir(filepath.Join(dir, "global"), 0o700) != nil {
+		return p, errUpdatePGLayout
+	}
+	for name, data := range inputs {
+		if os.WriteFile(filepath.Join(dir, name), data, 0o600) != nil {
+			return p, errUpdatePGLayout
+		}
 	}
 	p.control, err = (updateColdProbe{c}).measureUpdateColdPostgres(ctx, dir)
 	if err == nil && measureSettings {

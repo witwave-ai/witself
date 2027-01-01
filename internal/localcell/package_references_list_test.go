@@ -990,7 +990,7 @@ update_cold_linux.go
 	import bytes context crypto/sha256 encoding/json errors fmt github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os os/exec path/filepath reflect regexp slices strconv strings syscall unicode/utf8
 	(*Cell).observeUpdateStopped (*Cell).observeUpdateService (*Cell).observeUpdateStoppedProcesses
 	(*Cell).readUpdatePGControl parseUpdateWALSegmentBytes
-	(*Cell).readUpdateColdPGTree (*Cell).readUpdatePGControl (*os.File).Write x2 os.Mkdir os.MkdirTemp os.Remove os.WriteFile x2
+	(*Cell).readUpdateColdPGTree (*Cell).readUpdatePGControl (*os.File).Write x2 os.Mkdir os.MkdirTemp os.Remove os.WriteFile
 	(*Cell).verifyUpdateTicketCold (*updateCopySession).readCopyMember
 	(updateColdSource).admitUpdateSource openRegularBy
 	(updateColdSource).checkUpdateColdHolds (*UpdateHold).RevalidatePair (*startingUpdateHold).RevalidateHostSession updateOperation
@@ -1460,7 +1460,7 @@ update_target_linux.go
 	(*updateCommandScope).useCommandTarget (*updateCommandScope).withCommandRead (updateStore).underUpdateTarget
 	(updateStore).withUpdateTargetPostgres openUpdateCapacityEntry updateProcessHolds x2
 update_ticket_linux.go
-	import context encoding/hex errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path/filepath reflect slices strconv
+	import context encoding/hex errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os reflect slices strconv
 	(updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).withUpdateOperation updateProcessHolds x2
 	(updateStore).prepareUpdateMoveTicketAt (*Cell).updateProgressFenceAllows (updateLanding).observeUpdateLand (updateStore).checkExistingUpdateMoveTicket (updateStore).proveUpdateTicket (updateStore).saveUpdatePrivateRecord digestUpdateLandTree x3 github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket openUpdateLandDir x2 openUpdateLandParents readUpdateLandOldControl readUpdateStoreBytes updateProcessHolds
 	(updateStore).checkExistingUpdateMoveTicket (updateStore).readUpdateTicketProgress
@@ -1469,7 +1469,7 @@ update_ticket_linux.go
 	(updateStore).readUpdateTicketProgress (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).readUpdatePreparationSet checkUpdateTicketProgress
 	checkUpdateTicketProgress updateTxnScan
 	(*updateCopySession).readUpdateTicketInventory (*updateCopySession).readCopyInventory updateTicketWitnessMatches
-	(updateStore).proveUpdateTicketData (*Cell).verifyUpdateTicketCold (*updateCopySession).compareCopyTree (*updateCopySession).readUpdateTicketInventory (updateStore).withUpdateTargetPostgres digestUpdateLandTree os.MkdirAll os.MkdirTemp os.Remove os.WriteFile readUpdateLandOldControl
+	(updateStore).proveUpdateTicketData (*Cell).verifyUpdateTicketCold (*updateCopySession).compareCopyTree (*updateCopySession).readUpdateTicketInventory (updateStore).withUpdateTargetPostgres digestUpdateLandTree readUpdateLandOldControl
 	checkUpdateMoveTicketEvidence updateTicketWitnessMatches
 	readUpdateLandOldControl (*updateCopySession).readCopyMember
 update_terminal.go

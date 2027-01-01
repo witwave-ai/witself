@@ -131,7 +131,8 @@ func TestUpdateTargetStoppedControl(t *testing.T) {
 }
 
 func TestUpdateTargetTicket(t *testing.T) {
-	for _, row := range []string{"target_control", "source_control", "wrong_control_digest", "wrong_postgres_digest", "unbound_digest"} {
+	for _, row := range []string{"target_control", "no_source_program", "missing_tmpdir", "relative_tmpdir",
+		"wrong_control_digest", "wrong_postgres_digest", "unbound_digest"} {
 		t.Run(row, func(t *testing.T) {
 			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 			f.progress(t, 17)
@@ -148,9 +149,22 @@ func TestUpdateTargetTicket(t *testing.T) {
 				body := strings.Replace(string(raw), "#!/bin/sh\n", "#!/bin/sh\n[ ! -f \"$2/PG_VERSION\" ] || exit 1\n", 1)
 				updateHoldCheck(t, os.WriteFile(source, []byte(body), 0o700))
 				writeUpdateTargetControl(t, &f.store, program, markUpdateTargetTestImage(string(control), marker))
-			case "source_control":
-				body := strings.Replace(string(control), "#!/bin/sh\n", "#!/bin/sh\n[ -f \"$2/PG_VERSION\" ] || exit 1\n", 1)
-				writeUpdateTargetControl(t, &f.store, program, markUpdateTargetTestImage(body, marker))
+			case "no_source_program":
+				updateHoldCheck(t, os.WriteFile(source, []byte("#!/bin/sh\nexit 1\n"), 0o700))
+				writeUpdateTargetControl(t, &f.store, program, markUpdateTargetTestImage(string(control), marker))
+			case "missing_tmpdir", "relative_tmpdir":
+				// The real program opens its input from its own working directory.
+				body := strings.Replace(string(control), "#!/bin/sh\n", "#!/bin/sh\n[ -f \"$2/global/pg_control\" ] || exit 1\n", 1)
+				updateHoldCheck(t, os.WriteFile(source, []byte(body), 0o700))
+				writeUpdateTargetControl(t, &f.store, program, markUpdateTargetTestImage(string(control), marker))
+				dir := t.TempDir()
+				temporary := filepath.Join(dir, "missing")
+				if row == "relative_tmpdir" {
+					temporary = "present"
+					updateHoldCheck(t, os.Mkdir(filepath.Join(dir, temporary), 0o700))
+					t.Chdir(dir)
+				}
+				t.Setenv("TMPDIR", temporary)
 			case "wrong_control_digest", "unbound_digest":
 				body := markUpdateTargetTestImage(string(control), marker)
 				if row == "wrong_control_digest" {
@@ -166,12 +180,13 @@ func TestUpdateTargetTicket(t *testing.T) {
 				updateHoldCheck(t, os.WriteFile(path, markUpdateTargetTestImage(string(raw), marker), 0o700))
 			}
 			_, err = f.prepare(t)
-			if row == "target_control" || row == "source_control" {
+			switch row {
+			case "target_control", "no_source_program", "missing_tmpdir", "relative_tmpdir":
 				if err != nil {
-					t.Fatalf("the appropriate source and target readers did not prove the ticket: %v", err)
+					t.Fatalf("the target's programs alone did not prove the ticket: %v", err)
 				}
 				assertUpdateTargetTestMarker(t, marker, true)
-			} else {
+			default:
 				assertUpdateTargetTestMarker(t, marker, false)
 				if err != errUpdateTicketCandidate {
 					t.Fatalf("ticket with an unproved target program returned %v", err)

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"maps"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -327,27 +326,11 @@ func (s updateStore) proveUpdateTicketData(ctx context.Context, prep updatePrepa
 	if len(control) != 8192 {
 		return "", errUpdateTicketUnreadable
 	}
-	// Read the witnessed control's system identifier without touching the old database.
-	dir, err := os.MkdirTemp("", "uc-")
-	if err != nil {
-		return "", errUpdateTicketUnreadable
-	}
-	defer func() {
-		for _, name := range [...]string{"pg/global/pg_control", "pg/global", "pg", "."} {
-			_ = os.Remove(filepath.Join(dir, name))
-		}
-	}()
-	if os.MkdirAll(filepath.Join(dir, "pg", "global"), 0o700) != nil || os.WriteFile(filepath.Join(dir, "pg", "global", "pg_control"), control, 0o600) != nil {
-		return "", errUpdateTicketUnreadable
-	}
-	cfg := s.cell.cfg
-	cfg.Root = dir
-	pg, err := (&Cell{cfg: cfg}).checkpointControl(ctx)
-	if err != nil || pg.State != "shut down" {
-		return "", errUpdateLandOldControlUnreadable
-	}
+	// The admission's pg_controldata read these very bytes as shut down. The
+	// witness names their digest and the preparation that reading's identifier,
+	// so this proof needs no program of the replaced release.
 	if err := s.withUpdateTargetPostgres(ctx, intent, true, func(target *Cell) error {
-		return target.verifyUpdateTicketCold(ctx, copyDir, candidate, inventory, pg.SystemIdentifier)
+		return target.verifyUpdateTicketCold(ctx, copyDir, candidate, inventory, prep.SourceSystem)
 	}); err != nil {
 		return "", errUpdateTicketCandidate
 	}
@@ -355,5 +338,5 @@ func (s updateStore) proveUpdateTicketData(ctx context.Context, prep updatePrepa
 	if digest, err := digestUpdateLandTree(ctx, source); err == nil && c.compareCopyTree(inventory, true) == nil {
 		ticket.OldState, ticket.OldInventory = update.MoveSourceExact, digest
 	}
-	return pg.SystemIdentifier, nil
+	return prep.SourceSystem, nil
 }

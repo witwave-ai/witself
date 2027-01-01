@@ -124,6 +124,78 @@ func TestUpdateStoppedRecordOpenPreservesAtime(t *testing.T) {
 	t.Fatal("the stopped-record opener requires O_NOATIME")
 }
 
+func TestUpdateColdProjectionFollowsWalk(t *testing.T) {
+	// A refused or cancelled walk leaves no folder. Other tests make folders in
+	// /tmp beside this one, so read the order from the source.
+	source, err := parser.ParseFile(token.NewFileSet(), "update_cold_linux.go", nil, 0)
+	updateHoldCheck(t, err)
+	var order []string
+	for _, decl := range source.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "readUpdateColdPGTree" {
+			continue
+		}
+		for _, statement := range fn.Body.List {
+			if check, ok := statement.(*ast.IfStmt); ok && check.Init == nil {
+				if _, ends := check.Body.List[len(check.Body.List)-1].(*ast.ReturnStmt); ends {
+					order = append(order, types.ExprString(check.Cond))
+				}
+			}
+			ast.Inspect(statement, func(node ast.Node) bool {
+				if call, ok := node.(*ast.CallExpr); ok {
+					order = append(order, types.ExprString(call.Fun))
+				}
+				return true
+			})
+		}
+	}
+	order = slices.DeleteFunc(order, func(step string) bool {
+		return !slices.Contains([]string{"walkUpdateColdPG", "err != nil", "len(needed) != 0", "os.MkdirTemp"}, step)
+	})
+	if !slices.Equal(order, []string{"walkUpdateColdPG", "err != nil", "len(needed) != 0", "os.MkdirTemp", "err != nil"}) {
+		t.Fatalf("the private folder does not follow the finished walk: %q", order)
+	}
+}
+
+func TestUpdateColdProjection(t *testing.T) {
+	cell, _ := unitCell(t)
+	writeUpdateBarrierPG(t, cell)
+	updateHoldCheck(t, os.Remove(cell.path("pg", "postgresql.auto.conf")))
+	seen := filepath.Join(t.TempDir(), "seen")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s' \"$2\" > '%s.name' && /bin/cp -pR \"$2\" '%s' && printf '0\\n'\n", seen, seen)
+	updateHoldCheck(t, os.WriteFile(filepath.Join(cell.cfg.Binaries.PostgresDir, "postgres"), []byte(script), 0o700))
+	if _, err := cell.readUpdateColdPG(t.Context()); err != nil {
+		t.Fatalf("stopped source without an automatic configuration was refused: %v", err)
+	}
+	for _, name := range []string{"PG_VERSION", "global/pg_control", updatePGMain, "postgresql.auto.conf", updatePGHBA, updatePGIdent} {
+		want, err := os.ReadFile(cell.path("pg", name))
+		if name != "postgresql.auto.conf" {
+			updateHoldCheck(t, err)
+		}
+		info, err := os.Lstat(filepath.Join(seen, name))
+		updateHoldCheck(t, err)
+		got, err := os.ReadFile(filepath.Join(seen, name))
+		updateHoldCheck(t, err)
+		if info.Mode() != 0o600 || string(got) != string(want) {
+			t.Fatalf("the programs read another %s with mode %v", name, info.Mode())
+		}
+	}
+	dir, err := os.ReadFile(seen + ".name")
+	updateHoldCheck(t, err)
+	if _, err := os.Lstat(string(dir)); !filepath.IsAbs(string(dir)) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a finished reading kept its private folder")
+	}
+}
+
+func TestUpdateColdMissingName(t *testing.T) {
+	cell, _ := unitCell(t)
+	writeUpdateBarrierPG(t, cell)
+	updateHoldCheck(t, os.Remove(cell.path("pg", updatePGIdent)))
+	if _, err := cell.readUpdateColdPG(t.Context()); err != errUpdatePGLayout {
+		t.Fatalf("stopped source without a required file returned %v", err)
+	}
+}
+
 func TestUpdateStoppedRecordBounds(t *testing.T) {
 	cell := updateHoldPairFixture(t)
 	path := cell.path("run", "postgres.json")

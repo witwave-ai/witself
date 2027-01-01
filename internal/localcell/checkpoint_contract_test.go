@@ -2174,7 +2174,6 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"update_cold_linux.go:verifyUpdateTicketCold:checkpointInventory":            1,
 		"update_ticket_linux.go:readUpdateTicketInventory:checkpointInventory":       1,
 		"update_ticket_linux.go:readUpdateTicketInventory:checkpointInventoryEntry":  1,
-		"update_ticket_linux.go:proveUpdateTicketData:checkpointControl":             1,
 		"update_custody_linux.go:settleUpdateCopyCustody:checkpointInventory":        1,
 		"update_custody_linux.go:settleUpdateCopyCustody:checkpointInventoryEntry":   1,
 
