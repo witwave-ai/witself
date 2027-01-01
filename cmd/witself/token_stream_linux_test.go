@@ -147,18 +147,26 @@ func TestSavedTokenStreamControls(t *testing.T) {
 // The program that holds the descriptor reads the token through it, so the
 // file behind it must not be replaced by another one.
 func TestTokenOutputIntoDescriptor(t *testing.T) {
-	for _, mode := range []string{"named", "deleted"} {
+	for _, mode := range []string{"named", "deleted", "link", "folder-link", "double-slash"} {
 		t.Run(mode, func(t *testing.T) {
 			s := newTokenOutputServer(t)
 			file, err := os.CreateTemp(t.TempDir(), "held")
 			liMust(t, err)
 			t.Cleanup(func() { _ = file.Close() })
 			out := fmt.Sprintf("/dev/fd/%d", file.Fd())
-			if mode == "deleted" {
+			link := filepath.Join(t.TempDir(), "link")
+			switch mode {
+			case "deleted":
 				liMust(t, os.Remove(file.Name()))
-				link := filepath.Join(t.TempDir(), "link")
+				fallthrough
+			case "link":
 				liMust(t, os.Symlink(out, link))
 				out = link
+			case "folder-link":
+				liMust(t, os.Symlink(filepath.Dir(out), link))
+				out = filepath.Join(link, filepath.Base(out))
+			case "double-slash":
+				out = "/" + out
 			}
 			if stdout, _, code := s.run(t, "auth login", out); code != 0 || stdout != "" {
 				t.Errorf("exit %d and stdout of %d bytes", code, len(stdout))

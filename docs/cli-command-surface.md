@@ -1327,9 +1327,9 @@ create still writes the requested `--out` file. If the new binding has also
 disappeared, create prints the account ID, reports that the account was
 created and forgotten meanwhile, and exits 1.
 
-If the `--out` file cannot be written, create exits 1. When the account is
-saved, the message names the saved token file and the token is not printed.
-Only when the account is not saved does create print the token once on stdout.
+If the `--out` file cannot be written, create exits 1. When the account and
+this token are still saved, the message names the saved token file and the
+token is not printed. Otherwise create prints the token once on stdout.
 
 When `--checkout` is used with `--json`, output should use the hosted provider
 session result from [json-contracts.md](json-contracts.md) for the payment setup

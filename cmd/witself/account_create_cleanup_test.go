@@ -142,3 +142,39 @@ func TestAccountCreateOutputFailure(t *testing.T) {
 		})
 	}
 }
+
+// The removal of the record does not look at the binding. So what save does
+// here ahead of it leaves the same disk as a command that comes right after it.
+func TestAccountCreateOutputFailureAccountGone(t *testing.T) {
+	for _, tc := range []struct{ name, account, token string }{
+		{"forgotten", "", ""},
+		{"other-account", "acc_other", savedTestToken},
+		{"other-binding", "acc_other", accountCreateTestOperatorToken},
+		{"other-token", accountCreateTestAccountID, savedTestToken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTokenOutputServer(t)
+			save := func(name string, acct local.Account, operator string) error {
+				liMust(t, local.SaveProvisionedAccountDurable(name, acct, operator))
+				liMust(t, local.Delete(name))
+				if tc.account != "" {
+					liMust(t, local.Save(name, local.Account{ID: tc.account}, tc.token))
+				}
+				return nil
+			}
+			out := filepath.Join(t.TempDir(), "absent", "out")
+			args := append(accountCreateTestArgs(s.url, "invite-private"), "--out", out)
+			stdout, stderr, code := capturePlanCLI(t, func() int { return accountCreateWithSave(t.Context(), args, save) })
+			if code != 1 || stdout != accountCreateTestOperatorToken+"\n" {
+				t.Errorf("exit %d and stdout of %d bytes, want exit 1 and the own token once", code, len(stdout))
+			}
+			if strings.Contains(stderr, accountCreateTestOperatorToken) || strings.Contains(stderr, savedTestToken) ||
+				strings.Contains(stderr, "the account is saved as") || !strings.HasSuffix(stderr, " — printing the token once instead:\n") {
+				t.Error("unexpected messages, or a token among them")
+			}
+			if _, err := local.ReadAccountProvisionJournal("default"); !errors.Is(err, local.ErrAccountProvisionJournalUnavailable) {
+				t.Error("the record of the signup stayed")
+			}
+		})
+	}
+}

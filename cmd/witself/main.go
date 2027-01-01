@@ -3191,7 +3191,7 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 			local.Account{ID: journal.AccountID, Email: normalizedEmail},
 			journal.OperatorToken,
 		); err != nil {
-			return reportUnsavedSignup("resume saving local account", err)
+			return reportUnsavedSignup("resume saving local account", err, localName, journal.OperatorToken)
 		}
 		if !finishAccountCreate(localName, *out, journal, true) {
 			return 1
@@ -3271,7 +3271,7 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 		// cannot accept the credential, show it once as the last-resort recovery
 		// path instead of silently stranding the account.
 		return printAdoptableToken("saving resumable account credential", err,
-			"this signup cannot be repeated; put this token", acct.AccountID, res.OperatorToken)
+			"the server gives this token only once; put this token", acct.AccountID, res.OperatorToken)
 	}
 	fmt.Fprintf(os.Stderr, "logged in as operator %s\n", res.OperatorID)
 	if err := save(
@@ -3279,7 +3279,7 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 		local.Account{ID: acct.AccountID, Email: acct.Email},
 		res.OperatorToken,
 	); err != nil {
-		return reportUnsavedSignup("saving local account", err)
+		return reportUnsavedSignup("saving local account", err, localName, res.OperatorToken)
 	}
 	journal.AccountID, journal.OperatorToken = acct.AccountID, res.OperatorToken
 	if !finishAccountCreate(localName, *out, journal, false) {
@@ -3300,11 +3300,15 @@ func accountCreateWithSave(ctx context.Context, args []string, save func(string,
 	return 0
 }
 
-// The signup record holds the token. A failed settings lock already says to run
+// The signup record holds the token, unless another command has finished or
+// forgotten the signup meanwhile. A failed settings lock already says to run
 // the same command again, and a taken name would refuse that command as well.
-func reportUnsavedSignup(action string, err error) int {
+func reportUnsavedSignup(action string, err error, name, token string) int {
 	fmt.Fprintf(os.Stderr, "witself: %s: %v\n", action, err)
-	if !errors.Is(err, local.ErrSettingsLock) && !errors.Is(err, local.ErrNameTaken) {
+	if errors.Is(err, local.ErrSettingsLock) || errors.Is(err, local.ErrNameTaken) {
+		return 1
+	}
+	if record, err := local.ReadAccountProvisionJournal(name); err == nil && record.OperatorToken == token {
 		fmt.Fprintln(os.Stderr, "    the signup is saved for retry; rerun the same account create command")
 	}
 	return 1
@@ -3341,7 +3345,9 @@ func finishAccountCreate(name, out string, journal local.AccountProvisionJournal
 	}
 	if out != "" {
 		if err := writeNewTokenOutput(out, journal.OperatorToken); err != nil {
-			if !saved {
+			// Another command can have forgotten or replaced the account since.
+			_, acct, token, readErr := local.Resolve(name)
+			if readErr != nil || acct.ID != journal.AccountID || token != journal.OperatorToken {
 				printUnwrittenToken(out, journal.OperatorToken, err)
 				return false
 			}

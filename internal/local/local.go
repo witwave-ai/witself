@@ -314,10 +314,21 @@ func writeTokenFile(path, token string, create func(string, string) (*os.File, e
 			err = overwriteFile(path, raw)
 		}
 	}
-	if err != nil {
-		return err
+	return err
+}
+
+// A variable, so that a test can see which function was used: only on Windows
+// does the file itself show it.
+var createPrivateTokenTemp = createAccountProvisionPrivateTemp
+
+// replaceTokenFile keeps the private access list of an existing file on
+// Windows, where a new file takes over what its folder lets others read.
+func replaceTokenFile(path, token string) error {
+	create := os.CreateTemp
+	if _, err := os.Stat(path); err == nil {
+		create = createPrivateTokenTemp
 	}
-	return flushTokenFolder(filepath.Dir(path))
+	return writeTokenFile(path, token, create, os.Rename)
 }
 
 func overwriteFile(path string, raw []byte) error {
@@ -346,7 +357,9 @@ func tokenFolderError(system string, err error) error {
 }
 
 // WriteTokenFile durably writes a one-time token to a path without links. A
-// file that refuses writing keeps its bytes, which a rename would replace.
+// file that refuses writing keeps its bytes, which a rename would replace. A
+// folder that cannot be flushed is no error: the file holds the token by then,
+// and the caller would print it a second time.
 func WriteTokenFile(path, token string) error {
 	file, err := os.OpenFile(path, os.O_WRONLY, 0)
 	if err == nil {
@@ -355,25 +368,41 @@ func WriteTokenFile(path, token string) error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return writeTokenFile(path, token, os.CreateTemp, os.Rename)
+	if err := replaceTokenFile(path, token); err != nil {
+		return err
+	}
+	_ = syncTokenFolder(filepath.Dir(path))
+	return nil
 }
 
-// writeOwnerToken also flushes the folders that MkdirAll may have just made,
-// up to the parent of the state folder.
+// writeOwnerToken replaces a regular file, and on purpose also one of mode
+// 0400: the folder is the program's own, and the old token is revoked. It
+// writes through a pipe or a link to nothing, which both stay. It also flushes
+// the folders that MkdirAll may have just made, up to the parent of the state
+// folder.
 func writeOwnerToken(path, token string) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	target, create := path, os.CreateTemp
-	if _, err := os.Stat(path); err == nil {
-		// Keep the private access list on Windows, and a link to the file.
-		create = createAccountProvisionPrivateTemp
-		if resolved, err := filepath.EvalSymlinks(path); err == nil {
-			target = resolved
+	_, linkErr := os.Lstat(path)
+	info, err := os.Stat(path)
+	through := linkErr == nil && (err != nil || !info.Mode().IsRegular())
+	if through {
+		if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+			return err
 		}
 	}
-	if err := writeTokenFile(target, token, create, os.Rename); err != nil {
+	target := path
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		target = resolved
+	}
+	if !through {
+		if err := replaceTokenFile(target, token); err != nil {
+			return err
+		}
+	}
+	if err := flushTokenFolder(filepath.Dir(target)); err != nil {
 		return err
 	}
 	for range 4 { // accounts, tokens, the state folder and its parent

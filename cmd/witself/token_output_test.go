@@ -10,12 +10,19 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	_ "unsafe" // for go:linkname
 
 	"github.com/witwave-ai/witself/internal/local"
 )
 
 const savedTestToken = "synthetic-saved-token-of-another-account"
+
+// The flush of a folder, which no file system here fails by itself.
+//
+//go:linkname syncTokenFolder github.com/witwave-ai/witself/internal/local.syncTokenFolder
+var syncTokenFolder func(string) error
 
 // tokenOutputServer issues the same made-up credential to every command that
 // receives one only once.
@@ -165,6 +172,30 @@ func TestTokenOutputWriteFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The file holds the token by then, so printing it would show it twice.
+func TestTokenOutputFolderNotFlushed(t *testing.T) {
+	s := newTokenOutputServer(t)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	liMust(t, err)
+	original, flushed := syncTokenFolder, 0
+	t.Cleanup(func() { syncTokenFolder = original })
+	syncTokenFolder = func(folder string) error {
+		if folder == dir {
+			flushed++
+		}
+		return syscall.EIO
+	}
+	out := filepath.Join(dir, "out")
+	stdout, stderr, code := s.run(t, "auth login", out)
+	if code != 0 || stdout != "" || !strings.HasSuffix(stderr, "\nwrote operator token to "+out+"\n") {
+		t.Errorf("exit %d, stdout of %d bytes, stderr\n%s", code, len(stdout), stderr)
+	}
+	if flushed != 1 {
+		t.Errorf("flushed the folder %d times, want once", flushed)
+	}
+	checkOutputToken(t, out, accountCreateTestOperatorToken)
 }
 
 // saveOutputAccount saves an account that none of the commands names.

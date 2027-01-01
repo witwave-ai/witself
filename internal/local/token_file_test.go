@@ -94,6 +94,48 @@ func TestTokenFileWrittenInPlace(t *testing.T) {
 	}
 }
 
+// Only Windows gives the two functions different results. Elsewhere this row
+// can ask which one made the temporary file, and nothing about access lists.
+func TestTokenFileTemporaryFunction(t *testing.T) {
+	for _, command := range []string{"WriteTokenFile", "RefreshHostedToken"} {
+		for _, state := range []string{"existing", "refused", "absent"} {
+			t.Run(command+"/"+state, func(t *testing.T) {
+				configTestHome(t)
+				signInCheck(t, Save("test", Account{ID: "acc_old"}, oldTestToken))
+				path, err := TokenPath("test")
+				signInCheck(t, err)
+				refresh := func() error { return RefreshHostedToken("test", "acc_old", newTestToken) }
+				if command == "WriteTokenFile" {
+					path = filepath.Join(t.TempDir(), "out")
+					signInCheck(t, os.WriteFile(path, []byte(oldTestToken+"\n"), 0o600))
+					refresh = func() error { return WriteTokenFile(path, newTestToken) }
+				}
+				before, want := openedFileInfo(t, path), 1
+				if state == "absent" {
+					signInCheck(t, os.Remove(path))
+					want = 0
+				}
+				original, calls := createPrivateTokenTemp, 0
+				t.Cleanup(func() { createPrivateTokenTemp = original })
+				createPrivateTokenTemp = func(dir, pattern string) (*os.File, error) {
+					calls++
+					if state == "refused" {
+						return nil, errors.New("refused")
+					}
+					return original(dir, pattern)
+				}
+				if err := refresh(); err != nil || calls != want {
+					t.Errorf("got %v after %d private files, want %d", err, calls, want)
+				}
+				checkTokenFile(t, path, newTestToken)
+				if state == "refused" && !sameTestFile(t, before, path) {
+					t.Error("expected the same file after the refusal")
+				}
+			})
+		}
+	}
+}
+
 type tokenFlush struct {
 	dir                  string
 	token, bound, legacy bool

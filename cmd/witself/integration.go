@@ -70,7 +70,8 @@ func tokenOutputOwner(path string) (string, error) {
 var errTokenOutputChanged = errors.New("the output path changed while creating the token")
 
 // checkNewTokenOutput keeps a command that has no account to save into out of
-// every saved account, before it asks the server for a token.
+// every saved account, before it asks the server for a token. The descriptor of
+// a deleted file still counts for the folder that held it.
 func checkNewTokenOutput(command, out string) error {
 	owner, err := tokenOutputOwner(out)
 	if err == nil && owner != "" {
@@ -89,14 +90,18 @@ func writeNewTokenOutput(out, token string) error {
 
 // writeTokenOutput replaces the file that --out leads to, or creates it. It
 // writes straight into a pipe, a device or an open descriptor: the program
-// that holds one of these would never see a file that takes its place.
+// that holds one of these would never see a file that takes its place. It also
+// leaves a path as it stands that does not lead to the file it resolves to,
+// such as missing/../file.
 func writeTokenOutput(out, token string) error {
+	descriptor := false
+	resolved, err := walkTokenOutput(out, func(hop string) {
+		descriptor = descriptor || strings.HasPrefix(hop, "/dev/fd/") || strings.HasPrefix(hop, "/dev/std") || strings.HasPrefix(hop, "/proc/")
+	})
 	info, outErr := os.Stat(out)
-	resolved, err := resolveTokenOutput(out)
-	// A link to the descriptor of a deleted file leads to no name.
 	target, targetErr := os.Stat(resolved)
-	if outErr == nil && (!info.Mode().IsRegular() || targetErr != nil || !os.SameFile(info, target)) ||
-		strings.HasPrefix(out, "/dev/fd/") || strings.HasPrefix(out, "/dev/std") || strings.HasPrefix(out, "/proc/") {
+	if descriptor || outErr == nil && !info.Mode().IsRegular() ||
+		(outErr == nil || targetErr == nil) && !os.SameFile(info, target) {
 		return os.WriteFile(out, []byte(token+"\n"), 0o600)
 	}
 	if err != nil {
@@ -195,10 +200,15 @@ func resolveMissingTokenInput(path string) (string, error) {
 	return cleanCopilotAbsolutePath("token file", path)
 }
 
+func resolveTokenOutput(path string) (string, error) {
+	return walkTokenOutput(path, func(string) {})
+}
+
 // Walk in filesystem order, so a link takes effect before a following "..".
 // A missing component is retained, including the target of a dangling link.
 // Keep walking in case ".." returns to an existing directory with more links.
-func resolveTokenOutput(path string) (string, error) {
+// hop sees every path on the way, clean and absolute.
+func walkTokenOutput(path string, hop func(string)) (string, error) {
 	var base string
 	for links := 0; links <= 255; links++ {
 		path = filepath.FromSlash(path)
@@ -225,6 +235,7 @@ func resolveTokenOutput(path string) (string, error) {
 				continue
 			}
 			next := filepath.Join(base, part)
+			hop(next)
 			info, err := os.Lstat(next)
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				return "", err

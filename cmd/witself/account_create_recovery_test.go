@@ -586,7 +586,7 @@ func TestAccountCreatePrintsTokenIfJournalFails(t *testing.T) {
 		t.Error("reported a login whose token is not saved")
 	}
 	if !strings.Contains(stderr, "witself: saving resumable account credential: ") ||
-		!strings.HasSuffix(stderr, "\n    this signup cannot be repeated; put this token in a file and save it with\n"+
+		!strings.HasSuffix(stderr, "\n    the server gives this token only once; put this token in a file and save it with\n"+
 			"    `witself account adopt --id "+accountCreateTestAccountID+" --token-file FILE --name NEW`:\n") {
 		t.Errorf("missing advice:\n%s", stderr)
 	}
@@ -623,6 +623,48 @@ func TestAccountCreateLocalSaveFailureAdvice(t *testing.T) {
 			}
 			assertAccountCreateSaved(t, s.home)
 		})
+	}
+}
+
+// Another create can finish the same signup, or a forget and a new signup can
+// take its place, before this one saves. Its record is gone in both cases.
+func TestAccountCreateRecordGoneAdvice(t *testing.T) {
+	for _, mode := range []string{"fresh", "resume"} {
+		for _, action := range []string{"finished", "new-record"} {
+			t.Run(mode+"/"+action, func(t *testing.T) {
+				s := newTokenOutputServer(t)
+				args := accountCreateTestArgs(s.url, "invite-private")
+				if mode == "resume" {
+					_, _, code := capturePlanCLI(t, func() int {
+						return accountCreateWithSave(t.Context(), args, func(string, local.Account, string) error { return errors.New("synthetic failure") })
+					})
+					if code != 1 {
+						t.Fatalf("exit %d", code)
+					}
+				}
+				var failure error
+				save := func(name string, acct local.Account, operator string) error {
+					record, err := local.ReadAccountProvisionJournal(name)
+					liMust(t, err)
+					liMust(t, local.SaveProvisionedAccountDurable(name, acct, operator))
+					liMust(t, local.DeleteAccountProvisionJournal(name, record.RequestFingerprint, record.ProvisionID, acct.ID, operator))
+					if action == "new-record" {
+						liMust(t, local.Delete(name))
+						_, _, err := local.BeginAccountProvisionJournal(name, record.RequestFingerprint)
+						liMust(t, err)
+					}
+					failure = local.SaveProvisionedAccountDurable(name, acct, operator)
+					return failure
+				}
+				stdout, stderr, code := capturePlanCLI(t, func() int { return accountCreateWithSave(t.Context(), args, save) })
+				if failure == nil || code != 1 || stdout != "" {
+					t.Fatalf("save returned %v, exit %d, stdout of %d bytes", failure, code, len(stdout))
+				}
+				if !strings.HasSuffix(stderr, "saving local account: "+failure.Error()+"\n") {
+					t.Errorf("advice without a record:\n%s", stderr)
+				}
+			})
+		}
 	}
 }
 

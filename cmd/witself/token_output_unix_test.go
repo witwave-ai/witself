@@ -75,6 +75,30 @@ func TestTokenOutputFollowsIndependentLink(t *testing.T) {
 	}
 }
 
+// The system finds nothing behind a folder that is missing, while cleaning the
+// path would lead to a file that nobody named. Windows cleans every path.
+func TestTokenOutputBehindMissingFolder(t *testing.T) {
+	for _, form := range []string{"path", "link"} {
+		t.Run(form, func(t *testing.T) {
+			s := newTokenOutputServer(t)
+			dir := t.TempDir()
+			result := filepath.Join(dir, "result")
+			liMust(t, os.WriteFile(result, []byte(savedTestToken+"\n"), 0o600))
+			out := dir + "/missing/../result"
+			if form == "link" {
+				link := filepath.Join(t.TempDir(), "link")
+				liMust(t, os.Symlink(out, link))
+				out = link
+			}
+			stdout, stderr, code := s.run(t, "auth login", out)
+			if code != 1 || stdout != accountCreateTestOperatorToken+"\n" || strings.Contains(stderr, "wrote") {
+				t.Errorf("exit %d and stdout of %d bytes, want exit 1 and the token once", code, len(stdout))
+			}
+			checkOutputToken(t, result, savedTestToken)
+		})
+	}
+}
+
 func TestTokenOutputInClosedFolder(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root writes into a closed folder")
