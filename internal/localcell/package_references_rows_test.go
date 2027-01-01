@@ -3342,6 +3342,7 @@ const (
 	updateRunQuiesceTest    = updateRunPath + "quiesce_linux_test.go"
 	updateRunCandidateFile  = updateRunPath + "candidate_linux.go"
 	updateRunCandidateTest  = updateRunPath + "candidate_linux_test.go"
+	updateQuiesceTest       = "internal/localcell/update_quiesce_linux_test.go"
 	updateRunFactsFile      = updateRunPath + "facts.go"
 	updateRunFactsTest      = updateRunPath + "facts_test.go"
 	updateStageRecordsFile  = updateRunPath + "stage_records.go"
@@ -3439,7 +3440,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
 		path == updateRunQuiesceFile || path == updateRunQuiesceTest ||
-		path == updateRunCandidateFile || path == updateRunCandidateTest ||
+		path == updateRunCandidateFile || path == updateRunCandidateTest || path == updateQuiesceTest ||
 		path == updatePhysicalFile || path == updatePhysicalTest || path == updateReserveTest || path == updateRunFactsFile || path == updateRunFactsTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
@@ -3611,6 +3612,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"run_candidate_port_import", updateRunCandidateFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_candidate_test_port_import", updateRunCandidateTest, "import \"" + updateCommandPort + "\"", ""},
 		{"run_candidate_renamed_port_import", updateRunCandidateFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"quiesce_test_port_import", updateQuiesceTest, "import \"" + updateCommandPort + "\"", ""},
+		{"quiesce_test_renamed_port_import", updateQuiesceTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"quiesce_production_port_import", "internal/localcell/update_quiesce_linux.go", "import \"" + updateCommandPort + "\"", "command update port import"},
 		{"stage_record_import", updateStageRecordsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_record_test_import", updateStageRecordsTest, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_run_port_import", updateStageRunFile, "import \"" + updateCommandPort + "\"", ""},
