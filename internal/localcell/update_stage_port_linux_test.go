@@ -3,11 +3,21 @@
 package localcell
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
+	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
+	"github.com/witwave-ai/witself/internal/localcell/update/run"
 )
 
 func TestCommandUpdateSpentStageRecords(t *testing.T) {
@@ -71,4 +81,633 @@ func TestCommandUpdateSpentStageRecords(t *testing.T) {
 			firstID = ticket.ID
 		}
 	})
+}
+
+type realStageTargetFixture struct {
+	cell       *Cell
+	input      signedUpdateSwitchFixture
+	directory  string
+	clock      trust.Clock
+	target     updateComponentSetIdentity
+	generation string
+}
+
+func newRealStageTargetFixture(t *testing.T) realStageTargetFixture {
+	t.Helper()
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c := newCommandUpdateTestCell(t, commandAuthorityFirst)
+	clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
+	input := newSignedUpdateSwitchFixture(t)
+	stageSignedUpdateSwitch(t, c.cfg.Root, clock, input, false)
+	manifest, err := trust.ParseComponentSet(input.target.Document)
+	updateHoldCheck(t, err)
+	digest := update.Digest(input.target.Document)
+	generation := fmt.Sprintf("%s-%d-%s", manifest.Channel, manifest.ReleaseSequence, digest[:16])
+	t.Cleanup(func() {
+		tree := c.path("payload", generation)
+		if _, err := os.Lstat(tree); errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+		updateHoldCheck(t, filepath.WalkDir(tree, func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && entry.IsDir() {
+				return os.Chmod(path, 0o700)
+			}
+			return err
+		}))
+	})
+	return realStageTargetFixture{
+		cell: c, input: input, directory: writeSignedUpdateTarget(t, input), clock: clock,
+		target:     updateComponentSetIdentity{ManifestDigest: digest, Channel: manifest.Channel, Sequence: manifest.ReleaseSequence, Tag: manifest.ReleaseTag},
+		generation: generation,
+	}
+}
+
+func (f realStageTargetFixture) withOperation(ctx context.Context, t *testing.T, adapt func(*UpdateHold) trust.UpdateOperationPair,
+	use func(trust.UpdateSession, *updateStore, port.Local, run.StageTargetRequest) error) error {
+	t.Helper()
+	return f.withTargetOperation(ctx, t, f.target, f.generation, adapt, use)
+}
+
+func (f realStageTargetFixture) withTargetOperation(ctx context.Context, t *testing.T, target updateComponentSetIdentity, generation string,
+	adapt func(*UpdateHold) trust.UpdateOperationPair, use func(trust.UpdateSession, *updateStore, port.Local, run.StageTargetRequest) error) error {
+	t.Helper()
+	c := f.cell
+	marker, err := trust.HoldInstallation(ctx, c.cfg.Root)
+	updateHoldCheck(t, err)
+	defer func() { updateHoldCheck(t, marker.Close()) }()
+	pair, err := c.HoldUpdate(ctx)
+	updateHoldCheck(t, err)
+	defer func() { updateHoldCheck(t, pair.Close()) }()
+	var sessionPair trust.UpdateOperationPair = pair
+	if adapt != nil {
+		sessionPair = adapt(pair)
+	}
+	return trust.WithUpdateSession(ctx, marker, sessionPair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		req := readSignedUpdateStage(t, session, f.directory, f.input, f.clock, "", 0)
+		store, err := newUpdateStore(ctx, c, pair)
+		updateHoldCheck(t, err)
+		store.installation = marker
+		store, err = store.underUpdateColdSource(updateColdSource{
+			cell: c, hold: pair, installationID: marker.ID(), hostSession: session.HostSession,
+		})
+		updateHoldCheck(t, err)
+		prep := updateStorePreparationForTarget(ctx, t, &store, target, generation)
+		updateHoldCheck(t, store.publishUpdatePreparation(ctx, prep))
+		prior, err := os.ReadFile(c.path(repairLog))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			updateHoldCheck(t, err)
+		}
+		history := string(prior)
+		if history != "" {
+			history += journalUpdateTestStep("operation", "done")
+		}
+		stageClaimTestSeedLog(t, store, history+journalUpdateTestOpen(prep.OperationID))
+
+		scope := updateCommandScope{store: &store, ctx: ctx}
+		defer func() { scope.closed = true }()
+		local := port.Local{
+			ReadClaims:         scope.readCommandClaims,
+			WriteStageClaim:    scope.writeCommandStageClaim,
+			IssueStageTicket:   scope.issueCommandStageTicket,
+			SettleStageTicket:  scope.settleCommandStageTicket,
+			SweepStageRecord:   scope.sweepCommandStageRecord,
+			ConsumeStageClaim:  scope.consumeCommandStageClaim,
+			AdvanceStageTicket: scope.advanceCommandStageTicket,
+		}
+		req.Stage.Operation, req.Stage.Maintenance = prep.OperationID, uint64(prep.Initial.Counter)
+		return use(session, &store, local, req)
+	})
+}
+
+type stageTargetCall struct {
+	kind   string
+	name   string
+	ticket string
+	claim  update.StageClaim
+	claims []update.StageClaim
+}
+
+func recordRealStageTarget(local port.Local, calls *[]stageTargetCall) port.Local {
+	recorded := local
+	recorded.ReadClaims = func(ctx context.Context) (map[string]update.StageMember, error) {
+		*calls = append(*calls, stageTargetCall{kind: "read"})
+		return local.ReadClaims(ctx)
+	}
+	recorded.WriteStageClaim = func(ctx context.Context, claim update.StageClaim) error {
+		*calls = append(*calls, stageTargetCall{kind: "write", name: claim.Object(), claim: claim})
+		return local.WriteStageClaim(ctx, claim)
+	}
+	recorded.IssueStageTicket = func(ctx context.Context, claims []update.StageClaim, observed update.StageObservation) error {
+		*calls = append(*calls, stageTargetCall{kind: "issue", name: observed.Object, claims: slices.Clone(claims)})
+		return local.IssueStageTicket(ctx, claims, observed)
+	}
+	recorded.SettleStageTicket = func(ctx context.Context, name string) (update.StageMember, error) {
+		*calls = append(*calls, stageTargetCall{kind: "settle", name: name})
+		return local.SettleStageTicket(ctx, name)
+	}
+	recorded.SweepStageRecord = func(ctx context.Context, name string, observed update.StageObservation) error {
+		*calls = append(*calls, stageTargetCall{kind: "sweep", name: name})
+		return local.SweepStageRecord(ctx, name, observed)
+	}
+	recorded.ConsumeStageClaim = func(ctx context.Context, claim update.StageClaim, observed update.StageObservation) error {
+		*calls = append(*calls, stageTargetCall{kind: "consume", name: claim.Object(), claim: claim})
+		return local.ConsumeStageClaim(ctx, claim, observed)
+	}
+	recorded.AdvanceStageTicket = func(ctx context.Context, ticket string, observed update.StageObservation) error {
+		*calls = append(*calls, stageTargetCall{kind: "advance", name: observed.Object, ticket: ticket})
+		return local.AdvanceStageTicket(ctx, ticket, observed)
+	}
+	return recorded
+}
+
+func assertRealStageTarget(t *testing.T, f realStageTargetFixture, store *updateStore, local port.Local, req run.StageTargetRequest, result run.StageTargetResult) {
+	t.Helper()
+	if result.Generation.Name != f.generation || result.AlreadyStaged {
+		t.Fatal("staging lost the new target generation")
+	}
+	proof := result.Publication
+	if proof.Outcome != trust.UpdateSwitchReplaced || proof.Publication.Attempt == 0 ||
+		!proof.Publication.Holds || !proof.Publication.Stages.ParentSynced || !proof.Publication.Stages.Reopened {
+		t.Fatal("staging did not return a proved S")
+	}
+	row, ok := proof.After.Journal.Generations[f.generation]
+	if !ok || row.State != "staged" || row.StagingAnchor != req.Anchor {
+		t.Fatal("staging did not publish the target row and selection anchor")
+	}
+	info, err := os.Lstat(f.cell.path("payload", f.generation))
+	updateHoldCheck(t, err)
+	if !info.IsDir() || info.Mode().Perm() != 0o500 {
+		t.Fatal("the introduced tree is not sealed")
+	}
+	generation, err := trust.LoadGeneration(f.cell.cfg.Root, f.generation)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, trust.RecheckGeneration(f.cell.cfg.Root, generation))
+	members, err := local.ReadClaims(t.Context())
+	updateHoldCheck(t, err)
+	if len(members) != 2 {
+		t.Fatal("staging did not leave exactly the two current claims")
+	}
+	for _, location := range []update.StageLocation{update.StageBuilder, update.StageIntroduced} {
+		claim := update.StageClaim{
+			Installation: store.scope.InstallationID, Operation: req.Stage.Operation, Maintenance: req.Stage.Maintenance,
+			Generation: f.generation, Document: f.target.ManifestDigest, Location: location,
+		}
+		member := members[claim.Object()]
+		if !slices.Equal(member.Claims, []update.StageClaim{claim}) || member.Ticket != nil || member.Temporary {
+			t.Fatalf("staging did not retain the exact current claim at location %v", location)
+		}
+	}
+}
+
+func TestStageTargetNew(t *testing.T) {
+	f := newRealStageTargetFixture(t)
+	work, operation, _, _, _ := updateCancellationContexts(t)
+	oldClaim, oldTree := seedRealStageTargetBuilder(operation, t, f)
+	updateHoldCheck(t, f.withOperation(operation, t, nil, func(session trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+		var calls []stageTargetCall
+		var callerCallbacks []string
+		unexpected := errors.New("caller's staging record callbacks were used")
+		req.Stage.ReadMembers = func() (map[string]update.StageMember, error) {
+			callerCallbacks = append(callerCallbacks, "read")
+			return nil, unexpected
+		}
+		req.Stage.WriteClaim = func(update.StageClaim) error {
+			callerCallbacks = append(callerCallbacks, "write")
+			return unexpected
+		}
+		req.Stage.StageRecord = func(string, update.StageMember, update.StageObservation, update.StageStep) (update.StageMember, error) {
+			callerCallbacks = append(callerCallbacks, "record")
+			return update.StageMember{}, unexpected
+		}
+		rooms := 0
+		req.Stage.CheckRoom = func() error {
+			rooms++
+			return nil
+		}
+		session.SettleHandoff = func(trust.UpdateObservation) trust.UpdateHandoffSettlement {
+			t.Fatal("staging repeated the caller's handoff settlement")
+			return trust.UpdateHandoffSettlement{}
+		}
+		publish := session.PublishStage
+		session.PublishStage = func(observed trust.UpdateObservation, anchor trust.HandoffAnchor, read func() (map[string]update.StageMember, error)) (trust.UpdateSwitchResult, error) {
+			if observed.Trust.Installed[f.target.ManifestDigest] == req.First.Trust.Installed[f.target.ManifestDigest] {
+				t.Fatal("staged publication did not receive the observation after the trust advance")
+			}
+			return publish(observed, anchor, read)
+		}
+		result, err := run.StageTarget(work, session, recordRealStageTarget(local, &calls), req)
+		if len(callerCallbacks) != 0 {
+			t.Fatalf("staging called the supplied record callbacks %v", callerCallbacks)
+		}
+		updateHoldCheck(t, err)
+		if rooms != 1 {
+			t.Fatalf("staging asked the caller's room callback %d times", rooms)
+		}
+		assertRealStageTarget(t, f, store, local, req, result)
+		var oldSteps []string
+		for _, call := range calls {
+			if call.name == oldClaim.Object() {
+				oldSteps = append(oldSteps, call.kind)
+			}
+		}
+		if want := []string{"issue", "settle", "advance", "settle", "advance"}; !slices.Equal(oldSteps, want) {
+			t.Fatalf("old builder steps = %v, want %v", oldSteps, want)
+		}
+		updateReapAbsent(t, oldTree)
+		return nil
+	}))
+}
+
+func TestStageTargetRequiresSettlement(t *testing.T) {
+	for _, row := range []string{"empty", "earlier-session"} {
+		t.Run(row, func(t *testing.T) {
+			f := newRealStageTargetFixture(t)
+			work, operation, _, _, _ := updateCancellationContexts(t)
+			var wrong trust.UpdateHandoffSettlement
+			if row == "earlier-session" {
+				updateHoldCheck(t, f.withOperation(operation, t, nil, func(_ trust.UpdateSession, _ *updateStore, _ port.Local, req run.StageTargetRequest) error {
+					wrong = req.Settled
+					return nil
+				}))
+			}
+			updateHoldCheck(t, f.withOperation(operation, t, nil, func(session trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+				before := updateHoldTree(t, f.cell)
+				var calls []stageTargetCall
+				req.Settled = wrong
+				_, err := run.StageTarget(work, session, recordRealStageTarget(local, &calls), req)
+				if err != trust.ReasonStateInvalid || len(calls) != 0 || store.hold.PublicationAttempted() {
+					t.Fatalf("bad handoff settlement reached staging or was not refused (error %v, member calls %d)", err, len(calls))
+				}
+				updateHoldUnchanged(t, f.cell, before)
+				return nil
+			}))
+		})
+	}
+}
+
+func TestStageTargetCanceledWork(t *testing.T) {
+	f := newRealStageTargetFixture(t)
+	work, operation, _, stop, _ := updateCancellationContexts(t)
+	updateHoldCheck(t, f.withOperation(operation, t, nil, func(session trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+		before := updateHoldTree(t, f.cell)
+		var calls []stageTargetCall
+		stop()
+		_, err := run.StageTarget(work, session, recordRealStageTarget(local, &calls), req)
+		if err != context.Canceled || len(calls) != 1 || calls[0].kind != "read" || store.hold.PublicationAttempted() {
+			t.Fatalf("ended WORK did not stop staging at the first read (error %v, member calls %d)", err, len(calls))
+		}
+		updateHoldUnchanged(t, f.cell, before)
+		_, err = local.ReadClaims(operation)
+		updateHoldCheck(t, err)
+		return nil
+	}))
+}
+
+func TestStageTargetKeepsMissingRoomCheck(t *testing.T) {
+	f := newRealStageTargetFixture(t)
+	work, operation, _, _, _ := updateCancellationContexts(t)
+	updateHoldCheck(t, f.withOperation(operation, t, nil, func(session trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+		before := updateHoldTree(t, f.cell)
+		var calls []stageTargetCall
+		req.Stage.CheckRoom = nil
+		_, err := run.StageTarget(work, session, recordRealStageTarget(local, &calls), req)
+		if err != trust.ReasonStateInvalid || len(calls) != 0 || store.hold.PublicationAttempted() {
+			t.Fatalf("missing room callback reached staging or was not refused (error %v, member calls %d)", err, len(calls))
+		}
+		updateHoldUnchanged(t, f.cell, before)
+		return nil
+	}))
+}
+
+func TestStageTargetStopsAfterStageError(t *testing.T) {
+	f := newRealStageTargetFixture(t)
+	work, operation, _, _, _ := updateCancellationContexts(t)
+	updateHoldCheck(t, f.withOperation(operation, t, nil, func(session trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+		dir := f.cell.path("journal", "updates", "tickets")
+		updateHoldCheck(t, os.Mkdir(dir, 0o700))
+		updateHoldCheck(t, os.WriteFile(filepath.Join(dir, ".pending-7"), nil, 0o600))
+		before := updateHoldTree(t, f.cell)
+		refusal := errors.New("stage record sweep refused")
+		var calls []stageTargetCall
+		memberCallsAtError := 0
+		local.SweepStageRecord = func(context.Context, string, update.StageObservation) error {
+			memberCallsAtError = len(calls)
+			return refusal
+		}
+		observe, observes := session.Observe, 0
+		session.Observe = func() (trust.UpdateObservation, error) {
+			observes++
+			return observe()
+		}
+		_, err := run.StageTarget(work, session, recordRealStageTarget(local, &calls), req)
+		if observes != 0 || store.hold.PublicationAttempted() {
+			t.Fatalf("staging observed or attempted publication after the sweep error (observations %d)", observes)
+		}
+		if err != refusal || memberCallsAtError == 0 || len(calls) != memberCallsAtError || calls[len(calls)-1].kind != "sweep" {
+			t.Fatalf("first staging error did not stop member calls (error %v, calls at error %d, total %d)", err, memberCallsAtError, len(calls))
+		}
+		for _, call := range calls[:len(calls)-1] {
+			if call.kind != "read" {
+				t.Fatalf("unexpected effect %s before the refused sweep", call.kind)
+			}
+		}
+		updateHoldUnchanged(t, f.cell, before)
+		return nil
+	}))
+}
+
+func TestStageTargetStopsAfterObservationError(t *testing.T) {
+	f := newRealStageTargetFixture(t)
+	work, operation, _, _, _ := updateCancellationContexts(t)
+	updateHoldCheck(t, f.withOperation(operation, t, nil, func(session trust.UpdateSession, _ *updateStore, local port.Local, req run.StageTargetRequest) error {
+		refusal := errors.New("post-staging observation refused")
+		session.Observe = func() (trust.UpdateObservation, error) {
+			return trust.UpdateObservation{}, refusal
+		}
+		session.PublishStage = func(trust.UpdateObservation, trust.HandoffAnchor, func() (map[string]update.StageMember, error)) (trust.UpdateSwitchResult, error) {
+			t.Fatal("staging attempted S after the observation error")
+			return trust.UpdateSwitchResult{}, nil
+		}
+		result, err := run.StageTarget(work, session, local, req)
+		if err != refusal || result.Generation.Name != f.generation || result.AlreadyStaged {
+			t.Fatal("staging lost the generation or the post-staging observation error")
+		}
+		return nil
+	}))
+}
+
+func TestStageTargetReturnsProvedPublicationWithError(t *testing.T) {
+	f := newRealStageTargetFixture(t)
+	work, operation, _, _, _ := updateCancellationContexts(t)
+	updateHoldCheck(t, f.withOperation(operation, t, nil, func(session trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+		late := errors.New("last staging tree check refused")
+		publish := session.PublishStage
+		var proved trust.UpdateSwitchResult
+		session.PublishStage = func(observed trust.UpdateObservation, anchor trust.HandoffAnchor, read func() (map[string]update.StageMember, error)) (trust.UpdateSwitchResult, error) {
+			var err error
+			proved, err = publish(observed, anchor, read)
+			updateHoldCheck(t, err)
+			return proved, late
+		}
+		result, err := run.StageTarget(work, session, local, req)
+		if err != late || result.Publication.Publication != proved.Publication {
+			t.Fatal("staging lost the proved publication evidence or the last check error")
+		}
+		assertRealStageTarget(t, f, store, local, req, result)
+		return nil
+	}))
+}
+
+func seedRealStageTargetBuilder(ctx context.Context, t *testing.T, f realStageTargetFixture) (claim update.StageClaim, tree string) {
+	t.Helper()
+	target := f.target
+	target.ManifestDigest = update.Digest([]byte("older builder target"))
+	generation := fmt.Sprintf("%s-%d-%s", target.Channel, target.Sequence, target.ManifestDigest[:16])
+	updateHoldCheck(t, f.withTargetOperation(ctx, t, target, generation, nil,
+		func(_ trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+			if _, exists := req.First.Journal.Generations[generation]; exists {
+				t.Fatal("the older builder fixture has a journal row")
+			}
+			claim = update.StageClaim{Installation: store.scope.InstallationID, Operation: store.operation,
+				Maintenance: uint64(store.issued), Generation: generation, Document: target.ManifestDigest, Location: update.StageBuilder}
+			if err := local.WriteStageClaim(ctx, claim); err != nil {
+				return err
+			}
+			tree = f.cell.path("journal", "updates", claim.Operation, "build", generation)
+			return os.MkdirAll(filepath.Join(tree, "app"), 0o700)
+		}))
+	return claim, tree
+}
+
+type stageTargetCutPair struct {
+	*UpdateHold
+	cut func() error
+}
+
+func (p *stageTargetCutPair) RevalidatePair(ctx context.Context, root string) error {
+	if err := p.UpdateHold.RevalidatePair(ctx, root); err != nil {
+		return err
+	}
+	return p.cut()
+}
+
+func stageTargetCutPathPresent(t *testing.T, name string) bool {
+	t.Helper()
+	if _, err := os.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
+		updateHoldCheck(t, err)
+		return true
+	}
+	return false
+}
+
+func stageTargetCutCalls(t *testing.T, calls []stageTargetCall, kinds []string, claim update.StageClaim, pending, ticket string) {
+	t.Helper()
+	var got []string
+	sweeps := 0
+	for _, call := range calls {
+		switch call.kind {
+		case "read":
+			continue
+		case "write":
+			if call.claim.Operation == claim.Operation {
+				t.Fatal("later holder rewrote the older claim")
+			}
+		case "issue":
+			if !slices.Equal(call.claims, []update.StageClaim{claim}) {
+				t.Fatal("ticket issuance did not transfer exactly the older claim")
+			}
+		case "advance":
+			if call.ticket != ticket {
+				t.Fatal("advance did not use the ticket that owned the older claim")
+			}
+		}
+		switch call.kind {
+		case "sweep":
+			if pending == "" || call.name != pending || slices.Contains(got, "write") {
+				t.Fatal("sweep did not remove the partial ticket before writing claims")
+			}
+			sweeps++
+			continue
+		case "issue", "settle", "advance":
+			if call.name != claim.Object() {
+				t.Fatal("record effect did not name the older builder")
+			}
+		}
+		got = append(got, call.kind)
+	}
+	if sweeps > 1 || (sweeps == 1) != (pending != "") {
+		t.Fatalf("got %d partial-ticket sweeps", sweeps)
+	}
+	if !slices.Equal(got, kinds) {
+		t.Fatalf("record calls = %v, want %v", got, kinds)
+	}
+}
+
+func TestRealStageTargetResumesCuts(t *testing.T) {
+	cutError := errors.New("interrupted staging")
+	issued := []string{"issue"}
+	settled := []string{"issue", "settle"}
+	consume := []string{"issue", "settle", "advance"}
+	advance := []string{"issue", "settle", "advance", "settle", "advance"}
+	resumeConsume := []string{"settle", "advance", "settle", "advance", "write", "write"}
+	for _, row := range []struct {
+		name                 string
+		cutCalls, laterCalls []string
+		wantError            error
+	}{
+		{"pending-ticket", issued, []string{"issue", "settle", "advance", "settle", "advance", "write", "write"}, cutError},
+		{"moved-tree", settled, resumeConsume, cutError},
+		{"partial-deletion", settled, resumeConsume, cutError},
+		{"claim-unlinked", consume, resumeConsume, errUpdateStoreScope},
+		{"absence-unlinked", advance, []string{"settle", "advance", "write", "write"}, errUpdateStoreScope},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newRealStageTargetFixture(t)
+			_, firstOperation, _, _, _ := updateCancellationContexts(t)
+			older, oldTree := seedRealStageTargetBuilder(firstOperation, t, f)
+
+			var calls []stageTargetCall
+			var ticket update.StageTicket
+			const pendingID = "update_aaaaaaaaaaaaaaaa"
+			var pending, oldClaim, ticketDir, movedTree string
+			cutAt := -1
+			stop := func() error {
+				cutAt = len(calls)
+				return cutError
+			}
+			var adapt func(*UpdateHold) trust.UpdateOperationPair
+			if row.name == "moved-tree" || row.name == "partial-deletion" {
+				adapt = func(pair *UpdateHold) trust.UpdateOperationPair {
+					return &stageTargetCutPair{pair, func() error {
+						if cutAt < 0 && movedTree != "" && stageTargetCutPathPresent(t, movedTree) &&
+							(row.name == "moved-tree" || !stageTargetCutPathPresent(t, filepath.Join(movedTree, "app"))) {
+							return stop()
+						}
+						return nil
+					}}
+				}
+			}
+			work, operation, _, _, _ := updateCancellationContexts(t)
+			err := f.withOperation(operation, t, adapt, func(session trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+				oldClaim = stageClaimTestFile(*store, older)
+				ticketDir = f.cell.path("journal", "updates", "tickets")
+				issue := local.IssueStageTicket
+				local.IssueStageTicket = func(ctx context.Context, claims []update.StageClaim, observation update.StageObservation) error {
+					if row.name == "pending-ticket" {
+						ticket = update.StageTicket{Claims: claims, ID: pendingID, Operation: store.operation, Digest: observation.Digest}
+						updateHoldCheck(t, os.Mkdir(ticketDir, 0o700))
+						file, err := createPrivateTemp(ticketDir)
+						updateHoldCheck(t, err)
+						pending = file.Name()
+						raw, err := json.Marshal(ticket)
+						updateHoldCheck(t, err)
+						_, err = file.Write(raw[:len(raw)/2])
+						updateHoldCheck(t, errors.Join(err, file.Close()))
+						return stop()
+					}
+					if err := issue(ctx, claims, observation); err != nil {
+						return err
+					}
+					member := stageClaimTestRead(t, *store, older)
+					if member.Ticket == nil {
+						t.Fatal("issued ticket was absent before the cut")
+					}
+					ticket = *member.Ticket
+					movedTree = f.cell.path("journal", "updates", ticket.SweepPlace())
+					return nil
+				}
+				originalSync := syncUpdateJournalDirectory
+				defer func() { syncUpdateJournalDirectory = originalSync }()
+				syncUpdateJournalDirectory = func(dir string) error {
+					if cutAt < 0 && ticket.ID != "" {
+						absent := stageClaimTestTicketFile(*store, ticket, "absent")
+						if row.name == "claim-unlinked" && dir == filepath.Dir(oldClaim) && !stageTargetCutPathPresent(t, oldClaim) ||
+							row.name == "absence-unlinked" && dir == ticketDir && stageTargetCutPathPresent(t, stageClaimTestTicketFile(*store, ticket, "retiring")) &&
+								!stageTargetCutPathPresent(t, absent) {
+							return stop()
+						}
+					}
+					return originalSync(dir)
+				}
+				local = recordRealStageTarget(local, &calls)
+				got, err := run.StageTarget(work, session, local, req)
+				if cutAt < 0 || len(calls) != cutAt {
+					t.Fatalf("cut fired after %d calls, holder made %d calls", cutAt, len(calls))
+				}
+				if err != row.wantError {
+					t.Fatalf("stage error at cut = %v, want %v", err, row.wantError)
+				}
+				if store.hold.PublicationAttempted() || got.Generation.Name != "" || got.Publication.Publication.Attempt != 0 || got.AlreadyStaged {
+					t.Fatal("cut holder reached publication or returned a generation")
+				}
+				return err
+			})
+			if err == nil {
+				t.Fatal("cut holder's session reported success")
+			}
+			stageTargetCutCalls(t, calls, row.cutCalls, older, "", ticket.ID)
+			switch row.name {
+			case "pending-ticket":
+				if !stageTargetCutPathPresent(t, pending) || !stageTargetCutPathPresent(t, oldTree) {
+					t.Fatal("half-written ticket did not leave the original builder and temporary")
+				}
+				stageClaimTestAbsent(t, filepath.Join(ticketDir, "ticket-"+ticket.ID+".json"))
+			case "moved-tree", "partial-deletion":
+				stageClaimTestAbsent(t, oldTree)
+				if !stageTargetCutPathPresent(t, movedTree) ||
+					stageTargetCutPathPresent(t, filepath.Join(movedTree, "app")) != (row.name == "moved-tree") {
+					t.Fatal("tree cut did not leave the expected ticket-owned tree")
+				}
+			case "claim-unlinked":
+				stageClaimTestAbsent(t, oldClaim)
+				stageClaimTestAbsent(t, filepath.Join(ticketDir, "consumed-"+ticket.ID+".json"))
+				if !stageTargetCutPathPresent(t, filepath.Join(ticketDir, "absent-"+ticket.ID+".json")) {
+					t.Fatal("claim unlink did not leave the absence mark")
+				}
+			case "absence-unlinked":
+				stageClaimTestAbsent(t, filepath.Join(ticketDir, "absent-"+ticket.ID+".json"))
+				if !stageTargetCutPathPresent(t, filepath.Join(ticketDir, "retiring-"+ticket.ID+".json")) ||
+					!stageTargetCutPathPresent(t, filepath.Join(ticketDir, "consumed-"+ticket.ID+".json")) {
+					t.Fatal("absence unlink did not leave the retiring ticket and consumed mark")
+				}
+			}
+
+			work, operation, _, _, _ = updateCancellationContexts(t)
+			calls = nil
+			updateHoldCheck(t, f.withOperation(operation, t, nil, func(session trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+				if store.operation == ticket.Operation || store.operation == older.Operation {
+					t.Fatal("recovery did not prepare a fresh operation")
+				}
+				issue := local.IssueStageTicket
+				local.IssueStageTicket = func(ctx context.Context, claims []update.StageClaim, observation update.StageObservation) error {
+					if err := issue(ctx, claims, observation); err != nil {
+						return err
+					}
+					member := stageClaimTestRead(t, *store, older)
+					if row.name != "pending-ticket" || member.Ticket == nil || member.Ticket.ID == pendingID || member.Ticket.Operation != store.operation {
+						t.Fatal("resumed issue did not make a fresh ticket for the later operation")
+					}
+					ticket = *member.Ticket
+					movedTree = f.cell.path("journal", "updates", ticket.SweepPlace())
+					return nil
+				}
+				got, err := run.StageTarget(work, session, recordRealStageTarget(local, &calls), req)
+				updateHoldCheck(t, err)
+				stageTargetCutCalls(t, calls, row.laterCalls, older, pending, ticket.ID)
+				assertRealStageTarget(t, f, store, local, req, got)
+				return nil
+			}))
+			stageClaimTestAbsent(t, oldTree)
+			stageClaimTestAbsent(t, oldClaim)
+			stageClaimTestAbsent(t, movedTree)
+			if pending != "" {
+				stageClaimTestAbsent(t, pending)
+			}
+			names, err := os.ReadDir(ticketDir)
+			updateHoldCheck(t, err)
+			if len(names) != 0 {
+				t.Fatal("later operation left a staging ticket or mark")
+			}
+		})
+	}
 }

@@ -408,9 +408,16 @@ func TestUpdateStoreReferenceImages(t *testing.T) {
 
 func updateStorePreparationFixture(t *testing.T, s *updateStore) updatePreparationInput {
 	t.Helper()
-	gen, err := s.spendUpdateGeneration(t.Context(), 0)
+	return updateStorePreparationForTarget(t.Context(), t, s,
+		updateComponentSetIdentity{ManifestDigest: strings.Repeat("a", 64), Sequence: 2, Tag: "v2", Channel: "stable"},
+		"stable-2-aaaaaaaaaaaaaaaa")
+}
+
+func updateStorePreparationForTarget(ctx context.Context, t *testing.T, s *updateStore, target updateComponentSetIdentity, generation string) updatePreparationInput {
+	t.Helper()
+	gen, err := s.spendUpdateGeneration(ctx, 0)
 	updateHoldCheck(t, err)
-	owner, reason := s.cell.readUpdateStableOwner(t.Context(), s.hold)
+	owner, reason := s.cell.readUpdateStableOwner(ctx, s.hold)
 	if reason != 0 {
 		t.Fatal("stable owner not established")
 	}
@@ -425,8 +432,8 @@ func updateStorePreparationFixture(t *testing.T, s *updateStore) updatePreparati
 		OperationID: s.operation, Owner: owner, Witness: witness, StopEpoch: 7, SourceInventory: inventory,
 		SourceSystem: "1",
 		Fence:        maintenanceFence{Generation: gen, OperationID: s.operation, Since: time.Unix(1700000001, 0).UTC()},
-		Target:       updateComponentSetIdentity{ManifestDigest: strings.Repeat("a", 64), Sequence: 2, Tag: "v2", Channel: "stable"},
-		Generation:   "stable-2-aaaaaaaaaaaaaaaa", Data: "target-data",
+		Target:       target,
+		Generation:   generation, Data: "target-data",
 		Barrier: updateBarrierRecord{Version: 1, Method: updateBarrierCensus, InstallationID: s.scope.InstallationID,
 			BootID: boot, Passes: processCensusPasses, Observer: witness, SourceDigest: inventory},
 	}

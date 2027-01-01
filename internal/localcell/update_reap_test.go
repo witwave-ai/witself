@@ -116,7 +116,17 @@ func TestUpdateTxnSwitchRenameError(t *testing.T) {
 
 func stageUpdateSwitchGenerations(t *testing.T, root string, clock trust.Clock) (source, target string) {
 	t.Helper()
-	ctx := t.Context()
+	return stageSignedUpdateSwitch(t, root, clock, newSignedUpdateSwitchFixture(t), true)
+}
+
+type signedUpdateSwitchFixture struct {
+	roots                      []trust.PublicKey
+	delegation, source, target trust.VerifiedSet
+	archives                   map[string]string
+}
+
+func newSignedUpdateSwitchFixture(t *testing.T) signedUpdateSwitchFixture {
+	t.Helper()
 	signer := func() (*rsa.PrivateKey, trust.PublicKey) {
 		key, err := rsa.GenerateKey(rand.Reader, 3072)
 		updateHoldCheck(t, err)
@@ -126,42 +136,54 @@ func stageUpdateSwitchGenerations(t *testing.T, root string, clock trust.Clock) 
 	}
 	authority, public := signer()
 	release, delegated := signer()
-	state := trust.NewMemoryState()
-	verifier := trust.NewVerifier(trust.Options{Roots: []trust.PublicKey{public}, State: state, Clock: clock, OS: "linux", Arch: "amd64"})
-	sign := func(key *rsa.PrivateKey, value any, kind string) ([]byte, []byte) {
+	sign := func(key *rsa.PrivateKey, value any, kind string) trust.VerifiedSet {
 		data, err := json.Marshal(value)
 		updateHoldCheck(t, err)
 		envelope, err := trust.SignDocument(data, kind, key)
 		updateHoldCheck(t, err)
-		return data, envelope
+		return trust.VerifiedSet{Document: data, Envelope: envelope}
 	}
-	delegation, signature := sign(authority, trust.Delegation{
+	delegation := sign(authority, trust.Delegation{
 		FormatVersion: 1, Kind: "delegation", Critical: []string{}, RootSequence: 1, DelegationSequence: 1,
 		IssuedAt: "2026-01-01T00:00:00Z", ExpiresAt: "2030-01-01T00:00:00Z",
 		Keys: []trust.PublicKey{delegated}, RevokedKeyIDs: []string{},
 	}, "delegation")
-	if out := verifier.VerifyDelegation(delegation, signature); !out.Accepted {
-		t.Fatalf("fixture delegation refused: %s", out.Reason)
-	}
 	template, err := os.ReadFile(filepath.Join("trust", "testdata", "vectors", "positive-built-dist.json"))
 	updateHoldCheck(t, err)
 	set, err := trust.ParseComponentSet(template)
 	updateHoldCheck(t, err)
 	archives := make(map[string]string)
+	dir := t.TempDir()
 	for _, component := range set.Platforms[0].Components {
-		path := filepath.Join(t.TempDir(), component.Archive.Name)
+		path := filepath.Join(dir, component.Archive.Name)
 		writeUpdateSwitchArchive(t, path, component.Inventory[0].Path)
 		archives[component.Role] = path
 	}
-	stage := func() string {
-		data, envelope := sign(release, set, "component_set")
-		parsed, err := trust.ParseComponentSet(data)
+	source := sign(release, set, "component_set")
+	set.ReleaseSequence++
+	set.ReleaseTag = "v1.2.4"
+	return signedUpdateSwitchFixture{
+		roots: []trust.PublicKey{public}, delegation: delegation, source: source,
+		target: sign(release, set, "component_set"), archives: archives,
+	}
+}
+
+func stageSignedUpdateSwitch(t *testing.T, root string, clock trust.Clock, input signedUpdateSwitchFixture, includeTarget bool) (source, target string) {
+	t.Helper()
+	ctx := t.Context()
+	state := trust.NewMemoryState()
+	verifier := trust.NewVerifier(trust.Options{Roots: input.roots, State: state, Clock: clock, OS: "linux", Arch: "amd64"})
+	if out := verifier.VerifyDelegation(input.delegation.Document, input.delegation.Envelope); !out.Accepted {
+		t.Fatalf("fixture delegation refused: %s", out.Reason)
+	}
+	stage := func(set trust.VerifiedSet) string {
+		parsed, err := trust.ParseComponentSet(set.Document)
 		updateHoldCheck(t, err)
 		components := parsed.Platforms[0].Components
-		if out := verifier.AcceptSet(data, envelope, components); !out.Accepted {
+		if out := verifier.AcceptSet(set.Document, set.Envelope, components); !out.Accepted {
 			t.Fatalf("fixture set refused: %s", out.Reason)
 		}
-		g, err := trust.StageGeneration(ctx, verifier, state, trust.VerifiedSet{Document: data, Envelope: envelope}, components, archives, root)
+		g, err := trust.StageGeneration(ctx, verifier, state, set, components, input.archives, root)
 		updateHoldCheck(t, err)
 		t.Cleanup(func() {
 			updateHoldCheck(t, filepath.WalkDir(filepath.Join(root, "payload", g.Name), func(path string, entry fs.DirEntry, err error) error {
@@ -173,12 +195,30 @@ func stageUpdateSwitchGenerations(t *testing.T, root string, clock trust.Clock) 
 		})
 		return g.Name
 	}
-	source = stage()
-	_, _, err = trust.Activate(ctx, root, source, clock)
+	source = stage(input.source)
+	_, _, err := trust.Activate(ctx, root, source, clock)
 	updateHoldCheck(t, err)
-	set.ReleaseSequence++
-	set.ReleaseTag = "v1.2.4"
-	return source, stage()
+	if includeTarget {
+		target = stage(input.target)
+	}
+	return source, target
+}
+
+func writeSignedUpdateTarget(t *testing.T, input signedUpdateSwitchFixture) string {
+	t.Helper()
+	dir := t.TempDir()
+	writePair := func(name string, set trust.VerifiedSet) {
+		updateHoldCheck(t, os.WriteFile(filepath.Join(dir, name), set.Document, 0o600))
+		updateHoldCheck(t, os.WriteFile(filepath.Join(dir, name+".sig.json"), set.Envelope, 0o600))
+	}
+	writePair("component-set.json", input.target)
+	writePair("delegation.json", input.delegation)
+	for _, archive := range input.archives {
+		data, err := os.ReadFile(archive)
+		updateHoldCheck(t, err)
+		updateHoldCheck(t, os.WriteFile(filepath.Join(dir, filepath.Base(archive)), data, 0o600))
+	}
+	return dir
 }
 
 // Recreate the small deterministic archives declared by the component-set vector.

@@ -704,6 +704,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const localPort = "internal/localcell/update/port/local.go"
 	const stagePort = "internal/localcell/update_stage_port_linux.go"
 	const stageRecords = "internal/localcell/update/run/stage_records.go"
+	const stageRun = "internal/localcell/update/run/stage_run_linux.go"
 	entries := map[string][]string{
 		"ConsentToDiscard":      {discard},
 		"AdmitDiscard":          {discard, fault},
@@ -714,10 +715,10 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"MeasureMigration":      {migration, migrateAttempt},
 		"MigrationProgress":     {migration, migrateAttempt},
 		"ClassifyStageClaim":    {claim, claimStore, sweep, stage},
-		"StageClaim":            {claim, claimStore, progress, sweep, stage, localPort, stagePort},
+		"StageClaim":            {claim, claimStore, progress, sweep, stage, localPort, stagePort, stageRun},
 		"StageTicket":           {claim, claimStore, progress, sweep, stagePort},
-		"StageMember":           {claim, claimStore, sweep, session, stage, localPort, stagePort, stageRecords, "internal/localcell/update_port_linux.go"},
-		"StageObservation":      {claim, claimStore, sweep, session, stage, localPort, stagePort, stageRecords},
+		"StageMember":           {claim, claimStore, sweep, session, stage, localPort, stagePort, stageRecords, stageRun, "internal/localcell/update_port_linux.go"},
+		"StageObservation":      {claim, claimStore, sweep, session, stage, localPort, stagePort, stageRecords, stageRun},
 		"StageUnsealed":         {claim, sweep},
 		"SweepPlace":            {claim, claimStore, sweep},
 		"AtTicket":              {claim, sweep},

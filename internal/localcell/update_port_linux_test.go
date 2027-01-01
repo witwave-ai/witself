@@ -3,6 +3,7 @@
 package localcell
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,9 +27,17 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
+	"github.com/witwave-ai/witself/internal/localcell/update/run"
 )
 
 func newCommandUpdateTestFixture(t *testing.T, id string) (*Cell, *trust.InstallationHold, *UpdateHold) {
+	t.Helper()
+	c := newCommandUpdateTestCell(t, id)
+	marker, pair := commandUpdateTestHolds(t, c)
+	return c, marker, pair
+}
+
+func newCommandUpdateTestCell(t *testing.T, id string) *Cell {
 	t.Helper()
 	if os.Geteuid() == 0 {
 		t.Skip("installation records require a non-root user")
@@ -41,13 +50,183 @@ func newCommandUpdateTestFixture(t *testing.T, id string) (*Cell, *trust.Install
 	updateHoldCheck(t, os.Mkdir(c.path("run"), 0o700))
 	updateHoldCheck(t, os.WriteFile(c.path(updateHoldOwnerFile), nil, 0o600))
 	updateHoldCheck(t, os.WriteFile(c.path(updateHoldRunFile), nil, 0o600))
+	return c
+}
+
+func commandUpdateTestHolds(t *testing.T, c *Cell) (*trust.InstallationHold, *UpdateHold) {
+	t.Helper()
 	marker, err := trust.HoldInstallation(t.Context(), c.cfg.Root)
 	updateHoldCheck(t, err)
 	t.Cleanup(func() { updateHoldCheck(t, marker.Close()) })
 	pair, err := c.HoldUpdate(t.Context())
 	updateHoldCheck(t, err)
 	t.Cleanup(func() { updateHoldCheck(t, pair.Close()) })
-	return c, marker, pair
+	return marker, pair
+}
+
+func readSignedUpdateStage(t *testing.T, session trust.UpdateSession, directory string, input signedUpdateSwitchFixture, clock trust.Clock, operation string, maintenance uint64) run.StageTargetRequest {
+	t.Helper()
+	target, err := trust.ParseComponentSet(input.target.Document)
+	updateHoldCheck(t, err)
+	bundle, err := session.ReadUpdateInput(directory, input.roots, clock, target.ReleaseTag, "linux", "amd64")
+	updateHoldCheck(t, err)
+	first, err := session.Observe()
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, session.RestoreIdleNames(first.Journal))
+	first, err = session.Observe()
+	updateHoldCheck(t, err)
+	selection, err := session.ReadUpdateSelection(first)
+	updateHoldCheck(t, err)
+	if selection.TargetAnchor == nil {
+		t.Fatal("accepted update input has no target anchor")
+	}
+	settled := session.SettleHandoff(first)
+	updateHoldCheck(t, settled.FirstError)
+
+	archives := make(map[string]*os.File, len(bundle.Platform.Components))
+	for _, component := range bundle.Platform.Components {
+		file, err := os.Open(filepath.Join(directory, bundle.Archives[component.Archive.Name]))
+		updateHoldCheck(t, err)
+		t.Cleanup(func() { updateHoldCheck(t, file.Close()) })
+		archives[component.Role] = file
+	}
+	return run.StageTargetRequest{
+		First: first, Settled: settled, Anchor: *selection.TargetAnchor,
+		Stage: trust.UpdateStageRequest{
+			Operation: operation, Maintenance: maintenance, Verifier: bundle.Verifier,
+			Set: bundle.Set, Components: bundle.Platform.Components, Archives: archives,
+			Budget: trust.DefaultPayloadBudget, CheckRoom: func() error { return nil },
+		},
+	}
+}
+
+func TestStageTargetAlreadyStaged(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	const (
+		installation = "lc_abcdefghijklmnop"
+		operation    = "update_aaaaaaaaaaaaaaaa"
+		issuer       = "update_bbbbbbbbbbbbbbbb"
+	)
+	c := newCommandUpdateTestCell(t, installation)
+	clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
+	input := newSignedUpdateSwitchFixture(t)
+	_, target := stageSignedUpdateSwitch(t, c.cfg.Root, clock, input, true)
+	dir := writeSignedUpdateTarget(t, input)
+
+	tickets := c.path("journal", "updates", "tickets")
+	pending := filepath.Join(tickets, ".pending-7")
+	updateHoldCheck(t, os.MkdirAll(tickets, 0o700))
+	updateHoldCheck(t, os.Mkdir(c.path("journal", "updates", issuer), 0o700))
+	updateHoldCheck(t, os.WriteFile(pending, nil, 0o600))
+	seedClaim := func(operation, sequence string, write bool) (update.StageClaim, string) {
+		document := update.Digest([]byte(sequence))
+		claim := update.StageClaim{Installation: installation, Operation: operation, Maintenance: 7,
+			Generation: "stable-" + sequence + "-" + document[:16], Document: document, Location: update.StageBuilder}
+		file := c.path("journal", "updates", operation, "claims", "builder.json")
+		updateHoldCheck(t, os.MkdirAll(filepath.Dir(file), 0o700))
+		if write {
+			stageClaimTestWriteJSON(t, file, claim)
+		}
+		return claim, file
+	}
+	lone, loneFile := seedClaim("update_cccccccccccccccc", "3", true)
+	claimed, claimedFile := seedClaim("update_dddddddddddddddd", "4", true)
+	consumed, _ := seedClaim("update_eeeeeeeeeeeeeeee", "5", false)
+	beforeConsume := update.StageTicket{ID: "update_ffffffffffffffff", Operation: issuer,
+		Digest: update.Digest([]byte("before consume")), Claims: []update.StageClaim{claimed}}
+	afterConsume := update.StageTicket{ID: "update_gggggggggggggggg", Operation: issuer,
+		Digest: update.Digest([]byte("after consume")), Claims: []update.StageClaim{consumed}}
+	removed := []string{pending, loneFile, claimedFile}
+	seedTicket := func(ticket update.StageTicket, prefix string) {
+		file := filepath.Join(tickets, prefix+"-"+ticket.ID+".json")
+		stageClaimTestWriteJSON(t, file, ticket)
+		removed = append(removed, file)
+	}
+	seedTicket(beforeConsume, "ticket")
+	for _, prefix := range []string{"ticket", "absent", "consumed"} {
+		seedTicket(afterConsume, prefix)
+	}
+
+	marker, pair := commandUpdateTestHolds(t, c)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, installation, func(session trust.UpdateSession, _ trust.TrustState) error {
+		request := readSignedUpdateStage(t, session, dir, input, clock, operation, 8)
+		if row := request.First.Journal.Generations[target]; row.State != "staged" {
+			t.Fatal("fixture target did not have a staged row")
+		}
+		return c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			before := updateHoldTree(t, c)
+			type retainedRecord struct {
+				path string
+				info os.FileInfo
+				data []byte
+			}
+			var records []retainedRecord
+			for _, path := range []string{c.path("payload", "handoff.json"), c.path("trust", "trust-state.json")} {
+				info, err := os.Stat(path)
+				updateHoldCheck(t, err)
+				data, err := os.ReadFile(path)
+				updateHoldCheck(t, err)
+				records = append(records, retainedRecord{path, info, data})
+			}
+
+			var calls []stageTargetCall
+			wrapped := recordRealStageTarget(local, &calls)
+			publish := session.PublishStage
+			publications := 0
+			session.PublishStage = func(first trust.UpdateObservation, anchor trust.HandoffAnchor, read func() (map[string]update.StageMember, error)) (trust.UpdateSwitchResult, error) {
+				publications++
+				return publish(first, anchor, read)
+			}
+			result, err := run.StageTarget(ctx, session, wrapped, request)
+			if err != nil {
+				t.Fatalf("staging a target with an existing row returned %v", err)
+			}
+			if !result.AlreadyStaged || result.Generation.Name != target || !reflect.DeepEqual(result.Publication, trust.UpdateSwitchResult{}) ||
+				publications != 0 || pair.PublicationAttempted() {
+				t.Fatal("existing target did not return its staged generation without a publication attempt")
+			}
+			byObject := make(map[string][]stageTargetCall)
+			for _, call := range calls {
+				if call.kind != "read" {
+					byObject[call.name] = append(byObject[call.name], call)
+				}
+			}
+			want := map[string][]stageTargetCall{
+				pending:       {{kind: "sweep", name: pending}},
+				lone.Object(): {{kind: "consume", name: lone.Object(), claim: lone}},
+				claimed.Object(): {
+					{kind: "settle", name: claimed.Object()},
+					{kind: "advance", name: claimed.Object(), ticket: beforeConsume.ID},
+					{kind: "settle", name: claimed.Object()},
+					{kind: "advance", name: claimed.Object(), ticket: beforeConsume.ID},
+				},
+				consumed.Object(): {
+					{kind: "settle", name: consumed.Object()},
+					{kind: "advance", name: consumed.Object(), ticket: afterConsume.ID},
+				},
+			}
+			if !reflect.DeepEqual(byObject, want) {
+				t.Fatal("staging did not make the exact sweep, consume, settle and advance calls per old object")
+			}
+			members, err := local.ReadClaims(ctx)
+			updateHoldCheck(t, err)
+			if len(members) != 0 {
+				t.Fatal("staging left a claim, ticket, or temporary in the record census")
+			}
+			for _, record := range records {
+				info, err := os.Stat(record.path)
+				updateHoldCheck(t, err)
+				data, err := os.ReadFile(record.path)
+				updateHoldCheck(t, err)
+				if !os.SameFile(info, record.info) || !bytes.Equal(data, record.data) {
+					t.Fatal("staging replaced or changed a retained handoff or trust record")
+				}
+			}
+			assertCommandStageTree(t, c, before, removed, nil)
+			return nil
+		})
+	}))
 }
 
 func startingUpdateTestCommand(ctx context.Context, c *Cell, pair *UpdateHold, installation port.Installation, host port.HostSession, use func(port.Local) error) error {

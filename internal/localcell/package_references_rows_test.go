@@ -1088,7 +1088,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "UpdateSwitchResult":
 						referenced = (path != switchStep || !slices.Contains([]string{"UpdateSwitchResult", "(*updateSession).publishActivationIntent",
 							"(*updateSession).publishActivationCommit", "(*updateSession).switchActivation", "(*updateSession).publishHandoff", "(*updateSession).classifyHandoffPublication"}, owner)) &&
-							(path != session || owner != "UpdateSession") && (path != updateStageFile || owner != "(*updateSession).publishStage") && !faultMethod
+							(path != session || owner != "UpdateSession") && (path != updateStageFile || owner != "(*updateSession).publishStage") && !faultMethod &&
+							!updateStageRunReference(path, owner, id.Name)
 					case "UpdateSwitchOutcome":
 						referenced = (path != switchStep || owner != "UpdateSwitchResult" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != publicationEvidence || owner != id.Name && owner != "UpdateSwitchUnproved")
@@ -1285,7 +1286,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "InstallationHold":
 						referenced = path != record && id != retainedHoldType
 					case "UpdateSession":
-						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
+						referenced = (path != session || owner != "WithUpdateSession" && owner != "UpdateSession") && !updateStageRunReference(path, owner, id.Name)
 					case "readUpdateTrust":
 						referenced = (path != switchStep || owner != "(*updateSession).issueSwitchObservation") && (path != host || owner != "withUpdateHost") &&
 							(path != updateSweepFile || owner != "(*updateSession).generationCapacity")
@@ -1329,7 +1330,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != namesReader || owner != "readUpdateNames")
 					case "SettledHandoff":
 						referenced = (path != reader || owner != "(UpdateObservation).SettledHandoff" || !isFunction || id != function.Name) &&
-							(path != bridgeFacts || owner != "Selection")
+							(path != bridgeFacts || owner != "Selection") && !updateStageRunReference(path, owner, id.Name)
 					case "checkUpdateHandoff":
 						referenced = (path != reader || !slices.Contains([]string{"(UpdateObservation).checkUpdateHandoff", "sealUpdateHandoff"}, owner)) &&
 							(path != namesReader || owner != "readUpdateNames")
@@ -1374,7 +1375,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "UpdateHandoffSettlement":
 						referenced = (path != reader || !slices.Contains([]string{"UpdateObservation", "UpdateHandoffSettlement", "(UpdateObservation).SettleHandoff", "(UpdateObservation).SettledHandoff", "sealUpdateHandoff"}, owner)) &&
 							(path != session || owner != "UpdateSession") && (path != author || owner != "(*updateSession).settleHandoff") &&
-							(path != host || owner != "withUpdateHost") && (path != bridgeFacts || owner != "Selection")
+							(path != host || owner != "withUpdateHost") && (path != bridgeFacts || owner != "Selection") && !updateStageRunReference(path, owner, id.Name)
 					case "publishUpdateRecord", "settleUpdateRecord":
 						referenced = path != session || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name
 					case "publishUpdateRecordWith":
@@ -1849,6 +1850,22 @@ func updateSweepInitialization(node ast.Node) string {
 	return ""
 }
 
+func updateStageRunReference(path, owner, name string) bool {
+	if path != updateStageRunFile {
+		return false
+	}
+	switch name {
+	case "StageUpdate", "PublishStage", "ReadMembers", "WriteClaim", "StageRecord", "UpdateSession", "SettledHandoff":
+		return owner == "StageTarget"
+	case "UpdateStageRequest", "UpdateHandoffSettlement":
+		return owner == "StageTargetRequest"
+	case "UpdateSwitchResult":
+		return owner == "StageTargetResult"
+	default:
+		return false
+	}
+}
+
 func updateSweepProductionReference(path, owner, name string, definition bool) bool {
 	const session = "internal/localcell/trust/update_session_linux.go"
 	const idleNames = "internal/localcell/trust/update_idle_names_linux.go"
@@ -1859,7 +1876,7 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 	const claimStore = "internal/localcell/update_claim.go"
 	switch name {
 	case "StageUpdate", "PublishStage":
-		return path != session || owner != "UpdateSession" && owner != "WithUpdateSession"
+		return (path != session || owner != "UpdateSession" && owner != "WithUpdateSession") && !updateStageRunReference(path, owner, name)
 	case "MeasureUpdateStage":
 		return true
 	case "measureUpdateStage":
@@ -1874,7 +1891,7 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 		return (path != session || owner != "UpdateSession") &&
 			(path != updateStageFile || owner != name && owner != stageMeasurementOwner && owner != stageCensusMeasurementOwner)
 	case "UpdateStageRequest":
-		return (path != session || owner != "UpdateSession") && path != updateStageFile
+		return (path != session || owner != "UpdateSession") && path != updateStageFile && !updateStageRunReference(path, owner, name)
 	case "stageUpdate":
 		return path != updateStageFile && (path != session || owner != "WithUpdateSession")
 	case "checkStageInput":
@@ -1916,8 +1933,10 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 	case "recheckStageAuthority":
 		return path != updateStageFile || owner != "(*updateSession).stageUpdate" && owner != "(*updateSession).recheckStageAuthority"
 	case "advanceStageTrust", "proveStageClaim", "sweepUpdateStage", "stageBefore", "buildUpdateStage", "introduceUpdateStage",
-		"extractUpdateStage", "stageMutation", "writeStageMetadata", "verifyUpdateStageTree", "ReadMembers", "WriteClaim", "StageRecord":
+		"extractUpdateStage", "stageMutation", "writeStageMetadata", "verifyUpdateStageTree":
 		return path != updateStageFile
+	case "ReadMembers", "WriteClaim", "StageRecord":
+		return path != updateStageFile && !updateStageRunReference(path, owner, name)
 	case "extractArchive":
 		return (path != extract || owner != "extractArchive" && owner != "extractVerified") && path != updateStageFile
 	case "archiveWriteFunc":
@@ -1963,6 +1982,30 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 			(path != updateStageRecordsFile || owner != "recordStageStep" || name != "StageSettle")
 	}
 	return false
+}
+
+func TestUpdateStageRunReferenceRows(t *testing.T) {
+	for _, row := range []struct{ name, owner string }{
+		{"StageUpdate", "StageTarget"},
+		{"PublishStage", "StageTarget"},
+		{"ReadMembers", "StageTarget"},
+		{"WriteClaim", "StageTarget"},
+		{"StageRecord", "StageTarget"},
+		{"UpdateStageRequest", "StageTargetRequest"},
+		{"UpdateSession", "StageTarget"},
+		{"SettledHandoff", "StageTarget"},
+		{"UpdateHandoffSettlement", "StageTargetRequest"},
+		{"UpdateSwitchResult", "StageTargetResult"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if !updateStageRunReference(updateStageRunFile, row.owner, row.name) {
+				t.Fatalf("%s cannot use %s", row.owner, row.name)
+			}
+			if updateStageRunReference(updateStageRunFile, "ordinaryStageRun", row.name) {
+				t.Fatalf("wrong owner ordinaryStageRun can use %s", row.name)
+			}
+		})
+	}
 }
 
 func TestUpdateSweepProductionReferenceRows(t *testing.T) {
@@ -2829,6 +2872,7 @@ const (
 	updateRunPackage        = "github.com/witwave-ai/witself/internal/localcell/update/run"
 	updateStageRecordsFile  = updateRunPath + "stage_records.go"
 	updateStageRecordsTest  = updateRunPath + "stage_records_test.go"
+	updateStageRunFile      = updateRunPath + "stage_run_linux.go"
 	updateStagePortTest     = "internal/localcell/update_stage_port_linux_test.go"
 )
 
@@ -2880,13 +2924,14 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateAdmissionFile || path == updateAdmissionTest ||
 		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
-		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest
+		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile
+	allowedRunImport := path == updateCommandTest || path == updateStagePortTest
 	for _, spec := range file.Imports {
 		imported, _ := strconv.Unquote(spec.Path.Value)
 		if imported == updateCommandPort && (!allowedImport || spec.Name != nil) {
 			report("%s: command update port import outside the allowed files", fset.PositionFor(spec.Pos(), false))
 		}
-		if imported == updateRunPackage {
+		if imported == updateRunPackage && (!allowedRunImport || spec.Name != nil) {
 			report("%s: update run import outside the allowed files", fset.PositionFor(spec.Pos(), false))
 		}
 	}
@@ -2999,7 +3044,11 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"admission_test_import", updateAdmissionTest, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_record_import", updateStageRecordsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_record_test_import", updateStageRecordsTest, "import \"" + updateCommandPort + "\"", ""},
+		{"stage_run_port_import", updateStageRunFile, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_port_test_import", updateStagePortTest, "import \"" + updateCommandPort + "\"", ""},
+		{"command_port_test_run_import", updateCommandTest, "import \"" + updateRunPackage + "\"", ""},
+		{"stage_port_test_run_import", updateStagePortTest, "import \"" + updateRunPackage + "\"", ""},
+		{"renamed_run_import", updateStagePortTest, "import renamed \"" + updateRunPackage + "\"", "update run import"},
 		{"command_run_import", "cmd/witself/local_update_command.go", "import \"" + updateRunPackage + "\"", "update run import"},
 		{"hostentry_run_import", "internal/localcell/hostentry/update_linux.go", "import \"" + updateRunPackage + "\"", "update run import"},
 		{"starting_entry", updateStartingFile, "func (*Cell) WithStartingUpdate() {}", ""},
