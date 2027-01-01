@@ -6,10 +6,15 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
+	"golang.org/x/sys/unix"
 )
 
 func updateAdmissionTestSource() port.Source {
@@ -344,4 +349,465 @@ func TestUpdateAdmissionRefusal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReadUpdateAdmissionServiceArtifacts(t *testing.T) {
+	for _, row := range []struct {
+		name                     string
+		registration, unit, link updateTxnPresence
+	}{
+		{"absent_in_shared_config", updateAdmissionAbsent, updateAdmissionAbsent, updateAdmissionAbsent},
+		{"registration_owned", updateAdmissionOwned, updateAdmissionAbsent, updateAdmissionAbsent},
+		{"registration_other_unit", updateTxnUnknown, updateAdmissionAbsent, updateAdmissionAbsent},
+		{"registration_other_link", updateTxnUnknown, updateAdmissionAbsent, updateAdmissionAbsent},
+		{"registration_unit_only", updateTxnUnknown, updateAdmissionAbsent, updateAdmissionAbsent},
+		{"registration_link_only", updateTxnUnknown, updateAdmissionAbsent, updateAdmissionAbsent},
+		{"registration_error", updateTxnUnknown, updateAdmissionAbsent, updateAdmissionAbsent},
+		{"relative_paths", updateTxnUnknown, updateTxnUnknown, updateTxnUnknown},
+		{"unit_owned", updateAdmissionAbsent, updateAdmissionOwned, updateAdmissionAbsent},
+		{"unit_changed", updateAdmissionAbsent, updateTxnUnknown, updateAdmissionAbsent},
+		{"unit_dangling", updateAdmissionAbsent, updateTxnUnknown, updateAdmissionAbsent},
+		{"link_owned", updateAdmissionAbsent, updateAdmissionAbsent, updateAdmissionOwned},
+		{"link_changed", updateAdmissionAbsent, updateAdmissionAbsent, updateTxnUnknown},
+		{"unit_without_descriptor", updateAdmissionAbsent, updateTxnUnknown, updateAdmissionAbsent},
+		{"link_without_descriptor", updateAdmissionAbsent, updateAdmissionAbsent, updateTxnUnknown},
+		{"damaged_descriptor", updateTxnUnknown, updateTxnUnknown, updateTxnUnknown},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withColdAdmissionScope(t, func(c *Cell, _ *Manifest) {
+				seedUpdateReapIdleJournal(t, updateStore{cell: c})
+			}, func(c *Cell, scope *updateCommandScope) {
+				adapter, _, manager := systemdFixture(t)
+				d := coldAdmissionServiceDescriptor(scope.store.scope)
+				adapter.uid, manager.descriptor = d.UID, d
+				unit, link := adapter.SystemdUnitPaths(d)
+				updateHoldCheck(t, os.MkdirAll(filepath.Dir(link), 0o700))
+				switch row.name {
+				case "unit_without_descriptor", "link_without_descriptor":
+				case "damaged_descriptor":
+					updateHoldCheck(t, os.WriteFile(c.path("service", "descriptor.json"), []byte("{"), 0o600))
+				default:
+					writeColdAdmissionDescriptor(t, c, d)
+				}
+
+				var registrationUnit, registrationLink string
+				var registrationErr error
+				relativeStats := 0
+				switch row.name {
+				case "absent_in_shared_config":
+					updateHoldCheck(t, os.Chmod(filepath.Join(adapter.home, ".config"), 0o770))
+					updateHoldCheck(t, os.Chmod(filepath.Dir(link), 0o770))
+				case "registration_owned":
+					registrationUnit, registrationLink = unit, link
+				case "registration_other_unit":
+					registrationUnit, registrationLink = unit+"-foreign", link
+				case "registration_other_link":
+					registrationUnit, registrationLink = unit, link+"-foreign"
+				case "registration_unit_only":
+					registrationUnit = unit
+				case "registration_link_only":
+					registrationLink = link
+				case "registration_error":
+					registrationUnit, registrationLink = unit, link
+					registrationErr = errors.New("fixture registration read failed")
+				case "relative_paths":
+					adapter.unitDir = ""
+					adapter.inspectFile = func(string) (os.FileInfo, error) {
+						relativeStats++
+						return nil, os.ErrNotExist
+					}
+				case "unit_owned", "unit_changed", "unit_without_descriptor":
+					rendered, err := RenderSystemdUserUnit(d)
+					updateHoldCheck(t, err)
+					if row.name == "unit_changed" {
+						rendered[0] = '!'
+					}
+					updateHoldCheck(t, os.WriteFile(unit, rendered, 0o600))
+				case "unit_dangling":
+					updateHoldCheck(t, os.Symlink(unit+"-absent", unit))
+				case "link_owned", "link_without_descriptor":
+					updateHoldCheck(t, os.Symlink(unit, link))
+				case "link_changed":
+					// Keep the unit absent so its own ownership check cannot reject the link.
+					updateHoldCheck(t, os.Symlink(unit+"-foreign", link))
+				}
+
+				// The manager's fixture cell is separate from its temporary home.
+				serviceHome := &Cell{cfg: Config{Root: adapter.runtimeDir}}
+				cellBefore, serviceBefore := updateHoldTree(t, c), updateHoldTree(t, serviceHome)
+				reads := 0
+				got, err := scope.readUpdateServiceArtifacts(t.Context(), adapter, func(context.Context) (string, string, error) {
+					reads++
+					return registrationUnit, registrationLink, registrationErr
+				})
+				updateHoldUnchanged(t, c, cellBefore)
+				updateHoldUnchanged(t, serviceHome, serviceBefore)
+				if row.name == "damaged_descriptor" {
+					if !errors.Is(err, errUpdateServiceUnverified) {
+						t.Fatalf("damaged descriptor returned %v, want service verification error", err)
+					}
+				} else {
+					updateHoldCheck(t, err)
+				}
+				if got.registration != row.registration || got.unit != row.unit || got.link != row.link {
+					t.Fatalf("registration, unit, link = %v, %v, %v, want %v, %v, %v",
+						got.registration, got.unit, got.link, row.registration, row.unit, row.link)
+				}
+				wantReads := 1
+				if row.name == "relative_paths" || row.name == "damaged_descriptor" {
+					wantReads = 0
+				}
+				if reads != wantReads || len(manager.calls) != 0 {
+					t.Fatalf("registration reads = %d, manager calls = %d, want %d and 0", reads, len(manager.calls), wantReads)
+				}
+				if relativeStats != 0 {
+					t.Fatal("relative planned paths reached lstat")
+				}
+			})
+		})
+	}
+}
+
+func TestAdmitUpdateColdService(t *testing.T) {
+	for _, row := range []struct {
+		name        string
+		reason      update.ResultReason
+		cause       error
+		wantManager bool
+	}{
+		{name: "not_registered", wantManager: true},
+		{name: "manager_unavailable", reason: "processes_not_visible", cause: errUpdateAdmissionManager, wantManager: true},
+		{name: "unit_without_descriptor", reason: "cell_differs", cause: errUpdateServiceUnverified},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withColdAdmissionScope(t, func(c *Cell, _ *Manifest) {
+				seedUpdateReapIdleJournal(t, updateStore{cell: c})
+			}, func(c *Cell, scope *updateCommandScope) {
+				requireUpdateBudgetTestVolume(t, scope)
+				adapter, _, manager := systemdFixture(t)
+				d := coldAdmissionServiceDescriptor(scope.store.scope)
+				adapter.uid, manager.descriptor = d.UID, d
+				manager.unavailable = row.name == "manager_unavailable"
+				unit, link := adapter.SystemdUnitPaths(d)
+				var registrationUnit, registrationLink, descriptor string
+				if row.name == "unit_without_descriptor" {
+					rendered, err := RenderSystemdUserUnit(d)
+					updateHoldCheck(t, err)
+					updateHoldCheck(t, os.MkdirAll(filepath.Dir(unit), 0o700))
+					updateHoldCheck(t, os.WriteFile(unit, rendered, 0o600))
+				} else {
+					descriptor = writeColdAdmissionDescriptor(t, c, d)
+					registrationUnit, registrationLink = unit, link
+				}
+				ctx := t.Context()
+				_, err := observeUpdateAdmissionSource(ctx, t, c, scope, updateAdmissionTestSource())
+				updateHoldCheck(t, err)
+				serviceHome := &Cell{cfg: Config{Root: adapter.runtimeDir}}
+				cellBefore, serviceBefore := updateHoldTree(t, c), updateHoldTree(t, serviceHome)
+				reads := 0
+				err = scope.admitUpdateCold(ctx, adapter, func(context.Context) (string, string, error) {
+					reads++
+					return registrationUnit, registrationLink, nil
+				})
+				updateHoldUnchanged(t, c, cellBefore)
+				updateHoldUnchanged(t, serviceHome, serviceBefore)
+
+				if row.reason == "" {
+					updateHoldCheck(t, err)
+				} else {
+					refusal, ok := err.(*update.Refusal)
+					if !ok || refusal.Token != update.ResultRefused || refusal.Reason != row.reason ||
+						refusal.Object != "" || !errors.Is(err, row.cause) {
+						t.Fatalf("AdmitCold returned %v, want refused %s with its cause and an empty object", err, row.reason)
+					}
+				}
+				if reads != 1 || (len(manager.calls) != 0) != row.wantManager {
+					t.Fatalf("registration reads = %d, manager calls = %d, want one registration read and manager called = %t", reads, len(manager.calls), row.wantManager)
+				}
+				for _, call := range manager.calls {
+					show := len(call) > 2 && call[0] == adapter.systemctl && call[2] == "show"
+					get := len(call) > 3 && call[0] == adapter.busctl && call[3] == "get-property"
+					if !show && !get {
+						t.Fatal("cold admission issued a command outside the expected manager reads")
+					}
+				}
+				scope.mu.Lock()
+				cold := scope.sourceAdmission.cold
+				scope.mu.Unlock()
+				if row.reason == "" {
+					if cold == nil || cold.enabled || cold.priorDescriptor != descriptor {
+						t.Fatal("cold admission did not retain the disabled service and descriptor evidence")
+					}
+				} else if cold != nil {
+					t.Fatal("refused cold admission left a cold record")
+				}
+			})
+		})
+	}
+}
+
+func checkAdmitUpdateColdRefusal(t *testing.T, err error, token update.ResultToken, reason update.ResultReason, cause error) {
+	t.Helper()
+	refusal, ok := err.(*update.Refusal)
+	if !ok || refusal == nil || refusal.Token != token || refusal.Reason != reason || refusal.Object != "" {
+		t.Fatalf("AdmitCold returned %v, want *update.Refusal (%s, %s) and an empty object", err, token, reason)
+	}
+	if cause != nil && !errors.Is(refusal, cause) {
+		t.Fatal("AdmitCold refusal lost its cause")
+	}
+}
+
+func seedUpdateColdAdmissionJournal(t *testing.T) func(*Cell, *Manifest) {
+	t.Helper()
+	return func(c *Cell, _ *Manifest) {
+		seedUpdateReapIdleJournal(t, updateStore{cell: c})
+	}
+}
+
+func absentUpdateColdRegistration(context.Context) (string, string, error) {
+	return "", "", nil
+}
+
+func TestAdmitUpdateColdRequiresSource(t *testing.T) {
+	for _, name := range []string{"missing", "failed_retry"} {
+		t.Run(name, func(t *testing.T) {
+			withColdAdmissionScope(t, seedUpdateColdAdmissionJournal(t), func(c *Cell, scope *updateCommandScope) {
+				ctx := t.Context()
+				adapter, _, _ := systemdFixture(t)
+				if name == "failed_retry" {
+					source := updateAdmissionTestSource()
+					_, err := observeUpdateAdmissionSource(ctx, t, c, scope, source)
+					updateHoldCheck(t, err)
+					source.Core++
+					layouts, err := observeUpdateAdmissionSource(ctx, t, c, scope, source)
+					checkUpdateAdmissionRefusal(t, layouts, err, update.ResultRefused, "cell_differs")
+				}
+				registered := false
+				before := updateHoldTree(t, c)
+				err := scope.admitUpdateCold(ctx, adapter, func(context.Context) (string, string, error) {
+					registered = true
+					return "", "", nil
+				})
+				updateHoldUnchanged(t, c, before)
+				if registered {
+					t.Fatal("AdmitCold read the registration without successful source evidence")
+				}
+				checkAdmitUpdateColdRefusal(t, err, update.ResultUnfinished, "state_unclear", nil)
+			})
+		})
+	}
+}
+
+func TestAdmitUpdateColdChangedVersions(t *testing.T) {
+	for _, name := range []string{"postgres", "core"} {
+		t.Run(name, func(t *testing.T) {
+			withColdAdmissionScope(t, seedUpdateColdAdmissionJournal(t), func(c *Cell, scope *updateCommandScope) {
+				ctx := t.Context()
+				_, err := observeUpdateAdmissionSource(ctx, t, c, scope, updateAdmissionTestSource())
+				updateHoldCheck(t, err)
+				m, err := readManifest(ctx, c.cfg.Root)
+				updateHoldCheck(t, err)
+				if name == "postgres" {
+					m.PostgreSQLVersion = "16.8"
+				} else {
+					m.LastVerifiedSchemaVersion = 101
+				}
+				updateHoldCheck(t, writeAtomic(c.path("manifest.json"), m, nil))
+
+				adapter, _, _ := systemdFixture(t)
+				before := updateHoldTree(t, c)
+				err = scope.admitUpdateCold(ctx, adapter, absentUpdateColdRegistration)
+				updateHoldUnchanged(t, c, before)
+				checkAdmitUpdateColdRefusal(t, err, update.ResultUnfinished, "state_unclear", errUpdateColdChanged)
+				if source := observedUpdateAdmissionSource(scope); source == nil || source.cold != nil {
+					t.Fatal("a changed version did not leave just the successful source reading")
+				}
+			})
+		})
+	}
+}
+
+func TestAdmitUpdateColdRefusalCauses(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		stage  updateAdmissionStage
+		cause  error
+		ended  bool
+		token  update.ResultToken
+		reason update.ResultReason
+	}{
+		{"alive", updateAdmissionCold, errUpdateProcessAlive, false, update.ResultRefused, "busy"},
+		{"launch_pending", updateAdmissionCold, errUpdateProcessPending, false, update.ResultRefused, "busy"},
+		{"barrier_found", updateAdmissionCold, errUpdateBarrierFound, false, update.ResultRefused, "busy"},
+		{"host_unproven", updateAdmissionCold, errUpdateHostUnproven, false, update.ResultRefused, "processes_not_visible"},
+		{"process_unproven", updateAdmissionCold, errUpdateProcessUnproven, false, update.ResultRefused, "processes_not_visible"},
+		{"barrier_unknown", updateAdmissionCold, errUpdateBarrierUnknown, false, update.ResultRefused, "processes_not_visible"},
+		{"barrier_reboot", updateAdmissionCold, errUpdateBarrierReboot, false, update.ResultRefused, "processes_not_visible"},
+		{"manager_unavailable", updateAdmissionCold, errUpdateAdmissionManager, false, update.ResultRefused, "processes_not_visible"},
+		{"cold_changed", updateAdmissionCold, errUpdateColdChanged, false, update.ResultUnfinished, "state_unclear"},
+		{"maintenance", updateAdmissionCold, errUpdateColdMaintenance, false, update.ResultUnfinished, "state_unclear"},
+		{"unknown", updateAdmissionCold, errors.New("private cause"), false, update.ResultRefused, "cell_differs"},
+		{"unsupported_volume", updateAdmissionVolume, errUpdateReserveUnsupported, false, update.ResultRefused, "file_system_not_supported"},
+		{"changed_capacity", updateAdmissionVolume, errUpdateCapacityChanged, false, update.ResultUnfinished, "state_unclear"},
+		{"unknown_capacity", updateAdmissionVolume, errUpdateCapacityUnknown, false, update.ResultRefused, "cell_differs"},
+		{"step_deadline", updateAdmissionCold, context.DeadlineExceeded, false, update.ResultRefused, "cell_differs"},
+		{"cancelled_scope", updateAdmissionCold, errUpdateStoreScope, true, update.ResultUnfinished, "lock_lost"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if row.ended {
+				cancel()
+			}
+			cause := row.cause
+			if cause != context.DeadlineExceeded {
+				cause = errors.Join(cause, errors.New("additional private cause"))
+			}
+			err := updateAdmissionRefusal(ctx, cause, row.stage)
+			checkAdmitUpdateColdRefusal(t, err, row.token, row.reason, row.cause)
+			if err.Cause != cause {
+				t.Fatal("admission translation did not retain the whole cause")
+			}
+		})
+	}
+}
+
+func TestAdmitUpdateColdRefusals(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		token  update.ResultToken
+		reason update.ResultReason
+		cause  error
+	}{
+		{"service_transition", update.ResultRefused, "cell_differs", errUpdateServiceTransition},
+		{"live_postgres", update.ResultRefused, "busy", errUpdateProcessAlive},
+		{"maintenance_fence", update.ResultUnfinished, "state_unclear", errUpdateColdMaintenance},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withColdAdmissionScope(t, seedUpdateColdAdmissionJournal(t), func(c *Cell, scope *updateCommandScope) {
+				ctx := t.Context()
+				_, err := observeUpdateAdmissionSource(ctx, t, c, scope, updateAdmissionTestSource())
+				updateHoldCheck(t, err)
+				switch row.name {
+				case "service_transition":
+					checkpointWrite(t, c, "service/transition.json", "unsettled")
+				case "live_postgres":
+					pid := os.Getpid()
+					birth, live, err := updateColdProcessIdentity(pid)
+					updateHoldCheck(t, err)
+					if !live {
+						t.Fatal("test process has no live identity")
+					}
+					record := ProcessRecord{Root: c.cfg.Root, Component: "postgres", InstallationID: coldAdmissionInstallation, PID: pid, StartTime: birth}
+					updateHoldCheck(t, writeAtomic(c.path("run", "postgres.json"), record, nil))
+				case "maintenance_fence":
+					coldAdmissionFence(t, c)
+				}
+
+				adapter, _, _ := systemdFixture(t)
+				before := updateHoldTree(t, c)
+				err = scope.admitUpdateCold(ctx, adapter, absentUpdateColdRegistration)
+				updateHoldUnchanged(t, c, before)
+				checkAdmitUpdateColdRefusal(t, err, row.token, row.reason, row.cause)
+			})
+		})
+	}
+}
+
+func TestAdmitUpdateColdEndedAndLost(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		token  update.ResultToken
+		reason update.ResultReason
+		cause  error
+	}{
+		{"cancelled", update.ResultRefused, "stopped", context.Canceled},
+		{"closed_pair", update.ResultUnfinished, "lock_lost", errUpdateStoreScope},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withColdAdmissionScope(t, seedUpdateColdAdmissionJournal(t), func(c *Cell, scope *updateCommandScope) {
+				ctx := t.Context()
+				_, err := observeUpdateAdmissionSource(ctx, t, c, scope, updateAdmissionTestSource())
+				updateHoldCheck(t, err)
+				if row.name == "cancelled" {
+					asked, cancel := context.WithCancel(ctx)
+					ctx = WithUpdateOperation(asked, ctx)
+					cancel()
+				} else {
+					updateHoldCheck(t, scope.store.hold.Close())
+				}
+
+				adapter, _, _ := systemdFixture(t)
+				before := updateHoldTree(t, c)
+				err = scope.admitUpdateCold(ctx, adapter, absentUpdateColdRegistration)
+				updateHoldUnchanged(t, c, before)
+				checkAdmitUpdateColdRefusal(t, err, row.token, row.reason, row.cause)
+			})
+		})
+	}
+}
+
+func TestAdmitUpdateColdVolumeBeforeSync(t *testing.T) {
+	const isolated = "WITSELF_TEST_ADMISSION_MOUNT_NAMESPACE"
+	namespace, err := os.Readlink("/proc/self/ns/mnt")
+	updateHoldCheck(t, err)
+	if parent := os.Getenv(isolated); parent == "" {
+		testBinary, err := os.Executable()
+		updateHoldCheck(t, err)
+		child := exec.CommandContext(t.Context(), testBinary, "-test.v", "-test.run=^TestAdmitUpdateColdVolumeBeforeSync$")
+		child.Env = append(child.Environ(), isolated+"="+namespace)
+		child.SysProcAttr = &syscall.SysProcAttr{
+			Cloneflags:  unix.CLONE_NEWUSER | unix.CLONE_NEWNS,
+			UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
+			GidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}},
+			AmbientCaps: []uintptr{unix.CAP_SYS_ADMIN},
+		}
+		output, err := child.CombinedOutput()
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) {
+			t.Skip("isolated mount namespace unavailable")
+		}
+		if err != nil {
+			t.Fatalf("isolated mount test failed: %v\n%s", err, output)
+		}
+		if strings.Contains(string(output), "--- SKIP:") {
+			t.Skipf("isolated mount fixture skipped:\n%s", output)
+		}
+		return
+	} else if namespace == parent {
+		t.Fatal("mount fixture did not enter its own namespace")
+	}
+	updateHoldCheck(t, unix.Mount("", "/", "", unix.MS_PRIVATE|unix.MS_REC, ""))
+
+	withColdAdmissionScope(t, seedUpdateColdAdmissionJournal(t), func(c *Cell, scope *updateCommandScope) {
+		requireUpdateBudgetTestVolume(t, scope)
+		ctx := t.Context()
+		_, err := observeUpdateAdmissionSource(ctx, t, c, scope, updateAdmissionTestSource())
+		updateHoldCheck(t, err)
+		mounted := c.path("spool")
+		if err := unix.Mount(testPrivateRoot(t), mounted, "", unix.MS_BIND, ""); err != nil {
+			if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSYS) {
+				t.Skip("isolated bind mount unavailable")
+			}
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { updateHoldCheck(t, unix.Unmount(mounted, unix.MNT_DETACH)) })
+
+		adapter, _, _ := systemdFixture(t)
+		before := updateHoldTree(t, c)
+		syncs := 0
+		original := syncFile
+		t.Cleanup(func() { syncFile = original })
+		syncFile = func(f *os.File) error {
+			if f.Name() == "pg" || strings.HasPrefix(f.Name(), "pg/") {
+				syncs++
+			}
+			return original(f)
+		}
+		err = scope.admitUpdateCold(ctx, adapter, absentUpdateColdRegistration)
+		updateHoldUnchanged(t, c, before)
+		if syncs != 0 {
+			t.Fatalf("the source was synced %d times before the volume refusal", syncs)
+		}
+		checkAdmitUpdateColdRefusal(t, err, update.ResultRefused, "cell_differs", errUpdateCapacityUnknown)
+	})
 }

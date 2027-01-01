@@ -57,6 +57,9 @@ func startingUpdateTestCommand(ctx context.Context, c *Cell, pair *UpdateHold, i
 func TestCommandUpdateReadSource(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	t.Setenv("DSH_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
 	c, marker, pair := newCommandUpdateTestFixture(t, coldAdmissionInstallation)
 	ctx := t.Context()
 	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
@@ -64,10 +67,18 @@ func TestCommandUpdateReadSource(t *testing.T) {
 			if local.ReadSource == nil {
 				t.Fatal("command port has no source reader")
 			}
+			if local.AdmitCold == nil {
+				t.Fatal("command port has no cold admission reader")
+			}
 			before := updateHoldTree(t, c)
 			got, err := local.ReadSource(ctx, updateAdmissionTestSource())
-			updateHoldUnchanged(t, c, before)
 			checkUpdateAdmissionRefusal(t, got, err, update.ResultRefused, "cell_never_started")
+			err = local.AdmitCold(ctx, func(context.Context) (string, string, error) {
+				t.Fatal("command port read the registration without successful source evidence")
+				return "", "", nil
+			})
+			updateHoldUnchanged(t, c, before)
+			checkAdmitUpdateColdRefusal(t, err, update.ResultUnfinished, "state_unclear", nil)
 			return nil
 		})
 	}))

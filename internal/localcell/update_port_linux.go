@@ -22,6 +22,7 @@ type updateCommandScope struct {
 	reader          chan struct{}
 	sourceRead      uint64
 	sourceAdmission *updateSourceAdmission
+	coldAdmitting   bool
 }
 
 // WithCommandUpdate borrows the caller's installation, operation and writer
@@ -49,6 +50,10 @@ func (c *Cell) WithCommandUpdate(
 			SweepStageRecord:   scope.sweepCommandStageRecord,
 			ConsumeStageClaim:  scope.consumeCommandStageClaim,
 			AdvanceStageTicket: scope.advanceCommandStageTicket,
+			AdmitCold: func(work context.Context, registration func(context.Context) (string, string, error)) error {
+				adapter, _ := NewServiceAdapter().(*systemdUserAdapter)
+				return scope.admitUpdateCold(work, adapter, registration)
+			},
 		})
 	})
 }
@@ -95,6 +100,7 @@ func (c *Cell) withUpdateStore(ctx context.Context, hold *UpdateHold, installati
 	defer func() {
 		scope.mu.Lock()
 		scope.closed = true
+		scope.sourceAdmission = nil
 		reader := scope.reader
 		scope.mu.Unlock()
 		if reader != nil {

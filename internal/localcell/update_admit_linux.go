@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
@@ -16,6 +17,7 @@ type updateSourceAdmission struct {
 	reference       updateReferenceObservation
 	postgresVersion string
 	coreVersion     int
+	cold            *updateColdAdmission
 }
 
 func (s *updateCommandScope) readUpdateSource(ctx context.Context, source port.Source) (port.Layouts, error) {
@@ -90,6 +92,88 @@ func (s *updateCommandScope) readUpdateSource(ctx context.Context, source port.S
 	return layouts, nil
 }
 
+func (s *updateCommandScope) admitUpdateCold(ctx context.Context, adapter *systemdUserAdapter, registration func(context.Context) (string, string, error)) error {
+	s.mu.Lock()
+	if s.closed || s.failed || s.reader != nil || s.coldAdmitting || missingUpdateColdHold(ctx) {
+		s.mu.Unlock()
+		return updateAdmissionRefusal(ctx, errUpdateCommandUnavailable, updateAdmissionCold)
+	}
+	source := s.sourceAdmission
+	if source == nil {
+		s.mu.Unlock()
+		return updateAdmissionRefusal(ctx, &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonStateUnclear}, updateAdmissionCold)
+	}
+	source.cold = nil
+	s.coldAdmitting = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.coldAdmitting = false
+		s.mu.Unlock()
+	}()
+
+	if _, err := s.measureUpdateBudget(ctx, s.store.scope.InstallationID, nil); err != nil {
+		return updateAdmissionRefusal(ctx, err, updateAdmissionVolume)
+	}
+	cold, err := s.admitCommandCold(ctx, true, func(work context.Context, _ updateStoreScope) (updateAdmissionService, error) {
+		return s.readUpdateServiceArtifacts(work, adapter, registration)
+	})
+	if err != nil {
+		return updateAdmissionRefusal(ctx, err, updateAdmissionCold)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.failed {
+		return updateAdmissionRefusal(ctx, errUpdateCommandUnavailable, updateAdmissionCold)
+	}
+	if s.sourceAdmission != source || cold.postgresVersion != source.postgresVersion || cold.coreVersion != source.coreVersion {
+		return updateAdmissionRefusal(ctx, errUpdateColdChanged, updateAdmissionCold)
+	}
+	source.cold = &cold
+	return nil
+}
+
+func (s *updateCommandScope) readUpdateServiceArtifacts(ctx context.Context, adapter *systemdUserAdapter, registration func(context.Context) (string, string, error)) (updateAdmissionService, error) {
+	scope := s.store.scope
+	d, _, err := readUpdateAdmissionDescriptor(ctx, s.store.hold.directories[0], scope)
+	if err != nil || adapter == nil {
+		return updateAdmissionService{}, err
+	}
+	unit, link := adapter.SystemdUnitPaths(ServiceIdentity{InstallationID: scope.InstallationID})
+	if !filepath.IsAbs(unit) || !filepath.IsAbs(link) {
+		return updateAdmissionService{}, nil
+	}
+	artifacts := updateAdmissionService{inspect: adapter.Inspect}
+	if registration != nil {
+		registeredUnit, registeredLink, err := registration(ctx)
+		switch {
+		case err == nil && registeredUnit == "" && registeredLink == "":
+			artifacts.registration = updateAdmissionAbsent
+		case err == nil && registeredUnit == unit && registeredLink == link:
+			artifacts.registration = updateAdmissionOwned
+		}
+	}
+	switch _, err := adapter.lstat(unit); {
+	case errors.Is(err, os.ErrNotExist):
+		artifacts.unit = updateAdmissionAbsent
+	default:
+		if want, err := RenderSystemdUserUnit(d); err == nil {
+			if owned, err := adapter.ownedUnit(ctx, d, want); err == nil && owned {
+				artifacts.unit = updateAdmissionOwned
+			}
+		}
+	}
+	switch _, err := adapter.lstat(link); {
+	case errors.Is(err, os.ErrNotExist):
+		artifacts.link = updateAdmissionAbsent
+	default:
+		if err := adapter.checkEnablement(d, true); err == nil {
+			artifacts.link = updateAdmissionOwned
+		}
+	}
+	return artifacts, nil
+}
+
 type updateAdmissionStage uint8
 
 const (
@@ -97,6 +181,8 @@ const (
 	updateAdmissionLog
 	updateAdmissionReference
 	updateAdmissionNames
+	updateAdmissionVolume
+	updateAdmissionCold
 )
 
 func updateAdmissionRefusal(ctx context.Context, err error, stage updateAdmissionStage) *update.Refusal {
@@ -121,6 +207,27 @@ func updateAdmissionRefusal(ctx context.Context, err error, stage updateAdmissio
 	case updateAdmissionNames:
 		if !errors.Is(err, errUpdatePartialState) {
 			refusal.Token, refusal.Reason = update.ResultRefused, update.ReasonLeftoverUnexplained
+		}
+	case updateAdmissionVolume:
+		switch {
+		case errors.Is(err, errUpdateReserveUnsupported):
+			refusal.Token, refusal.Reason = update.ResultRefused, "file_system_not_supported"
+		case errors.Is(err, errUpdateCapacityChanged):
+			refusal.Reason = update.ReasonStateUnclear
+		default:
+			refusal.Token, refusal.Reason = update.ResultRefused, update.ReasonCellDiffers
+		}
+	case updateAdmissionCold:
+		switch {
+		case errors.Is(err, errUpdateProcessAlive), errors.Is(err, errUpdateProcessPending), errors.Is(err, errUpdateBarrierFound):
+			refusal.Token, refusal.Reason = update.ResultRefused, update.ReasonBusy
+		case errors.Is(err, errUpdateHostUnproven), errors.Is(err, errUpdateProcessUnproven), errors.Is(err, errUpdateBarrierUnknown),
+			errors.Is(err, errUpdateBarrierReboot), errors.Is(err, errUpdateAdmissionManager):
+			refusal.Token, refusal.Reason = update.ResultRefused, update.ReasonProcessesNotVisible
+		case errors.Is(err, errUpdateColdChanged), errors.Is(err, errUpdateColdMaintenance):
+			refusal.Reason = update.ReasonStateUnclear
+		default:
+			refusal.Token, refusal.Reason = update.ResultRefused, update.ReasonCellDiffers
 		}
 	}
 	return refusal

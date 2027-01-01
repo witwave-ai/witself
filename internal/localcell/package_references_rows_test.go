@@ -86,6 +86,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:startUpdateProbe:(*Cell).WithStartingUpdate"}},
 	{"command_scope_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandScopeProbe = (*updateCommandScope).withCommandRead\n"}},
 		[]string{"ref:process_linux.go:commandScopeProbe:(*updateCommandScope).withCommandRead"}},
+	{"command_cold_unit_reader_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandUnitProbe = (*systemdUserAdapter).ownedUnit\n"}},
+		[]string{"ref:process_linux.go:commandUnitProbe:(*systemdUserAdapter).ownedUnit"}},
 	{"budget_extra_owner", [][4]string{{"update_budget_linux.go", "append", "", "\nvar budgetExtraOwner = measureUpdateCopy\n"}},
 		[]string{"ref:update_budget_linux.go:budgetExtraOwner:measureUpdateCopy"}},
 	{"budget_unlisted_file", [][4]string{{"zz_update_budget_linux.go", "+", "", "package localcell\nvar savedBudgetMeasure = (*updateCommandScope).measureUpdateBudget\n"}},

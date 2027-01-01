@@ -122,7 +122,7 @@ github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateMkdir github.
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateRemoveSameFile github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateRemove github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateRename
 (*Cell).appendUpdateJournalEntry (*Cell).copyCheckpoint (*Cell).deleteDrillLocked (*Cell).discardJournalTail (*Cell).discardOwnCheckpoint (*Cell).finishRemoval (*Cell).journal (*Cell).journalCause (*Cell).listenRunServiceControl (*Cell).listenServiceControl (*Cell).preparePostgresDirectory
 (*Cell).completeServiceLease (*Cell).publishServiceControlEndpoint (*Cell).publishServiceControlEndpointWithBoot (*Cell).publishServiceLease removeServiceEndpointFile (*Cell).reconcileOldBoot (*Cell).reconcileStartBoot (*Cell).removeCheckpointHeld (*Cell).removeOwnedServiceControlEndpoint (*Cell).removeServiceControlEndpoint (*Cell).stopChildOutcomeWithBudget (*Cell).sweepPostgresPending (*Cell).unsealCheckpointHeld
-(*Cell).writePostgresConfig (*Cell).writeServiceDescriptor (*Cell).retireServiceTransition (*launchdAgentAdapter).inspectDirectories (*launchdAgentAdapter).removePlistIdentity (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit acquireLock createWindowsTaskRecord
+(*Cell).writePostgresConfig (*Cell).writeServiceDescriptor (*Cell).retireServiceTransition (*launchdAgentAdapter).inspectDirectories (*launchdAgentAdapter).removePlistIdentity (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).ownedUnit (*systemdUserAdapter).removeCreatedUnit acquireLock createWindowsTaskRecord
 drillRootSweep makePrivateDir privateDir publishPrivateFile removePrivateFile writeAtomic writeAtomicBytes writeAtomicBytesOnce writeAtomicOnce writeAtomicRecord
 (*Cell).bindServiceProcessBoot (*Cell).bindServiceProcessBootWithReader (*Cell).deleteCheckpointLocked (*Cell).inventoryCheckpoint (*Cell).launchChild (*Cell).launchWindows
 (*Cell).logFile (*Cell).startChild (*Cell).startChildContext (*Cell).startChildPrepared (*Cell).stopChildOutcome (*Cell).terminateChild (*Cell).updateStep
@@ -138,7 +138,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 WithUpdateOperation updateOperation
 (*updateCommandScope).readCommandPrefix (*updateCommandScope).readCommandClaims (*updateCommandScope).readCommandVolume
-(*updateCommandScope).readUpdateSource
+(*updateCommandScope).readUpdateSource (*updateCommandScope).admitUpdateCold (*updateCommandScope).readUpdateServiceArtifacts
 (*updateCommandScope).writeCommandStageClaim (*updateCommandScope).issueCommandStageTicket (*updateCommandScope).settleCommandStageTicket
 (*updateCommandScope).sweepCommandStageRecord (*updateCommandScope).consumeCommandStageClaim (*updateCommandScope).advanceCommandStageTicket
 (*updateCommandScope).admitCommandCold (*updateCommandScope).recheckCommandCold
@@ -836,9 +836,10 @@ service_systemd.go
 	import context path/filepath strconv strings unicode
 service_systemd_adapter.go
 	import bytes context encoding/json errors fmt io os path/filepath reflect strings syscall time
-	(*systemdUserAdapter).Apply (*Cell).updateLineAllows (*os.File).Write (*systemdUserAdapter).admitStartEffect x6 (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).removeCreatedUnit x3 os.Link os.OpenFile os.Remove x2
-	(*systemdUserAdapter).Remove (*Cell).RemovalAllows os.Remove
-	(*systemdUserAdapter).RepairEnablement (*Cell).updateLineAllows (*systemdUserAdapter).admitStartEffect x3 os.Mkdir os.Symlink
+	(*systemdUserAdapter).Apply (*Cell).updateLineAllows (*os.File).Write (*systemdUserAdapter).admitStartEffect x6 (*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).inspectDirectories (*systemdUserAdapter).ownedUnit (*systemdUserAdapter).removeCreatedUnit x3 os.Link os.OpenFile os.Remove x2
+	(*systemdUserAdapter).Inspect (*systemdUserAdapter).ownedUnit
+	(*systemdUserAdapter).Remove (*Cell).RemovalAllows (*systemdUserAdapter).ownedUnit os.Remove
+	(*systemdUserAdapter).RepairEnablement (*Cell).updateLineAllows (*systemdUserAdapter).admitStartEffect x3 (*systemdUserAdapter).ownedUnit os.Mkdir os.Symlink
 	(*systemdUserAdapter).admitStartEffect (*Cell).updateLineAllows
 	(*systemdUserAdapter).capabilityForRoot (*systemdUserAdapter).inspectDirectories
 	(*systemdUserAdapter).cleanupPartial (*systemdUserAdapter).removeCreatedUnit
@@ -894,8 +895,10 @@ update_admit_cold_linux.go
 	(updateStore).readUpdateAdmissionService readUpdateAdmissionDescriptor
 	readUpdateAdmissionDescriptor (*updateCopySession).readCopyMember
 update_admit_linux.go
-	import context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os
+	import context errors github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port os path/filepath
 	(*updateCommandScope).readUpdateSource (*updateCommandScope).withCommandRead (*Cell).readUpdateLog (updateStore).canInitializeUpdateJournalNames (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory os.ReadDir readManifestBy
+	(*updateCommandScope).admitUpdateCold (*updateCommandScope).admitCommandCold (*updateCommandScope).measureUpdateBudget (*updateCommandScope).readUpdateServiceArtifacts
+	(*updateCommandScope).readUpdateServiceArtifacts (*systemdUserAdapter).ownedUnit readUpdateAdmissionDescriptor
 update_attempts_linux.go
 	import bytes cmp context golang.org/x/sys/unix maps os reflect slices
 	(updateStore).checkUpdateAttemptPreparation (updateStore).readUpdatePreparationSet readUpdateStoreBytes
@@ -1104,7 +1107,7 @@ update_plan.go
 	(updateStore).updatePreparationRecordBytes (updateStore).updatePreparationRecords
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
-	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).writeCommandStageClaim x2
+	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).writeCommandStageClaim x2
 	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
 	(*updateCommandScope).checkCommandScope (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2

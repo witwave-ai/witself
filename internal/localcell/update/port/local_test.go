@@ -41,7 +41,8 @@ func TestPortLocalDeclarations(t *testing.T) {
 			"SettleStageTicket func(context.Context, string) (update.StageMember, error)",
 			"SweepStageRecord func(context.Context, string, update.StageObservation) error",
 			"ConsumeStageClaim func(context.Context, update.StageClaim, update.StageObservation) error",
-			"AdvanceStageTicket func(context.Context, string, update.StageObservation) error"},
+			"AdvanceStageTicket func(context.Context, string, update.StageObservation) error",
+			"AdmitCold func(context.Context, func(context.Context) (string, string, error)) error"},
 	})
 }
 

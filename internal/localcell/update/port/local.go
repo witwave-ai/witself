@@ -46,4 +46,7 @@ type Local struct {
 	SweepStageRecord   func(context.Context, string, update.StageObservation) error
 	ConsumeStageClaim  func(context.Context, update.StageClaim, update.StageObservation) error
 	AdvanceStageTicket func(context.Context, string, update.StageObservation) error
+	// AdmitCold checks the stopped source after the caller has admitted its pair.
+	// The registration reader reports two empty paths for proved absence.
+	AdmitCold func(context.Context, func(context.Context) (string, string, error)) error
 }
