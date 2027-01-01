@@ -51,6 +51,8 @@ type UpdateSession struct {
 	// ReadUpdateInput accepts a set in memory under the command's existing holds.
 	// Its archive paths are relative and keyed by their signed filenames.
 	ReadUpdateInput func(directory string, roots []PublicKey, clock Clock, expectedTag, targetOS, arch string) (SetBundle, error)
+	// ReadUpdateSelection verifies the selected release against a session observation.
+	ReadUpdateSelection func(UpdateObservation) (UpdateSelectionInput, error)
 	// StageUpdate returns a verified sealed tree. A new tree keeps its claim
 	// for a separate handoff publication.
 	StageUpdate func(UpdateStageRequest) (Generation, error)
@@ -108,7 +110,7 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 		ProjectEntry:  s.projectEntry, ProjectBinding: s.projectBinding,
 		PublishActivationIntent: s.publishActivationIntent, PublishActivationCommit: s.publishActivationCommit,
 		ObserveStages: s.observeStages, Sweep: s.sweepStage, GenerationCapacity: s.generationCapacity,
-		ReadUpdateInput: s.readUpdateInput, StageUpdate: s.stageUpdate,
+		ReadUpdateInput: s.readUpdateInput, ReadUpdateSelection: s.readUpdateSelection, StageUpdate: s.stageUpdate,
 	}, s)
 }
 

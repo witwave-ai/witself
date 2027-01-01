@@ -739,6 +739,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		}
 		checkUpdateHelperEntryReferences(t.Errorf, fset, path, file)
 		checkUpdateProbeBoundary(t.Errorf, fset, path, file)
+		checkUpdateSelectionReferences(t.Errorf, fset, path, file)
 		nextRefs := updateNextReferences(path, file, nextNames)
 		factRefs := updateBridgeFactReferences(file)
 		for _, declaration := range file.Decls {
@@ -826,6 +827,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "issueSwitchObservation":
 						referenced = (path != switchStep || owner != "(*updateSession).issueSwitchObservation" && owner != "(*updateSession).switchActivation") &&
 							(path != session || owner != "(*updateSession).observe" && owner != "(*updateSession).checkOrdinaryStaged") &&
+							(path != updateSelectionFile || owner != "(*updateSession).readUpdateSelection") &&
 							(path != updateStageFile || !slices.Contains([]string{"(*updateSession).stageUpdate", "(*updateSession).advanceStageTrust", "(*updateSession).recheckStageAuthority"}, owner))
 					case "sameUpdateSwitchContext", "completeUpdateReplacement":
 						referenced = (path != switchStep || owner != id.Name && owner != "(*updateSession).switchActivation") &&
@@ -837,6 +839,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "HandoffReceiptIdentity":
 						referenced = (path != handoffBridge || owner != id.Name || !isFunction || id != function.Name) &&
 							(path != bridge || owner != "Handoff" && owner != "handoffProjection") &&
+							(path != updateSelectionFile || owner != "(*updateSession).collectUpdateSelection") &&
 							(path != switchStep || owner != "(*updateSession).activationSwitchImage")
 					case "UpdateSwitchResult", "UpdateSwitchOutcome", "UpdateSwitchUnproved", "UpdateSwitchNotReplaced", "UpdateSwitchReplaced":
 						referenced = path != switchStep && (path != session || owner != "UpdateSession") &&
@@ -1058,7 +1061,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						stageEffect := path == updateStageFile && slices.Contains([]string{"(*updateSession).stageUpdate",
 							"(*updateSession).proveStageClaim", "(*updateSession).sweepUpdateStage", "(*updateSession).stageBefore"}, owner)
 						setInputHolds := path == updateInputFile && owner == "(*updateSession).readUpdateInput"
-						referenced = !sweepEffect && !stageEffect && !setInputHolds && (path != session || !slices.Contains([]string{"(*updateSession).publishUpdateRecordWith",
+						selectionHolds := path == updateSelectionFile && owner == "(*updateSession).readUpdateSelection"
+						referenced = !sweepEffect && !stageEffect && !setInputHolds && !selectionHolds && (path != session || !slices.Contains([]string{"(*updateSession).publishUpdateRecordWith",
 							"(*updateSession).settleUpdateRecord", "(*updateSession).checkPublicationEffect", "(*updateSession).settleHandoff"}, owner))
 					case "revalidateHolds":
 						referenced = (path != publication || !slices.Contains([]string{"(*managedPublicationProbe).revalidateHolds", "(*managedRecordTarget).createPending",
@@ -1283,6 +1287,7 @@ func TestRegistrationStartAdmissionRows(t *testing.T) {
 const updateSweepFile = "internal/localcell/trust/update_sweep_linux.go"
 const updateStageFile = "internal/localcell/trust/update_stage_linux.go"
 const updateInputFile = "internal/localcell/trust/update_input_linux.go"
+const updateSelectionFile = "internal/localcell/trust/update_selection_linux.go"
 
 func updateInputProductionReference(path, owner, name string) bool {
 	const session = "internal/localcell/trust/update_session_linux.go"
@@ -1305,6 +1310,124 @@ func TestUpdateInputProductionReferenceRows(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if !updateInputProductionReference("internal/localcell/install/install_linux_amd64.go", "install", name) {
 				t.Fatalf("installation can reach set intake through %s", name)
+			}
+		})
+	}
+}
+
+func checkUpdateSelectionReferences(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
+	const session = "internal/localcell/trust/update_session_linux.go"
+	const bridge = "internal/localcell/trust/handoff_bridge.go"
+	for _, declaration := range file.Decls {
+		referencesDeclarations(declaration, func(owner string, node ast.Node) {
+			if path == updateSelectionFile {
+				if owner == "init" {
+					report("%s: private update selection declares init", fset.PositionFor(node.Pos(), false))
+				}
+				checkPrivateProbeInitializer(report, fset, node, "update selection")
+			}
+			function, isFunction := node.(*ast.FuncDecl)
+			wiring := map[*ast.Ident]bool{}
+			ast.Inspect(node, func(node ast.Node) bool {
+				if literal, ok := node.(*ast.CompositeLit); ok && path == session && owner == "WithUpdateSession" {
+					selectionSessionWiring(literal, wiring)
+				}
+				id, ok := node.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				definition := isFunction && function.Name == id
+				selectionRead := path == updateSelectionFile && owner == "(*updateSession).readUpdateSelection"
+				selectionCollect := path == updateSelectionFile && owner == "(*updateSession).collectUpdateSelection"
+				var forbidden bool
+				switch id.Name {
+				case "ReadUpdateSelection":
+					forbidden = !wiring[id] && (path != session || owner != "UpdateSession")
+				case "UpdateSelectionInput":
+					forbidden = !selectionRead && !selectionCollect && (path != session || owner != "UpdateSession") &&
+						(path != updateSelectionFile || owner != id.Name)
+				case "readUpdateSelection":
+					forbidden = !wiring[id] && (!selectionRead || !definition)
+				case "collectUpdateSelection":
+					forbidden = !selectionRead && (!selectionCollect || !definition)
+				case "sameUpdateSelectionObservation":
+					forbidden = !selectionRead && (path != updateSelectionFile || !definition)
+				case "DecodeSavedHandoff":
+					forbidden = path != bridge || !definition
+				case "prospectiveHandoffAnchor":
+					forbidden = !selectionCollect && (path != bridge || !definition)
+				}
+				if forbidden {
+					report("%s: production reference to %s in %s", fset.PositionFor(id.Pos(), false), id.Name, owner)
+				}
+				return true
+			})
+		})
+	}
+}
+
+func selectionSessionWiring(literal *ast.CompositeLit, allowed map[*ast.Ident]bool) {
+	kind, ok := literal.Type.(*ast.Ident)
+	if !ok || kind.Name != "UpdateSession" {
+		return
+	}
+	for _, element := range literal.Elts {
+		field, ok := element.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		id, ok := field.Key.(*ast.Ident)
+		if !ok || id.Name != "ReadUpdateSelection" {
+			continue
+		}
+		allowed[id] = true
+		if method, ok := field.Value.(*ast.SelectorExpr); ok && method.Sel.Name == "readUpdateSelection" && types.ExprString(method.X) == "s" {
+			allowed[method.Sel] = true
+		}
+	}
+}
+
+func TestUpdateSelectionProductionReferenceRows(t *testing.T) {
+	for _, row := range []struct {
+		name, path, source, refusal string
+	}{
+		{"shipped_caller", "cmd/witself/selection.go",
+			"package main; func command(s interface{}) { _, _ = s.ReadUpdateSelection(nil) }",
+			"production reference to ReadUpdateSelection in command"},
+		{"host_method_value", "internal/localcell/trust/update_host_linux.go",
+			"//go:build plan9\n\npackage trust; func withUpdateHost(s *updateSession) { _ = s.readUpdateSelection }",
+			"production reference to readUpdateSelection in withUpdateHost"},
+		{"saved_image_alias", "internal/localcell/trust/handoff_bridge.go",
+			"package trust; var load = DecodeSavedHandoff",
+			"production reference to DecodeSavedHandoff in load"},
+		{"anchor_initializer", "internal/localcell/trust/handoff_bridge.go",
+			"package trust; func init() { _, _ = prospectiveHandoffAnchor(nil, StateSnapshot{}) }",
+			"production reference to prospectiveHandoffAnchor in init"},
+		{"selection_init", updateSelectionFile, "package trust; func init() {}",
+			"private update selection declares init"},
+		{"selection_initializer", updateSelectionFile, "package trust; var loaded = new(bool)",
+			"private update selection calls from a package initializer"},
+		{"session_alias", "internal/localcell/trust/update_session_linux.go",
+			"package trust; func WithUpdateSession(s *updateSession) { _ = s.readUpdateSelection }",
+			"production reference to readUpdateSelection in WithUpdateSession"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				fset := token.NewFileSet()
+				source := strings.ReplaceAll(row.source, "\n", ending)
+				file, err := parser.ParseFile(fset, row.path, source, parser.SkipObjectResolution)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var reported []string
+				checkUpdateSelectionReferences(func(format string, args ...any) {
+					message := fmt.Sprintf(format, args...)
+					_, refusal, _ := strings.Cut(message, ": ")
+					reported = append(reported, refusal)
+				}, fset, row.path, file)
+				if !slices.Equal(reported, []string{row.refusal}) {
+					t.Errorf("selection reference with %q reported %q, want %q", ending, reported, row.refusal)
+				}
 			}
 		})
 	}

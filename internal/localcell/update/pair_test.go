@@ -574,6 +574,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const plan = "internal/localcell/update_plan.go"
 	const projection = "internal/localcell/update/projection.go"
 	const trustProjection = "internal/localcell/trust/update_project_linux.go"
+	const trustSelection = "internal/localcell/trust/update_selection_linux.go"
 	entries := map[string][]string{
 		"ConsentToDiscard":      {discard},
 		"AdmitDiscard":          {discard},
@@ -593,7 +594,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"AtTicket":              {claim, sweep},
 		"PayloadTemporary":      {claim, sweep, stage},
 		"HostMember":            {binding, plan, session, trustProjection, "internal/localcell/trust/update_names_linux.go", "internal/localcell/trust/update_host_linux.go", "internal/localcell/trust/update_read.go"},
-		"EntryIdentity":         {binding, bridge, plan},
+		"EntryIdentity":         {binding, bridge, plan, trustSelection},
 		"EntryText":             {binding, plan, trustProjection},
 		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_transaction.go"},
 		"TargetDiscardRevision": {projection, trustProjection},

@@ -108,10 +108,39 @@ func HandoffAnchorAdmitted(anchor HandoffAnchor, state StateSnapshot) bool {
 		state.RootSequence >= record.RootSequence && state.DelegationSequence >= record.DelegationSequence
 }
 
+// prospectiveHandoffAnchor derives the staging anchor from accepted trust.
+//
+//nolint:unused // The held update selection caller is Linux-only.
+func prospectiveHandoffAnchor(document []byte, state StateSnapshot) (HandoffAnchor, error) {
+	digest := digestBytes(document)
+	record := state.Installed[digest]
+	if record == (InstalledRecord{}) {
+		return HandoffAnchor{}, ReasonStateInvalid
+	}
+	anchor := HandoffAnchor{Document: digest, Installed: installedCommitment(record)}
+	if !HandoffAnchorAdmitted(anchor, state) {
+		return HandoffAnchor{}, ReasonInstallationRegressed
+	}
+	return anchor, nil
+}
+
 // HandoffCanonical validates the decoded image and returns immutable v2 bytes.
 func HandoffCanonical(j HandoffJournal) (string, error) {
 	b, err := encodeHandoffJournal(j)
 	return string(b), err
+}
+
+// DecodeSavedHandoff reads the exact canonical v2 image saved by an update.
+func DecodeSavedHandoff(saved string) (HandoffJournal, error) {
+	journal, err := decodeHandoffJournal([]byte(saved))
+	if err != nil {
+		return HandoffJournal{}, err
+	}
+	canonical, err := HandoffCanonical(journal)
+	if err != nil || canonical != saved {
+		return HandoffJournal{}, ReasonStateInvalid
+	}
+	return journal, nil
 }
 
 // HandoffRemaining returns the ordered rows outside the participating generations
