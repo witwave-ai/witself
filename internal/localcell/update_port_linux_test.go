@@ -84,6 +84,26 @@ func TestCommandUpdateReadSource(t *testing.T) {
 	}))
 }
 
+func TestCommandUpdateReadTargetVersions(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		return c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			if local.ReadTargetVersions == nil {
+				t.Fatal("command port has no target version reader")
+			}
+			if versions, err := local.ReadTargetVersions(ctx); err == nil || versions != (port.Versions{}) {
+				t.Fatal("target version reader did not refuse an absent update with empty lines")
+			}
+			if prefix, err := local.ReadPrefix(ctx); err != nil || !prefix.Absent {
+				t.Fatalf("prefix reader did not report absence after the target version refusal: %v", err)
+			}
+			return nil
+		})
+	}))
+}
+
 func TestCommandUpdatePrefix(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	const installation = "lc_abcdefghijklmnop"

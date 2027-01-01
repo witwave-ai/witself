@@ -27,7 +27,13 @@ type Prefix struct {
 	Fence                                                                *Fence
 }
 
-// Recovery provides the shared prefix reader for local update state.
+// Versions contains the reported version lines of the target programs.
+type Versions struct {
+	PostgreSQL, Server, Worker string
+}
+
+// Recovery provides the shared readers for local update state.
 type Recovery struct {
-	ReadPrefix func(context.Context) (Prefix, error)
+	ReadPrefix         func(context.Context) (Prefix, error)
+	ReadTargetVersions func(context.Context) (Versions, error)
 }

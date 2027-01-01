@@ -137,7 +137,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*startingUpdateHold).RevalidateInstallation (*startingUpdateHold).RevalidateHostSession (updateStore).checkStartingHold
 (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 WithUpdateOperation updateOperation
-(*updateCommandScope).readCommandPrefix (*updateCommandScope).readCommandClaims (*updateCommandScope).readCommandVolume
+(*updateCommandScope).readCommandPrefix (*updateCommandScope).readCommandClaims (*updateCommandScope).readCommandVolume (*updateCommandScope).readCommandTargetVersions
 (*updateCommandScope).readUpdateSource (*updateCommandScope).admitUpdateCold (*updateCommandScope).readUpdateServiceArtifacts
 (*updateCommandScope).writeCommandStageClaim (*updateCommandScope).issueCommandStageTicket (*updateCommandScope).settleCommandStageTicket
 (*updateCommandScope).sweepCommandStageRecord (*updateCommandScope).consumeCommandStageClaim (*updateCommandScope).advanceCommandStageTicket
@@ -219,7 +219,7 @@ installerOwnerCatalogSQL installerMigratorCatalogSQL installerStartupGrantsSQL i
 (*updateCopySession).readCopyInventory (*updateCopySession).compareCopyTree
 (github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace
 (updateStore).prepareUpdateMoveTicket (updateStore).prepareUpdateMoveTicketAt (updateStore).proveUpdateTicket (updateStore).proveUpdateTicketData readUpdateLandOldControl
-(updateStore).checkExistingUpdateMoveTicket (updateStore).readUpdateTicketProgress (*updateCopySession).readUpdateTicketInventory checkUpdateTicketProgress updateTicketSQLTargetMatches updateTicketWitnessMatches
+(updateStore).checkExistingUpdateMoveTicket (updateStore).readUpdateTicketProgress (updateStore).readUpdateTargetVersions (updateStore).measureTargetVersions (*updateCopySession).readUpdateTicketInventory checkUpdateTicketProgress updateTicketSQLTargetMatches updateTicketWitnessMatches
 (updateStore).settleUpdateCustody (*updateCopySession).settleUpdateCopyCustody (updateStore).removeUpdatePGSettings readUpdateCustody updateCustodyAbsent
 (*Cell).verifyUpdateTicketCold
 openUpdateLandDir openUpdateLandParents runUpdateLanding (updateStore).landUpdateData (updateStore).updateLandingScope (updateLanding).recheckUpdateLandTrees (updateLanding).observeUpdateLand
@@ -1114,13 +1114,14 @@ update_plan.go
 	decodeUpdatePlan (updatePlan).updatePlanBytes
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
-	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).writeCommandStageClaim x2
+	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).writeCommandStageClaim x2
 	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
 	(*updateCommandScope).checkCommandScope (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2
 	(*updateCommandScope).readCommandPrefix (*Cell).readUpdateLog (*updateCommandScope).withCommandRead
 	(*updateCommandScope).readCommandClaims (*updateCommandScope).withCommandRead (updateStore).readUpdateStageClaims
 	(*updateCommandScope).readCommandVolume (*updateCommandScope).withCommandRead observeUpdateCapacityVolume
+	(*updateCommandScope).readCommandTargetVersions (*updateCommandScope).withCommandRead (updateStore).readUpdateTargetVersions
 update_postgres_linux.go
 	import bytes context errors github.com/jackc/pgx/v5/pgconn golang.org/x/sys/unix io net os path/filepath slices strconv strings sync/atomic syscall time
 	(updateStore).checkUpdatePGCopy (*Cell).readUpdatePGControl (updateStore).withUpdateTargetPostgres readUpdatePermits readUpdateStoreBytes x3 updatePGPermitRole updatePermitNextNumber
@@ -1289,7 +1290,7 @@ update_stage_port_linux.go
 	(*updateCommandScope).writeCommandStageClaim (*updateCommandScope).withCommandRead (updateStore).writeUpdateStageClaim
 update_start_hold_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update/port
-	(*Cell).WithStartingUpdate (*Cell).withUpdateStore (*startingUpdateHold).RevalidateHostSession (*startingUpdateHold).RevalidateInstallation (*updateCommandScope).readCommandPrefix x2
+	(*Cell).WithStartingUpdate (*Cell).withUpdateStore (*startingUpdateHold).RevalidateHostSession (*startingUpdateHold).RevalidateInstallation (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2
 	(*startingUpdateHold).RevalidateHostSession (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 	(*startingUpdateHold).RevalidateInstallation (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 update_store.go
@@ -1349,6 +1350,10 @@ update_transaction.go
 	import fmt github.com/witwave-ai/witself/internal/localcell/update math
 	updateTxnEvaluate updateTxnScan updateTxnSelect
 	updateTxnSourceBindingMatches github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment
+update_versions_linux.go
+	import context crypto/sha256 encoding/hex golang.org/x/sys/unix io os strings syscall unicode/utf8
+	(updateStore).readUpdateTargetVersions (*Cell).readUpdateLog (updateStore).measureTargetVersions (updateStore).readUpdatePreparationSet (updateStore).readUpdateTicketProgress compareUpdateExitExpectations readUpdatePermits updateAttemptExpectations
+	(updateStore).measureTargetVersions openUpdateCapacityEntry updateProcessHolds x2
 update_witness_linux.go
 	import bytes context encoding/hex encoding/json github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io math os reflect strconv strings
 	(*updateCopySession).compareAdmittedCopyMembers (*updateCopySession).compareCopyMember

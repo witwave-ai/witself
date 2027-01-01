@@ -53,6 +53,24 @@ func newStartingUpdateTestFixture(t *testing.T, id string) (*Cell, *lockfile.Gua
 	return c, guard, hold
 }
 
+func TestStartingUpdateReadTargetVersions(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, guard, pair := newStartingUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	updateHoldCheck(t, c.WithStartingUpdate(ctx, pair, guard, commandAuthorityFirst, func(recovery port.Recovery) error {
+		if recovery.ReadTargetVersions == nil {
+			t.Fatal("starting port has no target version reader")
+		}
+		if versions, err := recovery.ReadTargetVersions(ctx); err == nil || versions != (port.Versions{}) {
+			t.Fatal("target version reader did not refuse an absent update with empty lines")
+		}
+		if prefix, err := recovery.ReadPrefix(ctx); err != nil || !prefix.Absent {
+			t.Fatalf("prefix reader did not report absence after the target version refusal: %v", err)
+		}
+		return nil
+	}))
+}
+
 func TestStartingUpdateRefusesInvalidEntrance(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	type arguments struct {

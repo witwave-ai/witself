@@ -40,7 +40,7 @@ func (c *Cell) WithCommandUpdate(
 	}
 	return c.withUpdateStore(ctx, hold, installation, host, "", func(scope *updateCommandScope) error {
 		return use(port.Local{
-			Recovery:           port.Recovery{ReadPrefix: scope.readCommandPrefix},
+			Recovery:           port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadTargetVersions: scope.readCommandTargetVersions},
 			ReadClaims:         scope.readCommandClaims,
 			ReadVolume:         scope.readCommandVolume,
 			ReadSource:         scope.readUpdateSource,
@@ -205,6 +205,22 @@ func (s *updateCommandScope) readCommandPrefix(ctx context.Context) (port.Prefix
 		return port.Prefix{}, err
 	}
 	return prefix, nil
+}
+
+func (s *updateCommandScope) readCommandTargetVersions(ctx context.Context) (port.Versions, error) {
+	var versions port.Versions
+	err := s.withCommandRead(ctx, func() error {
+		lines, err := s.store.readUpdateTargetVersions(ctx)
+		if err != nil {
+			return err
+		}
+		versions = port.Versions{PostgreSQL: lines[0], Server: lines[1], Worker: lines[2]}
+		return nil
+	})
+	if err != nil {
+		return port.Versions{}, err
+	}
+	return versions, nil
 }
 
 func (s *updateCommandScope) readCommandClaims(ctx context.Context) (map[string]update.StageMember, error) {

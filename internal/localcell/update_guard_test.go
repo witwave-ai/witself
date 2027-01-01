@@ -203,7 +203,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			"update_admit_cold_linux.go", updateAdmissionSourceFile, "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go", "update_target_linux.go",
-			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
+			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile, "update_versions_linux.go":
 			return true
 		default:
 			return false
@@ -245,6 +245,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 				// These interface methods are reached through their private types.
 				if key == (updateDeclarationKey{"update_barrier.go", "updateBarrierRecord", "UnmarshalJSON"}) ||
 					key == (updateDeclarationKey{"update_process_linux.go", "updateProcessLog", "Write"}) ||
+					key == (updateDeclarationKey{"update_versions_linux.go", "updateVersionOutput", "Write"}) ||
 					key == (updateDeclarationKey{"update_prole_linux.go", "updateProofLogExec", "Exec"}) {
 					continue
 				}
@@ -1375,6 +1376,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_update_proof_remove", `func shipped(s updateStore) { _ = s.removeUpdateProofRole }`, "", true},
 		{"shipped_update_sql_evidence", `var read = update.ReadSQLEvidence`, "", true},
 		{"shipped_update_pg_writer", `var write = (*updateProcessLog).Write`, "", true},
+		{"shipped_update_version_writer", `var write = (*updateVersionOutput).Write`, "", true},
 		{"shipped_update_census", `func shipped(s *processSurvey) { _ = s.runUpdatePass }`, "", true},
 		{"shipped_update_namespace", `func shipped(s *processSurvey) { _ = s.updateNamespace }`, "", true},
 		{"shipped_update_proc_view", `func shipped(s *processSurvey) { _ = s.unrestrictedUpdateProc }`, "", true},
@@ -1445,6 +1447,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 				"update_log.go":            "package localcell\nfunc (c *Cell) readUpdateLog() {}\n",
 				"update_exit_linux.go":     "package localcell\nfunc (s updateStore) proveUpdateExit() {}\nfunc (s updateStore) proveUpdateRestrictedExit() {}\n",
 				"update_process_linux.go":  "package localcell\nfunc launchUpdateProcess() {}\nfunc (updateLaunchedProcess) verifyUpdateProofPeer() {}\nfunc (updateLaunchedProcess) sendUpdateProofGrant() {}\nfunc (updateLaunchedProcess) checkUpdateProofEndpoint() {}\ntype updateProcessLog struct{}\nfunc (*updateProcessLog) Write(p []byte) (int, error) { return len(p), nil }\n",
+				"update_versions_linux.go": "package localcell\ntype updateVersionOutput []byte\nfunc (*updateVersionOutput) Write(p []byte) (int, error) { return len(p), nil }\n",
 				"update_health_linux.go":   "package localcell\nfunc checkUpdateHealthProcesses() {}\n",
 				"update_pgconfig.go":       "package localcell\nfunc renderUpdatePGConfig() {}\n",
 				"update_postgres_linux.go": "package localcell\nconst errUpdatePGRecoveryLayout = \"update_postgres_recovery_layout\"\nfunc (s updateStore) startUpdatePostgres() {}\nfunc (s updateStore) removeUpdatePGSettings() {}\n",
