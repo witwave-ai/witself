@@ -170,7 +170,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
-			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go",
+			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go",
 			updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
@@ -219,7 +219,11 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 				helpers[declaration.Name.Name] = true
 				helperEntry := key.receiver == "" && key.name == updateHelperEntryName &&
 					(key.file == updateHelperEntryLinuxFile || key.file == updateHelperEntryOtherFile)
-				if declaration.Name.IsExported() && !helperEntry {
+				commandEntry := false
+				if key == (updateDeclarationKey{"update_port_linux.go", "Cell", updateCommandEntryName}) {
+					_, commandEntry = declaration.Recv.List[0].Type.(*ast.StarExpr)
+				}
+				if declaration.Name.IsExported() && !helperEntry && !commandEntry {
 					violations = append(violations, name+": update helper became public")
 				}
 				if declaration.Name.Name == "init" {
@@ -1124,7 +1128,7 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go"} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go"} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -1139,6 +1143,29 @@ func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
 				if len(violations) != 1 || violations[0] != "shipped.go: shipped references update helper retainedUpdateFixture" {
 					t.Fatalf("want only the shipped call refused, got %v", violations)
 				}
+			}
+		})
+	}
+}
+
+func TestUpdateCommandFoundationDeclarations(t *testing.T) {
+	for _, row := range []struct{ name, declaration, want string }{
+		{"entry", "func (*Cell) WithCommandUpdate() {}", ""},
+		{"public_member", "func (*Cell) OtherCommandUpdate() {}", "update_port_linux.go: update helper became public"},
+		{"value_receiver", "func (Cell) WithCommandUpdate() {}", "update_port_linux.go: update helper became public"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			const file = "update_port_linux.go"
+			sources := map[string]string{
+				"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+				file:              "package localcell\n" + row.declaration + "\n",
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				got := updateFoundationViolations(referencesEnding(sources, ending))
+				if row.want == "" && len(got) == 0 || slices.Equal(got, []string{row.want}) {
+					continue
+				}
+				t.Fatalf("line ending %q: want only %q, got %v", ending, row.want, got)
 			}
 		})
 	}
@@ -1239,6 +1266,7 @@ var updateProgressWriteEffects = []string{
 	"settleUpdateLog", "settleUpdateProgress", "closeUpdateLog", "changeUpdateLog", "appendUpdateJournalEntry",
 	"writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes", "writeAtomicBytesOnce", "writeAtomicRecord",
 	"removeUpdateCounterPending", "syncUpdateReapDirectory",
+	"spendUpdateGeneration",
 	"writeUpdateStageClaim", "writeUpdateStageTicket", "advanceUpdateStageTicket", "consumeUpdateStageClaim", "ensureUpdateStageDir", "removeUpdateStageRecord", "advanceUpdateStageRecords",
 	"consumeUpdateStageClaimOnAbort", "settleUpdateStageTicket", "settleUpdateStageOpener",
 	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "syncUpdateStoreDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
@@ -1250,7 +1278,7 @@ var updateProgressWriteEffects = []string{
 func updateProgressObservationReferences(t *testing.T, sources map[string]string, root string) (map[string]bool, []string) {
 	t.Helper()
 	bodies := map[string][]ast.Node{}
-	for _, name := range []string{"update_progress.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go"} {
+	for _, name := range []string{"update_progress.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go"} {
 		if _, ok := sources[name]; !ok {
 			continue
 		}
@@ -1393,6 +1421,49 @@ func TestUpdateEvidenceObservationReachability(t *testing.T) {
 				return
 			}
 			t.Fatalf("cannot find evidence reader %s", row.root)
+		})
+	}
+}
+
+func TestUpdateCommandObservationReachability(t *testing.T) {
+	const file = "update_port_linux.go"
+	sources := admissionReadSources(t)
+	source := strings.ReplaceAll(sources[file], "\r\n", "\n")
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, file, source, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct{ root, reader, receiver, writer string }{
+		{"readCommandPrefix", "readUpdateLog", "*Cell", "settleUpdateLog"},
+		{"readCommandClaims", "readUpdateStageClaims", "updateStore", "writeUpdateStageClaim"},
+		{"readCommandVolume", "observeUpdateCapacityVolume", "*updateStore", "spendUpdateGeneration"},
+	} {
+		t.Run(row.root, func(t *testing.T) {
+			var boundary int
+			for _, declaration := range parsed.Decls {
+				if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Name.Name == row.root {
+					boundary = fset.Position(fn.Body.Lbrace).Offset + 1
+					break
+				}
+			}
+			if boundary == 0 {
+				t.Fatalf("missing observation %s", row.root)
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				ended := referencesEnding(sources, ending)
+				references, effects := updateProgressObservationReferences(t, ended, row.root)
+				if !references[row.reader] || len(effects) != 0 {
+					t.Fatalf("line ending %q: want %s with no effects, got %v", ending, row.reader, effects)
+				}
+				mutated := source[:boundary] + "\n\tcommandWriteProbe()\n" + source[boundary:] +
+					"\nfunc commandWriteProbe() { _ = (" + row.receiver + ")." + row.writer + " }\n"
+				ended[file] = strings.ReplaceAll(mutated, "\n", ending)
+				_, effects = updateProgressObservationReferences(t, ended, row.root)
+				if !slices.Equal(effects, []string{row.writer}) {
+					t.Fatalf("line ending %q: reader reached effects %v, want only %s", ending, effects, row.writer)
+				}
+			}
 		})
 	}
 }

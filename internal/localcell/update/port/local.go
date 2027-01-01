@@ -1,0 +1,25 @@
+// Package port defines values and scoped calls for the local update boundary.
+package port
+
+import "context"
+
+// Installation revalidates the held installation record against a physical root.
+type Installation interface {
+	RevalidateInstallation(context.Context, string) error
+}
+
+// HostSession revalidates the writer session against a physical root.
+type HostSession interface {
+	RevalidateHostSession(context.Context, string) error
+}
+
+// Volume records the available space and inodes at the held root.
+type Volume struct {
+	BlockSize, AvailableBlocks, FreeInodes uint64
+}
+
+// Local provides the local observations scoped to one command callback.
+type Local struct {
+	Recovery
+	ReadVolume func(context.Context) (Volume, error)
+}

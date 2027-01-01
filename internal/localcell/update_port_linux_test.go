@@ -1,0 +1,1068 @@
+//go:build linux
+
+package localcell
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/port"
+)
+
+func newCommandUpdateTestFixture(t *testing.T, id string) (*Cell, *trust.InstallationHold, *UpdateHold) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("installation records require a non-root user")
+	}
+	c, err := New(Config{Root: filepath.Join(testPrivateRoot(t), "cell")})
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, trust.CreateInstallation(t.Context(), c.cfg.Root, id))
+	writeUpdateStoreFixtureOwner(t, c, id)
+	updateHoldCheck(t, os.Mkdir(c.path("journal"), 0o700))
+	updateHoldCheck(t, os.Mkdir(c.path("run"), 0o700))
+	updateHoldCheck(t, os.WriteFile(c.path(updateHoldOwnerFile), nil, 0o600))
+	updateHoldCheck(t, os.WriteFile(c.path(updateHoldRunFile), nil, 0o600))
+	marker, err := trust.HoldInstallation(t.Context(), c.cfg.Root)
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, marker.Close()) })
+	pair, err := c.HoldUpdate(t.Context())
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, pair.Close()) })
+	return c, marker, pair
+}
+
+func TestCommandUpdatePrefix(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	const installation = "lc_abcdefghijklmnop"
+	open := journalUpdateTestOpen(journalUpdateTestID)
+	start := journalUpdateTestStep("prepared", "started")
+	done := journalUpdateTestStep("prepared", "done")
+	closeLine := journalUpdateTestStep("operation", "done")
+	ordinary := journalUpdateTestLine("start", "operation", "started", "") + journalUpdateTestLine("start", "postgres", "started", "")
+	fence := updateMaintenanceBytes(maintenanceFence{Generation: 7, OperationID: journalUpdateTestID,
+		Since: time.Date(2026, 6, 1, 1, 2, 3, 4, time.UTC)})
+	for _, row := range []struct {
+		name, log string
+		fence     []byte
+		present   bool
+		cleanup   bool
+		refuses   bool
+	}{
+		{name: "absent"},
+		{name: "present_empty", present: true},
+		{name: "zero_filled", log: "\x00"},
+		{name: "ordinary_pending", log: ordinary},
+		{name: "cleanup_only", cleanup: true},
+		{name: "open_without_fence", log: open + start + done},
+		{name: "open_with_fence", log: open + start + done, fence: fence},
+		{name: "torn_opener", log: strings.TrimSuffix(open, "\n")},
+		{name: "torn_progress", log: open + start + strings.TrimSuffix(done, "\n") + strings.Repeat("\x00", 9), fence: fence},
+		{name: "closure_with_ordinary_pending", log: open + start + done + closeLine + ordinary},
+		{name: "second_update_with_prior_closure", log: open + start + done + closeLine + journalUpdateTestOpen("later")},
+		{name: "damaged_line", log: open + start + "{,}\n", fence: fence, refuses: true},
+		{name: "damaged_fence", log: open + start, fence: []byte("{"), refuses: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, marker, pair := newCommandUpdateTestFixture(t, installation)
+			if row.present || row.log != "" {
+				repairSeed(t, c, row.log)
+			}
+			if row.fence != nil {
+				updateHoldCheck(t, os.WriteFile(c.path("journal", "maintenance.json"), row.fence, 0o600))
+			}
+			if row.cleanup {
+				m, err := readManifest(t.Context(), c.cfg.Root)
+				updateHoldCheck(t, err)
+				m.Cleanup = &journalEntry{Operation: "remove", Step: "runtime_cleanup", State: "started", At: m.CreatedAt}
+				raw, err := json.Marshal(m)
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(c.path("manifest.json"), raw, 0o600))
+			}
+			owner, err := c.loadUpdateStableOwner(t.Context())
+			updateHoldCheck(t, err)
+			log, logErr := c.readUpdateLog(t.Context())
+			fence, fenceErr := c.readMaintenanceFence(t.Context())
+			if row.refuses != (logErr != nil || fenceErr != nil) {
+				t.Fatal("fixture disagrees with the existing readers about whether it is damaged")
+			}
+			want := port.Prefix{
+				InstallationID: owner.InstallationID, Owner: owner.Evidence(),
+				Absent: log.absent, Competing: log.competing, CleanupOnly: log.cleanupOnly,
+				TornOpener: log.tornOpener, TornTail: log.tornTail, UpdateComplete: log.updateComplete,
+				UpdateID: log.updateID, ClosureID: log.closureID, ClosureLine: log.closureLine, Tail: log.tail,
+				CompleteBytes: log.durableBytes, Length: log.length, Padding: log.padding,
+				Digest: log.digest, Lines: log.lines,
+			}
+			if log.pending != nil {
+				want.Operation, want.Step = log.pending.Operation, log.pending.Step
+			}
+			if fence != nil {
+				want.Fence = &port.Fence{Generation: fence.Generation, OperationID: fence.OperationID, Since: fence.Since}
+			}
+			before := updateHoldTree(t, c)
+			updateHoldCheck(t, trust.WithUpdateSession(t.Context(), marker, pair, installation, func(session trust.UpdateSession, _ trust.TrustState) error {
+				return c.WithCommandUpdate(t.Context(), pair, marker, session.HostSession, func(local port.Local) error {
+					got, err := local.ReadPrefix(t.Context())
+					if row.refuses {
+						if err == nil || !reflect.DeepEqual(got, port.Prefix{}) {
+							t.Fatal("damaged record produced a result or had no error")
+						}
+						return nil
+					}
+					updateHoldCheck(t, err)
+					assertCommandUpdatePrefix(t, got, want)
+					fresh, err := local.ReadPrefix(t.Context())
+					updateHoldCheck(t, err)
+					if len(got.Lines) != 0 {
+						got.Lines[0] = "changed"
+					}
+					if got.Fence != nil {
+						*got.Fence = port.Fence{}
+					}
+					assertCommandUpdatePrefix(t, fresh, want)
+					fresh, err = local.ReadPrefix(t.Context())
+					updateHoldCheck(t, err)
+					assertCommandUpdatePrefix(t, fresh, want)
+					return nil
+				})
+			}))
+			updateHoldUnchanged(t, c, before)
+		})
+	}
+}
+
+func assertCommandUpdatePrefix(t *testing.T, got, want port.Prefix) {
+	t.Helper()
+	observed, existing := reflect.ValueOf(got), reflect.ValueOf(want)
+	for i := range observed.NumField() {
+		if !reflect.DeepEqual(observed.Field(i).Interface(), existing.Field(i).Interface()) {
+			t.Errorf("prefix %s differs from the corresponding existing evidence", observed.Type().Field(i).Name)
+		}
+	}
+}
+
+func TestCommandUpdateClaimsAndVolume(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	const installation = "lc_abcdefghijklmnop"
+	c, marker, pair := newCommandUpdateTestFixture(t, installation)
+	const operation = "update_aaaaaaaaaaaaaaaa"
+	document := update.Digest([]byte("claim document"))
+	claim := update.StageClaim{Installation: installation, Operation: operation, Maintenance: 7,
+		Generation: "stable-2-" + document[:16], Document: document, Location: update.StageBuilder}
+	ticket := update.StageTicket{ID: "deletion", Operation: "update_bbbbbbbbbbbbbbbb",
+		Digest: update.Digest([]byte("ticket object")), Claims: []update.StageClaim{claim}}
+	claimDir := c.path("journal", "updates", operation, "claims")
+	ticketDir := c.path("journal", "updates", "tickets")
+	updateHoldCheck(t, os.MkdirAll(claimDir, 0o700))
+	updateHoldCheck(t, os.Mkdir(ticketDir, 0o700))
+	stageClaimTestWriteJSON(t, filepath.Join(claimDir, "builder.json"), claim)
+	stageClaimTestWriteJSON(t, filepath.Join(ticketDir, "ticket-deletion.json"), ticket)
+	temporary, invalid := filepath.Join(claimDir, ".pending-7"), filepath.Join(claimDir, "invalid.json")
+	updateHoldCheck(t, os.WriteFile(temporary, []byte(`{"Installation":`), 0o600))
+	updateHoldCheck(t, os.WriteFile(invalid, []byte("invalid"), 0o600))
+	store, err := newUpdateStore(t.Context(), c, pair)
+	updateHoldCheck(t, err)
+	want, err := store.readUpdateStageClaims(t.Context())
+	updateHoldCheck(t, err)
+	key := claim.Object()
+	if len(want) != 3 || want[key].Invalid || !reflect.DeepEqual(want[key].Claims, []update.StageClaim{claim}) ||
+		!reflect.DeepEqual(want[key].Ticket, &ticket) || !want[temporary].Temporary || !want[invalid].Invalid {
+		t.Fatal("existing reader did not observe the claim, ticket, temporary and invalid member")
+	}
+	before := updateHoldTree(t, c)
+	updateHoldCheck(t, trust.WithUpdateSession(t.Context(), marker, pair, installation, func(session trust.UpdateSession, _ trust.TrustState) error {
+		updateHoldCheck(t, c.WithCommandUpdate(t.Context(), pair, marker, session.HostSession, func(local port.Local) error {
+			prefix, err := local.ReadPrefix(t.Context())
+			updateHoldCheck(t, err)
+			if !prefix.Absent || prefix.InstallationID != installation {
+				t.Fatal("real session did not yield the requested installation prefix")
+			}
+			readClaims := func(t *testing.T) map[string]update.StageMember {
+				t.Helper()
+				got, err := local.ReadClaims(t.Context())
+				updateHoldCheck(t, err)
+				if !reflect.DeepEqual(got, want) {
+					t.Fatal("claims answer differs from the fresh whole inventory")
+				}
+				return got
+			}
+			readClaims(t)
+			for _, row := range []struct {
+				name   string
+				change func(map[string]update.StageMember)
+			}{
+				{"claim_slice", func(m map[string]update.StageMember) { m[key].Claims[0] = update.StageClaim{} }},
+				{"ticket_claim_slice", func(m map[string]update.StageMember) { m[key].Ticket.Claims[0] = update.StageClaim{} }},
+				{"ticket", func(m map[string]update.StageMember) { *m[key].Ticket = update.StageTicket{} }},
+				{"map", func(m map[string]update.StageMember) { delete(m, temporary) }},
+			} {
+				t.Run(row.name, func(t *testing.T) {
+					first, second := readClaims(t), readClaims(t)
+					row.change(first)
+					if !reflect.DeepEqual(second, want) {
+						t.Fatal("changing an earlier claims answer changed the next answer")
+					}
+					readClaims(t)
+				})
+			}
+
+			for range 10 {
+				first, err := observeUpdateCapacityVolume(pair.directories[0])
+				updateHoldCheck(t, err)
+				got, err := local.ReadVolume(t.Context())
+				updateHoldCheck(t, err)
+				last, err := observeUpdateCapacityVolume(pair.directories[0])
+				updateHoldCheck(t, err)
+				// Other processes can allocate and free blocks or inodes between these observations.
+				if got.BlockSize == first.blockSize && got.BlockSize == last.blockSize &&
+					got.AvailableBlocks >= min(first.availableBlocks, last.availableBlocks) &&
+					got.AvailableBlocks <= max(first.availableBlocks, last.availableBlocks) &&
+					got.FreeInodes >= min(first.freeInodes, last.freeInodes) &&
+					got.FreeInodes <= max(first.freeInodes, last.freeInodes) {
+					return nil
+				}
+			}
+			t.Fatal("volume projection differs from the observation of the held root")
+			return nil
+		}))
+		if err := session.HostSession.RevalidateHostSession(t.Context(), c.cfg.Root); err != nil {
+			t.Fatal("caller lost writer-session authority during the command callback")
+		}
+		return nil
+	}))
+	if err := marker.RevalidateInstallation(t.Context(), c.cfg.Root); err != nil {
+		t.Error("caller lost the installation hold during the command callback")
+	}
+	if err := pair.RevalidatePair(t.Context(), c.cfg.Root); err != nil {
+		t.Error("caller lost the operation pair during the command callback")
+	}
+	updateHoldUnchanged(t, c, before)
+}
+
+func TestCommandUpdateVolumeUsesHeldRoot(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "update_port_linux.go", nil, parser.SkipObjectResolution)
+	updateHoldCheck(t, err)
+	var holds, roots, operands []string
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch node := node.(type) {
+		case *ast.FuncDecl:
+			return node.Name.Name == "readCommandVolume"
+		case *ast.AssignStmt:
+			if len(node.Lhs) == 1 && len(node.Rhs) == 1 {
+				switch types.ExprString(node.Lhs[0]) {
+				case "hold":
+					holds = append(holds, types.ExprString(node.Rhs[0]))
+				case "root":
+					roots = append(roots, types.ExprString(node.Rhs[0]))
+				}
+			}
+		case *ast.CallExpr:
+			if types.ExprString(node.Fun) == "observeUpdateCapacityVolume" && len(node.Args) == 1 {
+				operands = append(operands, types.ExprString(node.Args[0]))
+			}
+		}
+		return true
+	})
+	if !reflect.DeepEqual(holds, []string{"s.store.hold"}) || !reflect.DeepEqual(roots, []string{"hold.directories[0]"}) ||
+		!reflect.DeepEqual(operands, []string{"root"}) {
+		t.Fatal("volume reader does not observe exactly the held root directory")
+	}
+}
+
+const (
+	commandAuthorityFirst  = "lc_abcdefghijklmnop"
+	commandAuthoritySecond = "lc_bcdefghijklmnopq"
+)
+
+type commandAuthorityNilInstallation struct{}
+
+func (*commandAuthorityNilInstallation) RevalidateInstallation(context.Context, string) error {
+	return nil
+}
+
+type commandAuthorityNilContext struct{ context.Context }
+
+func TestCommandUpdateAuthorityMissingArguments(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		type arguments struct {
+			cell         *Cell
+			ctx          context.Context
+			pair         *UpdateHold
+			installation port.Installation
+			host         port.HostSession
+			use          func(port.Local) error
+		}
+		for _, row := range []struct {
+			name   string
+			change func(*arguments)
+		}{
+			{"nil-cell", func(a *arguments) { a.cell = nil }},
+			{"nil-context", func(a *arguments) { a.ctx = nil }},
+			{"typed-nil-context", func(a *arguments) { a.ctx = (*commandAuthorityNilContext)(nil) }},
+			{"nil-pair", func(a *arguments) { a.pair = nil }},
+			{"nil-installation", func(a *arguments) { a.installation = nil }},
+			{"typed-nil-installation", func(a *arguments) { a.installation = (*commandAuthorityNilInstallation)(nil) }},
+			{"nil-host", func(a *arguments) { a.host = nil }},
+			{"typed-nil-host", func(a *arguments) { a.host = updateColdTestHost(nil) }},
+			{"nil-callback", func(a *arguments) { a.use = nil }},
+			{"ended-context", func(a *arguments) { a.ctx = canceled }},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				entries := 0
+				entered := func(port.Local) error { entries++; return nil }
+				args := arguments{c, ctx, pair, marker, session.HostSession, entered}
+				row.change(&args)
+				defer func() {
+					if recovered := recover(); recovered != nil {
+						t.Error("invalid arguments caused a panic")
+					}
+				}()
+				err := args.cell.WithCommandUpdate(args.ctx, args.pair, args.installation, args.host, args.use)
+				if err == nil || entries != 0 {
+					t.Fatalf("invalid arguments returned %v and entered %d times", err, entries)
+				}
+				err = c.WithCommandUpdate(ctx, pair, marker, session.HostSession, entered)
+				if err != nil || entries != 1 {
+					t.Fatal("argument refusal disturbed the caller's live holds")
+				}
+			})
+		}
+		return nil
+	}))
+}
+
+func TestCommandUpdateAuthorityForeignHolds(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	for _, name := range []string{"installation", "pair", "host"} {
+		t.Run(name, func(t *testing.T) {
+			c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+			_, otherMarker, otherPair := newCommandUpdateTestFixture(t, commandAuthoritySecond)
+			ctx := t.Context()
+			callbackDone := errors.New("exchange checked")
+			entries := 0
+			attempt := func(heldMarker port.Installation, heldPair *UpdateHold, heldHost port.HostSession) error {
+				err := c.WithCommandUpdate(ctx, heldPair, heldMarker, heldHost, func(port.Local) error {
+					entries++
+					return nil
+				})
+				if err == nil || entries != 0 {
+					t.Fatalf("foreign %s returned %v and entered %d times", name, err, entries)
+				}
+				return callbackDone
+			}
+			err := trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				switch name {
+				case "installation":
+					return attempt(otherMarker, pair, session.HostSession)
+				case "pair":
+					return attempt(marker, otherPair, session.HostSession)
+				default:
+					return trust.WithUpdateSession(ctx, otherMarker, otherPair, otherMarker.ID(), func(other trust.UpdateSession, _ trust.TrustState) error {
+						return attempt(marker, pair, other.HostSession)
+					})
+				}
+			})
+			if err != callbackDone {
+				t.Fatalf("real writer session did not reach the exchange check: %v", err)
+			}
+		})
+	}
+}
+
+func commandAuthorityExchange(t *testing.T, c *Cell, name string) func() {
+	t.Helper()
+	path := c.path(name)
+	saved := c.path("saved-hold")
+	data, err := os.ReadFile(path)
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.Rename(path, saved))
+	updateHoldCheck(t, os.WriteFile(path, data, 0o600))
+	return func() { updateHoldCheck(t, os.Rename(saved, path)) }
+}
+
+func TestCommandUpdateAuthorityEndedHolds(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	for _, name := range []string{"closed-pair", "closed-session", updateHoldMarker, updateHoldOwnerFile, updateHoldRunFile} {
+		t.Run(name, func(t *testing.T) {
+			c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+			ctx := t.Context()
+			entries := 0
+			refuse := func(host port.HostSession) {
+				t.Helper()
+				err := c.WithCommandUpdate(ctx, pair, marker, host, func(port.Local) error { entries++; return nil })
+				if err == nil || entries != 0 {
+					t.Fatalf("ended hold returned %v and entered %d times", err, entries)
+				}
+			}
+			var host port.HostSession
+			callbackDone := errors.New("ended hold checked")
+			err := trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				host = session.HostSession
+				switch name {
+				case "closed-session":
+					return nil
+				case "closed-pair":
+					updateHoldCheck(t, pair.Close())
+					refuse(host)
+				default:
+					restore := commandAuthorityExchange(t, c, name)
+					refuse(host)
+					restore()
+					refuse(host)
+				}
+				return callbackDone
+			})
+			if name == "closed-session" {
+				updateHoldCheck(t, err)
+				refuse(host)
+			} else if err != callbackDone {
+				t.Fatalf("real writer session did not reach the ended-hold check: %v", err)
+			}
+		})
+	}
+}
+
+func TestCommandUpdateAuthorityPublication(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	for _, name := range []string{"attempted", "unproved-at-entry", "unproved-at-member"} {
+		t.Run(name, func(t *testing.T) {
+			c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+			ctx := t.Context()
+			callbackDone := errors.New("publication checked")
+			err := trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				markerChecks, entries := 0, 0
+				checkMarker := updateStoreTestInstallation(func(ctx context.Context, root string) error {
+					markerChecks++
+					return marker.RevalidateInstallation(ctx, root)
+				})
+				pair.MarkPublicationAttempted()
+				if name == "unproved-at-entry" {
+					pair.MarkPublicationUnproved()
+				}
+				err := c.WithCommandUpdate(ctx, pair, checkMarker, session.HostSession, func(local port.Local) error {
+					entries++
+					if name == "unproved-at-member" {
+						pair.MarkPublicationUnproved()
+					}
+					got, err := local.ReadVolume(ctx)
+					if name == "attempted" {
+						if err != nil || got.BlockSize == 0 {
+							t.Fatal("an attempt ended the hold")
+						}
+					} else if err == nil || got != (port.Volume{}) || markerChecks != 1 {
+						t.Fatal("member checked a hold or exposed an answer after publication became unproved")
+					}
+					return nil
+				})
+				switch name {
+				case "attempted":
+					if err != nil || entries != 1 || markerChecks != 4 {
+						t.Fatalf("attempted publication returned %v with %d entries and %d marker checks", err, entries, markerChecks)
+					}
+				case "unproved-at-entry":
+					if err == nil || entries != 0 || markerChecks != 0 {
+						t.Fatal("unproved publication reached a command authority check")
+					}
+				default:
+					if err == nil || entries != 1 || markerChecks != 1 {
+						t.Fatal("scope returned success or revisited a hold after publication became unproved")
+					}
+				}
+				return callbackDone
+			})
+			if err != callbackDone {
+				t.Fatalf("real writer session did not reach the publication check: %v", err)
+			}
+		})
+	}
+}
+
+func TestCommandUpdateAuthorityRecursiveWriter(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	callbackDone := errors.New("recursive writer refusal checked")
+	err := trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, verifier trust.TrustState) error {
+		return verifier.Update(func(*trust.StateSnapshot) error {
+			entries := 0
+			err := c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(port.Local) error { entries++; return nil })
+			if err == nil || entries != 0 {
+				t.Fatalf("busy writer returned %v and entered %d times", err, entries)
+			}
+			return callbackDone
+		})
+	})
+	if err != callbackDone {
+		t.Fatalf("real writer session did not reach the recursive check: %v", err)
+	}
+}
+
+func TestCommandUpdateAuthorityRechecks(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	for _, name := range []string{updateHoldMarker, updateHoldOwnerFile, updateHoldRunFile, updateHoldHostFile} {
+		for _, phase := range []struct {
+			name          string
+			check         int
+			callbackError bool
+		}{
+			{"before-read", 2, false},
+			{"after-read", 3, false},
+			{"final", 4, false},
+			{"final-with-callback-error", 4, true},
+		} {
+			t.Run(name+"/"+phase.name, func(t *testing.T) {
+				c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+				ctx := t.Context()
+				callbackDone := errors.New("hold check reached")
+				useError := errors.New("command callback error")
+				err := trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+					checks, entries := 0, 0
+					var restore func()
+					checkMarker := updateStoreTestInstallation(func(ctx context.Context, root string) error {
+						checks++
+						if name != updateHoldHostFile && checks == phase.check {
+							restore = commandAuthorityExchange(t, c, name)
+						}
+						return marker.RevalidateInstallation(ctx, root)
+					})
+					checkHost := updateColdTestHost(func(ctx context.Context, root string) error {
+						if name == updateHoldHostFile && checks == phase.check {
+							restore = commandAuthorityExchange(t, c, name)
+						}
+						return session.HostSession.RevalidateHostSession(ctx, root)
+					})
+					err := c.WithCommandUpdate(ctx, pair, checkMarker, checkHost, func(local port.Local) error {
+						entries++
+						got, err := local.ReadVolume(ctx)
+						if phase.check < 4 {
+							if err == nil || got != (port.Volume{}) || checks != phase.check || restore == nil {
+								t.Fatalf("lost hold exposed volume or missed check %d after %d checks", phase.check, checks)
+							}
+							restore()
+							restore = nil
+							if answer, err := local.ReadPrefix(ctx); err == nil || !reflect.DeepEqual(answer, port.Prefix{}) || checks != phase.check {
+								t.Fatal("returning the old name revived the callback or admitted a new reader")
+							}
+						} else if err != nil || got.BlockSize == 0 || checks != 3 {
+							t.Fatal("read did not complete before the final-check cut")
+						}
+						if phase.callbackError {
+							return useError
+						}
+						return nil
+					})
+					if restore != nil {
+						restore()
+					}
+					if err == nil || entries != 1 || checks < phase.check {
+						t.Fatalf("command did not refuse the lost hold at check %d after %d checks and %d entries", phase.check, checks, entries)
+					}
+					if phase.callbackError && !errors.Is(err, useError) {
+						t.Fatal("the final recheck displaced the callback error")
+					}
+					return callbackDone
+				})
+				if err != callbackDone {
+					t.Fatalf("real writer session did not reach the hold check: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestCommandUpdateAuthorityStableStore(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	for _, when := range []string{"first-check", "between-reads"} {
+		t.Run(when, func(t *testing.T) {
+			c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+			ctx := t.Context()
+			path := c.path("manifest.json")
+			manifest, err := os.ReadFile(path)
+			updateHoldCheck(t, err)
+			var changed Manifest
+			updateHoldCheck(t, json.Unmarshal(manifest, &changed))
+			changed.CreatedAt = changed.CreatedAt.Add(time.Second)
+			replacement, err := json.Marshal(changed)
+			updateHoldCheck(t, err)
+
+			updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				entries, checks := 0, 0
+				checkMarker := updateStoreTestInstallation(func(ctx context.Context, root string) error {
+					checks++
+					if when == "first-check" && checks == 1 {
+						updateHoldCheck(t, os.WriteFile(path, replacement, 0o600))
+					}
+					return marker.RevalidateInstallation(ctx, root)
+				})
+				err := c.WithCommandUpdate(ctx, pair, checkMarker, session.HostSession, func(local port.Local) error {
+					entries++
+					prefix, err := local.ReadPrefix(ctx)
+					if err != nil || !prefix.Absent {
+						t.Fatal("original store did not supply the first observation")
+					}
+					updateHoldCheck(t, os.WriteFile(path, replacement, 0o600))
+					if volume, err := local.ReadVolume(ctx); err == nil || volume != (port.Volume{}) {
+						t.Fatal("reader adopted the changed stable owner as a newly bound owner")
+					}
+					updateHoldCheck(t, os.WriteFile(path, manifest, 0o600))
+					if claims, err := local.ReadClaims(ctx); err == nil || claims != nil {
+						t.Fatal("restored owner revived the failed callback")
+					}
+					return nil
+				})
+				want := 1
+				if when == "first-check" {
+					want = 0
+					updateHoldCheck(t, os.WriteFile(path, manifest, 0o600))
+				}
+				if err == nil || entries != want {
+					t.Fatalf("stable owner change returned %v and entered %d times, want %d entrances", err, entries, want)
+				}
+				return c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+					// A new invocation may bind the restored owner on the same pair.
+					_, err := local.ReadPrefix(ctx)
+					return err
+				})
+			}))
+		})
+	}
+}
+
+func TestCommandUpdateAuthorityLiveContexts(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	command, cancelCommand := context.WithCancel(ctx)
+	t.Cleanup(cancelCommand)
+	member, cancelMember := context.WithCancel(command)
+	t.Cleanup(cancelMember)
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		var installationContexts, hostContexts []context.Context
+		checkMarker := updateStoreTestInstallation(func(ctx context.Context, root string) error {
+			installationContexts = append(installationContexts, ctx)
+			return marker.RevalidateInstallation(ctx, root)
+		})
+		checkHost := updateColdTestHost(func(ctx context.Context, root string) error {
+			hostContexts = append(hostContexts, ctx)
+			return session.HostSession.RevalidateHostSession(ctx, root)
+		})
+		err := c.WithCommandUpdate(command, pair, checkMarker, checkHost, func(local port.Local) error {
+			_, err := local.ReadPrefix(member)
+			return err
+		})
+		if err != nil {
+			t.Fatalf("the bound command did not supply a checked prefix: %v", err)
+		}
+		want := []context.Context{command, member, member, command}
+		if !slices.Equal(installationContexts, want) || !slices.Equal(hostContexts, want) {
+			t.Fatal("scope checks did not preserve the live command and member contexts")
+		}
+		return nil
+	}))
+}
+
+func commandAuthorityReceive[T any](t *testing.T, ch <-chan T, activity string) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", activity)
+		var zero T
+		return zero
+	}
+}
+
+func TestCommandUpdateLifetime(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	for _, exit := range []string{"success", "error", "panic"} {
+		t.Run(exit, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+				other, otherMarker, otherPair := newCommandUpdateTestFixture(t, commandAuthoritySecond)
+				ctx := t.Context()
+				member, cancel := context.WithCancel(ctx)
+				defer cancel()
+
+				updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+					return trust.WithUpdateSession(ctx, otherMarker, otherPair, otherMarker.ID(), func(otherSession trust.UpdateSession, _ trust.TrustState) error {
+						type readResult struct {
+							answer port.Volume
+							err    error
+						}
+						type commandResult struct {
+							err       error
+							recovered any
+						}
+						localReady := make(chan port.Local, 1)
+						recursive := make(chan error, 1)
+						blocked, release := make(chan struct{}), make(chan struct{})
+						stopUse, leaving := make(chan struct{}), make(chan struct{})
+						readDone := make(chan readResult, 1)
+						commandDone := make(chan commandResult, 1)
+						releaseReader := sync.OnceFunc(func() { close(release) })
+						endUse := sync.OnceFunc(func() { close(stopUse) })
+						defer releaseReader()
+						defer endUse()
+
+						var checks, commandChecks atomic.Int32
+						var admitted port.Local
+						checkHost := updateColdTestHost(func(checkCtx context.Context, root string) error {
+							n := checks.Add(1)
+							if checkCtx == ctx {
+								commandChecks.Add(1)
+							}
+							if n == 2 {
+								_, err := admitted.ReadPrefix(member)
+								recursive <- err
+								close(blocked)
+								<-release
+							}
+							return session.HostSession.RevalidateHostSession(checkCtx, root)
+						})
+						callbackError := errors.New("command callback outcome")
+						go func() {
+							var result commandResult
+							defer func() {
+								result.recovered = recover()
+								commandDone <- result
+							}()
+							result.err = c.WithCommandUpdate(ctx, pair, marker, checkHost, func(local port.Local) error {
+								admitted = local
+								localReady <- local
+								go func() {
+									answer, err := local.ReadVolume(member)
+									readDone <- readResult{answer, err}
+								}()
+								defer close(leaving)
+								<-stopUse
+								switch exit {
+								case "error":
+									return callbackError
+								case "panic":
+									panic(callbackError)
+								default:
+									return nil
+								}
+							})
+						}()
+
+						local := commandAuthorityReceive(t, localReady, "the command callback")
+						if err := commandAuthorityReceive(t, recursive, "recursive reader refusal"); err == nil {
+							t.Fatal("recursive reader entered the scope")
+						}
+						commandAuthorityReceive(t, blocked, "the admitted reader's check")
+						copied := local
+						recovery := local.Recovery
+						saved := local.ReadVolume
+						refuseReads := func(wantChecks int32) {
+							t.Helper()
+							refused := make(chan bool, 1)
+							go func() {
+								volume, sameErr := local.ReadVolume(member)
+								prefix, differentErr := local.ReadPrefix(member)
+								claims, copiedErr := recovery.ReadClaims(member)
+								otherVolume, copiedLocalErr := copied.ReadVolume(member)
+								savedVolume, savedErr := saved(member)
+								refused <- sameErr != nil && volume == (port.Volume{}) &&
+									differentErr != nil && reflect.DeepEqual(prefix, port.Prefix{}) &&
+									copiedErr != nil && claims == nil &&
+									copiedLocalErr != nil && otherVolume == (port.Volume{}) &&
+									savedErr != nil && savedVolume == (port.Volume{})
+							}()
+							if !commandAuthorityReceive(t, refused, "all forms of an additional reader") || checks.Load() != wantChecks {
+								t.Fatal("an unavailable scope reached or exposed a reader through an escaped field")
+							}
+						}
+						refuseEntry := func() {
+							t.Helper()
+							refused := make(chan bool, 1)
+							go func() {
+								entered := false
+								err := c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(port.Local) error {
+									entered = true
+									return nil
+								})
+								refused <- err != nil && !entered
+							}()
+							if !commandAuthorityReceive(t, refused, "same-pair refusal") {
+								t.Fatal("same-pair entry acquired the active callback reservation")
+							}
+						}
+						refuseReads(2)
+						refuseEntry()
+						updateHoldCheck(t, other.WithCommandUpdate(ctx, otherPair, otherMarker, otherSession.HostSession, func(local port.Local) error {
+							_, err := local.ReadVolume(ctx)
+							return err
+						}))
+
+						endUse()
+						commandAuthorityReceive(t, leaving, "the callback's exit")
+						synctest.Wait()
+						select {
+						case <-commandDone:
+							t.Fatal("command released the reservation before the admitted reader left")
+						default:
+						}
+						if commandChecks.Load() != 1 {
+							t.Fatal("final authority check ran before the admitted reader left")
+						}
+						refuseReads(2)
+						refuseEntry()
+						releaseReader()
+
+						read := commandAuthorityReceive(t, readDone, "the overtaken reader")
+						if read.err == nil || read.answer != (port.Volume{}) {
+							t.Fatal("a reader overtaken by closure delivered a successful answer")
+						}
+						result := commandAuthorityReceive(t, commandDone, "the command to drain its reader")
+						switch exit {
+						case "success":
+							if result.err != nil || result.recovered != nil {
+								t.Fatal("successful callback did not end successfully")
+							}
+						case "error":
+							if !errors.Is(result.err, callbackError) || result.recovered != nil {
+								t.Fatal("command lost the callback error")
+							}
+						case "panic":
+							if result.recovered != callbackError {
+								t.Fatal("command lost the callback panic")
+							}
+						}
+						if commandChecks.Load() != 2 {
+							t.Fatal("command skipped the final authority check")
+						}
+
+						staleChecks := checks.Load()
+						refuseReads(staleChecks)
+						return c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(fresh port.Local) error {
+							refuseReads(staleChecks)
+							entries := 0
+							err := c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(port.Local) error {
+								entries++
+								return nil
+							})
+							if err == nil || entries != 0 {
+								t.Fatal("callback recursively acquired the pair")
+							}
+							_, err = fresh.ReadVolume(ctx)
+							return err
+						})
+					})
+				}))
+			})
+		})
+	}
+}
+
+func TestCommandUpdateLifetimeMemberPanic(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	for _, stage := range []int{2, 3} {
+		t.Run(strconv.Itoa(stage), func(t *testing.T) {
+			c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+			ctx := t.Context()
+			updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				checks := 0
+				panicValue := errors.New("panic in a member check")
+				checkHost := updateColdTestHost(func(ctx context.Context, root string) error {
+					checks++
+					if checks == stage {
+						panic(panicValue)
+					}
+					return session.HostSession.RevalidateHostSession(ctx, root)
+				})
+				var caught any
+				done := make(chan error, 1)
+				go func() {
+					done <- c.WithCommandUpdate(ctx, pair, marker, checkHost, func(local port.Local) error {
+						func() {
+							defer func() { caught = recover() }()
+							_, _ = local.ReadVolume(ctx)
+						}()
+						return nil
+					})
+				}()
+				err := commandAuthorityReceive(t, done, "release of a panicking reader")
+				if err == nil || caught != panicValue || checks != stage+1 {
+					t.Fatal("panicking reader did not release its registration and preserve its panic")
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestCommandUpdateAuthorityCanceledCommand(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	command, endCommand := context.WithCancel(ctx)
+	defer endCommand()
+	member, endMember := context.WithCancel(ctx)
+	defer endMember()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		checks := 0
+		checkHost := updateColdTestHost(func(ctx context.Context, root string) error {
+			checks++
+			return session.HostSession.RevalidateHostSession(ctx, root)
+		})
+		err := c.WithCommandUpdate(command, pair, marker, checkHost, func(local port.Local) error {
+			endCommand()
+			volume, err := local.ReadVolume(member)
+			if !errors.Is(err, context.Canceled) || volume != (port.Volume{}) || checks != 1 {
+				t.Fatal("an independent live member context kept a canceled command's reader alive")
+			}
+			return nil
+		})
+		if !errors.Is(err, context.Canceled) || checks != 1 {
+			t.Fatal("canceled command did not report its cancellation at exit")
+		}
+		return c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			_, err := local.ReadVolume(ctx)
+			return err
+		})
+	}))
+}
+
+func TestCommandUpdateAuthorityReaderEntrance(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	for _, row := range []struct {
+		name, effect string
+		cut, reads   int
+	}{
+		{"unbound", "success", 0, 0},
+		{"before", "success", 1, 0},
+		{"after", "success", 2, 1},
+		{"after-reader-error", "error", 2, 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+			ctx := t.Context()
+			callbackDone := errors.New("reader entrance checked")
+			err := trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				checks, reads := 0, 0
+				host := updateColdTestHost(func(ctx context.Context, root string) error {
+					checks++
+					if checks == row.cut {
+						return errors.New("host check failed at the cut")
+					}
+					return session.HostSession.RevalidateHostSession(ctx, root)
+				})
+				store, err := newUpdateStore(ctx, c, pair)
+				updateHoldCheck(t, err)
+				store.installation = marker
+				if row.cut != 0 {
+					store, err = store.underUpdateColdSource(updateColdSource{
+						cell: c, hold: pair, installationID: marker.ID(), hostSession: host,
+					})
+					updateHoldCheck(t, err)
+				}
+				scope := updateCommandScope{store: &store, ctx: ctx}
+				err = scope.withCommandRead(ctx, func() error {
+					reads++
+					if row.effect == "error" {
+						return errors.New("reader returned an error")
+					}
+					return nil
+				})
+				if err == nil || reads != row.reads || checks != row.cut {
+					t.Fatalf("reader made %d entrances with %d checks, want %d entrances with %d checks", reads, checks, row.reads, row.cut)
+				}
+				return callbackDone
+			})
+			if err != callbackDone {
+				t.Fatalf("real writer session did not reach the reader check: %v", err)
+			}
+		})
+	}
+}
+
+func TestCommandUpdateAuthorityRefusesMissingInterfaceBeforePair(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, _, _ := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	other, marker, pair := newCommandUpdateTestFixture(t, commandAuthoritySecond)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		for _, row := range []struct {
+			name         string
+			installation port.Installation
+			host         port.HostSession
+		}{
+			{"nil-installation", nil, session.HostSession},
+			{"typed-nil-installation", (*commandAuthorityNilInstallation)(nil), session.HostSession},
+			{"nil-host", marker, nil},
+			{"typed-nil-host", marker, updateColdTestHost(nil)},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				entered := false
+				err := c.WithCommandUpdate(ctx, pair, row.installation, row.host, func(port.Local) error {
+					entered = true
+					return nil
+				})
+				if err == nil || entered {
+					t.Fatal("invalid interface entered the command")
+				}
+				if pair.RevalidatePair(ctx, other.cfg.Root) != nil {
+					t.Fatal("interface refusal revalidated and invalidated the foreign pair")
+				}
+			})
+		}
+		return nil
+	}))
+}
+
+func TestCommandUpdateLifetimeBusyPairMutex(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		return c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(port.Local) error {
+			refused := make(chan bool, 1)
+			pair.mu.Lock()
+			go func() {
+				entered := false
+				err := c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(port.Local) error {
+					entered = true
+					return nil
+				})
+				refused <- err != nil && !entered
+			}()
+			select {
+			case result := <-refused:
+				pair.mu.Unlock()
+				if !result {
+					t.Fatal("second command acquired the occupied pair")
+				}
+			case <-time.After(time.Second):
+				pair.mu.Unlock()
+				commandAuthorityReceive(t, refused, "cleanup of the blocked entry")
+				t.Fatal("second command waited on the busy pair mutex")
+			}
+			return nil
+		})
+	}))
+}

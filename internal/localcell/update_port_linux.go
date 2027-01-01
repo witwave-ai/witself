@@ -1,0 +1,208 @@
+//go:build linux
+
+package localcell
+
+import (
+	"context"
+	"sync"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/port"
+)
+
+const errUpdateCommandUnavailable fixedCause = "localcell: update command scope unavailable"
+
+type updateCommandScope struct {
+	store *updateStore
+	ctx   context.Context
+
+	mu     sync.Mutex
+	closed bool
+	failed bool
+	reader chan struct{}
+}
+
+// WithCommandUpdate borrows the caller's installation, operation and writer
+// holds. Its observations are callable only within use and one at a time.
+func (c *Cell) WithCommandUpdate(
+	ctx context.Context,
+	hold *UpdateHold,
+	installation port.Installation,
+	host port.HostSession,
+	use func(port.Local) error,
+) (result error) {
+	if c == nil || hold == nil || use == nil || missingUpdateColdHold(ctx) ||
+		missingUpdateColdHold(installation) || missingUpdateColdHold(host) {
+		return errUpdateStoreScope
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !hold.mu.TryLock() {
+		return errUpdateCommandUnavailable
+	}
+	if hold.commandReserved {
+		hold.mu.Unlock()
+		return errUpdateCommandUnavailable
+	}
+	hold.commandReserved = true
+	hold.mu.Unlock()
+	defer func() {
+		hold.mu.Lock()
+		hold.commandReserved = false
+		hold.mu.Unlock()
+	}()
+
+	s, err := newUpdateStore(ctx, c, hold)
+	if err != nil {
+		return err
+	}
+	s.installation = installation
+	s, err = s.underUpdateColdSource(updateColdSource{cell: c, hold: hold, installationID: s.scope.InstallationID, hostSession: host})
+	if err != nil {
+		return err
+	}
+	scope := &updateCommandScope{store: &s, ctx: ctx}
+	if err := scope.checkCommandScope(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		scope.mu.Lock()
+		scope.closed = true
+		reader := scope.reader
+		scope.mu.Unlock()
+		if reader != nil {
+			<-reader
+		}
+		// Closing admission and joining the reader makes its failure state final.
+		if err := scope.checkCommandScope(ctx); result == nil {
+			result = err
+			if result == nil && scope.failed {
+				result = errUpdateStoreScope
+			}
+		}
+	}()
+	return use(port.Local{
+		Recovery:   port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadClaims: scope.readCommandClaims},
+		ReadVolume: scope.readCommandVolume,
+	})
+}
+
+func (s *updateCommandScope) checkCommandScope(ctx context.Context) error {
+	if s.store.hold.PublicationUnproved() || s.store.cold == nil {
+		return errUpdateStoreScope
+	}
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !s.store.checkUpdateStore(ctx) {
+		return errUpdateStoreScope
+	}
+	return nil
+}
+
+func (s *updateCommandScope) withCommandRead(ctx context.Context, read func() error) (result error) {
+	if missingUpdateColdHold(ctx) {
+		return errUpdateStoreScope
+	}
+	s.mu.Lock()
+	if s.closed || s.failed || s.reader != nil {
+		s.mu.Unlock()
+		return errUpdateCommandUnavailable
+	}
+	reader := make(chan struct{})
+	s.reader = reader
+	s.mu.Unlock()
+	checked := false
+	defer func() {
+		s.mu.Lock()
+		s.failed = !checked
+		if s.closed && result == nil {
+			result = errUpdateCommandUnavailable
+		}
+		s.reader = nil
+		close(reader)
+		s.mu.Unlock()
+	}()
+	if err := s.checkCommandScope(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		if err := s.checkCommandScope(ctx); err != nil {
+			result = err
+			return
+		}
+		checked = true
+	}()
+	return read()
+}
+
+func (s *updateCommandScope) readCommandPrefix(ctx context.Context) (port.Prefix, error) {
+	var prefix port.Prefix
+	err := s.withCommandRead(ctx, func() error {
+		log, err := s.store.cell.readUpdateLog(ctx)
+		if err != nil {
+			return err
+		}
+		fence, err := s.store.cell.readMaintenanceFence(ctx)
+		if err != nil {
+			return err
+		}
+		prefix = port.Prefix{
+			InstallationID: s.store.scope.InstallationID, Owner: s.store.owner,
+			Absent: log.absent, Competing: log.competing, CleanupOnly: log.cleanupOnly,
+			TornOpener: log.tornOpener, TornTail: log.tornTail, UpdateComplete: log.updateComplete,
+			UpdateID: log.updateID, ClosureID: log.closureID, ClosureLine: log.closureLine, Tail: log.tail,
+			CompleteBytes: log.durableBytes, Length: log.length, Padding: log.padding, Digest: log.digest, Lines: log.lines,
+		}
+		if log.pending != nil {
+			prefix.Operation, prefix.Step = log.pending.Operation, log.pending.Step
+		}
+		if fence != nil {
+			prefix.Fence = &port.Fence{Generation: fence.Generation, OperationID: fence.OperationID, Since: fence.Since}
+		}
+		return nil
+	})
+	if err != nil {
+		return port.Prefix{}, err
+	}
+	return prefix, nil
+}
+
+func (s *updateCommandScope) readCommandClaims(ctx context.Context) (map[string]update.StageMember, error) {
+	var members map[string]update.StageMember
+	err := s.withCommandRead(ctx, func() error {
+		var err error
+		members, err = s.store.readUpdateStageClaims(ctx)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return members, nil
+}
+
+func (s *updateCommandScope) readCommandVolume(ctx context.Context) (port.Volume, error) {
+	var volume port.Volume
+	err := s.withCommandRead(ctx, func() error {
+		hold := s.store.hold
+		hold.mu.Lock()
+		root := hold.directories[0]
+		hold.mu.Unlock()
+		observation, err := observeUpdateCapacityVolume(root)
+		if err != nil {
+			return err
+		}
+		volume = port.Volume{
+			BlockSize: observation.blockSize, AvailableBlocks: observation.availableBlocks, FreeInodes: observation.freeInodes,
+		}
+		return nil
+	})
+	if err != nil {
+		return port.Volume{}, err
+	}
+	return volume, nil
+}

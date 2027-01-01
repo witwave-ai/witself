@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io/fs"
 	"maps"
 	"os"
@@ -49,6 +50,14 @@ var packageReferencesRows = []struct {
 	edits [][4]string
 	keys  []string
 }{
+	{"command_entry_method_expression", [][4]string{{"process_linux.go", "append", "", "\nvar commandProbe = (*Cell).WithCommandUpdate\n"}},
+		[]string{"ref:process_linux.go:commandProbe:(*Cell).WithCommandUpdate"}},
+	{"command_scope_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandScopeProbe = (*updateCommandScope).withCommandRead\n"}},
+		[]string{"ref:process_linux.go:commandScopeProbe:(*updateCommandScope).withCommandRead"}},
+	{"command_store_bind_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandBindProbe = (updateStore).underUpdateColdSource\n"}},
+		[]string{"ref:process_linux.go:commandBindProbe:(updateStore).underUpdateColdSource"}},
+	{"command_capacity_read_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandCapacityProbe = observeUpdateCapacityVolume\n"}},
+		[]string{"ref:process_linux.go:commandCapacityProbe:observeUpdateCapacityVolume"}},
 	{"update_next_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryNext() { _ = update.NextUpdateStep }\n"}},
 		[]string{"ref:update_selector.go:ordinaryNext:github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep"}},
 	{"update_evidence_ordinary_reference", [][4]string{{"update_evidence.go", "append", "", "\nvar ordinaryEvidence = (*Cell).readUpdateEvidence\n"}},
@@ -711,6 +720,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					checkPrivateProbeInitializer(t.Errorf, fset, node, "set intake")
 				}
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
+				portDeclaration := updateCommandPortDeclaration(path, owner, node)
 				entryDeclaration := path == session && owner == "WithUpdateSession" || path == host && owner == "WithUpdateHost" ||
 					path == reader && (owner == "readUpdateTrust" || owner == "revalidateUpdateJournal") ||
 					path == stableLock && owner == "(*Guard).RevalidateAt"
@@ -749,6 +759,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != repairEntry || owner != "republishRepairEntry"
 					case "HoldUpdateForStart", "WithUpdateSession", "WithUpdateHost", "PublishUpdateRecord", "SettleUpdateRecord":
 						referenced = true
+					case updateCommandEntryName:
+						referenced = path != updateCommandFile || owner != "(*Cell).WithCommandUpdate" || !isFunction || id != function.Name
 					case "OrdinaryWriterAdvice":
 						referenced = (path != startGuard || !isFunction || id != function.Name) && (path != repairEntry || owner != "republishRepairEntry")
 					case "PublishActivationIntent", "PublishActivationCommit":
@@ -887,7 +899,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "PublicationUnproved":
 						referenced = (path != session || !slices.Contains([]string{"UpdateOperationPair",
 							"(*updateSession).checkPublicationEffect", "(*updateSession).use", "(*updateSession).observe"}, owner)) &&
-							(path != switchStep || owner != "(*updateSession).switchActivation") && (path != host || owner != "withUpdateHost")
+							(path != switchStep || owner != "(*updateSession).switchActivation") && (path != host || owner != "withUpdateHost") &&
+							(path != updateCommandFile || owner != "(*updateCommandScope).checkCommandScope")
 					case "UpdateOperationPair":
 						referenced = (path != session || !slices.Contains([]string{"UpdateOperationPair", "missingUpdateOperationPair", "revalidateUpdateOperationPair", "WithUpdateSession", "updateSession"}, owner)) &&
 							(path != host || owner != "WithUpdateHost" && owner != "withUpdateHost")
@@ -896,7 +909,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != host || owner != "withUpdateHost")
 					case "UpdateHostSession", "HostSession", "RevalidateHostSession":
 						coldHost := id.Name == "RevalidateHostSession" && path == cold && (owner == "updateColdHostSession" || owner == "(updateColdSource).checkUpdateColdHolds")
-						referenced = !coldHost && (path != session || !slices.Contains([]string{"UpdateHostSession", "UpdateSession", "WithUpdateSession", "(*updateSession).RevalidateHostSession"}, owner))
+						referenced = !portDeclaration[id] && !coldHost && (path != session || !slices.Contains([]string{"UpdateHostSession", "UpdateSession", "WithUpdateSession", "(*updateSession).RevalidateHostSession"}, owner))
 					case "RevalidateAt":
 						referenced = path != host || owner != "withUpdateHost"
 					case "updateSettled":
@@ -908,7 +921,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != pair || owner != "(*Cell).HoldUpdate" && owner != "(*Cell).HoldUpdateForStart"
 					case "RevalidateInstallation":
 						referenced = (path != repairEntry || owner != "republishRepairEntry") && (path != record || owner != "HoldInstallation") && (path != session || owner != "WithUpdateSession") &&
-							(path != claimStore || owner != "updateInstallationHold") && (path != store || owner != "(updateStore).checkReadUpdateStore")
+							(path != claimStore || owner != "updateInstallationHold") && (path != store || owner != "(updateStore).checkReadUpdateStore") && !portDeclaration[id]
 					case "UpdateHold":
 						referenced = path != pair && id != retainedHoldType
 					case "InstallationHold":
@@ -1972,6 +1985,161 @@ func TestUpdateLiveProbeReferenceFixtures(t *testing.T) {
 	}
 }
 
+const (
+	updateCommandEntryName = "WithCommandUpdate"
+	updateCommandFile      = "internal/localcell/update_port_linux.go"
+	updateCommandTest      = "internal/localcell/update_port_linux_test.go"
+	updateCommandPortPath  = "internal/localcell/update/port/"
+	updateCommandPortLocal = updateCommandPortPath + "local.go"
+	updateCommandPort      = "github.com/witwave-ai/witself/internal/localcell/update/port"
+)
+
+func updateCommandPortDeclaration(path, owner string, node ast.Node) map[*ast.Ident]bool {
+	if path == updateCommandFile && owner == "(*Cell).WithCommandUpdate" {
+		if fn, ok := node.(*ast.FuncDecl); ok {
+			for _, parameter := range fn.Type.Params.List {
+				if selector, ok := parameter.Type.(*ast.SelectorExpr); ok && len(parameter.Names) == 1 &&
+					parameter.Names[0].Name == "host" && types.ExprString(selector) == "port.HostSession" {
+					return map[*ast.Ident]bool{selector.Sel: true}
+				}
+			}
+		}
+	}
+	if path == updateCommandPortLocal && (owner == "HostSession" || owner == "Installation") {
+		if declaration, ok := node.(*ast.TypeSpec); ok {
+			if contract, ok := declaration.Type.(*ast.InterfaceType); ok {
+				allowed := map[*ast.Ident]bool{declaration.Name: true}
+				for _, field := range contract.Methods.List {
+					if len(field.Names) == 1 && field.Names[0].Name == "Revalidate"+owner {
+						allowed[field.Names[0]] = true
+					}
+				}
+				return allowed
+			}
+		}
+	}
+	return nil
+}
+
+func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
+	allowedImport := path == updateCommandFile || path == updateCommandTest ||
+		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go"
+	for _, spec := range file.Imports {
+		imported, _ := strconv.Unquote(spec.Path.Value)
+		if imported == updateCommandPort && (!allowedImport || spec.Name != nil) {
+			report("%s: command update port import outside the allowed files", fset.PositionFor(spec.Pos(), false))
+		}
+	}
+	for _, group := range file.Comments {
+		for _, comment := range group.List {
+			fields := strings.Fields(comment.Text)
+			if len(fields) == 3 && fields[0] == "//go:linkname" &&
+				fields[2] == "github.com/witwave-ai/witself/internal/localcell.(*Cell).WithCommandUpdate" {
+				report("%s: command update entry reference through a linker alias", fset.PositionFor(comment.Pos(), false))
+			}
+		}
+	}
+	allowed := make(map[*ast.Ident]bool)
+	ast.Inspect(file, func(node ast.Node) bool {
+		switch node := node.(type) {
+		case *ast.FuncDecl:
+			if path == updateCommandFile && node.Name.Name == updateCommandEntryName && node.Recv.NumFields() == 1 &&
+				types.ExprString(node.Recv.List[0].Type) == "*Cell" {
+				allowed[node.Name] = true
+			}
+		case *ast.CallExpr:
+			if selection, ok := node.Fun.(*ast.SelectorExpr); ok && path == updateCommandTest && selection.Sel.Name == updateCommandEntryName {
+				receiver := ast.Unparen(selection.X)
+				for {
+					field, ok := receiver.(*ast.SelectorExpr)
+					if !ok {
+						break
+					}
+					receiver = ast.Unparen(field.X)
+				}
+				if variable, ok := receiver.(*ast.Ident); ok && variable.Obj != nil && variable.Obj.Kind == ast.Var {
+					allowed[selection.Sel] = true
+				}
+			}
+		case *ast.Ident:
+			if node.Name == updateCommandEntryName && !allowed[node] {
+				report("%s: command update entry reference outside a direct local test call", fset.PositionFor(node.Pos(), false))
+			}
+		}
+		return true
+	})
+}
+
+func TestUpdateCommandPortReferences(t *testing.T) {
+	repo := os.DirFS(filepath.Join("..", ".."))
+	fset := token.NewFileSet()
+	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if path != "." && (strings.HasPrefix(entry.Name(), ".") || slices.Contains([]string{"node_modules", "secrets", "vendor"}, entry.Name())) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !entry.Type().IsRegular() || !strings.HasSuffix(path, ".go") {
+			return nil
+		}
+		source, err := fs.ReadFile(repo, path)
+		if err != nil {
+			return err
+		}
+		mode := parser.ParseComments | parser.SkipObjectResolution
+		if path == updateCommandTest {
+			mode = parser.ParseComments
+		}
+		file, err := parser.ParseFile(fset, path, source, mode)
+		if err == nil {
+			checkUpdateCommandReferences(t.Errorf, fset, path, file)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpdateCommandReferenceFixtures(t *testing.T) {
+	for _, row := range []struct{ name, path, source, want string }{
+		{"entry", updateCommandFile, "func (*Cell) WithCommandUpdate() {}", ""},
+		{"test_call", updateCommandTest, "func use(c *Cell) { c.WithCommandUpdate() }", ""},
+		{"ordinary_call", "internal/localcell/start.go", "func use(c *Cell) { c.WithCommandUpdate() }", "command update entry reference"},
+		{"saved_method", updateCommandTest, "func use(c *Cell) { _ = c.WithCommandUpdate }", "command update entry reference"},
+		{"parenthesized_method", updateCommandTest, "func use(c *Cell) { (c.WithCommandUpdate)() }", "command update entry reference"},
+		{"method_expression", updateCommandTest, "func use(c *Cell) { (*Cell).WithCommandUpdate(c) }", "command update entry reference"},
+		{"method_expression_alias", updateCommandTest, "type Pointer = *Cell\nfunc use(c *Cell) { Pointer.WithCommandUpdate(c) }", "command update entry reference"},
+		{"linker_alias", "internal/localcell/other_plan9.go", "//go:linkname updateProbe github.com/witwave-ai/witself/internal/localcell.(*Cell).WithCommandUpdate\nfunc updateProbe()", "command update entry reference"},
+		{"foreign_test_import", "internal/localcell/trust/port_plan9_test.go", "import \"" + updateCommandPort + "\"", "command update port import"},
+		{"foreign_testdata_import", "internal/localcell/testdata/foreign/port_plan9_test.go", "import \"" + updateCommandPort + "\"", "command update port import"},
+		{"renamed_import", updateCommandTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				source := strings.ReplaceAll("//go:build witselfreviewtwin\n\npackage localcell\n"+row.source+"\n", "\n", ending)
+				fset := token.NewFileSet()
+				file, err := parser.ParseFile(fset, row.path, source, parser.ParseComments)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var diagnostics []string
+				checkUpdateCommandReferences(func(format string, args ...any) {
+					diagnostics = append(diagnostics, fmt.Sprintf(format, args...))
+				}, fset, row.path, file)
+				if row.want == "" && len(diagnostics) == 0 || len(diagnostics) == 1 && strings.Contains(diagnostics[0], ": "+row.want+" ") {
+					continue
+				}
+				t.Errorf("line ending %q: want only %q, got %v", ending, row.want, diagnostics)
+			}
+		})
+	}
+}
+
 // The dark retained store and owner reader accept the actual pair hold. The
 // approved references are the pointer types on their named fields.
 func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
@@ -1984,6 +2152,7 @@ func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 		if path == "internal/localcell/update_store.go" && owner == "newUpdateStore" ||
 			path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner" ||
 			path == "internal/localcell/update_progress.go" && owner == "(*Cell).settleUpdateProgress" ||
+			path == updateCommandFile && owner == "(*Cell).WithCommandUpdate" ||
 			evidenceEntry || path == "internal/localcell/update_evidence.go" && owner == "(*Cell).readUpdateIdleEvidence" ||
 			path == "internal/localcell/update_log.go" && slices.Contains([]string{"(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog"}, owner) {
 			fields = declaration.Type.Params.List
@@ -2007,6 +2176,9 @@ func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 			(len(field.Names) == 1 && field.Names[0].Name == fieldName ||
 				evidenceEntry && len(field.Names) == 2 && field.Names[0].Name == "hold" && field.Names[1].Name == "preparedHold") {
 			identifier, _ := pointer.X.(*ast.Ident)
+			if path == updateCommandFile && (identifier == nil || identifier.Name != "UpdateHold") {
+				return nil
+			}
 			return identifier
 		}
 	}

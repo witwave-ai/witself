@@ -194,6 +194,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).openCheckpointSource", "(*Cell).repairOwnedJournal", "(*Cell).syncCheckpointJournalPrefix", "openCheckpointJournalFile", "openRegularBy", "readRegular", "openRegular", "openRegularWriter", "openServiceRecord", "checkpointComplete",
 	"readMaintenanceFenceJSON", "(*Cell).readMaintenanceFence", "acquireLock", "(*Cell).readJournal", "(*Cell).journal", "(*Cell).journalCause",
 	"(*Cell).HoldUpdate", "(*Cell).HoldUpdateForStart", "(*Cell).holdUpdate",
+	"(*Cell).WithCommandUpdate", "(*updateCommandScope).checkCommandScope", "(*updateCommandScope).withCommandRead",
+	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume",
 	"(*Cell).readUpdateStableOwner", "(*Cell).loadUpdateStableOwner", "openUpdateOwnerRecord", "(*Cell).matchesUpdatePreparation",
 	"newUpdateStore", "(updateStore).checkUpdateStore", "(updateStore).checkReadUpdateStore", "readUpdateStoreBytes", "readUpdateStoreFile", "readUpdateStoreFileLimited", "(updateStore).canInitializeUpdateCounter", "(*updateStore).spendUpdateGeneration",
 	"(updateStore).withUpdateLandingNames", "(updateStore).publishUpdateLandingRecord", "(updateStore).updateLandingReference", "clearUpdateReferenceTemps",
@@ -501,6 +503,13 @@ var leaseWaitServiceCalls = map[string]string{
 
 	"update_claim.go:(updateStore).consumeUpdateStageClaimOnAbort": "checkUpdateStore readUpdateStageClaims removeUpdateStageRecord settleUpdateStageOpener",
 
+	"update_port_linux.go:(*Cell).WithCommandUpdate":               "checkCommandScope checkCommandScope newUpdateStore",
+	"update_port_linux.go:(*updateCommandScope).checkCommandScope": "checkUpdateStore",
+	"update_port_linux.go:(*updateCommandScope).withCommandRead":   "checkCommandScope checkCommandScope",
+	"update_port_linux.go:(*updateCommandScope).readCommandPrefix": "readMaintenanceFence readUpdateLog withCommandRead",
+	"update_port_linux.go:(*updateCommandScope).readCommandClaims": "readUpdateStageClaims withCommandRead",
+	"update_port_linux.go:(*updateCommandScope).readCommandVolume": "withCommandRead",
+
 	"update_barrier.go:(*Cell).readUpdateBarrierBoot":               "openRegularBy",
 	"update_barrier.go:(updateColdObservation).proveUpdateBarrier":  "checkUpdateColdHolds readUpdateBarrierBoot",
 	"update_log.go:(updateStore).acknowledgeUpdateMaintenance":      "checkUpdateMaintenancePreparation checkUpdateStore observeUpdateProgress observeUpdateStopped readUpdateLog readUpdateStoreBytes settleUpdateLog settleUpdateStoreRecord",
@@ -722,6 +731,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
 
+	"update_port_linux.go:(*Cell).WithCommandUpdate":            3,
 	"update_owner.go:openUpdateOwnerRecord":                     1,
 	"update_store.go:readUpdateStoreFileLimited":                1,
 	"update_cold_linux.go:readUpdateColdRecord":                 1,
@@ -1671,6 +1681,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"boot_closure_detached", "service_supervisor.go", "c.acquireServiceLeaseWithBoot(ctx, d, s.hooks.boot)", "c.acquireServiceLeaseWithBoot(context.Background(), d, s.hooks.boot)", "lease_wait_live:service_supervisor.go:(*Cell).Run"},
 		{"admission_lock", "service_adapter_admission.go", "lock, err = cell.own(ctx, false)", "lock, err = cell.own(context.Background(), false)", "lease_wait_placeholder:service_adapter_admission.go:serviceAdapterAdmissionForStep"},
 		{"update_hold_detached", "update_hold_linux.go", "acquireLock(ctx, c.cfg.Root, false)", "acquireLock(context.Background(), c.cfg.Root, false)", "lease_wait_live:update_hold_linux.go:(*Cell).holdUpdate"},
+		{"command_prefix_detached", "update_port_linux.go", "readUpdateLog(ctx)", "readUpdateLog(context.Background())", "lease_wait_live:update_port_linux.go:(*updateCommandScope).readCommandPrefix"},
 		{"update_barrier_boot_detached", "update_barrier.go", "openRegularBy(ctx, openUpdateColdReader,", "openRegularBy(context.Background(), openUpdateColdReader,", "lease_wait_live:update_barrier.go:(*Cell).readUpdateBarrierBoot"},
 		{"update_process_intent_detached", "update_process_linux.go", "s.beginUpdatePermit(ctx, intent)", "s.beginUpdatePermit(context.Background(), intent)", "lease_wait_live:update_process_linux.go:launchUpdateProcess"},
 		{"update_process_helper_detached", "update_helper_entry_linux.go", "runUpdateProcessHelper(ctx,", "runUpdateProcessHelper(context.Background(),", "lease_wait_live:update_helper_entry_linux.go:DispatchUpdateProcessHelper"},
@@ -1888,6 +1899,12 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 			leaseWaitPair(mutated, ended, func(failures []string) {
 				if !slices.Contains(failures, row.want) {
 					t.Fatalf("lease wait source contract reported keys %v without the row key %s", failures, row.want)
+				}
+				if row.name == "command_prefix_detached" {
+					want := []string{row.want, "lease_wait_placeholder:update_port_linux.go:(*updateCommandScope).readCommandPrefix"}
+					if !slices.Equal(failures, want) {
+						t.Fatalf("detached command reader reported keys %v, want %v", failures, want)
+					}
 				}
 			})
 		})

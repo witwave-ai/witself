@@ -29,6 +29,8 @@ type UpdateHold struct {
 	failure     error
 	attempted   bool
 	unproved    bool
+
+	commandReserved bool
 }
 
 // HoldUpdate makes one attempt to take the complete, existing operation lock

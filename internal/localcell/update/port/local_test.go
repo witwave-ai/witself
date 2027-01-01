@@ -1,0 +1,108 @@
+package port
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"os"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestPortFiles(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var files []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".go") && !strings.HasSuffix(entry.Name(), "_test.go") {
+			files = append(files, entry.Name())
+		}
+	}
+	if !reflect.DeepEqual(files, []string{"local.go", "recovery.go"}) {
+		t.Fatal("port has a product source file outside its two declared boundary files")
+	}
+}
+
+func TestPortLocalDeclarations(t *testing.T) {
+	assertPortDeclarations(t, "local.go", []string{`"context"`}, map[string][]string{
+		"Installation": {"interface", "RevalidateInstallation func(context.Context, string) error"},
+		"HostSession":  {"interface", "RevalidateHostSession func(context.Context, string) error"},
+		"Volume":       {"struct", "BlockSize uint64", "AvailableBlocks uint64", "FreeInodes uint64"},
+		"Local":        {"struct", "Recovery", "ReadVolume func(context.Context) (Volume, error)"},
+	})
+}
+
+func assertPortDeclarations(t *testing.T, name string, imports []string, declarations map[string][]string) {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if file.Name.Name != "port" {
+		t.Fatal("boundary source has a different package")
+	}
+	var actualImports []string
+	for _, spec := range file.Imports {
+		if spec.Name != nil {
+			t.Fatal("boundary source has an import alias")
+		}
+		actualImports = append(actualImports, spec.Path.Value)
+	}
+	if !reflect.DeepEqual(actualImports, imports) {
+		t.Fatal("boundary source imports differ from the allowed paths")
+	}
+	actual := make(map[string][]string)
+	for _, decl := range file.Decls {
+		group, ok := decl.(*ast.GenDecl)
+		if !ok || group.Tok != token.TYPE && group.Tok != token.IMPORT {
+			t.Fatal("boundary source declares executable code or state")
+		}
+		if group.Tok == token.IMPORT {
+			continue
+		}
+		for _, spec := range group.Specs {
+			typ := spec.(*ast.TypeSpec)
+			if typ.Assign.IsValid() || typ.TypeParams != nil {
+				t.Fatal("boundary source declares a type alias or generic type")
+			}
+			switch rhs := typ.Type.(type) {
+			case *ast.StructType:
+				actual[typ.Name.Name] = portDeclarationFields(t, "struct", rhs.Fields)
+			case *ast.InterfaceType:
+				actual[typ.Name.Name] = portDeclarationFields(t, "interface", rhs.Methods)
+			default:
+				t.Fatal("boundary source declares a type other than a struct or interface")
+			}
+		}
+	}
+	if len(actual) != len(declarations) {
+		t.Error("boundary source declares an unexpected number of types")
+	}
+	for declaration, want := range declarations {
+		if !reflect.DeepEqual(actual[declaration], want) {
+			t.Errorf("boundary declaration %s differs from its specified fields", declaration)
+		}
+	}
+}
+
+func portDeclarationFields(t *testing.T, kind string, list *ast.FieldList) []string {
+	t.Helper()
+	fields := []string{kind}
+	for _, field := range list.List {
+		if field.Tag != nil {
+			t.Fatal("boundary source declares a tagged field")
+		}
+		signature := types.ExprString(field.Type)
+		if len(field.Names) == 0 {
+			fields = append(fields, signature)
+		}
+		for _, name := range field.Names {
+			fields = append(fields, name.Name+" "+signature)
+		}
+	}
+	return fields
+}
