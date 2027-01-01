@@ -18,6 +18,7 @@ final class WitSelfUITests: XCTestCase {
             let title = app.staticTexts["WitSelf"]
             let nowTab = element("tab.now", in: app)
             let usageTab = element("tab.usage", in: app)
+            let accountTab = element("tab.account", in: app)
             XCTAssertTrue(title.waitForExistence(timeout: 5))
             XCTAssertEqual(device.orientation, orientation)
 
@@ -28,33 +29,33 @@ final class WitSelfUITests: XCTestCase {
             assertOnScreen(title, in: window)
             assertOnScreen(nowTab, in: window)
             assertOnScreen(usageTab, in: window)
+            assertOnScreen(accountTab, in: window)
             XCTAssertTrue(nowTab.isSelected)
             XCTAssertFalse(usageTab.isSelected)
+            XCTAssertFalse(accountTab.isSelected)
 
-            // The Usage screen, from its title down to the version at its foot.
             usageTab.tap()
             let usageTitle = element("usage.title", in: app)
+            XCTAssertTrue(usageTitle.waitForExistence(timeout: 5))
+            XCTAssertTrue(usageTab.isSelected)
+            XCTAssertFalse(nowTab.isSelected)
+            assertOnScreen(usageTitle, in: window)
+            reach(tools(in: app), in: app, window: window)
+
+            // The Account screen, from its title down to the version at its foot.
+            accountTab.tap()
+            let accountTitle = element("account.title", in: app)
             let version = app.staticTexts.matching(NSPredicate(
                 format: "label MATCHES %@",
                 #"Version [0-9]+(?:\.[0-9]+){0,2} \([0-9]+(?:\.[0-9]+){0,2}\)"#
             )).element
-            XCTAssertTrue(usageTitle.waitForExistence(timeout: 5))
+            XCTAssertTrue(accountTitle.waitForExistence(timeout: 5))
             XCTAssertTrue(version.waitForExistence(timeout: 5))
-            XCTAssertTrue(usageTab.isSelected)
-            XCTAssertFalse(nowTab.isSelected)
-            assertOnScreen(usageTitle, in: window)
-            XCTAssertLessThan(usageTitle.frame.maxY, version.frame.minY)
-
-            // On a short screen the version is reached by scrolling.
-            var swipes = 0
-            while !(version.isHittable && window.contains(version.frame)), swipes < 4 {
-                app.swipeUp()
-                swipes += 1
-            }
-            assertOnScreen(version, in: window)
-            for _ in 0..<swipes {
-                app.swipeDown()
-            }
+            XCTAssertTrue(accountTab.isSelected)
+            XCTAssertFalse(usageTab.isSelected)
+            assertOnScreen(accountTitle, in: window)
+            XCTAssertLessThan(accountTitle.frame.maxY, version.frame.minY)
+            reach(version, in: app, window: window)
 
             nowTab.tap()
             XCTAssertTrue(title.waitForExistence(timeout: 5))
@@ -62,7 +63,7 @@ final class WitSelfUITests: XCTestCase {
         }
     }
 
-    /// At the standard text size both screens fit an upright screen whole:
+    /// At the standard text size every screen fits an upright screen whole:
     /// nothing lies under the tab bar, and a swipe moves nothing, because
     /// there is nothing to scroll to.
     @MainActor
@@ -92,12 +93,22 @@ final class WitSelfUITests: XCTestCase {
 
         element("tab.usage", in: app).tap()
         let usageTitle = element("usage.title", in: app)
-        let version = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Version ")).element
         XCTAssertTrue(usageTitle.waitForExistence(timeout: 5))
-        XCTAssertTrue(version.exists)
+        XCTAssertTrue(tools(in: app).exists)
         assertOnScreen(usageTitle, in: window)
-        XCTAssertLessThanOrEqual(version.frame.maxY, bar.frame.minY, "the Usage screen runs under the tab bar")
+        XCTAssertLessThanOrEqual(
+            tools(in: app).frame.maxY, bar.frame.minY, "the Usage screen runs under the tab bar"
+        )
         assertStaysPut(usageTitle, in: app, "the Usage screen scrolls")
+
+        element("tab.account", in: app).tap()
+        let accountTitle = element("account.title", in: app)
+        let version = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Version ")).element
+        XCTAssertTrue(accountTitle.waitForExistence(timeout: 5))
+        XCTAssertTrue(version.exists)
+        assertOnScreen(accountTitle, in: window)
+        XCTAssertLessThanOrEqual(version.frame.maxY, bar.frame.minY, "the Account screen runs under the tab bar")
+        assertStaysPut(accountTitle, in: app, "the Account screen scrolls")
     }
 
     @MainActor
@@ -232,6 +243,66 @@ final class WitSelfUITests: XCTestCase {
         XCTAssertFalse(app.buttons["Atlas"].isSelected)
     }
 
+    /// The Account screen says that the data is a sample on this device,
+    /// lists every agent with its tool and state, and opens the one tapped
+    /// on the Now screen.
+    @MainActor
+    func testAccountListsTheAgents() {
+        continueAfterFailure = false
+        let app = launchApp(opening: ["-WSDemoTab", "account"])
+
+        XCTAssertTrue(element("account.title", in: app).waitForExistence(timeout: 5))
+        XCTAssertTrue(element("tab.account", in: app).isSelected)
+        let home = element("account.dataHome", in: app).label
+        let device = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        XCTAssertTrue(home.contains("On this \(device)"), home)
+        XCTAssertTrue(home.contains("Sample data"), home)
+        XCTAssertTrue(home.contains("No account is connected yet"), home)
+
+        XCTAssertTrue(app.staticTexts["4 of 100 on the Professional plan"].exists)
+        for (agent, name, state) in [
+            ("atlas", "Atlas", "Working now, Claude Code"),
+            ("juno", "Juno", "Working now, Codex"),
+            ("pike", "Pike", "Idle, Grok Build"),
+            ("wren", "Wren", "Idle, Claude Code"),
+        ] {
+            let row = element("account.agent.\(agent)", in: app)
+            XCTAssertEqual(row.elementType, .button)
+            XCTAssertEqual(row.label, name)
+            assertValue(state, of: row)
+        }
+
+        element("account.agent.juno", in: app).tap()
+        let name = app.staticTexts["now.agentName"]
+        XCTAssertTrue(name.waitForExistence(timeout: 5))
+        XCTAssertEqual(name.label, "Juno")
+        XCTAssertTrue(element("tab.now", in: app).isSelected)
+    }
+
+    /// The pages about the app are links a finger reaches. The test does not
+    /// follow them: they leave the app for the browser and the network.
+    @MainActor
+    func testAccountLinksToThePages() {
+        continueAfterFailure = false
+        let app = launchApp(opening: ["-WSDemoTab", "account"])
+
+        XCTAssertTrue(element("account.title", in: app).waitForExistence(timeout: 5))
+        let window = app.windows.firstMatch.frame
+        for (page, title, address) in [
+            ("privacy", "Privacy policy", "https://self.witwave.ai/legal/privacy"),
+            ("terms", "Terms of service", "https://self.witwave.ai/legal/terms"),
+            ("documentation", "Documentation", "https://github.com/witwave-ai/witself/tree/main/docs"),
+        ] {
+            let link = element("account.page.\(page)", in: app)
+            XCTAssertTrue(link.exists, page)
+            XCTAssertTrue([.link, .button].contains(link.elementType), "\(title) cannot be tapped")
+            XCTAssertEqual(link.label, title)
+            XCTAssertEqual(link.value as? String, address)
+            XCTAssertGreaterThanOrEqual(link.frame.height, 43.5, "\(title) is a small target")
+            reach(link, in: app, window: window)
+        }
+    }
+
     /// The launch arguments the screenshots are taken with open the screen
     /// and the period they name.
     @MainActor
@@ -351,6 +422,27 @@ final class WitSelfUITests: XCTestCase {
             file: file,
             line: line
         )
+    }
+
+    /// The element at the foot of a screen can be seen whole: at once, or on
+    /// a short screen by scrolling down to it. Scrolls back up afterwards.
+    @MainActor
+    private func reach(
+        _ element: XCUIElement,
+        in app: XCUIApplication,
+        window: CGRect,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        var swipes = 0
+        while !(element.isHittable && window.contains(element.frame)), swipes < 4 {
+            app.swipeUp()
+            swipes += 1
+        }
+        assertOnScreen(element, in: window, file: file, line: line)
+        for _ in 0..<swipes {
+            app.swipeDown()
+        }
     }
 
     /// A swipe up leaves the element where it is: the screen it is on has

@@ -8,7 +8,7 @@ import Foundation
 /// - `-WSDemoDate 2026-12-30` pins the local day.
 /// - `-WSDemoStill 1` holds the screen still: no sample events, no counting
 ///   seconds, no pulse.
-/// - `-WSDemoTab usage` opens on that tab: `now` or `usage`.
+/// - `-WSDemoTab usage` opens on that tab: `now`, `usage` or `account`.
 /// - `-WSDemoPeriod 31` opens the Usage screen on that period: `24`, `7` or
 ///   `31`.
 ///

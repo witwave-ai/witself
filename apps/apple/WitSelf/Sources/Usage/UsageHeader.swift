@@ -1,24 +1,5 @@
 import SwiftUI
 
-/// The screen's title with its "SAMPLE" tag.
-struct UsageTitle: View {
-    let unit: CGFloat
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10 * unit) {
-            Text("Usage")
-                .conceptFont(34, weight: .bold, unit: unit, relativeTo: .largeTitle)
-                .tracking(-0.68 * unit)
-                .foregroundStyle(Theme.ink)
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("usage.title")
-            SampleTag(unit: unit)
-        }
-        .lineLimit(1)
-        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-    }
-}
-
 /// The pill that names the agent the screen is about and opens the list of
 /// agents to choose another.
 struct AgentMenu: View {

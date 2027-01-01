@@ -51,10 +51,10 @@ alone does not enroll Cloud builds. Verify the explicit post-action.
 
 ## Request a beta
 
-Run the [local UI tests](README.md#run-locally) on both devices at the
-reviewed revision. Run the commands below from `apps/apple` on a clean Mac
-checkout of the exact upstream `main` commit. Substitute the next unused
-sequence for the example. These commands make no Git or Apple changes.
+Run the [app's check](README.md#checks) at the reviewed revision. Run the
+commands below from `apps/apple` on a clean Mac checkout of the reviewed
+upstream `main` commit, after fetching upstream `main`. Substitute the next
+unused sequence for the example. These commands make no Git or Apple changes.
 
 ```sh
 (cd ci_scripts && /usr/bin/python3 -B -m unittest -v)
@@ -65,11 +65,17 @@ The tests need `agvtool` from the full Xcode. If `xcode-select -p` shows the
 Command Line Tools, first run
 `export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`.
 
-Preflight checks the Release settings, current upstream tip, unused remote
-tag, exact GitHub `ci.yml` main push and six required job results. After the
-regular repository checks and explicit approval of **both tag and SHA**, the
-release manager creates that tag on that exact SHA and pushes only that ref.
-Repeat preflight if main moved. Never move or reuse an issued tag.
+Preflight checks the Release settings, the commit's place on upstream
+`main`, the unused remote tag, the exact GitHub `ci.yml` main push and six
+required job results. The commit need not be main's newest: the product
+merges to the same branch, so main may have moved on since the app's change
+was checked. It must be one of main's own commits (the ones main's CI ran
+for, not a commit that reached main inside a merge), and it must contain the
+commit of every `witself-ios-*` tag issued so far, so that a beta never goes
+back to an earlier state of the app. After the regular repository checks and
+explicit approval of **both tag and SHA**, the release manager creates that
+tag on that exact SHA and pushes only that ref. Never move or reuse an issued
+tag.
 
 The [post-clone hook](ci_scripts/ci_post_clone.sh) checks the Cloud identity,
 checkout and tag. Before archiving it independently verifies that this SHA

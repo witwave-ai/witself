@@ -59,7 +59,12 @@ struct AppTabBar: View {
         .frame(width: (layout.placement == .bottom ? 76 : 50) * scale, height: 50 * scale)
         .background(
             Theme.mint.opacity(isSelected ? 0.12 : 0),
-            in: RoundedRectangle(cornerRadius: 25 * scale, style: .continuous)
+            // On the rail an item is a square: with a smaller radius its
+            // corners still hold the longest title.
+            in: RoundedRectangle(
+                cornerRadius: (layout.placement == .bottom ? 25 : 16) * scale,
+                style: .continuous
+            )
         )
         .contentShape(Rectangle())
     }

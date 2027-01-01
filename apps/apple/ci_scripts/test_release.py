@@ -1,5 +1,6 @@
 """Offline release checks. Run /usr/bin/python3 -B -m unittest from ci_scripts."""
 
+import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -77,13 +78,22 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "no main push"):
                 release.check_ci(SHA)
 
-    def test_clean_current_main_and_unused_tag(self):
+    def test_unreadable_upstream_answers(self):
         main = f"{SHA}\trefs/heads/main"
-        with patch.object(release, "command", side_effect=["", main]):
-            release.check_candidate(TAG, SHA)
-        for output, reason in [([" M file"], "clean"), (["", ""], "upstream main"),
-                               (["", main + f"\n{SHA}\trefs/tags/{TAG}"], "already exists")]:
-            with patch.object(release, "command", side_effect=output), self.assertRaisesRegex(ValueError, reason):
+        for output, reason in [
+            ([" M file"], "clean"),
+            (["", ""], "upstream main not found"),
+            (["", f"{SHA}\trefs/tags/witself-ios-0.1.0-beta.1"], "upstream main not found"),
+            (["", "not a ref line"], "unexpected answer"),
+            (["", f"{SHA[:39]}\trefs/heads/main"], "unexpected answer"),
+            (["", f"{SHA}0\trefs/heads/main"], "unexpected answer"),
+            (["", f"{SHA.upper()}\trefs/heads/main"], "unexpected answer"),
+            (["", f"{SHA}\t"], "unexpected answer"),
+            (["", main + "\n" + main], "unexpected answer"),
+            (["", main + f"\n{SHA}\trefs/tags/{TAG}"], "already exists"),
+        ]:
+            with self.subTest(output=output), patch.object(release, "command", side_effect=output), \
+                    patch.object(release, "holds", return_value=True), self.assertRaisesRegex(ValueError, reason):
                 release.check_candidate(TAG, SHA)
 
     @unittest.skipUnless(AGVTOOL, "sets the build number with Xcode's agvtool")
@@ -152,3 +162,145 @@ class ReleaseTests(unittest.TestCase):
         result = self.hook("ci_post_clone.sh", CI_XCODEBUILD_ACTION="archive", CI_WORKFLOW="Onboarding")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("expected witself-ios", result.stderr)
+
+
+class CandidateTests(unittest.TestCase):
+    """check_candidate against Git itself: an upstream repository and a checkout cloned from it.
+
+    Upstream main's own line of commits is c1, c2, c3, m4, c5, where m4 merges the commit side.
+    The first beta's tag is on c2 and is a plain tag. The second is on c3 and is annotated.
+    """
+
+    NEXT = "witself-ios-0.1.0-beta.5"
+
+    def git(self, where, *args):
+        return subprocess.run(["git", "-C", str(where), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, where, name):
+        (where / "apps/apple" / name).write_text(name + "\n")
+        self.git(where, "add", "--all")
+        self.git(where, "commit", "--quiet", "-m", name)
+        return self.git(where, "rev-parse", "HEAD")
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name).resolve()
+        environment = patch.dict(os.environ, {
+            "HOME": str(root), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "Release Test", "GIT_AUTHOR_EMAIL": "release@example.invalid",
+            "GIT_COMMITTER_NAME": "Release Test", "GIT_COMMITTER_EMAIL": "release@example.invalid"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        for name in [name for name in os.environ if name.startswith("GIT_") and name not in {
+                "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"}]:
+            del os.environ[name]  # A hook's or a rebase's own repository must not leak in.
+        self.upstream, self.checkout = root / "upstream", root / "checkout"
+        (self.upstream / "apps/apple").mkdir(parents=True)
+        self.git(self.upstream, "init", "--quiet", "--initial-branch=main")
+        self.git(self.upstream, "config", "commit.gpgsign", "false")
+        self.git(self.upstream, "config", "tag.gpgsign", "false")
+        self.c1 = self.commit(self.upstream, "c1")
+        self.c2 = self.commit(self.upstream, "c2")
+        self.git(self.upstream, "tag", "witself-ios-0.1.0-beta.3")
+        self.c3 = self.commit(self.upstream, "c3")
+        self.git(self.upstream, "tag", "-a", "-m", "the second beta", "witself-ios-0.1.0-beta.4")
+        self.git(self.upstream, "switch", "--quiet", "-c", "work")
+        self.side = self.commit(self.upstream, "side")
+        self.git(self.upstream, "switch", "--quiet", "main")
+        self.git(self.upstream, "merge", "--quiet", "--no-ff", "-m", "m4", "work")
+        self.m4 = self.git(self.upstream, "rev-parse", "HEAD")
+        self.c5 = self.commit(self.upstream, "c5")
+        self.git(root, "clone", "--quiet", str(self.upstream), str(self.checkout))
+        for patched in (patch.object(release, "REMOTE", str(self.upstream)),
+                        patch.object(release, "APPLE", self.checkout / "apps/apple")):
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def check(self, commit, tag=NEXT):
+        self.git(self.checkout, "checkout", "--quiet", "--detach", commit)
+        release.check_candidate(tag, self.git(self.checkout, "rev-parse", "HEAD"))
+
+    def refused(self, reason, commit, tag=NEXT):
+        with self.assertRaisesRegex(ValueError, reason):
+            self.check(commit, tag)
+
+    def test_the_checkout_s_own_remote_is_not_asked(self):
+        # The checkout's origin can name any repository. Upstream is the one the script names.
+        decoy = self.upstream.parent / "decoy"
+        (decoy / "apps/apple").mkdir(parents=True)
+        self.git(decoy, "init", "--quiet", "--initial-branch=main")
+        self.git(decoy, "config", "commit.gpgsign", "false")
+        self.commit(decoy, "elsewhere")
+        self.git(self.checkout, "remote", "set-url", "origin", str(decoy))
+        self.check(self.c5)
+        self.refused("already exists", self.c5, "witself-ios-0.1.0-beta.4")
+
+    def test_a_commit_of_main_that_holds_every_earlier_beta(self):
+        self.assertEqual(self.git(self.upstream, "rev-list", "--first-parent", "main").split(),
+                         [self.c5, self.m4, self.c3, self.c2, self.c1])
+        self.check(self.c5)  # main's newest commit
+        self.check(self.m4)  # an earlier one: main has moved on since
+        self.check(self.c3)  # the commit of the newest beta itself
+        self.refused("does not contain witself-ios-0.1.0-beta.4", self.c2)
+        self.refused("does not contain witself-ios-0.1.0-beta.3", self.c1)
+
+    def test_only_main_s_own_line_of_commits(self):
+        # The merged commit is part of main and holds both betas, but main's CI never ran for it.
+        self.assertEqual(self.git(self.checkout, "merge-base", self.side, self.c5), self.side)
+        self.refused("not a commit of upstream main", self.side)
+        self.git(self.checkout, "checkout", "--quiet", "--detach", self.c5)
+        self.git(self.checkout, "config", "commit.gpgsign", "false")
+        local = self.commit(self.checkout, "not pushed")
+        self.refused("not a commit of upstream main", local)
+
+    def test_an_issued_tag_is_never_used_again(self):
+        self.refused("already exists", self.c5, "witself-ios-0.1.0-beta.3")
+        self.refused("already exists", self.c5, "witself-ios-0.1.0-beta.4")
+
+    def test_a_clean_checkout(self):
+        self.check(self.c5)
+        (self.checkout / "apps/apple/untracked").write_text("new\n")
+        self.refused("clean", self.c5)
+        (self.checkout / "apps/apple/untracked").unlink()
+        (self.checkout / "apps/apple/c1").write_text("changed\n")
+        with self.assertRaisesRegex(ValueError, "clean"):
+            release.check_candidate(self.NEXT, self.c5)
+        self.git(self.checkout, "checkout", "--quiet", "--", "apps/apple/c1")
+        self.check(self.c5)
+
+    def test_upstream_is_read_and_this_checkout_must_hold_it(self):
+        c6 = self.commit(self.upstream, "c6")
+        self.refused("upstream main is not in this checkout", self.c5)
+        self.git(self.checkout, "fetch", "--quiet", "--no-tags", "origin", "main")
+        self.check(self.c5)
+        self.check(c6)
+        # A beta that upstream issued after this checkout was made counts as well. Its tag is
+        # annotated and was not fetched: the commit it names is what has to be here.
+        self.git(self.upstream, "tag", "-a", "-m", "the third beta", "witself-ios-0.1.0-beta.5", c6)
+        self.assertNotIn("witself-ios-0.1.0-beta.5", self.git(self.checkout, "tag", "--list"))
+        self.refused("does not contain witself-ios-0.1.0-beta.5", self.c5, "witself-ios-0.1.0-beta.6")
+        self.check(c6, "witself-ios-0.1.0-beta.6")
+        # So does one on a commit this checkout cannot see: nothing proves HEAD holds it.
+        self.git(self.upstream, "switch", "--quiet", "-c", "elsewhere", self.c1)
+        elsewhere = self.commit(self.upstream, "elsewhere")
+        self.git(self.upstream, "tag", "-a", "-m", "off main", "witself-ios-0.1.0-beta.7", elsewhere)
+        self.git(self.upstream, "switch", "--quiet", "main")
+        self.git(self.checkout, "fetch", "--quiet", "--no-tags", "origin", "main")
+        self.refused("witself-ios-0.1.0-beta.7 is not in this checkout", c6, "witself-ios-0.1.0-beta.8")
+
+    def test_only_app_tags_and_main_are_read(self):
+        # Names that end like main or like an app tag, and the product's own tags, are not betas.
+        self.git(self.upstream, "switch", "--quiet", "-c", "other/refs/heads/main", self.c1)
+        self.commit(self.upstream, "other")
+        self.git(self.upstream, "tag", "other/refs/tags/witself-ios-0.1.0-beta.9")
+        self.git(self.upstream, "tag", "v9.9.9")
+        self.git(self.upstream, "tag", "witself-android-0.1.0-beta.1")
+        self.git(self.upstream, "switch", "--quiet", "main")
+        self.check(self.c5)
+        self.check(self.m4)
+
+
+if __name__ == "__main__":
+    unittest.main()

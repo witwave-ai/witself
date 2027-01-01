@@ -3,8 +3,8 @@ import SwiftUI
 /// The app's one window: the screen of the selected tab with the tab bar
 /// floating over it.
 ///
-/// Everything shown is built-in sample data. One model serves both screens,
-/// so the agent chosen on one is the agent shown on the other.
+/// Everything shown is built-in sample data. One model serves every screen,
+/// so the agent chosen on one is the agent shown on the others.
 struct ContentView: View {
     @State private var model: SampleModel
     @State private var tab: AppTab
@@ -46,8 +46,16 @@ struct ContentView: View {
         }
     }
 
-    /// Only the selected screen exists: the other one's clockwork does not
-    /// run behind it.
+    /// Opens the Now screen on `agent`.
+    private func show(_ agent: SampleAgent) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            model.selectedID = agent.id
+            tab = .now
+        }
+    }
+
+    /// Only the selected screen exists: the others' clockwork does not run
+    /// behind it.
     @ViewBuilder private var screen: some View {
         switch tab {
         case .now:
@@ -55,6 +63,9 @@ struct ContentView: View {
                 .transition(.opacity)
         case .usage:
             UsageScreen(model: model, period: $period)
+                .transition(.opacity)
+        case .account:
+            AccountScreen(model: model, show: show)
                 .transition(.opacity)
         }
     }

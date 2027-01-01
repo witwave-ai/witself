@@ -13,6 +13,9 @@ APPLE = Path(__file__).resolve().parents[1]
 if "CI_PRIMARY_REPOSITORY_PATH" in os.environ:
     APPLE = Path(os.environ["CI_PRIMARY_REPOSITORY_PATH"]) / "apps/apple"
 REPO = "witwave-ai/witself"
+REMOTE = f"https://github.com/{REPO}.git"
+MAIN = "refs/heads/main"
+TAGS = "refs/tags/"
 BUNDLE = "ai.witwave.witself"
 WORKFLOW = "WitSelf TestFlight"
 BUILD_ACTIONS = {"analyze", "build", "build-for-testing"}
@@ -30,6 +33,11 @@ def require(condition, reason):
 
 def command(*args):
     return subprocess.check_output(args, cwd=APPLE, text=True).strip()
+
+
+def holds(*args):
+    """Whether Git answers a yes-or-no question with yes. No, and no answer, are both False."""
+    return subprocess.run(args, cwd=APPLE, capture_output=True).returncode == 0
 
 
 def app_settings():
@@ -139,11 +147,30 @@ def check_ci(sha):
 
 def check_candidate(tag, sha):
     require(not command("git", "status", "--porcelain", "--untracked-files=normal"), "use a clean checkout")
-    ref = f"refs/tags/{tag}"
-    refs = command("git", "ls-remote", "--refs", f"https://github.com/{REPO}.git",
-                   "refs/heads/main", ref)
-    require(f"{sha}\trefs/heads/main" in refs.splitlines(), "HEAD differs from upstream main")
-    require(not any(line.endswith("\t" + ref) for line in refs.splitlines()), "tag already exists")
+    # An annotated tag is listed twice: its own object, then its commit under the name with ^{}.
+    listed = command("git", "ls-remote", REMOTE, MAIN, TAGS + "witself-ios-*")
+    refs = {}
+    for line in listed.splitlines():
+        name, _, ref = line.partition("\t")
+        require(re.fullmatch("[0-9a-f]{40}", name) and ref and ref not in refs, "unexpected answer from upstream")
+        refs[ref] = name
+    require(MAIN in refs, "upstream main not found")
+    require(TAGS + tag not in refs, "tag already exists")
+    # A beta may come from an earlier commit of main, since main moves on while the app is
+    # checked: but only from main's own line of commits, which are the ones its CI ran for.
+    upstream = refs.pop(MAIN)
+    require(holds("git", "cat-file", "-e", upstream + "^{commit}"),
+            "upstream main is not in this checkout; fetch it first")
+    require(sha in command("git", "rev-list", "--first-parent", upstream).split(),
+            "HEAD is not a commit of upstream main")
+    # A beta never goes backwards: every app tag issued so far is part of this one.
+    for ref in sorted(name for name in refs
+                      if name.startswith(TAGS + "witself-ios-") and not name.endswith("^{}")):
+        earlier = refs.get(ref + "^{}", refs[ref])
+        require(holds("git", "cat-file", "-e", earlier + "^{commit}"),
+                f"{ref[len(TAGS):]} is not in this checkout; fetch upstream main first")
+        require(holds("git", "merge-base", "--is-ancestor", earlier, sha),
+                f"HEAD does not contain {ref[len(TAGS):]}")
 
 
 def main():

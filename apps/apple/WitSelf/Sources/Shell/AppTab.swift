@@ -1,6 +1,6 @@
 /// The screens of the app, in the order of their tabs.
 enum AppTab: Int, CaseIterable, Identifiable, Sendable {
-    case now, usage
+    case now, usage, account
 
     var id: Int { rawValue }
 
@@ -9,6 +9,7 @@ enum AppTab: Int, CaseIterable, Identifiable, Sendable {
         switch self {
         case .now: "now"
         case .usage: "usage"
+        case .account: "account"
         }
     }
 
@@ -16,6 +17,7 @@ enum AppTab: Int, CaseIterable, Identifiable, Sendable {
         switch self {
         case .now: "Now"
         case .usage: "Usage"
+        case .account: "Account"
         }
     }
 
@@ -24,6 +26,7 @@ enum AppTab: Int, CaseIterable, Identifiable, Sendable {
         switch self {
         case .now: "waveform.path.ecg"
         case .usage: "chart.bar.fill"
+        case .account: "person.fill"
         }
     }
 }
