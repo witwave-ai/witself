@@ -93,11 +93,73 @@ func (r Reason) String() string {
 	}[r]
 }
 
-var production []Pair
+type productionPairRow struct {
+	Pair         // Target must be empty. The verified set supplies its digest and sequence.
+	Channel, Tag string
+}
 
-// AdmitProductionPair applies the shipped allowlist.
-func AdmitProductionPair(observed Observed) (Pair, Reason) {
-	return AdmitPair(production, observed)
+var production []productionPairRow
+
+// AdmitProductionPair applies the shipped allowlist and returns the selected
+// source schemas for the plan. It ignores the caller's installed sync version.
+func AdmitProductionPair(observed Observed) (Pair, Schemas, Reason) {
+	return admitProductionPair(production, observed)
+}
+
+func admitProductionPair(rows []productionPairRow, observed Observed) (Pair, Schemas, Reason) {
+	if len(rows) == 0 {
+		return Pair{}, Schemas{}, ReasonEmpty
+	}
+	if observed.RunningRelease == "dev" {
+		return Pair{}, Schemas{}, ReasonRelease
+	}
+
+	var match Pair
+	var source Schemas
+	best := ReasonEmpty
+	for _, row := range rows {
+		if row.Target != (Set{}) {
+			best = max(best, ReasonInvalidEntry)
+			continue
+		}
+		entry := row.Pair
+		entry.Target = Set{
+			ManifestDigest: observed.Target.ManifestDigest,
+			Channel:        row.Channel,
+			Sequence:       observed.Target.Sequence,
+			Tag:            row.Tag,
+		}
+		seen := observed
+		seen.InstalledSchemas = productionSourceSchemas(entry.EligibleSourceSchemas, observed.InstalledSchemas.Core)
+		pair, reason := AdmitPair([]Pair{entry}, seen)
+		if reason != ReasonAllowed {
+			best = max(best, reason)
+			continue
+		}
+		if best == ReasonAllowed || best == ReasonAmbiguous {
+			match, source, best = Pair{}, Schemas{}, ReasonAmbiguous
+			continue
+		}
+		match, source, best = pair, seen.InstalledSchemas, ReasonAllowed
+	}
+	return match, source, best
+}
+
+func productionSourceSchemas(eligible []Schemas, core int) Schemas {
+	missing := Schemas{Core: -1, Sync: -1}
+	source := missing
+	found := false
+	for _, entry := range eligible {
+		if entry.Core != core {
+			continue
+		}
+		if found {
+			return missing
+		}
+		source = entry
+		found = true
+	}
+	return source
 }
 
 // AdmitPair returns the sole sound matching entry, or a zero Pair on refusal.

@@ -415,9 +415,127 @@ func TestAdmitProductionPairEmpty(t *testing.T) {
 	if len(production) != 0 {
 		t.Fatal("production contains an update pair")
 	}
-	for _, o := range []Observed{observePair(pairFixture()), {}} {
-		got, reason := AdmitProductionPair(o)
-		checkResult(t, got, reason, Pair{}, ReasonEmpty)
+	released := observePair(pairFixture())
+	dev := released
+	dev.RunningRelease = "dev"
+	for _, tc := range []struct {
+		name string
+		seen Observed
+	}{{"released", released}, {"zero_observation", Observed{}}, {"dev", dev}} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, schemas, reason := AdmitProductionPair(tc.seen)
+			checkProductionPairResult(t, got, schemas, reason, Pair{}, Schemas{}, ReasonEmpty)
+		})
+	}
+}
+
+func productionRow(p Pair) productionPairRow {
+	row := productionPairRow{Pair: p, Channel: p.Target.Channel, Tag: p.Target.Tag}
+	row.Target = Set{}
+	return row
+}
+
+func checkProductionPairResult(t *testing.T, got Pair, schemas Schemas, reason Reason, want Pair, wantSchemas Schemas, wantReason Reason) {
+	t.Helper()
+	checkResult(t, got, reason, want, wantReason)
+	if schemas != wantSchemas {
+		t.Fatalf("source schemas = %+v, want %+v", schemas, wantSchemas)
+	}
+}
+
+func TestAdmitProductionPairAccepted(t *testing.T) {
+	p := pairFixture()
+	row := productionRow(p)
+	first, second := p.EligibleSourceSchemas[0], p.EligibleSourceSchemas[1]
+	for _, tc := range []struct {
+		name    string
+		change  func(*Observed)
+		schemas Schemas
+	}{
+		{"own_tag", func(*Observed) {}, first},
+		{"different_sync", func(o *Observed) { o.InstalledSchemas.Sync++ }, first},
+		{"second_core", func(o *Observed) { o.InstalledSchemas.Core = second.Core }, second},
+		{"different_verified_identity", func(o *Observed) {
+			o.Target.ManifestDigest = strings.Repeat("d", 64)
+			o.Target.Sequence--
+		}, first},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := observePair(p)
+			tc.change(&o)
+			want := p
+			want.Target = o.Target
+			got, schemas, reason := admitProductionPair([]productionPairRow{row}, o)
+			checkProductionPairResult(t, got, schemas, reason, want, tc.schemas, ReasonAllowed)
+		})
+	}
+}
+
+func TestAdmitProductionPairRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*productionPairRow, *Observed)
+		reason Reason
+	}{
+		{"other_row_tag", func(r *productionPairRow, _ *Observed) { r.Tag = "v1.2.6" }, ReasonTarget},
+		{"other_row_channel", func(r *productionPairRow, _ *Observed) { r.Channel = "other" }, ReasonInvalidEntry},
+		{"other_verified_channel", func(r *productionPairRow, o *Observed) {
+			r.Source.Channel, r.Channel, o.Source.Channel = "other", "other", "other"
+		}, ReasonTarget},
+		{"older_set", func(_ *productionPairRow, o *Observed) { o.Target.Sequence = o.Source.Sequence - 1 }, ReasonInvalidEntry},
+		{"equal_sequence", func(_ *productionPairRow, o *Observed) { o.Target.Sequence = o.Source.Sequence }, ReasonInvalidEntry},
+		{"other_source_digest", func(r *productionPairRow, _ *Observed) {
+			r.Source.ManifestDigest = strings.Repeat("d", 64)
+		}, ReasonSource},
+		{"other_running_release", func(_ *productionPairRow, o *Observed) { o.RunningRelease = "1.2.6" }, ReasonRelease},
+		{"dev", func(_ *productionPairRow, o *Observed) { o.RunningRelease = "dev" }, ReasonRelease},
+		{"missing_core", func(_ *productionPairRow, o *Observed) { o.InstalledSchemas.Core++ }, ReasonSchemas},
+		{"duplicate_core", func(r *productionPairRow, _ *Observed) {
+			r.EligibleSourceSchemas = slices.Clone(r.EligibleSourceSchemas)
+			r.EligibleSourceSchemas[1].Core = r.EligibleSourceSchemas[0].Core
+		}, ReasonSchemas},
+		{"embedded_target_digest", func(r *productionPairRow, o *Observed) {
+			r.Target.ManifestDigest = o.Target.ManifestDigest
+		}, ReasonInvalidEntry},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := pairFixture()
+			row, o := productionRow(p), observePair(p)
+			tc.change(&row, &o)
+			got, schemas, reason := admitProductionPair([]productionPairRow{row}, o)
+			checkProductionPairResult(t, got, schemas, reason, Pair{}, Schemas{}, tc.reason)
+		})
+	}
+}
+
+func TestAdmitProductionPairRows(t *testing.T) {
+	p := pairFixture()
+	good := productionRow(p)
+	bad := good
+	bad.Tag = "v1.2.6"
+	near := good
+	near.LayoutVersion++
+	for _, tc := range []struct {
+		name   string
+		rows   []productionPairRow
+		reason Reason
+	}{
+		{"two_matches", []productionPairRow{good, good}, ReasonAmbiguous},
+		{"bad_before_good", []productionPairRow{bad, good}, ReasonAllowed},
+		{"bad_after_good", []productionPairRow{good, bad}, ReasonAllowed},
+		{"furthest_first", []productionPairRow{near, bad}, ReasonLayout},
+		{"furthest_last", []productionPairRow{bad, near}, ReasonLayout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := observePair(p)
+			var want Pair
+			var wantSchemas Schemas
+			if tc.reason == ReasonAllowed {
+				want, wantSchemas = p, p.EligibleSourceSchemas[0]
+			}
+			got, schemas, reason := admitProductionPair(tc.rows, o)
+			checkProductionPairResult(t, got, schemas, reason, want, wantSchemas, tc.reason)
+		})
 	}
 }
 
