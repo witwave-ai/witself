@@ -58,6 +58,58 @@ xcodebuild -project WitSelf.xcodeproj -scheme WitSelf -configuration Debug \
   CODE_SIGNING_ALLOWED=NO build
 ```
 
+## Checks
+
+`make check-apple`, run from the repository's root, is the app's own check.
+It runs on a Mac with Xcode and on a machine without:
+
+1. Every tracked file below `apps/apple` is a regular file, and none is
+   signing material by its name: `*.p8`, `*.p12`, `*.pem`, `*.key`, `*.cer`,
+   `*.mobileprovision` or `AuthKey_*`, in any letter case. The repository is
+   public. This row goes by the name only. What a file holds is read by
+   GitHub's secret scanning with push protection, which is on for this
+   repository: it refuses a push that carries a known kind of key or token,
+   and reports one that is already in the repository. When a push is
+   refused, take the secret out of the commit; never choose the bypass. A
+   real secret that has left this machine is replaced, not only removed. A
+   made-up value in a test fixture is rewritten so that it does not look
+   like a real key. No file's copy in the repository holds CR LF line
+   endings either: where an attribute asks for LF, as it does for every
+   `*.sh`, a fresh checkout of such a file reads as changed, and the
+   product's checks that need a clean checkout then fail. Store the file
+   with LF.
+2. No tracked file holds a conflict marker.
+3. Every tracked file is one a product release can take. A release packs the
+   whole repository and refuses a name with a space or any other character
+   outside letters, digits and `_@+.-`, a path deeper than 16 folders or
+   longer than 512 bytes, and a file over 16 MiB. Xcode makes such names
+   easily ("Preview Content", "Icon (1).png"): rename the file. Windows and
+   macOS must also be able to check every file out, because the product is
+   built and tested there and those jobs do not run for a change of the app
+   alone: no name that Windows reserves for a device (`Aux.swift`, a folder
+   named `Con`), none that ends in a period, no path over 200 bytes, and no
+   two names that differ only in the case of their letters.
+4. The release hooks are executable and parse, and the tests of the release
+   script pass.
+5. With Xcode, the app is built and its UI tests run in the iPhone 17 and the
+   iPad Air 11-inch (M4) simulators, about seven minutes in all. Without
+   Xcode this row prints one `NOT RUN check-apple-xcode:` line and the check
+   passes without it; with `WITSELF_TEST_REQUIRE_XCODE=1` it fails instead.
+
+`make check-local` selects this check alone, with Xcode required, for a
+change that touches only this folder: regular files of the kinds that
+`scripts/ci-product-scope.mjs` names (Swift sources, the project, assets,
+the release scripts, documents), added, edited or deleted. A change of a
+file's mode, a link, another kind of file such as a Go source, and a change
+that also touches something outside this folder take the full `make check`
+path, which runs this check too. In GitHub such a change runs the `apple`
+job, rows 1 to 4: no GitHub runner builds the app. Xcode Cloud builds and
+tests it for every beta.
+
+To use other simulators, set `WITSELF_APPLE_DESTINATIONS` to one `xcodebuild`
+destination per line, at least two. `WITSELF_APPLE_DERIVED_DATA` names the
+build folder; the default is below `~/Library/Caches/witself/check-apple`.
+
 ## Sample data and launch arguments
 
 The four sample agents and their days are generated in the app from a fixed

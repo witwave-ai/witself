@@ -65,7 +65,7 @@ highest_local_tag() {
 if [ "$EXECUTE" = false ]; then
   highest=$(highest_local_tag) || ro_die 'cannot read local tags'
   printf '%s: highest local valid tag: %s\n' "$RO_NAME" "${highest:+v}${highest:-none}"
-  printf '%s: plan: fetch main and tags; resolve v%s or %s; wait for exact-commit CI; create and push an annotated tag if absent; verify its push release and published assets in %s\n' \
+  printf '%s: plan: fetch main and tags; resolve v%s or %s; wait for exact-commit CI; require the nearest application CI run; create and push an annotated tag if absent; verify its push release and published assets in %s\n' \
     "$RO_NAME" "$VERSION" "${COMMIT:-origin/main}" "$REPO"
   printf '%s: DRY-RUN (no action taken; add --execute)\n' "$RO_NAME"
   exit 0
@@ -155,6 +155,26 @@ else
     if (( attempt + 1 < CI_TIMEOUT )); then sleep 60 || ro_die 'CI sleep failed'; fi
   done
   [ "$ci_ready" = true ] || ro_die 'CI wait exceeded its bound'
+  # CI on the release commit can be green without having run the product's own checks: a commit
+  # that changes only the brochure, the audited research documents or the WitSelf app is checked
+  # in its own lane. The product's code in it was last proven by the nearest earlier commit whose
+  # run did run them. That run must be green as well, and every commit between must be one that
+  # changed no product file. A read that fails refuses the tag.
+  if ! proof=$("$BASH" "$ROOT/scripts/nearest-application-run.sh" "$SHA" --repo "$REPO" 2> "$TMP/nearest-error"); then
+    reason=''
+    if [ -f "$TMP/nearest-error" ]; then
+      while IFS= read -r line; do
+        case "$line" in 'nearest-application-run: FAIL '*) reason=${line#nearest-application-run: FAIL } ;; esac
+      done < "$TMP/nearest-error"
+    fi
+    plain="^[A-Za-z0-9 ,.()'_-]+\$"
+    [[ "$reason" =~ $plain ]] || reason='it could not be read'
+    ro_die "the product's own checks are not proven for ${SHA:0:8}: $reason"
+  fi
+  [[ "$proof" =~ ^nearest-application-run:\ PASS\ commit=([0-9a-f]{40})\ run=([0-9]+)\ stepped_over=([0-9]+)$ ]] \
+    || ro_die 'cannot read the nearest application run'
+  printf '%s: product checks proven at %s by CI run %s; %s commits above it change no product file\n' \
+    "$RO_NAME" "${BASH_REMATCH[1]:0:8}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
   git -C "$ROOT" tag -a "v$VERSION" -m "v$VERSION" "$SHA" 2>/dev/null || ro_die 'cannot create annotated release tag'
   git -C "$ROOT" push origin "refs/tags/v$VERSION" 2>/dev/null || ro_die 'cannot push release tag'
   printf '%s: TAGGED v%s at %s\n' "$RO_NAME" "$VERSION" "${SHA:0:8}"

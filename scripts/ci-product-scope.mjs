@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Only explicit brochure files or verified regular research-doc additions and
-// modifications can replace application gates. Mixed scopes take the full lane.
+// Only explicit brochure files, verified regular research-doc additions and
+// modifications, or regular WitSelf app files of named kinds can replace
+// application gates. Mixed scopes take the full lane.
 import {appendFileSync, lstatSync, readFileSync, realpathSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -21,34 +22,70 @@ export const brochureFiles = Object.freeze([
   'web/product/assets/screenshots/manifest.json',
 ]);
 
-// Refusals specific to proving a docs event's comparison and checkout binding.
+// The WitSelf iPhone and iPad app. Nothing outside this folder names a file in
+// it, and Go tooling, the release snapshot and the workspace guards read it only
+// as files: so a change of regular files of these kinds, and nothing else, can
+// neither break nor be covered by an application gate. A kind that is not named
+// here, a link, or a submodule takes the full lane.
+export const applePrefix = 'apps/apple/';
+export const appleKinds = Object.freeze([
+  'entitlements', 'gitignore', 'jpeg', 'jpg', 'json', 'md', 'otf', 'pbxproj', 'pdf', 'plist', 'png', 'py', 'sh',
+  'strings', 'stringsdict', 'svg', 'swift', 'ttf', 'txt', 'xcconfig', 'xcprivacy', 'xcscheme', 'xcstrings',
+  'xctestplan',
+]);
+// The app's checks run for a change of the app's files and for a change of the checks themselves.
+export const appleCheckers = Object.freeze(['scripts/check-apple.sh', 'scripts/test-check-apple.sh']);
+const appleInput = path => path.startsWith(applePrefix) || appleCheckers.includes(path);
+// Every tracked file outside the folder that names it, kept exact by a test. Each was read
+// for what it does with the app's files: these classify, check or describe them and none is
+// a product check whose result changes with their content.
+export const appleNamedOutside = Object.freeze([
+  'CLAUDE.md',
+  'scripts/check-apple.sh',
+  'scripts/ci-product-scope.mjs',
+  'scripts/ci-product-scope.test.mjs',
+  'scripts/ci-product-workflow.test.mjs',
+  'scripts/test-check-apple.sh',
+  'scripts/test-nearest-application-run.sh',
+]);
+export function isAppleFastLanePath(path) {
+  if (typeof path !== 'string' || !validPath(path) || !path.startsWith(applePrefix)) return false;
+  const name = path.slice(path.lastIndexOf('/') + 1);
+  const dot = name.lastIndexOf('.');
+  return dot >= 0 && dot < name.length - 1 && appleKinds.includes(name.slice(dot + 1));
+}
+
+// Refusals specific to proving a docs or app event's comparison and checkout binding.
 export const REASONS = Object.freeze([
-  'merge-ref-unavailable', 'docs-checkout-mismatch', 'comparison-unavailable',
+  'merge-ref-unavailable', 'docs-checkout-mismatch', 'app-checkout-mismatch', 'comparison-unavailable',
 ]);
 
 const full = reason => ({application: true, website: true, website_only: false,
-  docs: true, docs_only: false, docs_index: true, reason});
+  docs: true, docs_only: false, docs_index: true, apple: true, apple_only: false, reason});
 const websiteInput = path => path.startsWith('web/product/') ||
   path.startsWith('web/plans/') || path.startsWith('infra/cloudflare/') ||
   path.startsWith('.github/workflows/') || path.startsWith('scripts/ci-product-') ||
   ['Makefile', 'CLAUDE.md'].includes(path);
 
-function classify(paths, docsOnly = false) {
+function classify(paths, docsOnly = false, appleOnly = false) {
   if (!Array.isArray(paths) || paths.length === 0) return full('empty-comparison');
   if (paths.some(path => !validPath(path))) return full('invalid-path');
   const websiteOnly = paths.every(path => brochureFiles.includes(path));
   return {
-    application: !websiteOnly && !docsOnly,
+    application: !websiteOnly && !docsOnly && !appleOnly,
     website: paths.some(websiteInput),
     website_only: websiteOnly,
     docs: paths.some(isDocsPath),
     docs_only: docsOnly,
     docs_index: paths.includes(docsIndex),
-    reason: websiteOnly ? 'brochure-only' : docsOnly ? 'research-docs-only' : 'application-or-shared-change',
+    apple: paths.some(appleInput),
+    apple_only: appleOnly,
+    reason: websiteOnly ? 'brochure-only' : docsOnly ? 'research-docs-only' : appleOnly ? 'app-only'
+      : 'application-or-shared-change',
   };
 }
 
-// Path-only callers cannot establish the file type/status contract for docs.
+// Path-only callers cannot establish the file type/status contract for docs or the app.
 export function classifyPaths(paths) {
   return classify(paths);
 }
@@ -100,10 +137,22 @@ function allDocsChanges(changes, matchesPath) {
      change.status === 'M' && change.oldMode === '100644'));
 }
 
+// Additions, edits and deletions of regular files. A rename is its deletion and
+// its addition (--no-renames), so both of its sides lie below the folder. A link, a
+// submodule, a change of type or a change of mode is not one.
+const regularMode = mode => mode === '100644' || mode === '100755';
+function allAppleChanges(changes) {
+  return changes.length > 0 && changes.every(change => isAppleFastLanePath(change.path) && (
+    change.status === 'A' && change.oldMode === '000000' && regularMode(change.newMode) ||
+    change.status === 'M' && regularMode(change.oldMode) && change.newMode === change.oldMode ||
+    change.status === 'D' && regularMode(change.oldMode) && change.newMode === '000000'));
+}
+
 export function classifyChanges(changes) {
   if (!Array.isArray(changes) || changes.length === 0) return full('empty-comparison');
   if (changes.some(change => !validChange(change))) return full('invalid-change-record');
-  return classify(changes.map(change => change.path), allDocsChanges(changes, isDocsFastLanePath));
+  return classify(changes.map(change => change.path), allDocsChanges(changes, isDocsFastLanePath),
+    allAppleChanges(changes));
 }
 
 function git(args, cwd) {
@@ -139,6 +188,7 @@ function commit(ref, cwd) {
   return ref;
 }
 
+// One rule for both focused lanes: their jobs validate the checked-out tree.
 function docsCheckoutMatches(eventName, event, head, target, cwd, declaredMerge) {
   const checkout = commit(git(['rev-parse', 'HEAD'], cwd).toString().trim(), cwd);
   if (checkout === head) return true;
@@ -183,6 +233,9 @@ export function classifyEvent(eventName, event, cwd = process.cwd(), declaredMer
     if (allDocsChanges(changes, isDocsPath) && !docsCheckoutMatches(eventName, event, head, target, cwd, declaredMerge)) {
       return full('docs-checkout-mismatch');
     }
+    if (allAppleChanges(changes) && !docsCheckoutMatches(eventName, event, head, target, cwd, declaredMerge)) {
+      return full('app-checkout-mismatch');
+    }
     return classifyChanges(changes);
   } catch (error) {
     if (error.message === 'merge-ref-unavailable') return full('merge-ref-unavailable');
@@ -209,12 +262,30 @@ export function classifyLocal(baseRef, cwd = process.cwd()) {
   }
 }
 
+// One commit of main against its first parent: the change its own push run was given to check.
+// It reads history only; no checkout is being approved, so no checkout is compared.
+export function classifyCommit(ref, cwd = process.cwd()) {
+  try {
+    const head = commit(ref, cwd);
+    const parents = git(['rev-list', '--parents', '-n', '1', head], cwd).toString().trim().split(' ');
+    if (parents.length < 2 || parents[0] !== head) return full('comparison-unavailable');
+    return classifyChanges(changed(cwd, commit(parents[1], cwd), head));
+  } catch {
+    return full('comparison-unavailable');
+  }
+}
+
 export function main(args = process.argv.slice(2), env = process.env) {
   let result;
   if (args.length === 2 && args[0] === '--base') {
     result = classifyLocal(args[1]);
+  } else if (args.length === 2 && args[0] === '--commit') {
+    // A reader's question about history: it prints and sets no workflow output.
+    result = classifyCommit(args[1]);
+    console.log(JSON.stringify(result));
+    return result;
   } else if (args.length) {
-    throw new Error('usage: ci-product-scope.mjs [--base origin/main]');
+    throw new Error('usage: ci-product-scope.mjs [--base origin/main | --commit SHA]');
   } else {
     try {
       const declaredMerge = env.GITHUB_EVENT_NAME === 'pull_request' ? env.WITSELF_CI_PR_MERGE_SHA?.trim() : undefined;
@@ -225,8 +296,8 @@ export function main(args = process.argv.slice(2), env = process.env) {
   }
   console.log(JSON.stringify(result));
   if (env.GITHUB_OUTPUT) {
-    appendFileSync(env.GITHUB_OUTPUT, ['application', 'website', 'website_only', 'docs', 'docs_only', 'docs_index']
-      .map(key => `${key}=${result[key]}\n`).join(''));
+    appendFileSync(env.GITHUB_OUTPUT, ['application', 'website', 'website_only', 'docs', 'docs_only', 'docs_index',
+      'apple', 'apple_only'].map(key => `${key}=${result[key]}\n`).join(''));
   }
   return result;
 }

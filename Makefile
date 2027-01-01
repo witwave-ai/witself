@@ -132,7 +132,7 @@ MEMORY_RELEVANCE_COMMIT   ?= $(shell git rev-parse HEAD)
 MEMORY_RELEVANCE_PROVIDER ?= local
 MEMORY_RELEVANCE_HARDWARE ?= unspecified
 
-.PHONY: help db-up db-down db-reset serve login test test-integration test-memory-cloud-conformance test-memory-load-quality test-memory-curation-load test-memory-recall-load test-memory-archive-load test-memory-concurrency-load test-memory-relevance dashboard-acceptance rehearse-migrations feature-status plan-contract gitops-cell-values build check check-go-phase check-local check-localcell-stream check-node-selftests check-static check-go-mod-tidy govulncheck security-scan check-infra check-cell-secrets check-postgres-backup-image check-postgres-image-mirror check-product-site check-docs
+.PHONY: help db-up db-down db-reset serve login test test-integration test-memory-cloud-conformance test-memory-load-quality test-memory-curation-load test-memory-recall-load test-memory-archive-load test-memory-concurrency-load test-memory-relevance dashboard-acceptance rehearse-migrations feature-status plan-contract gitops-cell-values build check check-go-phase check-local check-localcell-stream check-node-selftests check-static check-go-mod-tidy govulncheck security-scan check-infra check-cell-secrets check-postgres-backup-image check-postgres-image-mirror check-product-site check-docs check-apple
 
 help: ## List targets
 	@grep -hE '^[a-z-]+:.*##' $(MAKEFILE_LIST) | sed -E 's/:[^#]*## /\t/' | sort
@@ -407,6 +407,10 @@ check-docs: ## Check audited research documents and any affected index contract
 check-product-site: ## Check brochure output, indexing, screenshots, and deployment without publishing
 	node web/product/check.mjs
 
+check-apple: ## Check the WitSelf iPhone and iPad app; with Xcode, build it and run its UI tests
+	bash scripts/test-check-apple.sh
+	bash scripts/check-apple.sh
+
 # check runs check-infra beside its Go phase through scripts/check-gate.py where
 # that script can supervise both sides: on Linux, with python3 on the path and
 # GNU make 4 or newer, CHECK_INFRA_SERIAL unset or empty, MAKE make's own, and
@@ -439,7 +443,7 @@ override CHECK_GO_STREAM = $(MAKE) check-localcell-stream
 # No job control: the Go test job stays in the shell's process group. With more than one worker, after INT, TERM or HUP the shell waits up to 5s for the job and drops the allocation only once it has ended, else keeps it.
 override CHECK_GO_RACE = exec bash -c 'coverage_dir=; cleanup() { if [[ -z $$coverage_dir ]]; then return 0; fi; if [[ -x $$coverage_dir/storealloc ]] && ! (trap "" INT TERM HUP; exec "$$coverage_dir/storealloc" drop -dir "$$coverage_dir"); then printf "store-allocation: cleanup kept %s\n" "$$coverage_dir" >&2; return 1; fi; rm -rf -- "$$coverage_dir"; return 0; }; ended() { local i=0; while [[ -n $$! ]] && kill -0 "$$!" 2>/dev/null; do if [[ $$i -ge 50 ]]; then return 1; fi; sleep 0.1; i=$$((i + 1)); done; return 0; }; release() { if [[ "$(STORE_TEST_WORKERS)" == 1 ]] || ended; then cleanup; return $$?; fi; printf "store-allocation: cleanup kept %s\n" "$$coverage_dir" >&2; return 1; }; reraise() { trap - "$$1"; kill -s "$$1" "$$$$"; exit 1; }; finish() { status=$$?; trap - EXIT; interruption=; trap "interruption=INT" INT; trap "interruption=TERM" TERM; trap "interruption=HUP" HUP; release || { if [[ $$status -eq 0 ]]; then status=1; fi; }; if [[ -n $$interruption ]]; then reraise "$$interruption"; fi; exit "$$status"; }; interrupted() { trap - EXIT; trap "" INT TERM HUP; release; reraise "$$1"; }; trap finish EXIT; trap "interrupted INT" INT; trap "interrupted TERM" TERM; trap "interrupted HUP" HUP; coverage_dir=$$(mktemp -d /tmp/witself-check-go.XXXXXX) || exit $$?; { trap - INT QUIT; go build -o "$$coverage_dir/storetest" ./internal/tools/storetest >/dev/null 2>&1 || { printf "%s\n" "store-runner: FAIL build failed" >&2; exit 1; }; go build -o "$$coverage_dir/storealloc" ./internal/tools/storealloc >/dev/null 2>&1 || { printf "%s\n" "store-allocation: FAIL build failed" >&2; exit 1; }; converter=$$(go tool -n test2json 2>/dev/null); if [[ $$? -ne 0 || $$converter != /* || ! -f $$converter || ! -x $$converter ]]; then printf "%s\n" "store-runner: FAIL test2json resolution failed" >&2; exit 1; fi; "$$coverage_dir/storealloc" create -dir "$$coverage_dir" -workers "$(STORE_TEST_WORKERS)" || exit $$?; allocation_args=; if [[ -f $$coverage_dir/allocation ]]; then allocation_args=" -allocation \"$$coverage_dir/allocation\""; fi; export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic -coverprofile="$$coverage_dir/coverage.out" -exec "\"$$coverage_dir/storetest\" -converter \"$$converter\" -workers \"$(STORE_TEST_WORKERS)\"$$allocation_args"; } <&0 & wait "$$!" || exit $$?; bash scripts/check-store-ledger.sh "$$coverage_dir/store-ledger.txt"'
 
-check: ## Run the full application gate set (see CLAUDE.md for brochure-only scope)
+check: ## Run the full application gate set (see CLAUDE.md for the brochure, docs and app lanes)
 	bash scripts/check-conflict-markers.sh
 	bash scripts/test-conflict-markers.sh
 	$(MAKE) check-static
@@ -503,6 +507,7 @@ check-infra: ## Gates for nested Pulumi plus the isolated Cloudflare Workers
 	bash scripts/test-roll-cell-gate.sh
 	bash scripts/test-roll-train.sh
 	bash scripts/test-release-ops.sh
+	bash scripts/test-nearest-application-run.sh
 	bash scripts/test-goreleaser-product-tags.sh
 	bash scripts/test-rehearse-store-migrations.sh
 	bash scripts/test-run-store-integration.sh

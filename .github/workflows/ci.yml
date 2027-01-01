@@ -21,6 +21,8 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
+      apple: ${{ steps.scope.outputs.apple }}
+      apple_only: ${{ steps.scope.outputs.apple_only }}
       application: ${{ steps.scope.outputs.application }}
       docs: ${{ steps.scope.outputs.docs }}
       docs_index: ${{ steps.scope.outputs.docs_index }}
@@ -83,12 +85,28 @@ jobs:
       - name: Validate documentation
         run: make check-docs
 
+  # The WitSelf app's own checks. These runners do not build the app: the local gate
+  # does, on a Mac, and Xcode Cloud builds and tests it again for every beta.
+  apple:
+    needs: changes
+    if: needs.changes.outputs.apple == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Validate the WitSelf app
+        run: make check-apple
+
   # Keep every required check reporting a real result in every lane. Application
   # and shared changes retain the full gates mirrored by the release workflow.
   go:
     name: go
     if: ${{ always() }}
-    needs: [changes, website, docs, go-rest, go-rest-localcell, go-store, go-capture-principals, go-standalone-restart, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, macos-arm64-native, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
+    needs: [changes, website, docs, apple, go-rest, go-rest-localcell, go-store, go-capture-principals, go-standalone-restart, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, macos-arm64-native, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -106,7 +124,7 @@ jobs:
 
   release-config:
     if: ${{ always() }}
-    needs: [changes, website, docs, release-config-full]
+    needs: [changes, website, docs, apple, release-config-full]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -122,7 +140,7 @@ jobs:
 
   homebrew-formula:
     if: ${{ always() }}
-    needs: [changes, website, docs, homebrew-formula-full]
+    needs: [changes, website, docs, apple, homebrew-formula-full]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -138,7 +156,7 @@ jobs:
 
   helm:
     if: ${{ always() }}
-    needs: [changes, website, docs, helm-full]
+    needs: [changes, website, docs, apple, helm-full]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -156,7 +174,7 @@ jobs:
   avatar-renderer-portability:
     name: avatar-renderer-portability (${{ matrix.check }})
     if: ${{ always() }}
-    needs: [changes, website, docs, avatar-renderer-portability-full]
+    needs: [changes, website, docs, apple, avatar-renderer-portability-full]
     strategy:
       fail-fast: false
       matrix:
@@ -1288,6 +1306,12 @@ jobs:
           go build ./...
           go test ./...
           golangci-lint run ./...
+
+      # release-tag.sh asks scripts/nearest-application-run.sh which run last proved the
+      # product's own code. Its test needs Node for the change classifier, which this job has.
+      - name: nearest application run offline contract checks
+        timeout-minutes: 10
+        run: bash scripts/test-nearest-application-run.sh
 
   postgres-backup-image:
     needs: changes

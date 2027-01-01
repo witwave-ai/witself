@@ -423,9 +423,25 @@ wait_pr_checks() {
   done
 }
 
+# Print the commit whose CI run proves $2 through the green run of the later commit $3, and
+# fail when there is none. A later commit's green run is not proof by itself: a brochure,
+# document or app change is green without the product's own checks having run (its run took a
+# lane). scripts/nearest-application-run.sh finds the nearest run of those checks at or below
+# $3; it counts only when it ran at $2 or at a commit that contains $2.
+covering_application_commit() {
+  local deadline=$1 oid=$2 head=$3 proof proven
+  proof=$(run_before "$deadline" "post-merge CI ($oid)" \
+    bash "$REPO_ROOT/scripts/nearest-application-run.sh" "$head" --repo "$REPOSITORY") || return 1
+  [[ "$proof" =~ ^nearest-application-run:\ PASS\ commit=([0-9a-f]{40})\ run=[0-9]+\ stepped_over=[0-9]+$ ]] || return 1
+  proven=${BASH_REMATCH[1]}
+  [ "$proven" = "$oid" ] || run_before "$deadline" "post-merge CI ($oid)" \
+    git merge-base --is-ancestor "$oid" "$proven" >/dev/null || return 1
+  printf '%s\n' "$proven"
+}
+
 wait_merge_ci() {
   local oid=$1 deadline=$((SECONDS + CI_TIMEOUT)) runs candidates head status conclusion waiting limit
-  local run_id attempt announced=''
+  local run_id attempt announced='' covering
   while :; do
     runs=$(poll_read "$deadline" "post-merge CI ($oid)" gh run list \
       --workflow ci.yml --branch main --event push --commit "$oid" \
@@ -487,8 +503,12 @@ wait_merge_ci() {
             case "$status/$conclusion" in
               completed/success)
                 [ "$SECONDS" -lt "$deadline" ] || die "post-merge CI ($oid) timed out"
-                log "Post-merge CI verified: $oid (own run cancelled; covered by $head)"
-                return
+                if covering=$(covering_application_commit "$deadline" "$oid" "$head"); then
+                  [ "$SECONDS" -lt "$deadline" ] || die "post-merge CI ($oid) timed out"
+                  log "Post-merge CI verified: $oid (own run cancelled; covered by $covering)"
+                  return
+                fi
+                waiting="Waiting for post-merge CI: $oid (own run cancelled; the run on $head does not prove the product's checks for it; waiting for a newer run)"
                 ;;
               queued/*|in_progress/*|waiting/*|pending/*|requested/*)
                 waiting="Waiting for post-merge CI: $oid (own run cancelled; waiting on $head)"
@@ -1007,7 +1027,9 @@ EOF
   trap on_exit EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  for tool in git gh jq yq kubectl curl; do command -v "$tool" >/dev/null || die "$tool is required"; done
+  # node: scripts/nearest-application-run.sh classifies a commit's change with it. Without it a roll
+  # commit whose own CI run was cancelled can never be proven, which would show only after the merge.
+  for tool in git gh jq yq kubectl curl node; do command -v "$tool" >/dev/null || die "$tool is required"; done
   if [ "$NO_SCHEMA_CHANGE" = false ]; then
     [ "${#evidence_dirs[@]}" -gt 0 ] || die "rollout gate required: provide --backup-evidence directories or attest --no-schema-change"
     # Resolve relative evidence paths before entering wave worktrees.
@@ -1025,6 +1047,11 @@ EOF
   RUN_DIR=$(cd "$RUN_DIR" && pwd -P)
   RUN_ID=${RUN_DIR##*/}
   gh auth status
+  # scripts/nearest-application-run.sh is told its repository by name. gh fills in these two
+  # placeholders as it does for the train's own questions: this checkout's repository, or the one
+  # GH_REPO names. (gh repo view does not follow GH_REPO.)
+  REPOSITORY=$(one_shot_read "repository name" gh api 'repos/{owner}/{repo}' --jq .full_name)
+  [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "GitHub did not name this checkout's repository"
   release=$(one_shot_read "published release (v$VERSION)" gh release view "v$VERSION" --json tagName,isDraft)
   printf '%s\n' "$release" | jq -e --arg tag "v$VERSION" \
     '.tagName == $tag and .isDraft == false' >/dev/null || die "published release v$VERSION does not exist"

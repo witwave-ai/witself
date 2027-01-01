@@ -12,8 +12,14 @@ The first allowlist contains non-hidden, direct-child Markdown files under
 `docs/research/local-cell/` and the exact path `docs/README.md`. Only ordinary
 non-executable file additions and modifications qualify. Deletions, renames,
 mode/type changes, symlinks, unknown paths, and mixed changes select the full
-application gate. Adding another prose area requires reviewing its consumers
-and changing the checked allowlist, which itself requires full validation.
+application gate. So does a name that a product release or a checkout on Windows
+or macOS cannot take, because the product's checks that refuse it do not run in
+this lane: a name with any character but ASCII letters, digits, `_`, `@`, `+`,
+`.` and `-`, a name that Windows reserves for a device (`aux.md`), or a path
+over 200 bytes. The check itself refuses two research documents whose names
+differ only in the case of their letters. Adding another prose area requires
+reviewing its consumers and changing the checked allowlist, which itself
+requires full validation.
 
 Research documents in `testCoupledDocs` in `scripts/docs-scope.mjs` receive
 both documentation and application validation. The list includes
