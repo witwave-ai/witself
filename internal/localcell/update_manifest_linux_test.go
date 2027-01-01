@@ -200,14 +200,8 @@ func prepareUpdateManifestFixture(t *testing.T, s updateStore, original Manifest
 	bindUpdatePlanFixture(t, &input.updatePreparation, input.plan, input.journal)
 	updateHoldCheck(t, f.store.publishUpdatePreparation(t.Context(), input))
 	f.prep, f.source = input.updatePreparation, input.plan.updateReferenceSource()
-	health := updateTxnFixture(16).progress.entries[15]
-	binding := update.Binding{
-		Intent: input.plan.IntentID, Installation: s.scope.InstallationID, Operation: f.prep.OperationID,
-		Generation: uint64(f.prep.Initial.Counter), CandidateData: f.prep.Data,
-		HealthLink: health.link.id, HealthRevision: health.link.revision, HealthProof: health.proof,
-	}
 	// The simulated selected target stays fixed when a test changes the supplied binding.
-	f.landing = updateLandingBinding{binding: binding, target: update.BindingCommitment(binding)}
+	f.landing = updateTestLandingBinding(input.plan, f.prep)
 	f.setUpDisk(t, s.scope.Root, input.OperationID)
 	f.ticket.InstallationID, f.ticket.Generation = s.scope.InstallationID, input.Initial.Counter
 	f.ticket.Lineage, f.ticket.OldData, f.ticket.NewData = input.Initial.Lineage, input.Initial.Data, input.Data
@@ -217,6 +211,16 @@ func prepareUpdateManifestFixture(t *testing.T, s updateStore, original Manifest
 	updateHoldCheck(t, os.WriteFile(s.cell.path(updateHoldHostFile), nil, 0o600))
 	f.takeHost(t)
 	return f
+}
+
+func updateTestLandingBinding(plan updatePlan, prep updatePreparation) updateLandingBinding {
+	health := updateTxnFixture(16).progress.entries[15]
+	binding := update.Binding{
+		Intent: plan.IntentID, Installation: prep.Initial.Scope.InstallationID, Operation: prep.OperationID,
+		Generation: uint64(prep.Initial.Counter), CandidateData: prep.Data,
+		HealthLink: health.link.id, HealthRevision: health.link.revision, HealthProof: health.proof,
+	}
+	return updateLandingBinding{binding: binding, target: update.BindingCommitment(binding)}
 }
 
 func (f *updateManifestFixture) writeTicket(t *testing.T) {

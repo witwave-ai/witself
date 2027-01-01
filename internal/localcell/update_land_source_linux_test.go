@@ -206,7 +206,8 @@ func testUpdateLandingDatabaseDamage(t *testing.T, stage string, damage updateLa
 	}
 	updateHoldCheck(t, err)
 	old, next = retained, f.source()
-	source := f.plan.updateReferenceSource()
+	source, prep := f.plan.updateReferenceSource(), f.preparation
+	landing := updateTestLandingBinding(f.plan, prep)
 	for _, publication := range []struct {
 		stage string
 		run   func() error
@@ -215,7 +216,7 @@ func testUpdateLandingDatabaseDamage(t *testing.T, stage string, damage updateLa
 			return f.store.publishUpdateManifest(t.Context(), ticket, proof, original, updateLandHooks{})
 		}},
 		{"before_reference", func() error {
-			return f.store.publishUpdateReference(t.Context(), ticket, proof, original, source, f.preparation, updateLandHooks{})
+			return f.store.publishUpdateReference(t.Context(), ticket, proof, original, source, prep, landing, updateLandHooks{})
 		}},
 	} {
 		if stage == publication.stage {
@@ -247,7 +248,7 @@ func testUpdateLandingDatabaseDamage(t *testing.T, stage string, damage updateLa
 	if proof == nil || !proof.oldDiffers {
 		t.Fatal("landing did not report the old database differed")
 	}
-	if got, err := f.store.readUpdateLandingNames(t.Context(), ticket, original, source, f.preparation); err != nil || got != updateNamesComplete {
+	if got, err := f.store.readUpdateLandingNames(t.Context(), ticket, original, source, prep, landing); err != nil || got != updateNamesComplete {
 		t.Fatalf("damaged old database stopped settlement: %v, %v", got, err)
 	}
 	dir, err := openUpdateLandDir(nil, next)
