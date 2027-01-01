@@ -18,7 +18,7 @@ struct DataHomeCard: View {
     var body: some View {
         let device = Self.device
         VStack(alignment: .leading, spacing: 0) {
-            CardTitle(title: "Where your data lives", unit: unit)
+            CardTitle(title: "Where this sample lives", unit: unit)
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12 * unit) {
                     CardIcon(symbol: device.symbol, unit: unit)

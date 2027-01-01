@@ -64,6 +64,9 @@ struct ContentView: View {
         case .usage:
             UsageScreen(model: model, period: $period)
                 .transition(.opacity)
+        case .hub:
+            HubScreen(model: model, show: show)
+                .transition(.opacity)
         case .avatar:
             AvatarScreen(model: model)
                 .transition(.opacity)

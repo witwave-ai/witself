@@ -43,15 +43,17 @@ private struct DotGrid: View {
     }
 }
 
-/// The soft light behind the dial: mint at the centre, a breath of cyan,
-/// gone before the edge.
+/// The soft light behind the dial: mint at the centre, or another colour, a
+/// breath of cyan, gone before the edge.
 struct DialGlow: View {
+    var color: Color = Theme.mint
+
     var body: some View {
         Rectangle()
             .fill(
                 EllipticalGradient(
                     stops: [
-                        .init(color: Theme.mint.opacity(0.20), location: 0),
+                        .init(color: color.opacity(0.20), location: 0),
                         .init(color: Theme.cyan.opacity(0.07), location: 0.58),
                         .init(color: Theme.cyan.opacity(0), location: 0.74),
                     ],

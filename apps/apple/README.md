@@ -1,6 +1,6 @@
 # WitSelf for iPhone and iPad
 
-One SwiftUI target supports iOS and iPadOS 18 or later. The app has four
+One SwiftUI target supports iOS and iPadOS 18 or later. The app has five
 screens under a floating tab bar:
 
 - **Now**: one agent at a time, its last 24 hours as a dial of seven rings
@@ -10,19 +10,31 @@ screens under a floating tab bar:
   how much of it is used, a row of bars for each of the seven kinds, the AI
   tools the entries came from. Each kind is on its own scale, and the kinds
   are never added together.
+- **Hub**: what the account runs on. A local hub runs on a computer of one's
+  own, a managed hub is run by Witself; the code and the documents of the
+  product call both a cell, the app never does. What the hub runs on stands in the
+  middle, with one arc around it for each of its parts and a spoke to every
+  agent; light runs along the spokes of those that are working. A tap on an
+  agent opens it on the Now screen. Below are the hub's health and what it
+  holds. A managed hub is shared with other accounts, so it shows only
+  whether it is well and this account's part. The sample has one hub of each
+  kind, and the menu that changes between them shows only where there is
+  more than one. It is read-only.
 - **Avatar**: the same agent's portrait as it is today and as it was. The
   ring around it is the avatar's life so far, one arc for each version, as
   long as the agent wore it. A finger on the ring goes back to that day, and
   the play button runs the life as a film in which only what changed draws
   itself. Below are the agent's own words about the version, what changed,
   the tool that drew it, and every version side by side. It is read-only.
-  `AppTab.hasAvatar` is the one switch that takes this screen out of the
-  app; the UI tests that look for it go out with it.
 - **Account**: where the data on screen lives, which in this build is the
   device itself, and the four agents with their tool and state; a tap on one
   opens it on the Now screen. Below them are the app's version and build
   number, and links to the privacy policy, the terms and the documentation,
   which open in the browser.
+
+`AppTab.hasHub` and `AppTab.hasAvatar` are the switches that take the Hub and
+the Avatar screen out of the app; the UI tests that look for a screen go out
+with it.
 
 Everything it shows is built-in sample data, marked "SAMPLE" next to each
 screen's title. It works offline and has no package, account, server or
@@ -40,25 +52,26 @@ Local Cell dependencies. The look is dark only.
    column, which on an iPad held upright is scaled up to fill the height.
    The smallest phone held sideways has 597. A screen fits itself to the
    height it is given: on the Now screen the dial takes the room the other
-   parts leave, as the portrait does on the Avatar screen, and on the Usage
-   screen the rows of the activity card give a little; the Account screen
-   has room to spare. It scrolls only where its parts do not fit at their
-   smallest: on a short screen or at a large text size. Check a larger text
-   size too, for example with `xcrun simctl ui booted content_size
+   parts leave, as the hub and the portrait do on their screens, and on the
+   Usage screen the rows of the activity card give a little; the Account
+   screen has room to spare. It scrolls only where its parts do not fit at
+   their smallest: on a short screen or at a large text size. Check a larger
+   text size too, for example with `xcrun simctl ui booted content_size
    extra-large`.
 3. Press **⌘U** on each simulator. The shared scheme runs `WitSelfUITests`.
    `testLaunchAndLayout()` checks foreground launch and, in portrait and
-   landscape, that the Now title, the four tabs, the titles of the other
-   three screens and the version are visible and inside the window. The
+   landscape, that the Now title, the five tabs, the titles of the other
+   four screens and the version are visible and inside the window. The
    release checks require that test by name; keep the class and the method
    name. The other tests check that every screen fits an upright screen
    whole and does not scroll there, choose another agent on each screen,
-   take the avatar back in time and play its film, start the app without the
-   Avatar screen, read the Account screen's rows and find its links without
-   following them, check that VoiceOver gets the dial as one element with
-   its seven counts, wait for a sample entry to arrive, compare the Usage
-   totals of each period with fixed numbers, on a Wednesday and, for a quiet
-   Sunday as yesterday, on a Monday, open the app on the Usage tab by launch
+   look at a hub of each kind, take the avatar back in time and play its
+   film, start the app without the Hub and without the Avatar screen, read
+   the Account screen's rows and find its links without following them,
+   check that VoiceOver gets the dial as one element with its seven counts,
+   wait for a sample entry to arrive, compare the Usage totals of each
+   period with fixed numbers, on a Wednesday and, for a quiet Sunday as
+   yesterday, on a Monday, open the app on the Usage tab by launch
    arguments, and start it with hours beyond the clock's 24, with numbers no
    clock has and with dates the calendar lacks. Every test starts the app at
    the standard text size, whatever the simulator is set to.
@@ -158,7 +171,7 @@ These launch arguments hold the screens steady for tests and screenshots:
 - `-WSDemoDate 2026-12-30` pins the day.
 - `-WSDemoStill 1` stops the sample entries, the counting seconds and the
   pulse.
-- `-WSDemoTab usage` opens on that tab: `now`, `usage`, `avatar` or
+- `-WSDemoTab usage` opens on that tab: `now`, `usage`, `hub`, `avatar` or
   `account`.
 - `-WSDemoAgent juno` opens on that agent: `atlas`, `juno`, `pike` or
   `wren`.
@@ -166,18 +179,21 @@ These launch arguments hold the screens steady for tests and screenshots:
   `31`.
 - `-WSDemoFilm 0.4` holds the Avatar screen's film at that share of its
   length, from 0 to 1.
+- `-WSDemoHub managed` opens the Hub screen on that kind of hub: `local` or
+  `managed`. `-WSDemoHub 0` leaves the screen out.
 - `-WSDemoAvatar 0` leaves the Avatar screen out.
 
 ## Source layout
 
-New Swift files go under `WitSelf/Sources/`. The project registers that folder
-once as a file-system-synchronized group, so a file added there joins the app
-target without a project edit: `Theme` (colours, type, the card surface),
-`Model` (the seven kinds, the periods, a calendar day, an avatar and its
-film, the app's version), `Sample` (agents, their days, usage and avatars,
-the plan, launch arguments), `Shell` (the tab bar and the measures the
-screens share), `Components` (pieces any screen can use) and one folder per
-screen: `Now`, `Usage`, `Avatar` and `Account`.
+New Swift files go under `WitSelf/Sources/`. The project registers that
+folder once as a file-system-synchronized group, so a file added there joins
+the app target without a project edit: `Theme` (colours, type, the card
+surface), `Model` (the seven kinds, the periods, a calendar day, an avatar
+and its film, the kinds of hub, the app's version), `Sample` (agents, their
+days, usage and avatars, the hubs, the plan, launch arguments), `Shell` (the
+tab bar and the measures the screens share), `Components` (pieces any screen
+can use) and one folder per screen: `Now`, `Usage`, `Hub`, `Avatar` and
+`Account`.
 
 ## Releases
 

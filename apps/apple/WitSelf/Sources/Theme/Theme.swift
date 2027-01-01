@@ -16,6 +16,8 @@ enum Theme {
     static let violetInk = Color(hex: 0xCDB6FF)
     static let cyan = Color(hex: 0x55CFDF)
     static let blue = Color(hex: 0x72A8FF)
+    /// What Witself runs, where mint is what runs at home.
+    static let sky = Color(hex: 0x9CC4FF)
     /// A tab that is not the selected one.
     static let tabIdle = Color(hex: 0x7F928B)
     /// The tint of the tab bar's glass.
