@@ -539,6 +539,43 @@ func TestAdmitProductionPairRows(t *testing.T) {
 	}
 }
 
+func TestProductionPairs(t *testing.T) {
+	first, second := pairFixture(), pairFixture()
+	second.Source = Set{ManifestDigest: strings.Repeat("d", 64), Channel: "stable", Sequence: 5, Tag: "v1.2.4"}
+	rows := []productionPairRow{productionRow(first), productionRow(second)}
+	for i := range rows {
+		rows[i].EligibleSourceSchemas = slices.Clone(rows[i].EligibleSourceSchemas)
+	}
+	first.Target = Set{Channel: "stable", Tag: "v1.2.5"}
+	second.Target = first.Target
+	t.Run("order", func(t *testing.T) {
+		if got := productionPairs(rows); !reflect.DeepEqual(got, []Pair{first, second}) {
+			t.Fatal("the shipped rows did not come out in order with their channel and tag")
+		}
+	})
+	t.Run("copies", func(t *testing.T) {
+		productionPairs(rows)[0].EligibleSourceSchemas[0].Core++
+		if rows[0].EligibleSourceSchemas[0] != first.EligibleSourceSchemas[0] {
+			t.Fatal("a change of the result reached the list")
+		}
+	})
+	t.Run("digest_in_target", func(t *testing.T) {
+		row := productionRow(pairFixture())
+		row.Target = Set{ManifestDigest: strings.Repeat("b", 64)}
+		if got := productionPairs([]productionPairRow{row}); got[0].Target != row.Target {
+			t.Fatal("a filled target was changed, so the release check cannot refuse it")
+		}
+	})
+	// A target with only a channel and a tag looks like a good row in the result.
+	t.Run("shipped_targets_empty", func(t *testing.T) {
+		for _, row := range production {
+			if row.Target != (Set{}) {
+				t.Fatalf("the row of %s fills its target, so it admits no update", row.Source.Tag)
+			}
+		}
+	})
+}
+
 func TestPairReasonTokens(t *testing.T) {
 	reasons := [...]struct {
 		reason Reason
@@ -744,6 +781,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"CommitProgress":         {progressEvidence, progressEvent},
 		"LandedProgress":         {progressEvidence, progressEvent},
 		"CopyProgress":           {progressEvidence, "internal/localcell/update_copy_port_linux.go"},
+		"ProductionPairs":        {"internal/localcell/update/pair.go", "tools/component-release/pairs.go"},
 	}
 	for _, name := range strings.Fields(`
 		MoveTicket DataMove ManifestTuple ReadMoveTicket DecideLanding

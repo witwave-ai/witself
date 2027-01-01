@@ -23,20 +23,22 @@ usage: scripts/release-tag.sh VERSION [options]
   --repo OWNER/NAME        GitHub repository (default witwave-ai/witself)
   --ci-timeout-min N       Wait for ci.yml on the commit (90)
   --release-timeout-min N  Wait for release.yml on the tag (120)
+  --pair-evidence DIR      Older sets and receipts for scripts/check-release-pairs.sh
   --execute                Tag and push; without it, print the plan only
 USAGE
 }
 
-VERSION='' COMMIT='' REPO=witwave-ai/witself CI_TIMEOUT=90 RELEASE_TIMEOUT=120 EXECUTE=false
+VERSION='' COMMIT='' PAIR_EVIDENCE='' REPO=witwave-ai/witself CI_TIMEOUT=90 RELEASE_TIMEOUT=120 EXECUTE=false
 RELEASE_DISCOVERY_POLLS=12 RELEASE_DISCOVERY_SLEEP=30
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --help) usage; exit 0 ;;
-    --commit|--repo|--ci-timeout-min|--release-timeout-min)
+    --commit|--repo|--ci-timeout-min|--release-timeout-min|--pair-evidence)
       [ "$#" -ge 2 ] && [ -n "$2" ] || ro_usage_error "missing value for $1"
       case "$1" in
         --commit) COMMIT=$2 ;; --repo) REPO=$2 ;;
         --ci-timeout-min) CI_TIMEOUT=$2 ;; --release-timeout-min) RELEASE_TIMEOUT=$2 ;;
+        --pair-evidence) PAIR_EVIDENCE=$2 ;;
       esac
       shift 2 ;;
     --execute) EXECUTE=true; shift ;;
@@ -65,7 +67,7 @@ highest_local_tag() {
 if [ "$EXECUTE" = false ]; then
   highest=$(highest_local_tag) || ro_die 'cannot read local tags'
   printf '%s: highest local valid tag: %s\n' "$RO_NAME" "${highest:+v}${highest:-none}"
-  printf '%s: plan: fetch main and tags; resolve v%s or %s; wait for exact-commit CI; require the nearest application CI run; create and push an annotated tag if absent; verify its push release and published assets in %s\n' \
+  printf '%s: plan: fetch main and tags; resolve v%s or %s; wait for exact-commit CI; require the nearest application CI run; check its update pairs; create and push an annotated tag if absent; verify its push release and published assets in %s\n' \
     "$RO_NAME" "$VERSION" "${COMMIT:-origin/main}" "$REPO"
   printf '%s: DRY-RUN (no action taken; add --execute)\n' "$RO_NAME"
   exit 0
@@ -175,6 +177,9 @@ else
     || ro_die 'cannot read the nearest application run'
   printf '%s: product checks proven at %s by CI run %s; %s commits above it change no product file\n' \
     "$RO_NAME" "${BASH_REMATCH[1]:0:8}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+  # Once the tag and a signed set are public, nobody can take an update pair back.
+  "$BASH" "$ROOT/scripts/check-release-pairs.sh" "$VERSION" --commit "$SHA" ${PAIR_EVIDENCE:+--evidence "$PAIR_EVIDENCE"} \
+    || ro_die 'the update pairs of this commit are not proved; give --pair-evidence or take the rows out of internal/localcell/update/pair.go; no tag was made'
   git -C "$ROOT" tag -a "v$VERSION" -m "v$VERSION" "$SHA" 2>/dev/null || ro_die 'cannot create annotated release tag'
   git -C "$ROOT" push origin "refs/tags/v$VERSION" 2>/dev/null || ro_die 'cannot push release tag'
   printf '%s: TAGGED v%s at %s\n' "$RO_NAME" "$VERSION" "${SHA:0:8}"

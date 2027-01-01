@@ -248,6 +248,14 @@ cp "$SOURCE_ROOT/scripts/lib/release-ops.sh" "$REPO/scripts/lib/"
 for script in "$SOURCE_ROOT"/scripts/release-*.sh; do cp "$script" "$REPO/scripts/"; done
 # release-tag.sh asks this for the run that last proved the product's own code.
 cp "$SOURCE_ROOT/scripts/nearest-application-run.sh" "$REPO/scripts/"
+# It also asks check-release-pairs.sh, which has a self-test of its own (the last line of this file).
+cat > "$REPO/scripts/check-release-pairs.sh" <<'PAIRS'
+#!/usr/bin/env bash
+line=check-release-pairs
+for arg in "$@"; do line="$line <$arg>"; done
+printf '%s\n' "$line" >> "$RO_TEST_OUT/calls"
+[ "$RO_TEST_SCENARIO" != pairs-fail ]
+PAIRS
 printf 'fixture\n' > "$REPO/infra/cloudflare/control-plane/package.json"
 printf 'select 1;\n' > "$REPO/internal/store/migrations/0001_a.sql"
 "$REAL_GIT" -C "$REPO" init -q
@@ -1226,6 +1234,10 @@ contains "$OUT/stdout" "release-tag: product checks proven at ${TAG_COMMIT:0:8} 
 proof_line=$(grep -n -F 'gh <run> <view> <61>' "$OUT/calls" | head -n 1 | cut -d: -f1)
 tag_line=$(grep -n -F '<tag> <-a>' "$OUT/calls" | head -n 1 | cut -d: -f1)
 [ "$proof_line" -lt "$tag_line" ] || fail 'T5 the tag was made before the product checks were proven'
+# The update pairs of the commit are asked about without any option, and before the tag is made.
+grep -Fxq "check-release-pairs <1.2.4> <--commit> <$TAG_COMMIT>" "$OUT/calls" || fail 'T5 the update pairs were not asked about'
+pairs_line=$(grep -n '^check-release-pairs ' "$OUT/calls" | head -n 1 | cut -d: -f1)
+[ "$pairs_line" -lt "$tag_line" ] || fail 'T5 the tag was made before the update pairs were asked about'
 secret_audit
 pass T5
 "$REAL_GIT" -C "$REPO" tag -d v1.2.4 >/dev/null
@@ -1239,6 +1251,18 @@ for scenario in ci-failure ci-cancelled ci-pending; do
   [ "$scenario" != ci-cancelled ] || contains "$OUT/stdout" 'gh run rerun 61 --repo witwave-ai/witself'
   if [ "$scenario" = ci-pending ]; then [ "$(cat "$OUT/ci_lists")" -le 4 ] || fail 'T6 unbounded CI'; fi
 done
+CASE='T6 update pairs not proved'
+reset_case pairs-fail
+run "$TAG" 1.2.4 --commit "$TAG_COMMIT" --execute
+absent "$OUT/calls" '<tag> <-a>'; absent "$OUT/calls" '<push> <origin>'
+expect_rc 1
+last_line 'release-tag: FAIL the update pairs of this commit are not proved; give --pair-evidence or take the rows out of internal/localcell/update/pair.go; no tag was made'
+CASE='T6 pair evidence'
+reset_case
+run "$TAG" 1.2.4 --commit "$TAG_COMMIT" --pair-evidence "$TEST_ROOT/pair evidence" --execute
+expect_rc 0
+grep -Fxq "check-release-pairs <1.2.4> <--commit> <$TAG_COMMIT> <--evidence> <$TEST_ROOT/pair evidence>" "$OUT/calls" || fail 'T6 the pair evidence was not handed on'
+"$REAL_GIT" -C "$REPO" tag -d v1.2.4 >/dev/null
 CASE='T6 highest tag'
 reset_case
 "$REAL_GIT" -C "$REPO" tag v2.0.0 "$TAG_COMMIT"
@@ -1361,6 +1385,7 @@ expect_rc 0
 absent "$OUT/calls" '<tag> <-a>'; absent "$OUT/calls" '<push>'
 contains "$OUT/stdout" "v1.2.4 at ${TAG_COMMIT:0:8}"
 contains "$OUT/stdout" 'not re-tagging'
+absent "$OUT/calls" 'check-release-pairs'
 absent "$OUT/calls" '<--workflow> <ci.yml>'
 pass T6
 
@@ -1794,10 +1819,12 @@ for row in '0.0.9 0.0.10' '1.0.0 0.9.99' '1.2.3 1.2.3' '0.0.0 0.0.1' '2.0.0 10.0
 done
 pass T17
 )
-for script in "$SOURCE_ROOT/scripts/lib/release-ops.sh" "$SOURCE_ROOT"/scripts/release-*.sh; do
+for script in "$SOURCE_ROOT/scripts/lib/release-ops.sh" "$SOURCE_ROOT"/scripts/release-*.sh "$SOURCE_ROOT/scripts/check-release-pairs.sh"; do
   if grep -nE 'declare -A|mapfile|readarray|,,\}|\^\^\}|wait -n|&>>|coproc' "$script" > "$OUT/static"; then fail 'T16 Bash compatibility'; fi
   if grep -nE '/Users/|\$HOME|~/\.witself|acc_[a-z0-9]|sec_[a-z0-9]|k8s\.civo\.com|[0-9a-f]{32}|\.gitops/cells' "$script" > "$OUT/static"; then fail 'T19 operator values'; fi
   if tail -n +2 "$script" | grep -nE '(^|[^A-Za-z0-9_])/(usr/)?(local/)?s?bin/' > "$OUT/static"; then fail 'T20 absolute binaries'; fi
 done
 pass 'T16 T19 T20'
+# The stand-ins on PATH are for the cases above; this self-test brings its own.
+PATH=$ORIGINAL_PATH bash "$SOURCE_ROOT/scripts/test-check-release-pairs.sh"
 printf 'release ops test: PASS all 125A1, 125A2 and 125B contracts\n'

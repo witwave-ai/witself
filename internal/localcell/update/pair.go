@@ -98,7 +98,27 @@ type productionPairRow struct {
 	Channel, Tag string
 }
 
+// A row names one target tag: the release check refuses every later release, a
+// security release too, until the rows name its own tag with new evidence or are
+// taken out, which costs nothing because a stale row admits no update.
 var production []productionPairRow
+
+// ProductionPairs returns copies of the shipped rows for the release check.
+// Target holds what the row holds: a channel and a tag. No update may ask it.
+func ProductionPairs() []Pair { return productionPairs(production) }
+
+func productionPairs(rows []productionPairRow) []Pair {
+	var pairs []Pair
+	for _, row := range rows {
+		pair := row.Pair
+		pair.EligibleSourceSchemas = slices.Clone(pair.EligibleSourceSchemas)
+		if pair.Target == (Set{}) {
+			pair.Target = Set{Channel: row.Channel, Tag: row.Tag}
+		}
+		pairs = append(pairs, pair)
+	}
+	return pairs
+}
 
 // AdmitProductionPair applies the shipped allowlist and returns the selected
 // source schemas for the plan. It ignores the caller's installed sync version.
