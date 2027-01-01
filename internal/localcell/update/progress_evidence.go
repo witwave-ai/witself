@@ -125,6 +125,13 @@ func DecodeProgressEvidence(number int, kind string, body []byte) (ProgressEvide
 	return ProgressEvidence{}, body == nil
 }
 
+// MigratedProgress returns the canonical proof body for a measured migration.
+func MigratedProgress(postmaster, migrator string, measured []byte) (kind string, body []byte, err error) {
+	return encodeProgressEvidence(12, migrationProgressEvidence{
+		Version: 1, Postmaster: postmaster, Migrator: migrator, Measured: measured,
+	})
+}
+
 // CommitProgress returns the canonical proof body for a verified commit.
 func CommitProgress(revision uint64, binding, receipt string) (kind string, body []byte, err error) {
 	return encodeProgressEvidence(17, commitProgressEvidence{

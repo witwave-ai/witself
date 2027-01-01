@@ -155,12 +155,12 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["ValidSet"] = true
 	// Only the target server and the private update packages know migration execution.
 	for _, name := range []string{"BuildMigrationOrder", "MeasureMigration", "ReceiveMigrationAnswer",
-		"RunCandidateMigration", "SendMigrationGrant", "ServerProgramOrderReader",
+		"RunCandidateMigration", "SendMigrationGrant", "ServerProgramOrderReader", "MigrationFirstAttemptDeparted",
 		"sendUpdateMigrationGrant", "waitUpdateNaturalExit", "observeUpdateMigrationExit"} {
 		helpers[name] = true
 	}
 	helpers["BindingCommitment"] = true
-	for _, name := range []string{"ProgressEvidence", "ProgressEvidenceKind", "DecodeProgressEvidence", "CommitProgress", "LandedProgress"} {
+	for _, name := range []string{"ProgressEvidence", "ProgressEvidenceKind", "DecodeProgressEvidence", "CommitProgress", "LandedProgress", "MigratedProgress"} {
 		helpers[name] = true
 	}
 	for _, name := range []string{"HostMember", "EntryIdentity", "EntryText", "CustodyIdentifier", "ValidHealth"} {
@@ -981,6 +981,33 @@ func updateMigrationEndViolations(sources map[string]*ast.File) []string {
 		exit + ":updateExitResult": {"migrationGone": 1},
 		exit + ":(updateStore).observeUpdateMigrationExit": {"restrictedGone": 0, "allGone": 0},
 		exit + ":(updateStore).proveUpdateExitStage":       {"restrictedGone": 0, "allGone": 0},
+	}
+	if sources[updateMigrationAttemptFile] != nil {
+		pins[updateMigrationAttemptFile+":(updateStore).runUpdateMigration"] = map[string]string{
+			"departure_source": `attempt, departed, err := s.proveUpdateMigrationDeparture(ctx, input)
+			if err != nil {
+				return updateMigrationProofLogin{}, err
+			}`,
+			"measured_departure": "update.MeasureMigration(input.pair, attempt.order, attempt.answer, departed)",
+			"login_expiry":       "expires := time.Now().UTC().Add(updateMigrationProofLoginLifetime).Truncate(time.Microsecond)",
+			"login_outcome": `password, err := s.createUpdateProofRole(loginCtx, input.start, attempt.postmaster, input.incarnation, expires)
+			cancelLogin()
+			if err != nil {
+				return updateMigrationProofLogin{}, err
+			}`,
+			"measured_body":   "kind, body, err := update.MigratedProgress(attempt.postmaster.Attempt, attempt.migrator.Attempt, measured)",
+			"published_body":  `s.appendUpdateProgress(ctx, event, string(line)+"\n", kind, body, updateFenceAcknowledgment{})`,
+			"retained_expiry": "return updateMigrationProofLogin{password: password, expires: expires}, nil",
+		}
+		pins[updateMigrationAttemptFile+":updateMigrationProofLoginLifetime"] = map[string]string{
+			"login_lifetime": "updateMigrationProofLoginLifetime = 10 * time.Minute",
+		}
+		pins[updateMigrationDepartureSite] = map[string]string{
+			"retained_line":  "defer attempt.line.closeUpdateMigrationLine()",
+			"retained_pidfd": "defer func() { _ = attempt.migrator.Handle.Close() }()",
+		}
+		uses[updateMigrationAttemptFile+":(updateStore).runUpdateMigration"] = map[string]int{"departed": 2}
+		uses[updateMigrationAttemptFile+":(updateStore).proveUpdateMigrationDeparture"] = map[string]int{"migrationGone": 1}
 	}
 	var violations []string
 	for name, file := range sources {
@@ -1863,6 +1890,69 @@ func TestUpdateMigrationAttemptFoundationContract(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
 					t.Fatalf("line ending %q reported %v, want %v", ending, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateMigrationJoinFoundationContract(t *testing.T) {
+	const join = updateMigrationAttemptFile + ":(updateStore).runUpdateMigration"
+	const shipped = "shipped.go"
+	all := admissionReadSources(t)
+	sources := referencesEnding(map[string]string{
+		updateMigrationAttemptFile: all[updateMigrationAttemptFile],
+		"update_exit_linux.go":     all["update_exit_linux.go"],
+		"update_attempts_linux.go": all["update_attempts_linux.go"],
+		"update_process_linux.go":  all["update_process_linux.go"],
+		"update_prole_linux.go":    all["update_prole_linux.go"],
+		"update_fence.go":          all["update_fence.go"],
+		shipped:                    "package localcell\n",
+	}, "\n")
+	for _, row := range []struct {
+		name, file, before, after string
+		want                      []string
+	}{
+		{"literal_departure", updateMigrationAttemptFile, "attempt.answer, departed)", "attempt.answer, 1)",
+			[]string{join + ": measured_departure", join + ": unexpected departed use count"}},
+		{"ignored_login_error", updateMigrationAttemptFile, "cancelLogin()\n\tif err != nil {", "cancelLogin()\n\tif err != nil && false {",
+			[]string{join + ": login_outcome"}},
+		{"wrong_login_expiry_operand", updateMigrationAttemptFile, "attempt.postmaster, input.incarnation, expires)", "attempt.postmaster, input.incarnation, time.Now())",
+			[]string{join + ": login_outcome"}},
+		{"untruncated_login_expiry", updateMigrationAttemptFile, ".Add(updateMigrationProofLoginLifetime).Truncate(time.Microsecond)", ".Add(updateMigrationProofLoginLifetime)",
+			[]string{join + ": login_expiry"}},
+		{"wrong_login_lifetime", updateMigrationAttemptFile, "10 * time.Minute", "9 * time.Minute",
+			[]string{updateMigrationAttemptFile + ":updateMigrationProofLoginLifetime: login_lifetime"}},
+		{"different_retained_expiry", updateMigrationAttemptFile, "password: password, expires: expires", "password: password, expires: expires.Add(time.Minute)",
+			[]string{join + ": retained_expiry"}},
+		{"fixed_measured_bytes", updateMigrationAttemptFile, "attempt.migrator.Attempt, measured)", `attempt.migrator.Attempt, []byte("fixed historical evidence"))`,
+			[]string{join + ": measured_body"}},
+		{"different_published_body", updateMigrationAttemptFile, "kind, body, updateFenceAcknowledgment{})", "kind, append(body, '\\n'), updateFenceAcknowledgment{})",
+			[]string{join + ": published_body"}},
+		{"early_line_close", updateMigrationAttemptFile, "defer attempt.line.closeUpdateMigrationLine()", "attempt.line.closeUpdateMigrationLine()",
+			[]string{updateMigrationDepartureSite + ": retained_line"}},
+		{"early_pidfd_close", updateMigrationAttemptFile, "defer func() { _ = attempt.migrator.Handle.Close() }()", "_ = attempt.migrator.Handle.Close()",
+			[]string{updateMigrationDepartureSite + ": retained_pidfd"}},
+		{"shipped_join", shipped, "", "func shipped(s updateStore) { _ = s.runUpdateMigration }\n",
+			[]string{shipped + ": shipped references update helper runUpdateMigration", shipped + ": shipped selects update helper runUpdateMigration"}},
+		{"shipped_departure", shipped, "", "var saved = (updateStore).proveUpdateMigrationDeparture\n",
+			[]string{shipped + ": package initializer references update helper proveUpdateMigrationDeparture", shipped + ": package initializer selects update helper proveUpdateMigrationDeparture"}},
+		{"shipped_sessions", shipped, "", "func shipped(s updateStore) { _ = s.waitUpdateMigrationSessions }\n",
+			[]string{shipped + ": shipped references update helper waitUpdateMigrationSessions", shipped + ": shipped selects update helper waitUpdateMigrationSessions"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			mutant := maps.Clone(sources)
+			if row.before == "" {
+				mutant[row.file] += row.after
+			} else {
+				if strings.Count(mutant[row.file], row.before) != 1 {
+					t.Fatal("migration join mutation anchor must match once")
+				}
+				mutant[row.file] = strings.Replace(mutant[row.file], row.before, row.after, 1)
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(mutant, ending)); !slices.Equal(got, row.want) {
+					t.Fatalf("line ending %q reported %v, want %v", ending, got, row.want)
 				}
 			}
 		})
@@ -2948,6 +3038,7 @@ var updateAttemptObservationEffects = slices.Concat(updateProgressWriteEffects, 
 	"beginUpdatePermit", "writeUpdatePermit", "reapUpdatePermit", "launchUpdateProcess",
 	"sendUpdateProofGrant", "SendGrant", "sendUpdateMigrationGrant", "SendMigrationGrant", "waitUpdateNaturalExit",
 	"runUpdateMigrationAttempt", "buildUpdateMigrationOrder", "receiveUpdateMigrationAnswer", "takeUpdateMigrationTurn",
+	"runUpdateMigration", "proveUpdateMigrationDeparture", "waitUpdateMigrationSessions", "pollUpdateMigrationSessions",
 	"observeUpdateMigrationExit", "migrationGone", "connectUpdatePG", "dialUpdatePG", "withUpdatePGSession",
 	"readUpdateFinalSQL", "observeUpdateSQL", "useUpdateSQL", "publishUpdateSQL",
 })

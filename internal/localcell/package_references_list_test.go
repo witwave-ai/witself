@@ -186,6 +186,7 @@ updatePermitNextNumber (updateStore).readUpdateFinalSQL updateSQLPrincipals
 (updatePGDeparture).readUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld
 (updateLaunchedProcess).sendUpdateMigrationGrant (updateLaunchedProcess).waitUpdateNaturalExit (updateStore).observeUpdateMigrationExit
 (updateStore).runUpdateMigrationAttempt (updateStore).checkHeldUpdateProgress (*UpdateHold).takeUpdateMigrationTurn buildUpdateMigrationOrder (updateMigrationLine).receiveUpdateMigrationAnswer (updateMigrationLine).closeUpdateMigrationLine
+(updateStore).runUpdateMigration (updateStore).proveUpdateMigrationDeparture (updateStore).waitUpdateMigrationSessions (updateStore).createUpdateProofRole (updateStore).withUpdateProofAdmin
 (updateStore).checkUpdateMigrationStart
 compareUpdateMigrationExitLaunches updateMigrationExitExpectations validUpdateExitProofMode updateMigrationExitObservation updateProcessCompletion updateExitMigration updateExitObserve
 updateTxnScan updateTxnSelect updateProcessHolds validUpdatePermitAttempt updatePGPermitRole isUpdatePGPermitRole
@@ -204,6 +205,7 @@ openUpdateCapacityEntry publishUpdateReserveRecord publishUpdatePrivateRecord
 github.com/witwave-ai/witself/internal/localcell/update.ValidSet github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier github.com/witwave-ai/witself/internal/localcell/update.ReserveAllocation
 github.com/witwave-ai/witself/internal/localcell/update.NextUpdateStep
 github.com/witwave-ai/witself/internal/localcell/update.DecodeProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidence github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidenceKind
+github.com/witwave-ai/witself/internal/localcell/update.MeasureMigration github.com/witwave-ai/witself/internal/localcell/update.MigratedProgress github.com/witwave-ai/witself/internal/localcell/update.MigrationFirstAttemptDeparted
 github.com/witwave-ai/witself/internal/localcell/update.CommitProgress github.com/witwave-ai/witself/internal/localcell/update.LandedProgress github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket
 github.com/witwave-ai/witself/internal/store.VerifySyncPrincipalCatalog
 installerOwnerCatalogSQL installerMigratorCatalogSQL installerStartupGrantsSQL installerStartupAccessGrantSQL
@@ -1150,7 +1152,9 @@ update_progress.go
 	validateUpdateProgressProof github.com/witwave-ai/witself/internal/localcell/update.DecodeProgressEvidence
 update_prole_linux.go
 	import context crypto/rand encoding/base64 github.com/jackc/pgx/v5/pgconn github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath strconv time
-	(updateStore).removeUpdateProofRole updateProcessHolds
+	(updateStore).createUpdateProofRole (updateStore).withUpdateProofAdmin
+	(updateStore).removeUpdateProofRole (updateStore).withUpdateProofAdmin updateProcessHolds
+	(updateStore).waitUpdateMigrationSessions (updateStore).withUpdateProofAdmin
 	(updateStore).withUpdateProofAdmin isUpdatePGPermitRole openUpdatePGDir readUpdatePermit updatePGClientConfig updatePGPermitRole x2 updateProcessHolds x2
 update_manifest_linux.go
 	import bytes context encoding/json encoding/json/v2 errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path/filepath
@@ -1187,7 +1191,9 @@ update_health_linux.go
 	buildUpdateHealth github.com/witwave-ai/witself/internal/localcell/update/probe.NewLink
 	updateHealthRole github.com/witwave-ai/witself/internal/localcell/update/probe.Grant github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink
 update_migrate_linux.go
-	import context errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update math os path/filepath reflect slices time
+	import context encoding/json errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update math os path/filepath reflect slices time
+	(updateStore).runUpdateMigration (updateStore).appendUpdateProgress (updateStore).createUpdateProofRole (updateStore).proveUpdateMigrationDeparture (updateStore).updateEventHeld x4 github.com/witwave-ai/witself/internal/localcell/update.MeasureMigration github.com/witwave-ai/witself/internal/localcell/update.MigratedProgress
+	(updateStore).proveUpdateMigrationDeparture (updateLaunchedProcess).waitUpdateNaturalExit (updateMigrationLine).closeUpdateMigrationLine (updateStore).observeUpdateMigrationExit (updateStore).readUpdateAttempts (updateStore).runUpdateMigrationAttempt (updateStore).updateEventHeld x4 (updateStore).waitUpdateMigrationSessions github.com/witwave-ai/witself/internal/localcell/update.MigrationFirstAttemptDeparted updateOperation
 	(updateStore).checkHeldUpdateProgress (*Cell).observeUpdateProgress (updateStore).readUpdateEventStart (updateStore).updateEventHeld x2 (updateStore).withUpdateOperation updateTxnScan
 	(updateStore).checkUpdateMigrationStart updatePGClientConfig updateProcessHolds
 	(updateStore).runUpdateMigrationAttempt (*UpdateHold).takeUpdateMigrationTurn (updateMigrationLine).closeUpdateMigrationLine (updateMigrationLine).receiveUpdateMigrationAnswer (updateLaunchedProcess).sendUpdateMigrationGrant (updateStore).checkHeldUpdateProgress (updateStore).checkUpdateMigrationStart (updateStore).readUpdateAttempts (updateStore).updateEventHeld x2 (updateStore).updatePrivatePGOrigin buildUpdateMigrationOrder openUpdatePGDir updateOperation updatePGPermitRole updateProcessHolds x3

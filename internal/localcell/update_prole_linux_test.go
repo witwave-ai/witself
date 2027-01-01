@@ -8,9 +8,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -58,6 +60,231 @@ func TestUpdateProofRoleSQLText(t *testing.T) {
 	}
 	if len(updateProofGrants) != 4 {
 		t.Fatal("proof role has an unexpected grant statement")
+	}
+}
+
+func TestUpdateMigrationSessionInquiry(t *testing.T) {
+	empty := &pgconn.Result{Rows: [][][]byte{{[]byte("t")}}}
+	busy := &pgconn.Result{Rows: [][][]byte{{[]byte("f")}}}
+	for _, row := range []struct {
+		name   string
+		first  *pgconn.Result
+		lostAt int
+		cancel bool
+		time   time.Duration
+		calls  []time.Duration
+		checks int
+		ok     bool
+	}{
+		{name: "immediately_clear", first: empty, calls: []time.Duration{0}, checks: 2, ok: true},
+		{name: "busy_then_clear", first: busy, calls: []time.Duration{0, 25 * time.Millisecond}, checks: 4, ok: true},
+		{name: "busy_past_bound", first: busy, time: 10 * time.Millisecond, calls: []time.Duration{0}, checks: 2},
+		{name: "denied", first: &pgconn.Result{Err: &pgconn.PgError{Code: "42501"}}, calls: []time.Duration{0}, checks: 2},
+		{name: "failed_clear", first: &pgconn.Result{Rows: empty.Rows, Err: errors.New("fixture read failed")}, calls: []time.Duration{0}, checks: 2},
+		{name: "missing", first: &pgconn.Result{}, calls: []time.Duration{0}, checks: 2},
+		{name: "extra_rows", first: &pgconn.Result{Rows: append(slices.Clone(empty.Rows), empty.Rows[0])}, calls: []time.Duration{0}, checks: 2},
+		{name: "extra_columns", first: &pgconn.Result{Rows: [][][]byte{{[]byte("t"), []byte("t")}}}, calls: []time.Duration{0}, checks: 2},
+		{name: "null", first: &pgconn.Result{Rows: [][][]byte{{nil}}}, calls: []time.Duration{0}, checks: 2},
+		{name: "malformed", first: &pgconn.Result{Rows: [][][]byte{{[]byte("true")}}}, calls: []time.Duration{0}, checks: 2},
+		{name: "lost_before_query", first: empty, lostAt: 1, checks: 1},
+		{name: "lost_after_answer", first: empty, lostAt: 2, calls: []time.Duration{0}, checks: 2},
+		{name: "lost_between_questions", first: busy, lostAt: 3, calls: []time.Duration{0}, checks: 3},
+		{name: "cancelled_during_query", first: empty, cancel: true, calls: []time.Duration{0}, checks: 2},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				bound := row.time
+				if bound == 0 {
+					bound = time.Second
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), bound)
+				defer cancel()
+				start := time.Now()
+				var calls []time.Duration
+				var checks int
+				err := pollUpdateMigrationSessions(ctx, func() bool {
+					checks++
+					return checks != row.lostAt
+				}, func(query context.Context) *pgconn.Result {
+					if query != ctx || checks != 2*len(calls)+1 {
+						t.Fatal("inquiry missed its work context or immediately preceding live check")
+					}
+					calls = append(calls, time.Since(start))
+					if row.cancel {
+						cancel()
+					}
+					if len(calls) == 1 {
+						return row.first
+					}
+					return empty
+				})
+				if (err == nil) != row.ok || err != nil && err != errUpdateProofRole {
+					t.Fatal("session inquiry returned the wrong proof state")
+				}
+				if !slices.Equal(calls, row.calls) || checks != row.checks {
+					t.Fatalf("inquiry times %v and live checks %d, want %v and %d", calls, checks, row.calls, row.checks)
+				}
+				if row.time > 0 && time.Since(start) != row.time {
+					t.Fatal("busy inquiry did not stop at its work bound")
+				}
+			})
+		})
+	}
+}
+
+func TestUpdateMigrationSessionInquiryScope(t *testing.T) {
+	const scope = `SELECT NOT EXISTS (
+ SELECT FROM pg_catalog.pg_stat_activity WHERE pid<>pg_catalog.pg_backend_pid()
+ AND (datid IS NOT NULL OR usesysid IS NOT NULL OR backend_type IN ('client backend','walsender')))`
+	if updateMigrationSessionsClear != scope {
+		t.Fatal("migration inquiry changed its all-client session scope")
+	}
+}
+
+func TestUpdateMigrationSessionsNative(t *testing.T) {
+	f := newUpdatePGNativeFixture(t, []updatePGRole{updatePGBootstrap, updatePGMigrator})
+	const migratorPassword = "fixture-migrator-session-password"
+	bootstrap := updateSQLNativeBootstrap(f.ctx, t, f.start, f.process, f.socketDir)
+	updateSQLNativeExec(f.ctx, t, bootstrap, "CREATE ROLE witself_sync_migrator LOGIN PASSWORD '"+migratorPassword+"'")
+	closeUpdateSQLNativeBootstrap(f.ctx, t, bootstrap)
+	work := WithUpdateOperation(f.ctx, f.ctx)
+	t.Run("clear", func(t *testing.T) {
+		if err := f.store.waitUpdateMigrationSessions(work, f.start, f.process, f.inc); err != nil {
+			t.Fatal("bootstrap session counted itself")
+		}
+	})
+	for _, row := range []struct {
+		name, login, password string
+		release               bool
+	}{
+		{"idle_migrator_retained", "witself_sync_migrator", migratorPassword, false},
+		{"idle_migrator_released", "witself_sync_migrator", migratorPassword, true},
+		{"idle_other_login_retained", "localcell", f.start.password, false},
+		{"idle_other_login_released", "localcell", f.start.password, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			other, err := connectUpdateRoleNative(f.ctx, f.socketDir, f.process, row.login, row.password)
+			if err != nil {
+				t.Fatal("could not open the other idle client session")
+			}
+			defer func() { _ = other.Close(f.ctx) }()
+			if !row.release {
+				ctx, cancel := context.WithTimeout(work, 250*time.Millisecond)
+				defer cancel()
+				if err := f.store.waitUpdateMigrationSessions(ctx, f.start, f.process, f.inc); err == nil || ctx.Err() != context.DeadlineExceeded {
+					t.Fatal("an idle client must block proof until the inquiry bound")
+				}
+				closeUpdateSQLNativeBootstrap(f.ctx, t, other)
+				return
+			}
+			ctx, cancel := context.WithTimeout(work, 5*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- f.store.waitUpdateMigrationSessions(ctx, f.start, f.process, f.inc) }()
+			select {
+			case <-done:
+				t.Fatal("inquiry ended while the idle client was still connected")
+			case <-time.After(250 * time.Millisecond):
+			}
+			closeUpdateSQLNativeBootstrap(f.ctx, t, other)
+			if err := <-done; err != nil {
+				t.Fatal("new statement did not see the other client leave")
+			}
+		})
+	}
+	t.Run("final_bootstrap_check", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(work)
+		defer cancel()
+		store := f.store
+		cold := *store.cold
+		store.cold = &cold
+		var checks int
+		cold.hostSession = updateColdTestHost(func(ctx context.Context, root string) error {
+			checks++
+			// Admission, dial, identification, and the two inquiry checks pass.
+			if checks == 6 {
+				cancel()
+			}
+			return f.store.cold.hostSession.RevalidateHostSession(ctx, root)
+		})
+		if err := store.waitUpdateMigrationSessions(ctx, f.start, f.process, f.inc); err == nil || checks != 6 {
+			t.Fatal("proof skipped the final bootstrap session check")
+		}
+	})
+	t.Run("inquiry_backend_lost", func(t *testing.T) {
+		testUpdateMigrationSessionLiveLoss(t, f, func(ctx context.Context, blocker *pgconn.PgConn, pid int) {
+			if !updateProofBool(ctx, blocker, "SELECT pg_catalog.pg_terminate_backend($1::int,1000)", strconv.AppendInt(nil, int64(pid), 10)) {
+				t.Fatal("could not terminate the fixture inquiry backend")
+			}
+		})
+	})
+	t.Run("socket_lost", func(t *testing.T) {
+		testUpdateMigrationSessionLiveLoss(t, f, func(context.Context, *pgconn.PgConn, int) {
+			socket := filepath.Join(f.socketDir, updatePGSocketName)
+			moved := socket + ".fixture"
+			updateHoldCheck(t, os.Rename(socket, moved))
+			t.Cleanup(func() { updateHoldCheck(t, os.Rename(moved, socket)) })
+		})
+	})
+	t.Run("hold_lost", func(t *testing.T) {
+		testUpdateMigrationSessionLiveLoss(t, f, func(context.Context, *pgconn.PgConn, int) {
+			name := f.store.cell.path(updateHoldRunFile)
+			moved := name + ".fixture"
+			updateHoldCheck(t, os.Rename(name, moved))
+			t.Cleanup(func() { updateHoldCheck(t, os.Rename(moved, name)) })
+			updateHoldCheck(t, os.WriteFile(name, nil, 0o600))
+		})
+	})
+	t.Run("postmaster_lost", func(t *testing.T) {
+		other := newUpdatePGNativeFixture(t, []updatePGRole{updatePGBootstrap})
+		testUpdateMigrationSessionLiveLoss(t, other, func(context.Context, *pgconn.PgConn, int) {
+			updateHoldCheck(t, unix.PidfdSendSignal(int(other.process.Handle.Fd()), unix.SIGINT, nil, 0))
+		})
+	})
+}
+
+func testUpdateMigrationSessionLiveLoss(t *testing.T, f updatePGNativeFixture, interrupt func(context.Context, *pgconn.PgConn, int)) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(WithUpdateOperation(f.ctx, f.ctx), 5*time.Second)
+	defer cancel()
+	blocker := updateSQLNativeBootstrap(ctx, t, f.start, f.process, f.socketDir)
+	defer func() { _ = blocker.Close(ctx) }()
+	done := make(chan error, 1)
+	go func() {
+		defer close(done)
+		done <- f.store.waitUpdateMigrationSessions(ctx, f.start, f.process, f.inc)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+	const findInquiry = `SELECT pid FROM pg_catalog.pg_stat_activity WHERE pid<>pg_catalog.pg_backend_pid() AND query=$1`
+	for {
+		reading := blocker.ExecParams(ctx, findInquiry, [][]byte{[]byte(updateMigrationSessionsClear)}, nil, nil, nil).Read()
+		if reading.Err != nil || len(reading.Rows) > 1 {
+			t.Fatal("fixture could not identify the live session inquiry")
+		}
+		if len(reading.Rows) == 1 {
+			if len(reading.Rows[0]) != 1 {
+				t.Fatal("fixture inquiry backend reading had an unexpected size")
+			}
+			pid, err := strconv.Atoi(string(reading.Rows[0][0]))
+			if err != nil || pid <= 0 {
+				t.Fatal("fixture found no valid inquiry backend")
+			}
+			interrupt(ctx, blocker, pid)
+			break
+		}
+		select {
+		case <-done:
+			t.Fatal("session inquiry ended before the fixture interrupted it")
+		case <-ctx.Done():
+			t.Fatal("session inquiry did not ask its first question")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := <-done; err == nil || ctx.Err() != nil {
+		t.Fatal("session inquiry did not refuse the loss on its next live check")
 	}
 }
 
@@ -366,6 +593,10 @@ REVOKE EXECUTE ON FUNCTION public.proof_fixture_function() FROM PUBLIC`)
 }
 
 func connectUpdateProofNative(ctx context.Context, socketDir string, process updateLaunchedProcess, password string) (*pgconn.PgConn, error) {
+	return connectUpdateRoleNative(ctx, socketDir, process, updateProofRole, password)
+}
+
+func connectUpdateRoleNative(ctx context.Context, socketDir string, process updateLaunchedProcess, login, password string) (*pgconn.PgConn, error) {
 	dir, err := openUpdatePGDir(unix.AT_FDCWD, socketDir)
 	if err != nil {
 		return nil, err
@@ -375,7 +606,7 @@ func connectUpdateProofNative(ctx context.Context, socketDir string, process upd
 	if err != nil {
 		return nil, err
 	}
-	config.User = updateProofRole
+	config.User = login
 	config.DialFunc = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		conn, _, err := dialUpdatePG(ctx, dir, process)
 		return conn, err

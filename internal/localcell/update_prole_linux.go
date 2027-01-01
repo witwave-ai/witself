@@ -142,6 +142,43 @@ func (s updateStore) withUpdateProofAdmin(ctx context.Context, start updatePGSta
 	return nil
 }
 
+const updateMigrationSessionsClear = `SELECT NOT EXISTS (
+ SELECT FROM pg_catalog.pg_stat_activity WHERE pid<>pg_catalog.pg_backend_pid()
+ AND (datid IS NOT NULL OR usesysid IS NOT NULL OR backend_type IN ('client backend','walsender')))`
+
+func (s updateStore) waitUpdateMigrationSessions(ctx context.Context, start updatePGStart, p updateLaunchedProcess, inc updatePGIncarnation) error {
+	return s.withUpdateProofAdmin(ctx, start, p, inc, true, func(session *pgconn.PgConn, live func() bool) error {
+		return pollUpdateMigrationSessions(ctx, live, func(ctx context.Context) *pgconn.Result {
+			// Autocommit gives each inquiry its own pg_stat_activity snapshot.
+			return session.ExecParams(ctx, updateMigrationSessionsClear, nil, nil, nil, nil).Read()
+		})
+	})
+}
+
+func pollUpdateMigrationSessions(ctx context.Context, live func() bool, inquire func(context.Context) *pgconn.Result) error {
+	for {
+		if ctx.Err() != nil || !live() {
+			return errUpdateProofRole
+		}
+		row := inquire(ctx)
+		if !live() || ctx.Err() != nil || row.Err != nil || len(row.Rows) != 1 || len(row.Rows[0]) != 1 {
+			return errUpdateProofRole
+		}
+		switch string(row.Rows[0][0]) {
+		case "t":
+			return nil
+		case "f":
+		default:
+			return errUpdateProofRole
+		}
+		select {
+		case <-ctx.Done():
+			return errUpdateProofRole
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
 func (s updateStore) createUpdateProofRole(ctx context.Context, start updatePGStart, p updateLaunchedProcess, inc updatePGIncarnation, deadline time.Time) (string, error) {
 	if !time.Now().Before(deadline) {
 		return "", errUpdateProofRole

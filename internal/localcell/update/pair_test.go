@@ -727,11 +727,12 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_reference.go", "internal/localcell/update_transaction.go", fault},
 		"TargetDiscardRevision": {projection, trustProjection},
 
-		"MigrationFirstAttemptDeparted": {migration},
+		"MigrationFirstAttemptDeparted": {migration, migrateAttempt},
 
 		"ProgressEvidence":       {progressEvidence, progress},
 		"ProgressEvidenceKind":   {progressEvidence, progress, migrateAttempt},
 		"DecodeProgressEvidence": {progressEvidence, progress},
+		"MigratedProgress":       {progressEvidence, migrateAttempt},
 		"CommitProgress":         {progressEvidence, progressEvent},
 		"LandedProgress":         {progressEvidence, progressEvent},
 	}

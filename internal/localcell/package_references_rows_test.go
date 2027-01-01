@@ -64,6 +64,16 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:shippedPGSelection:updateTxnSelect"}},
 	{"update_migration_attempt_saved_method", [][4]string{{"update_exit_linux.go", "append", "", "\nvar savedMigrationAttempt = (updateStore).runUpdateMigrationAttempt\n"}},
 		[]string{"ref:update_exit_linux.go:savedMigrationAttempt:" + updateMigrationAttemptOwner}},
+	{"update_migration_join_saved_method", [][4]string{{"update_exit_linux.go", "append", "", "\nvar savedMigrationJoin = (updateStore).runUpdateMigration\n"}},
+		[]string{"ref:update_exit_linux.go:savedMigrationJoin:" + updateMigrationJoinOwner}},
+	{"update_migration_measurement_other_owner", [][4]string{{updateMigrationAttemptFile, "append", "", "\nvar misplacedMigrationMeasure = update.MeasureMigration\n"}},
+		[]string{"ref:" + updateMigrationAttemptFile + ":misplacedMigrationMeasure:" + updateNextImport + ".MeasureMigration"}},
+	{"update_migration_evidence_other_owner", [][4]string{{updateMigrationAttemptFile, "append", "", "\nvar misplacedMigrationEvidence = update.MigratedProgress\n"}},
+		[]string{"ref:" + updateMigrationAttemptFile + ":misplacedMigrationEvidence:" + updateNextImport + ".MigratedProgress"}},
+	{"update_migration_departure_other_producer", [][4]string{{updateMigrationAttemptFile, "append", "", "\nvar misplacedMigrationProof = update.MigrationFirstAttemptDeparted\n"}},
+		[]string{"ref:" + updateMigrationAttemptFile + ":misplacedMigrationProof:" + updateNextImport + ".MigrationFirstAttemptDeparted"}},
+	{"update_migration_departure_second_producer", [][4]string{{updateMigrationAttemptFile, "before", "\treturn attempt, update.MigrationFirstAttemptDeparted, nil\n", "\t_ = update.MigrationFirstAttemptDeparted\n"}},
+		[]string{"ref:" + updateMigrationAttemptFile + ":" + updateMigrationDepartureOwner + ":" + updateNextImport + ".MigrationFirstAttemptDeparted"}},
 	{"command_entry_method_expression", [][4]string{{"process_linux.go", "append", "", "\nvar commandProbe = (*Cell).WithCommandUpdate\n"}},
 		[]string{"ref:process_linux.go:commandProbe:(*Cell).WithCommandUpdate"}},
 	{"starting_entry_method_expression", [][4]string{{"process_linux.go", "append", "", "\nvar startUpdateProbe = (*Cell).WithStartingUpdate\n"}},
@@ -1069,8 +1079,16 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = path != trustBudget && (path != updateStageFile || owner != "UpdateStageMeasurement")
 					case "CheckBudget":
 						referenced = path != pairBudget || !isFunction || function.Recv != nil || id != function.Name
-					case "MeasureMigration":
-						referenced = path != migrationEvidence || !isFunction || function.Recv != nil || id != function.Name
+					case "MeasureMigration", "MigratedProgress":
+						declarationFile := migrationEvidence
+						if id.Name == "MigratedProgress" {
+							declarationFile = progressEvidence
+						}
+						declaration := path == declarationFile && isFunction && function.Recv == nil && id == function.Name
+						referenced = !declaration && (path != updateMigrationAttemptPath || owner != updateMigrationJoinOwner)
+					case "MigrationFirstAttemptDeparted":
+						measured := path == migrationEvidence && (owner == id.Name || owner == "MeasureMigration")
+						referenced = !measured && (path != updateMigrationAttemptPath || owner != updateMigrationDepartureOwner)
 					case "BuildMigrationOrder":
 						referenced = (path != updateProbeMigrate || !isFunction || id != function.Name) &&
 							(path != updateProbeLauncher || owner != updateMigrationBuilder)
@@ -1980,9 +1998,11 @@ const (
 )
 
 const (
-	updateMigrationAttemptFile  = "update_migrate_linux.go"
-	updateMigrationAttemptPath  = "internal/localcell/" + updateMigrationAttemptFile
-	updateMigrationAttemptOwner = "(updateStore).runUpdateMigrationAttempt"
+	updateMigrationAttemptFile    = "update_migrate_linux.go"
+	updateMigrationAttemptPath    = "internal/localcell/" + updateMigrationAttemptFile
+	updateMigrationAttemptOwner   = "(updateStore).runUpdateMigrationAttempt"
+	updateMigrationJoinOwner      = "(updateStore).runUpdateMigration"
+	updateMigrationDepartureOwner = "(updateStore).proveUpdateMigrationDeparture"
 )
 
 func checkUpdateProbeBoundary(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {

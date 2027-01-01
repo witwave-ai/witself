@@ -2,6 +2,7 @@ package localcell
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
@@ -14,7 +15,10 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
-const errUpdateMigration fixedCause = "update_migration_attempt_unproved"
+const (
+	errUpdateMigration                fixedCause = "update_migration_attempt_unproved"
+	updateMigrationProofLoginLifetime            = 10 * time.Minute
+)
 
 type updateMigrationInput struct {
 	prep        updatePreparation
@@ -36,6 +40,83 @@ type updateMigrationAttempt struct {
 	order                update.MigrationOrder
 	postmaster, migrator updateLaunchedProcess
 	line                 updateMigrationLine
+}
+
+type updateMigrationProofLogin struct {
+	password string
+	expires  time.Time
+}
+
+// runUpdateMigration completes event 12 only for this command's first attempt.
+func (s updateStore) runUpdateMigration(ctx context.Context, input updateMigrationInput) (updateMigrationProofLogin, error) {
+	attempt, departed, err := s.proveUpdateMigrationDeparture(ctx, input)
+	if err != nil {
+		return updateMigrationProofLogin{}, err
+	}
+	if !s.updateEventHeld(ctx) {
+		return updateMigrationProofLogin{}, errUpdateMigration
+	}
+	measured, reason := update.MeasureMigration(input.pair, attempt.order, attempt.answer, departed)
+	if reason != "measured_as_approved" || len(measured) == 0 || !s.updateEventHeld(ctx) {
+		return updateMigrationProofLogin{}, errUpdateMigration
+	}
+	loginCtx, cancelLogin := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+	expires := time.Now().UTC().Add(updateMigrationProofLoginLifetime).Truncate(time.Microsecond)
+	password, err := s.createUpdateProofRole(loginCtx, input.start, attempt.postmaster, input.incarnation, expires)
+	cancelLogin()
+	if err != nil {
+		return updateMigrationProofLogin{}, err
+	}
+	if !s.updateEventHeld(ctx) {
+		return updateMigrationProofLogin{}, errUpdateMigration
+	}
+	kind, body, err := update.MigratedProgress(attempt.postmaster.Attempt, attempt.migrator.Attempt, measured)
+	if err != nil {
+		return updateMigrationProofLogin{}, errUpdateProgress
+	}
+	identity, err := id.New("event")
+	if err != nil {
+		return updateMigrationProofLogin{}, errUpdateProgress
+	}
+	event := updateTxnEvent{version: updateTxnVersion, subject: input.subject, previous: input.progress.progress.head,
+		link: updateTxnLink{id: identity, revision: 12}, state: updateMigrating, kind: updateTxnCompleted}
+	line, err := json.Marshal(updateJournalEntry{Operation: "update", Step: string(updateMigrating), State: "done", At: time.Now().UTC()})
+	if err != nil || !s.updateEventHeld(ctx) {
+		return updateMigrationProofLogin{}, errUpdateProgress
+	}
+	if err := s.appendUpdateProgress(ctx, event, string(line)+"\n", kind, body, updateFenceAcknowledgment{}); err != nil {
+		return updateMigrationProofLogin{}, err
+	}
+	return updateMigrationProofLogin{password: password, expires: expires}, nil
+}
+
+func (s updateStore) proveUpdateMigrationDeparture(ctx context.Context, input updateMigrationInput) (updateMigrationAttempt, update.MigrationProgress, error) {
+	attempt, err := s.runUpdateMigrationAttempt(ctx, input)
+	if err != nil {
+		return updateMigrationAttempt{}, 0, err
+	}
+	defer attempt.line.closeUpdateMigrationLine()
+	defer func() { _ = attempt.migrator.Handle.Close() }()
+	exitCtx, cancelExit := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+	err = attempt.migrator.waitUpdateNaturalExit(exitCtx)
+	cancelExit()
+	if err != nil || !s.updateEventHeld(ctx) {
+		return updateMigrationAttempt{}, 0, errUpdateMigration
+	}
+	operation := updateOperation(ctx)
+	facts, err := s.readUpdateAttempts(operation, input.subject, input.progress, false)
+	if err != nil || !s.updateEventHeld(ctx) {
+		return updateMigrationAttempt{}, 0, errUpdateMigration
+	}
+	if !s.observeUpdateMigrationExit(operation, attempt.migrator.intent.Scope, attempt.postmaster, attempt.migrator, facts).migrationGone || !s.updateEventHeld(ctx) {
+		return updateMigrationAttempt{}, 0, errUpdateMigration
+	}
+	sessionCtx, cancelSession := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+	defer cancelSession()
+	if err := s.waitUpdateMigrationSessions(sessionCtx, input.start, attempt.postmaster, input.incarnation); err != nil || !s.updateEventHeld(sessionCtx) {
+		return updateMigrationAttempt{}, 0, errUpdateMigration
+	}
+	return attempt, update.MigrationFirstAttemptDeparted, nil
 }
 
 func (s updateStore) checkHeldUpdateProgress(ctx context.Context, prep updatePreparation, plan updatePlan,

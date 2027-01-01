@@ -253,6 +253,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).readUpdateAttempts", "(updateStore).readUpdateAttemptsWith", "(updateStore).checkUpdateAttemptPreparation", "(updateStore).observeUpdateAttempts",
 	updatePrivatePGOriginOwner, updateMigrationAttemptOwner, "(updateStore).checkHeldUpdateProgress", "(updateStore).checkUpdateMigrationStart",
 	updateMigrationSender, updateMigrationReceiver,
+	"(updateStore).runUpdateMigration", "(updateStore).proveUpdateMigrationDeparture", "(updateLaunchedProcess).waitUpdateNaturalExit",
+	"(updateStore).waitUpdateMigrationSessions", "pollUpdateMigrationSessions",
 	"launchUpdateProcess", "observeUpdateProcess", "(updateStore).runUpdatePostgres", "(updateStore).prepareUpdatePGProfile", "(updateStore).checkUpdatePGCopy", "(updateStore).waitUpdatePG", "connectUpdatePG", "withUpdatePGSession", "dialUpdatePG",
 	"(updateStore).withUpdateProofAdmin", "(updateStore).createUpdateProofRole", "(updateStore).removeUpdateProofRole", "removeUpdateProofSQL", "validateUpdateProofRights", "updateProofBool",
 	"(updateStore).proveUpdateRestrictedExit", "(updateStore).proveUpdateExit", "(updateStore).observeUpdateMigrationExit", "(updateStore).proveUpdateDeparture", "(updateStore).proveUpdateExitWithMode",
@@ -348,7 +350,10 @@ var leaseWaitServiceCalls = map[string]string{
 
 	updateMigrationAttemptSite: "checkHeldUpdateProgress checkUpdateMigrationStart launchUpdateProcess readUpdateAttempts receiveUpdateMigrationAnswer sendUpdateMigrationGrant updateEventHeld updateEventHeld updatePrivatePGOrigin updateProcessHolds updateProcessHolds updateProcessHolds",
 	updateMigrationAttemptFile + ":(updateStore).checkHeldUpdateProgress": "observeUpdateProgress readUpdateEventStart updateEventHeld updateEventHeld withUpdateOperation",
-	updateMigrationReadSite: "connectUpdatePG updateProcessHolds",
+	updateMigrationReadSite:      "connectUpdatePG updateProcessHolds",
+	updateMigrationJoinSite:      "appendUpdateProgress createUpdateProofRole proveUpdateMigrationDeparture updateEventHeld updateEventHeld updateEventHeld updateEventHeld",
+	updateMigrationDepartureSite: "observeUpdateMigrationExit readUpdateAttempts runUpdateMigrationAttempt updateEventHeld updateEventHeld updateEventHeld updateEventHeld waitUpdateMigrationSessions waitUpdateNaturalExit",
+	updateMigrationSessionsSite:  "pollUpdateMigrationSessions withUpdateProofAdmin",
 
 	"service_adapter_admission.go:serviceAdapterAdmission":        "serviceAdapterAdmissionForStep",
 	"service_adapter_admission.go:serviceAdapterRemovalAdmission": "serviceAdapterAdmissionForStep",
@@ -803,11 +808,17 @@ const updatePrivatePGOriginSite = updatePrivatePGOriginFile + ":" + updatePrivat
 const updateMigrationAttemptSite = updateMigrationAttemptFile + ":" + updateMigrationAttemptOwner
 const updateMigrationReadSite = updateMigrationAttemptFile + ":(updateStore).checkUpdateMigrationStart"
 const updateMigrationReceiveSite = "update_process_linux.go:" + updateMigrationReceiver
+const updateMigrationJoinSite = updateMigrationAttemptFile + ":(updateStore).runUpdateMigration"
+const updateMigrationDepartureSite = updateMigrationAttemptFile + ":(updateStore).proveUpdateMigrationDeparture"
+const updateMigrationSessionsFile = "update_prole_linux.go"
+const updateMigrationSessionsSite = updateMigrationSessionsFile + ":(updateStore).waitUpdateMigrationSessions"
+const updateMigrationPollSite = updateMigrationSessionsFile + ":pollUpdateMigrationSessions"
 
 // List the immediate destination of every OPERATION read in source order.
 var leaseWaitUpdateContextReaders = map[string]string{
 	"update_event_linux.go:(updateStore).continueUpdateProgress": "ctx = updateOperation(ctx)",
 	updateMigrationAttemptSite:                                   "operation := updateOperation(ctx)",
+	updateMigrationDepartureSite:                                 "operation := updateOperation(ctx)",
 
 	"update_claim.go:(updateStore).writeUpdateStageClaim":            "ctx = updateOperation(ctx)",
 	"update_claim.go:(updateStore).writeUpdateStageTicket":           "ctx = updateOperation(ctx)",
@@ -1010,6 +1021,60 @@ var leaseWaitUpdateContextPins = map[string][]string{
 	},
 	updateMigrationReceiveSite: {
 		`return l.line.ReceiveMigrationAnswer(ctx)`,
+	},
+	updateMigrationJoinSite: {
+		`attempt, departed, err := s.proveUpdateMigrationDeparture(ctx, input)`,
+		`if !s.updateEventHeld(ctx) {
+			return updateMigrationProofLogin{}, errUpdateMigration
+		}
+		measured, reason :=`,
+		`if reason != "measured_as_approved" || len(measured) == 0 || !s.updateEventHeld(ctx) {
+			return updateMigrationProofLogin{}, errUpdateMigration
+		}
+		loginCtx, cancelLogin := context.WithTimeout(ctx, s.cell.cfg.Timeout)`,
+		`password, err := s.createUpdateProofRole(loginCtx, input.start, attempt.postmaster, input.incarnation, expires)`,
+		`if !s.updateEventHeld(ctx) {
+			return updateMigrationProofLogin{}, errUpdateMigration
+		}
+		kind, body, err :=`,
+		`if err != nil || !s.updateEventHeld(ctx) {
+			return updateMigrationProofLogin{}, errUpdateProgress
+		}
+		if err := s.appendUpdateProgress(ctx,`,
+	},
+	updateMigrationDepartureSite: {
+		`attempt, err := s.runUpdateMigrationAttempt(ctx, input)
+		if err != nil { return updateMigrationAttempt{}, 0, err }`,
+		`exitCtx, cancelExit := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+		err = attempt.migrator.waitUpdateNaturalExit(exitCtx)
+		cancelExit()
+		if err != nil || !s.updateEventHeld(ctx) {
+			return updateMigrationAttempt{}, 0, errUpdateMigration
+		}
+		operation := updateOperation(ctx)`,
+		`facts, err := s.readUpdateAttempts(operation, input.subject, input.progress, false)
+		if err != nil || !s.updateEventHeld(ctx) {
+			return updateMigrationAttempt{}, 0, errUpdateMigration
+		}`,
+		`if !s.observeUpdateMigrationExit(operation, attempt.migrator.intent.Scope, attempt.postmaster, attempt.migrator, facts).migrationGone || !s.updateEventHeld(ctx) {
+			return updateMigrationAttempt{}, 0, errUpdateMigration
+		}
+		sessionCtx, cancelSession := context.WithTimeout(ctx, s.cell.cfg.Timeout)`,
+		`if err := s.waitUpdateMigrationSessions(sessionCtx, input.start, attempt.postmaster, input.incarnation); err != nil || !s.updateEventHeld(sessionCtx) {
+			return updateMigrationAttempt{}, 0, errUpdateMigration
+		}
+		return attempt, update.MigrationFirstAttemptDeparted, nil`,
+	},
+	updateMigrationSessionsSite: {
+		`return s.withUpdateProofAdmin(ctx, start, p, inc, true,`,
+		`return pollUpdateMigrationSessions(ctx, live, func(ctx context.Context) *pgconn.Result`,
+		`return session.ExecParams(ctx, updateMigrationSessionsClear,`,
+	},
+	updateMigrationPollSite: {
+		`if ctx.Err() != nil || !live() { return errUpdateProofRole }
+		row := inquire(ctx)`,
+		`if !live() || ctx.Err() != nil || row.Err != nil`,
+		`case <-ctx.Done():`,
 	},
 	"update_port_linux.go:(*Cell).WithCommandUpdate": {
 		`if hold == nil || hold.starting || use == nil || missingUpdateColdHold(installation) || missingUpdateColdHold(host) {
@@ -1691,6 +1756,14 @@ func leaseWaitTyped(index int, sources map[string]string, row *sourceParses) (ca
 						own = own || leaseWaitBoundContext(info, holder, call, "delivery, cancelDelivery := context.WithTimeout(answerCtx, 5*time.Second)")
 					case updateMigrationReadSite + "/connectUpdatePG", updateMigrationReadSite + "/updateProcessHolds":
 						own = leaseWaitBoundContext(info, holder, call, "read, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
+					case updateMigrationJoinSite + "/createUpdateProofRole":
+						own = leaseWaitBoundContext(info, holder, call, "loginCtx, cancelLogin := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
+					case updateMigrationDepartureSite + "/waitUpdateNaturalExit":
+						own = leaseWaitBoundContext(info, holder, call, "exitCtx, cancelExit := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
+					case updateMigrationDepartureSite + "/readUpdateAttempts", updateMigrationDepartureSite + "/observeUpdateMigrationExit":
+						own = leaseWaitBoundContext(info, holder, call, "operation := updateOperation(ctx)")
+					case updateMigrationDepartureSite + "/waitUpdateMigrationSessions", updateMigrationDepartureSite + "/updateEventHeld":
+						own = own || leaseWaitBoundContext(info, holder, call, "sessionCtx, cancelSession := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
 					case "update_postgres_linux.go:(updateStore).prepareUpdatePGProfile/updateProcessHolds":
 						own = own || leaseWaitUpdateSelectedContext(info, holder, call, "dirCtx := ctx", "dirCtx = updateOperation(ctx)")
 					case "update_port_linux.go:(*Cell).withUpdateStore/checkCommandScope",
@@ -2768,11 +2841,13 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			"if h.migrationTurnTaken", []string{"lease_wait_update_context:update_hold_linux.go:(*UpdateHold).takeUpdateMigrationTurn"}},
 		{"migration_turn_reopens", "update_hold_linux.go", "if h.migrationTurnTaken || h.unproved", "if h.unproved",
 			[]string{"lease_wait_update_context:update_hold_linux.go:(*UpdateHold).takeUpdateMigrationTurn"}},
-		{"migration_operation_detached", updateMigrationAttemptFile, "operation := updateOperation(ctx)", "operation := updateOperation(context.WithoutCancel(ctx))",
+		{"migration_operation_detached", updateMigrationAttemptFile,
+			"operation := updateOperation(ctx)\n\tif err := s.checkHeldUpdateProgress", "operation := updateOperation(context.WithoutCancel(ctx))\n\tif err := s.checkHeldUpdateProgress",
 			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
 		{"migration_guard_uses_work", updateMigrationAttemptFile, "s.checkHeldUpdateProgress(operation,", "s.checkHeldUpdateProgress(ctx,",
 			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
-		{"migration_attempts_use_work", updateMigrationAttemptFile, "s.readUpdateAttempts(operation,", "s.readUpdateAttempts(ctx,",
+		{"migration_attempts_use_work", updateMigrationAttemptFile,
+			"s.readUpdateAttempts(operation, input.subject, input.progress, false)\n\tif err != nil {", "s.readUpdateAttempts(ctx, input.subject, input.progress, false)\n\tif err != nil {",
 			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
 		{"migration_origin_uses_work", updateMigrationAttemptFile, "s.updatePrivatePGOrigin(operation,", "s.updatePrivatePGOrigin(ctx,",
 			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
@@ -2792,6 +2867,46 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			[]string{"lease_wait_update_context:" + updateMigrationReadSite}},
 		{"migration_link_receive_context_detached", "update_process_linux.go", "return l.line.ReceiveMigrationAnswer(ctx)", "return l.line.ReceiveMigrationAnswer(context.WithoutCancel(ctx))",
 			[]string{"lease_wait_update_context:" + updateMigrationReceiveSite}},
+		{"migration_join_attempt_detached", updateMigrationAttemptFile, "s.runUpdateMigrationAttempt(ctx, input)", "s.runUpdateMigrationAttempt(context.WithoutCancel(ctx), input)",
+			[]string{"lease_wait_update_context:" + updateMigrationDepartureSite}},
+		{"migration_departure_detached", updateMigrationAttemptFile, "s.proveUpdateMigrationDeparture(ctx, input)", "s.proveUpdateMigrationDeparture(context.WithoutCancel(ctx), input)",
+			[]string{"lease_wait_update_context:" + updateMigrationJoinSite}},
+		{"migration_exit_bound_detached", updateMigrationAttemptFile, "exitCtx, cancelExit := context.WithTimeout(ctx,", "exitCtx, cancelExit := context.WithTimeout(context.WithoutCancel(ctx),",
+			[]string{"lease_wait_update_context:" + updateMigrationDepartureSite}},
+		{"migration_exit_detached", updateMigrationAttemptFile, "attempt.migrator.waitUpdateNaturalExit(exitCtx)", "attempt.migrator.waitUpdateNaturalExit(context.WithoutCancel(exitCtx))",
+			[]string{"lease_wait_update_context:" + updateMigrationDepartureSite}},
+		{"migration_exit_error_ignored", updateMigrationAttemptFile, "cancelExit()\n\tif err != nil ||", "cancelExit()\n\tif (err != nil && false) ||",
+			[]string{"lease_wait_update_context:" + updateMigrationDepartureSite}},
+		{"migration_departure_attempts_use_work", updateMigrationAttemptFile,
+			"s.readUpdateAttempts(operation, input.subject, input.progress, false)\n\tif err != nil ||", "s.readUpdateAttempts(ctx, input.subject, input.progress, false)\n\tif err != nil ||",
+			[]string{"lease_wait_update_context:" + updateMigrationDepartureSite}},
+		{"migration_departure_observation_uses_work", updateMigrationAttemptFile, "s.observeUpdateMigrationExit(operation,", "s.observeUpdateMigrationExit(ctx,",
+			[]string{"lease_wait_update_context:" + updateMigrationDepartureSite}},
+		{"migration_departure_observation_ignored", updateMigrationAttemptFile, ").migrationGone ||", ").migrationGone && false ||",
+			[]string{"lease_wait_update_context:" + updateMigrationDepartureSite}},
+		{"migration_session_bound_detached", updateMigrationAttemptFile, "sessionCtx, cancelSession := context.WithTimeout(ctx,", "sessionCtx, cancelSession := context.WithTimeout(context.WithoutCancel(ctx),",
+			[]string{"lease_wait_update_context:" + updateMigrationDepartureSite}},
+		{"migration_session_detached", updateMigrationAttemptFile, "s.waitUpdateMigrationSessions(sessionCtx,", "s.waitUpdateMigrationSessions(context.WithoutCancel(sessionCtx),",
+			[]string{"lease_wait_update_context:" + updateMigrationDepartureSite}},
+		{"migration_session_error_ignored", updateMigrationAttemptFile,
+			"); err != nil || !s.updateEventHeld(sessionCtx)", "); (err != nil && false) || !s.updateEventHeld(sessionCtx)",
+			[]string{"lease_wait_update_context:" + updateMigrationDepartureSite}},
+		{"migration_session_admin_detached", updateMigrationSessionsFile, "return s.withUpdateProofAdmin(ctx, start, p, inc, true,", "return s.withUpdateProofAdmin(context.WithoutCancel(ctx), start, p, inc, true,",
+			[]string{"lease_wait_update_context:" + updateMigrationSessionsSite}},
+		{"migration_session_poll_detached", updateMigrationSessionsFile, "return pollUpdateMigrationSessions(ctx,", "return pollUpdateMigrationSessions(context.WithoutCancel(ctx),",
+			[]string{"lease_wait_update_context:" + updateMigrationSessionsSite}},
+		{"migration_session_sql_detached", updateMigrationSessionsFile, "session.ExecParams(ctx, updateMigrationSessionsClear,", "session.ExecParams(context.WithoutCancel(ctx), updateMigrationSessionsClear,",
+			[]string{"lease_wait_update_context:" + updateMigrationSessionsSite}},
+		{"migration_session_inquiry_detached", updateMigrationSessionsFile, "row := inquire(ctx)", "row := inquire(context.WithoutCancel(ctx))",
+			[]string{"lease_wait_update_context:" + updateMigrationPollSite}},
+		{"migration_measurement_refusal_ignored", updateMigrationAttemptFile, `reason != "measured_as_approved" ||`, `(reason != "measured_as_approved" && false) ||`,
+			[]string{"lease_wait_update_context:" + updateMigrationJoinSite}},
+		{"migration_login_bound_detached", updateMigrationAttemptFile, "loginCtx, cancelLogin := context.WithTimeout(ctx,", "loginCtx, cancelLogin := context.WithTimeout(context.WithoutCancel(ctx),",
+			[]string{"lease_wait_update_context:" + updateMigrationJoinSite}},
+		{"migration_login_detached", updateMigrationAttemptFile, "s.createUpdateProofRole(loginCtx,", "s.createUpdateProofRole(context.WithoutCancel(loginCtx),",
+			[]string{"lease_wait_update_context:" + updateMigrationJoinSite}},
+		{"migration_writer_detached", updateMigrationAttemptFile, "s.appendUpdateProgress(ctx, event,", "s.appendUpdateProgress(context.WithoutCancel(ctx), event,",
+			[]string{"lease_wait_update_context:" + updateMigrationJoinSite}},
 		{"launch_work_detached", "update_process_linux.go",
 			"launchCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)",
 			"launchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cell.cfg.Timeout)",

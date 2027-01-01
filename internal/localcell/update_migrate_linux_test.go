@@ -31,6 +31,7 @@ const (
 	migrationAttemptProgram = "migration-attempt-fixture"
 	migrationAttemptAction  = "fixture-migration-action"
 	migrationAttemptSQL     = "fixture-migration-sql"
+	migrationAttemptSent    = "fixture-migration-sent"
 	migrationAttemptPass    = "native-migration-only-fixture-password"
 )
 
@@ -41,6 +42,7 @@ type migrationAttemptActionFixture struct {
 
 type migrationAttemptChildReading struct {
 	Order        update.MigrationOrder
+	Answer       update.MigrationAnswer
 	Binding      probe.Binding
 	Connection   probe.ProgramConnection
 	Deadline     time.Time `json:"deadline"`
@@ -90,16 +92,17 @@ func runMigrationAttemptFixtureChild() int {
 		if action.Mode == "eof" {
 			return errors.New("fixture withheld its response")
 		}
-		if order.From != order.To {
+		if order.From != order.To || action.Mode == "execute_candidate" {
 			return store.RunCandidateMigration(ctx, config, store.CandidateMigration{
 				Before: store.MigrationVersions(order.From), After: store.MigrationVersions(order.To),
 				Digest: order.Approval, Account: order.Account, Marker: order.Marker, PostmasterStart: order.PostmasterStart,
 			}, func(result store.CandidateMigrationResult) error {
-				if err := reading.record(order, result.BackendPID); err != nil {
+				answer := update.MigrationAnswer{MigrationRange: order.MigrationRange, Account: update.MigrationAccountFingerprint(result.Account),
+					BackendPID: result.BackendPID, PostmasterStart: result.PostmasterStart, Binding: order.Binding, Repaired: result.RepairRows}
+				if err := reading.record(order, answer, result.BackendPID); err != nil {
 					return err
 				}
-				return send(update.MigrationAnswer{MigrationRange: order.MigrationRange, Account: update.MigrationAccountFingerprint(result.Account),
-					BackendPID: result.BackendPID, PostmasterStart: result.PostmasterStart, Binding: order.Binding, Repaired: result.RepairRows})
+				return send(answer)
 			})
 		}
 		conn, err := pgx.ConnectConfig(ctx, config)
@@ -117,22 +120,38 @@ func runMigrationAttemptFixtureChild() int {
 			return errors.New("fixture received a different PostgreSQL identity")
 		}
 		backend := int64(conn.PgConn().PID())
-		if err := reading.record(order, backend); err != nil {
+		repairs := int64(0)
+		if order.Approval != update.MigrationNone {
+			repairs = 1
+		}
+		answer := update.MigrationAnswer{MigrationRange: order.MigrationRange, Account: update.MigrationAccountFingerprint(account),
+			BackendPID: backend, PostmasterStart: start, Binding: order.Binding, Repaired: repairs}
+		switch action.Mode {
+		case "zero_backend":
+			answer.BackendPID = 0
+		case "oversize_backend":
+			answer.BackendPID = 1 << 31
+		case "negative_repairs":
+			answer.Repaired = -1
+		case "unapproved_repairs":
+			answer.Repaired = 1
+		}
+		if err := reading.record(order, answer, backend); err != nil {
 			return err
 		}
 		if action.Mode == "delay_answer" {
 			time.Sleep(action.Delay)
 		}
-		repairs := int64(0)
-		if order.Approval != update.MigrationNone {
-			repairs = 1
+		if err := send(answer); err != nil {
+			return err
 		}
-		err = send(update.MigrationAnswer{MigrationRange: order.MigrationRange, Account: update.MigrationAccountFingerprint(account),
-			BackendPID: backend, PostmasterStart: start, Binding: order.Binding, Repaired: repairs})
+		if err := os.WriteFile(migrationAttemptSent, nil, 0o600); err != nil {
+			return errors.New("fixture could not confirm its answer was sent")
+		}
 		if action.ExitDelay != 0 {
 			time.Sleep(action.ExitDelay)
 		}
-		return err
+		return nil
 	})
 	if result == 0 && action.Mode == "nonzero_after_answer" {
 		return 2
@@ -143,8 +162,8 @@ func runMigrationAttemptFixtureChild() int {
 	return result
 }
 
-func (reading migrationAttemptChildReading) record(order update.MigrationOrder, backend int64) error {
-	reading.Order, reading.PID, reading.Backend = order, os.Getpid(), backend
+func (reading migrationAttemptChildReading) record(order update.MigrationOrder, answer update.MigrationAnswer, backend int64) error {
+	reading.Order, reading.Answer, reading.PID, reading.Backend = order, answer, os.Getpid(), backend
 	var err error
 	reading.Group, err = unix.Getpgid(reading.PID)
 	if err != nil {
@@ -845,5 +864,306 @@ func TestUpdateMigrationTurnOneAcquisition(t *testing.T) {
 	close(start)
 	if first, second := <-results, <-results; first == second {
 		t.Fatal("copies of one acquisition did not share exactly one migration turn")
+	}
+}
+
+func TestUpdateMigrationJoinPublishesMeasuredAttempt(t *testing.T) {
+	versions := store.MigrationVersions{Core: store.SchemaVersion(), Sync: store.SyncSchemaVersion()}
+	equal, err := store.DescribeMigration(versions, versions)
+	updateHoldCheck(t, err)
+	for _, row := range []struct {
+		name          string
+		approval      string
+		differentCore bool
+		action        migrationAttemptActionFixture
+		wait          time.Duration
+	}{
+		{name: "approved_no_op", action: migrationAttemptActionFixture{Mode: "execute_candidate"}},
+		{name: "approved_core_range", differentCore: true},
+		{name: "equal_approved_repairs", approval: equal.Digest, action: migrationAttemptActionFixture{Mode: "execute_candidate"}},
+		{name: "exit_uses_its_own_wait", action: migrationAttemptActionFixture{Mode: "delay_answer", Delay: time.Second, ExitDelay: 5 * time.Second}, wait: 4 * time.Second},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newMigrationAttemptFixtureWithRange(t, row.approval, row.differentCore)
+			f.setAction(t, row.action)
+			if row.wait != 0 {
+				f.input.wait = row.wait
+			}
+			started := time.Now()
+			login, err := f.store.runUpdateMigration(WithUpdateOperation(f.ctx, f.ctx), f.input)
+			updateHoldCheck(t, err)
+			f.checkMigrationJoinLogin(t, login, started, time.Now())
+
+			permit := f.assertOneMigrationPermit(t, updatePermitPermitted)
+			var reading migrationAttemptChildReading
+			raw, err := os.ReadFile(filepath.Join(f.progress.dir, migrationAttemptSQL))
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, json.Unmarshal(raw, &reading))
+			wantMeasurement := updateEvidenceTestJSON(t, struct {
+				Version int `json:"version"`
+				update.MigrationAnswer
+			}{1, reading.Answer})
+			seen, err := f.progress.observe(t)
+			updateHoldCheck(t, err)
+			event := seen.progress.entries[11]
+			if seen.progress.head != event.link || event.link.revision != 12 || event.link.id == event.previous.id ||
+				event.previous != f.input.progress.progress.head || event.state != updateMigrating || event.kind != updateTxnCompleted {
+				t.Fatal("event 12 did not complete the authenticated event 11")
+			}
+			var proof updateProgressProof
+			_, err = readUpdateProgressRecord(f.ctx, f.progress.path("proof", 12), &proof)
+			updateHoldCheck(t, err)
+			var measured struct {
+				Version    int    `json:"version"`
+				Postmaster string `json:"postmaster"`
+				Migrator   string `json:"migrator"`
+				Measured   []byte `json:"measured"`
+			}
+			updateHoldCheck(t, json.Unmarshal(proof.Body, &measured))
+			if proof.Kind != "migration-measured" || measured.Version != 1 ||
+				measured.Postmaster != f.process.Attempt || measured.Migrator != permit.Intent.Attempt ||
+				!bytes.Equal(measured.Measured, wantMeasurement) ||
+				bytes.Contains(proof.Body, []byte(login.password)) {
+				t.Fatal("published measurement differs from the completed launch and received answer")
+			}
+			f.checkPasswords(t, nil)
+			retry, err := f.store.runUpdateMigration(f.ctx, f.input)
+			if err == nil || retry != (updateMigrationProofLogin{}) || f.assertOneMigrationPermit(t, updatePermitPermitted) != permit {
+				t.Fatal("completed publication permitted a second migration")
+			}
+		})
+	}
+}
+
+func (f migrationAttemptFixture) checkMigrationJoinLogin(t *testing.T, login updateMigrationProofLogin, started, finished time.Time) {
+	t.Helper()
+	lifetime := 10 * time.Minute
+	if login.password == "" || login.expires.Location() != time.UTC ||
+		login.expires.Nanosecond()%int(time.Microsecond) != 0 ||
+		login.expires.Before(started.Add(lifetime).Truncate(time.Microsecond)) ||
+		login.expires.After(finished.Add(lifetime)) {
+		t.Fatal("the returned health login has an incorrect lifetime")
+	}
+	admin := updateSQLNativeBootstrap(f.ctx, t, f.start, f.process, f.socketDir)
+	if !updateProofBool(f.ctx, admin, `SELECT rolcanlogin AND rolvaliduntil=$1::timestamptz
+ FROM pg_catalog.pg_roles WHERE rolname=$2::name`, []byte(login.expires.Format(time.RFC3339Nano)), []byte(updateProofRole)) {
+		t.Fatal("the retained expiry differs from PostgreSQL's actual login expiry")
+	}
+	closeUpdateSQLNativeBootstrap(f.ctx, t, admin)
+	proof, err := connectUpdateProofNative(f.ctx, f.socketDir, f.process, login.password)
+	if err != nil {
+		t.Fatal("the returned health login did not authenticate against the original postmaster")
+	}
+	closeUpdateSQLNativeBootstrap(f.ctx, t, proof)
+}
+
+func TestUpdateMigrationJoinRefusesBeforePublication(t *testing.T) {
+	for _, row := range []struct {
+		name      string
+		action    migrationAttemptActionFixture
+		loginFail bool
+		cause     error
+	}{
+		{name: "exit_zero_without_answer", action: migrationAttemptActionFixture{Mode: "exit_zero"}, cause: errUpdateMigration},
+		{name: "eof", action: migrationAttemptActionFixture{Mode: "eof"}, cause: errUpdateMigration},
+		{name: "answer_then_nonzero", action: migrationAttemptActionFixture{Mode: "nonzero_after_answer"}, cause: errUpdateMigration},
+		{name: "answer_then_signal", action: migrationAttemptActionFixture{Mode: "signal_after_answer"}, cause: errUpdateMigration},
+		{name: "answer_then_timeout", action: migrationAttemptActionFixture{ExitDelay: 8 * time.Second}, cause: errUpdateMigration},
+		{name: "zero_backend", action: migrationAttemptActionFixture{Mode: "zero_backend"}, cause: errUpdateMigration},
+		{name: "oversize_backend", action: migrationAttemptActionFixture{Mode: "oversize_backend"}, cause: errUpdateMigration},
+		{name: "negative_repairs", action: migrationAttemptActionFixture{Mode: "negative_repairs"}, cause: errUpdateMigration},
+		{name: "unapproved_repairs", action: migrationAttemptActionFixture{Mode: "unapproved_repairs"}, cause: errUpdateMigration},
+		{name: "login_failure", loginFail: true, cause: errUpdateProofRole},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newMigrationAttemptFixture(t, "")
+			f.setAction(t, row.action)
+			if row.name == "answer_then_timeout" {
+				f.store.cell.cfg.Timeout = 4 * time.Second
+			}
+			if row.loginFail {
+				admin := updateSQLNativeBootstrap(f.ctx, t, f.start, f.process, f.socketDir)
+				updateSQLNativeExec(f.ctx, t, admin, "CREATE ROLE "+updateProofRole+" NOLOGIN")
+				closeUpdateSQLNativeBootstrap(f.ctx, t, admin)
+			}
+			login, err := f.store.runUpdateMigration(WithUpdateOperation(f.ctx, f.ctx), f.input)
+			if !errors.Is(err, row.cause) || login != (updateMigrationProofLogin{}) {
+				t.Fatal("failed migration did not refuse before handing back a health login")
+			}
+			_, sentErr := os.Stat(filepath.Join(f.progress.dir, migrationAttemptSent))
+			withheld := row.action.Mode == "exit_zero" || row.action.Mode == "eof"
+			if withheld && !errors.Is(sentErr, os.ErrNotExist) || !withheld && sentErr != nil {
+				t.Fatal("the launched fixture gave a different answer disposition")
+			}
+			f.assertLogUnchanged(t, f.prefix)
+			for _, kind := range []string{"proof", "event"} {
+				if _, err := os.Stat(f.progress.path(kind, 12)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("a failed step reached event 12 publication")
+				}
+			}
+			admin := updateSQLNativeBootstrap(f.ctx, t, f.start, f.process, f.socketDir)
+			if !updateProofBool(f.ctx, admin, `SELECT NOT EXISTS
+ (SELECT FROM pg_catalog.pg_roles WHERE rolname=$1::name AND rolcanlogin)`, []byte(updateProofRole)) {
+				t.Fatal("a failed proof created a health login")
+			}
+			closeUpdateSQLNativeBootstrap(f.ctx, t, admin)
+			permit := f.assertOneMigrationPermit(t, updatePermitPermitted)
+			_, retryErr := f.store.runUpdateMigration(f.ctx, f.input)
+			if retryErr == nil || f.assertOneMigrationPermit(t, updatePermitPermitted) != permit {
+				t.Fatal("a refusal allowed another migration")
+			}
+			f.checkPasswords(t, err)
+		})
+	}
+}
+
+func TestUpdateMigrationJoinPublicationCut(t *testing.T) {
+	f := newMigrationAttemptFixture(t, "")
+	f.setAction(t, migrationAttemptActionFixture{})
+	original := syncUpdateStoreDirectory
+	t.Cleanup(func() { syncUpdateStoreDirectory = original })
+	cuts := 0
+	syncUpdateStoreDirectory = func(dir string) error {
+		if err := original(dir); err != nil {
+			return err
+		}
+		if dir == f.progress.dir {
+			if _, err := os.Stat(f.progress.path("proof", 12)); err == nil {
+				cuts++
+				return errors.New("fixture cut after publishing the migration proof")
+			}
+		}
+		return nil
+	}
+	login, err := f.store.runUpdateMigration(WithUpdateOperation(f.ctx, f.ctx), f.input)
+	syncUpdateStoreDirectory = original
+	if err == nil || login != (updateMigrationProofLogin{}) || cuts != 1 || updateProcessHolds(f.ctx, f.store) {
+		t.Fatal("an interrupted event 12 failed to retain publication uncertainty")
+	}
+	f.assertLogUnchanged(t, f.prefix)
+	seen, err := f.progress.observe(t)
+	updateHoldCheck(t, err)
+	if seen.progress.head.revision != 11 || seen.replay.number != 12 || seen.proposed != (updateTxnEvent{}) {
+		t.Fatal("the historical reader did not observe the orphan proof beside event 11")
+	}
+	copyStore := f.store
+	_, err = copyStore.runUpdateMigration(f.ctx, f.input)
+	if err == nil {
+		t.Fatal("the original hold repeated an interrupted publication")
+	}
+	f.assertOneMigrationPermit(t, updatePermitPermitted)
+}
+
+// A single post-answer clock would end before the idle session is released.
+// The real exit and the remaining idle session each fit in their own clock.
+func TestUpdateMigrationJoinSeparateDepartureWindows(t *testing.T) {
+	f := newMigrationAttemptFixture(t, "")
+	f.store.cell.cfg.Timeout = 6 * time.Second
+	f.input.wait = 4 * time.Second
+	f.setAction(t, migrationAttemptActionFixture{ExitDelay: 4 * time.Second})
+	idle := updateSQLNativeBootstrap(f.ctx, t, f.start, f.process, f.socketDir)
+	t.Cleanup(func() { _ = idle.Close(f.ctx) })
+	released := make(chan error, 1)
+	releaseCtx, stop := context.WithCancel(f.ctx)
+	defer stop()
+	go func() {
+		for {
+			if _, err := os.Stat(filepath.Join(f.progress.dir, migrationAttemptSent)); err == nil {
+				break
+			} else if !errors.Is(err, os.ErrNotExist) {
+				released <- err
+				return
+			}
+			select {
+			case <-releaseCtx.Done():
+				released <- releaseCtx.Err()
+				return
+			case <-time.After(10 * time.Millisecond):
+			}
+		}
+		select {
+		case <-releaseCtx.Done():
+			released <- releaseCtx.Err()
+		case <-time.After(7 * time.Second):
+			released <- idle.Close(releaseCtx)
+		}
+	}()
+	login, err := f.store.runUpdateMigration(WithUpdateOperation(f.ctx, f.ctx), f.input)
+	stop()
+	releaseErr := <-released
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, releaseErr)
+	if login.password == "" {
+		t.Fatal("independent exit and session bounds did not produce a health login")
+	}
+}
+
+func TestUpdateMigrationJoinMeasuresOriginalOperands(t *testing.T) {
+	f := newMigrationAttemptFixture(t, update.Digest([]byte("fixture repairs approval")))
+	f.setAction(t, migrationAttemptActionFixture{})
+	attempt, departed, err := f.store.proveUpdateMigrationDeparture(WithUpdateOperation(f.ctx, f.ctx), f.input)
+	updateHoldCheck(t, err)
+
+	for _, row := range []struct {
+		name, reason string
+		change       func(*update.Pair, *update.MigrationOrder, *update.MigrationAnswer)
+	}{
+		{name: "original", reason: "measured_as_approved"},
+		{"commitment", "migration_binding", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) { a.Binding[0] ^= 1 }},
+		{"admitted_digest", "migration_approval", func(p *update.Pair, _ *update.MigrationOrder, _ *update.MigrationAnswer) {
+			p.MigrationDigest = update.Digest([]byte("different fixture approval"))
+		}},
+		{"source_core", "migration_range", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) { a.From.Core-- }},
+		{"source_sync", "migration_range", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) { a.From.Sync-- }},
+		{"target_core", "migration_range", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) { a.To.Core++ }},
+		{"target_sync", "migration_range", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) { a.To.Sync++ }},
+		{"fingerprint", "migration_account", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) {
+			a.Account = update.MigrationAccountFingerprint("another-fixture-account")
+		}},
+		{"order_start", "migration_backend", func(_ *update.Pair, o *update.MigrationOrder, _ *update.MigrationAnswer) { o.PostmasterStart++ }},
+		{"answer_start", "migration_backend", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) { a.PostmasterStart++ }},
+		{"zero_backend", "migration_backend", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) { a.BackendPID = 0 }},
+		{"oversize_backend", "migration_backend", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) { a.BackendPID = 1 << 31 }},
+		{"valid_backend", "measured_as_approved", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) { a.BackendPID = 1<<31 - 1 }},
+		{"negative_repair_count", "migration_repair", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) { a.Repaired = -1 }},
+		{"zero_repair_count", "measured_as_approved", func(_ *update.Pair, _ *update.MigrationOrder, a *update.MigrationAnswer) { a.Repaired = 0 }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			pair, order, answer := f.input.pair, attempt.order, attempt.answer
+			if row.change != nil {
+				row.change(&pair, &order, &answer)
+			}
+			measured, reason := update.MeasureMigration(pair, order, answer, departed)
+			if string(reason) != row.reason || (len(measured) != 0) != (row.reason == "measured_as_approved") {
+				t.Fatalf("measurement result %q, want %q", reason, row.reason)
+			}
+		})
+	}
+}
+
+func TestUpdateMigrationJoinSettlesAdmittedPublication(t *testing.T) {
+	f := newMigrationAttemptFixture(t, "")
+	f.setAction(t, migrationAttemptActionFixture{})
+	work, stop := context.WithCancel(f.ctx)
+	defer stop()
+	original := syncUpdateStoreDirectory
+	t.Cleanup(func() { syncUpdateStoreDirectory = original })
+	syncUpdateStoreDirectory = func(dir string) error {
+		if dir == f.progress.dir {
+			if _, err := os.Stat(f.progress.path("proof", 12)); err == nil {
+				stop()
+			}
+		}
+		return original(dir)
+	}
+	login, err := f.store.runUpdateMigration(WithUpdateOperation(work, f.ctx), f.input)
+	syncUpdateStoreDirectory = original
+	if err != nil || work.Err() == nil || login.password == "" || !updateProcessHolds(f.ctx, f.store) {
+		t.Fatal("cancellation interrupted a publication already admitted on WORK")
+	}
+	seen, err := f.progress.observe(t)
+	updateHoldCheck(t, err)
+	if seen.progress.head.revision != 12 || seen.evidence[11].Migration == nil {
+		t.Fatal("the admitted proof and event did not settle under OPERATION")
 	}
 }

@@ -178,6 +178,35 @@ func TestDecodeProgressEvidenceOwnsBytes(t *testing.T) {
 	}
 }
 
+func TestMigratedProgress(t *testing.T) {
+	const postmaster, migrator = "attempt_eeeeeeeeeeeeeeee", "attempt_ffffffffffffffff"
+	measured := []byte{0, 0x80, 0xff}
+	t.Run("canonical", func(t *testing.T) {
+		const want = `{"version":1,"postmaster":"attempt_eeeeeeeeeeeeeeee","migrator":"attempt_ffffffffffffffff","measured":"AID/"}`
+		kind, body, err := MigratedProgress(postmaster, migrator, measured)
+		if err != nil || kind != "migration-measured" || string(body) != want {
+			t.Fatal("builder did not return the canonical migration progress")
+		}
+	})
+	for _, row := range []struct {
+		name                 string
+		postmaster, migrator string
+		measured             []byte
+	}{
+		{"postmaster", "bad", migrator, measured},
+		{"migrator", postmaster, "bad", measured},
+		{"measured_nil", postmaster, migrator, nil},
+		{"measured_empty", postmaster, migrator, []byte{}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			kind, body, err := MigratedProgress(row.postmaster, row.migrator, row.measured)
+			if err == nil || kind != "" || body != nil {
+				t.Fatal("builder returned progress with an invalid migration member")
+			}
+		})
+	}
+}
+
 func TestCommitProgress(t *testing.T) {
 	binding, receipt := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	t.Run("canonical", func(t *testing.T) {
