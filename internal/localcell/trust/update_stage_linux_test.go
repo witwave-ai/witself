@@ -1028,14 +1028,15 @@ func (f stageFollowupFixture) reuseAfterSweep(t *testing.T) {
 		t.Fatal("reuse wrote a new staging claim")
 		return ReasonStateInvalid
 	}
-	if err := f.run(t, f.pair, func(string) error {
+	err := f.run(t, f.pair, func(string) error {
 		t.Fatal("reuse performed trust advance or a build effect")
 		return ReasonStateInvalid
-	}); err != nil {
-		t.Fatalf("staged reuse did not finish the sweep: %v", err)
-	}
+	})
 	if !reflect.DeepEqual(f.want, got) || !reflect.DeepEqual(f.records, map[string]update.StageMember{own.Object(): {Claims: []update.StageClaim{own}}}) {
 		t.Fatal("reuse did not settle the old records and retain only its own claim")
+	}
+	if err != nil {
+		t.Fatalf("staged reuse did not finish the sweep: %v", err)
 	}
 	if f.pair.PublicationAttempted() {
 		t.Fatal("reuse attempted trust or handoff publication")

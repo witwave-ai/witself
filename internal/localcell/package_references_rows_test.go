@@ -787,6 +787,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 				}
 				retainedHoldType := updateRetainedHoldType(path, owner, node)
 				portDeclaration := updateCommandPortDeclaration(path, owner, node)
+				faultSessionEntry := updateFaultSessionReferences(path, owner, node)
+				faultMethod := path == updateFaultFile && owner == updateFaultOwner
 				entryDeclaration := path == session && owner == "WithUpdateSession" || path == host && owner == "WithUpdateHost" ||
 					path == reader && (owner == "readUpdateTrust" || owner == "revalidateUpdateJournal") ||
 					path == stableLock && owner == "(*Guard).RevalidateAt"
@@ -850,6 +852,11 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "publishActivationIntent", "publishActivationCommit":
 						referenced = (path != session || owner != "WithUpdateSession") &&
 							(path != switchStep || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name)
+					case "FaultBound", "faultBound":
+						faultDeclaration := faultMethod && isFunction && id == function.Name
+						referenced = !faultSessionEntry[id] && !faultDeclaration
+					case "AdmitDiscard", "ValidHealth":
+						referenced = strings.HasPrefix(path, "internal/localcell/trust/") && !faultMethod
 					case "switchActivation":
 						referenced = path != switchStep || !slices.Contains([]string{"(*updateSession).switchActivation",
 							"(*updateSession).publishActivationIntent", "(*updateSession).publishActivationCommit"}, owner)
@@ -879,7 +886,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "UpdateSwitchResult":
 						referenced = (path != switchStep || !slices.Contains([]string{"UpdateSwitchResult", "(*updateSession).publishActivationIntent",
 							"(*updateSession).publishActivationCommit", "(*updateSession).switchActivation", "(*updateSession).publishHandoff", "(*updateSession).classifyHandoffPublication"}, owner)) &&
-							(path != session || owner != "UpdateSession") && (path != updateStageFile || owner != "(*updateSession).publishStage")
+							(path != session || owner != "UpdateSession") && (path != updateStageFile || owner != "(*updateSession).publishStage") && !faultMethod
 					case "UpdateSwitchOutcome":
 						referenced = (path != switchStep || owner != "UpdateSwitchResult" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != publicationEvidence || owner != id.Name && owner != "UpdateSwitchUnproved")
@@ -926,7 +933,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						switchImage := path == switchStep && (owner == "activationSwitchImage" || owner == "(*updateSession).activationSwitchImage") &&
 							(id.Name == "HandoffUpdateIntent" || id.Name == "HandoffUpdateCommit")
 						stageImage := path == updateStageFile && owner == "(*updateSession).publishStage" && id.Name == "HandoffUpdateStage"
-						referenced = !declaration && !budgetImage && !switchImage && !stageImage
+						faultImage := faultMethod && id.Name == "HandoffUpdateFault"
+						referenced = !declaration && !budgetImage && !switchImage && !stageImage && !faultImage
 					case "MeasureUpdateHandoff", "MeasureUpdateTrust":
 						referenced = path != trustBudget || !isFunction || function.Recv != nil || id != function.Name
 					case "UpdateHandoffSizes":
@@ -1119,7 +1127,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != session || owner != "updateSession") &&
 							(path != author || owner != "(*updateSession).settleHandoff" && owner != "(*updateSession).checkSettledHandoff") &&
 							(path != switchStep || owner != "(*updateSession).publishHandoff") &&
-							(path != updateStageFile || owner != "(*updateSession).advanceStageTrust")
+							(path != updateStageFile || owner != "(*updateSession).advanceStageTrust") && !faultMethod
 					case "handoffPublicationRefused":
 						referenced = (path != session || owner != "updateSession" && owner != "WithUpdateSession") &&
 							(path != switchStep || owner != "(*updateSession).publishHandoff")
@@ -1389,6 +1397,49 @@ const updateSweepFile = "internal/localcell/trust/update_sweep_linux.go"
 const updateStageFile = "internal/localcell/trust/update_stage_linux.go"
 const updateInputFile = "internal/localcell/trust/update_input_linux.go"
 const updateSelectionFile = "internal/localcell/trust/update_selection_linux.go"
+const updateFaultFile = "internal/localcell/trust/update_fault_linux.go"
+const updateFaultOwner = "(*updateSession).faultBound"
+
+func updateFaultSessionReferences(path, owner string, node ast.Node) map[*ast.Ident]bool {
+	if path != "internal/localcell/trust/update_session_linux.go" {
+		return nil
+	}
+	allowed := map[*ast.Ident]bool{}
+	switch owner {
+	case "UpdateSession":
+		if spec, ok := node.(*ast.TypeSpec); ok {
+			if session, ok := spec.Type.(*ast.StructType); ok {
+				for _, field := range session.Fields.List {
+					if len(field.Names) == 1 && field.Names[0].Name == "FaultBound" {
+						allowed[field.Names[0]] = true
+					}
+				}
+			}
+		}
+	case "WithUpdateSession":
+		ast.Inspect(node, func(node ast.Node) bool {
+			literal, ok := node.(*ast.CompositeLit)
+			if !ok {
+				return true
+			}
+			name, ok := literal.Type.(*ast.Ident)
+			if !ok || name.Name != "UpdateSession" {
+				return true
+			}
+			for _, element := range literal.Elts {
+				if field, ok := element.(*ast.KeyValueExpr); ok {
+					key, named := field.Key.(*ast.Ident)
+					value, selected := field.Value.(*ast.SelectorExpr)
+					if named && key.Name == "FaultBound" && selected && types.ExprString(value) == "s.faultBound" {
+						allowed[key], allowed[value.Sel] = true, true
+					}
+				}
+			}
+			return true
+		})
+	}
+	return allowed
+}
 
 func updateInputProductionReference(path, owner, name string) bool {
 	const session = "internal/localcell/trust/update_session_linux.go"
@@ -1578,7 +1629,8 @@ func updateSweepProductionReference(path, owner, name string) bool {
 		return (path != updateStageFile || owner != "(*updateSession).publishStage") && (path != session || owner != "WithUpdateSession")
 	case "publishHandoff":
 		return (path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).switchActivation") &&
-			(path != updateStageFile || owner != "(*updateSession).publishStage")
+			(path != updateStageFile || owner != "(*updateSession).publishStage") &&
+			(path != updateFaultFile || owner != updateFaultOwner)
 	case "updateStagePublication":
 		return (path != updateStageFile || owner != name && owner != "(*updateSession).stageUpdate" && owner != "(*updateSession).publishStage") &&
 			(path != session || owner != "updateSession")
@@ -1654,6 +1706,7 @@ func TestUpdateSweepProductionReferenceRows(t *testing.T) {
 	for _, row := range []struct{ path, owner, name string }{
 		{updateStageFile, "(*updateSession).stageUpdate", "publishStage"},
 		{updateStageFile, "(*updateSession).stageUpdate", "publishHandoff"},
+		{updateFaultFile, "ordinaryFault", "publishHandoff"},
 		{updateStageFile, "(*updateSession).advanceStageTrust", "updateStagePublication"},
 		{updateStageFile, "(*updateSession).advanceStageTrust", "stagePublication"},
 		{updateStageFile, "(*updateSession).stageUpdate", "checkStageClaim"},

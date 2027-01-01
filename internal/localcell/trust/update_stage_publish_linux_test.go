@@ -472,6 +472,11 @@ func TestUpdateStagePublishPreparationRefusals(t *testing.T) {
 			f := newStageCutFixture(t)
 			err := f.withStagePublication(t, f.pair, func(session UpdateSession, private *updateSession, g Generation, before UpdateObservation, anchor HandoffAnchor) {
 				want := ReasonPayloadIdentity
+				writerCalls := 0
+				private.switchProbe.at = func(managedPublicationPoint) error {
+					writerCalls++
+					return nil
+				}
 				switch name {
 				case "wrong-document":
 					for _, row := range before.Journal.Generations {
@@ -484,7 +489,7 @@ func TestUpdateStagePublishPreparationRefusals(t *testing.T) {
 				case "wrong-commitment":
 					anchor.Installed = digestBytes([]byte("other installed commitment"))
 				case "changed-byte":
-					managedTestWrite(t, filepath.Join(before.Root, "payload", g.Name, g.Host), "Data")
+					defer changeStagedComponentByte(t, before.Root, g)()
 					want = ExtractEntryDigest
 				case "foreign-name":
 					managedTestWrite(t, filepath.Join(before.Root, "payload", "unexplained"), "foreign")
@@ -495,8 +500,11 @@ func TestUpdateStagePublishPreparationRefusals(t *testing.T) {
 				}
 				snapshot, claims := installationSnapshot(t, before.Root), maps.Clone(f.records)
 				result, err := session.PublishStage(before, anchor, f.request.ReadMembers)
+				if result.Publication.Attempt != 0 || writerCalls != 0 {
+					t.Fatal("refused staging preparation reached the handoff writer")
+				}
 				requireSwitchOutcome(t, result, UpdateSwitchNotReplaced)
-				if reasonOf(err) != want || result.Publication.FirstError != err || result.Publication.Attempt != 0 ||
+				if reasonOf(err) != want || result.Publication.FirstError != err ||
 					!reflect.DeepEqual(result.After, before) || private.stagePublication == nil ||
 					private.switchBlocked.Load() || f.pair.PublicationUnproved() || !reflect.DeepEqual(f.records, claims) {
 					t.Fatalf("preparation refusal = %v, want %v with no write or lost authority", err, want)
@@ -712,7 +720,11 @@ func TestUpdateStagePublishPostPublicationChecks(t *testing.T) {
 			var checks int
 			var lost error
 			var restore func()
+			var restoreTree func()
 			defer func() {
+				if restoreTree != nil {
+					restoreTree()
+				}
 				if restore != nil {
 					restore()
 				}
@@ -731,7 +743,12 @@ func TestUpdateStagePublishPostPublicationChecks(t *testing.T) {
 				}
 				return f.pair.RevalidatePair(ctx, root)
 			}}
-			err := f.withStagePublication(t, pair, func(session UpdateSession, private *updateSession, g Generation, before UpdateObservation, anchor HandoffAnchor) {
+			err := WithUpdateSession(t.Context(), f.marker, pair, f.marker.ID(), func(session UpdateSession, state TrustState) error {
+				private := state.(*updateSession)
+				requireAuthorHandoffSeal(t, session, stagePublishObservation(t, session))
+				g := f.stageForPublication(t, session)
+				before := stagePublishObservation(t, session)
+				anchor := stagePublishAnchor(g, before)
 				image := stagePublishImage(t, before, g, anchor)
 				claims := maps.Clone(f.records)
 				private.switchProbe.at = func(point managedPublicationPoint) error {
@@ -740,15 +757,7 @@ func TestUpdateStagePublishPostPublicationChecks(t *testing.T) {
 					}
 					armed = true
 					if row.badTree {
-						c := g.Components[0]
-						file := filepath.Join(before.Root, "payload", g.Name, c.Directory, c.Component.Inventory[0].Path)
-						info := managedTestStat(t, file)
-						data, err := os.ReadFile(file)
-						managedTestOK(t, err)
-						data[0] ^= 1
-						managedTestOK(t, os.Chmod(file, info.Mode().Perm()|0200))
-						managedTestOK(t, os.WriteFile(file, data, 0600))
-						managedTestOK(t, os.Chmod(file, info.Mode().Perm()))
+						restoreTree = changeStagedComponentByte(t, before.Root, g)
 					}
 					return nil
 				}
@@ -762,16 +771,23 @@ func TestUpdateStagePublishPostPublicationChecks(t *testing.T) {
 					wantErr = ExtractEntryDigest
 				}
 				requireStagePublishResult(t, result, err, wantErr, UpdateSwitchReplaced, true)
+				if result.Publication.FirstError != nil {
+					t.Fatal("the post-publication refusal was attributed to the handoff publication")
+				}
 				if err == nil || !completeUpdateReplacement(result.Publication.UpdatePublicationEvidence) ||
 					result.After.handoffRecord.bytes != image || result.After.trustRecord != before.trustRecord ||
 					switchNamedBytes(t, filepath.Join(before.Root, "payload", "handoff.json")) != image ||
 					f.pair.PublicationUnproved() || !reflect.DeepEqual(f.records, claims) {
-					t.Fatal("the post-publication refusal lost the proved row, changed the claims or permitted the next event")
+					t.Fatal("the post-publication refusal lost the proved row or changed its claims")
+				}
+				if !row.loseHold {
+					requireAuthorHandoffSeal(t, session, result.After)
 				}
 				if restore != nil {
 					restore()
 					restore = nil
 				}
+				return nil
 			})
 			if err != lost {
 				t.Fatalf("session end error = %v, want %v", err, lost)
@@ -783,22 +799,22 @@ func TestUpdateStagePublishPostPublicationChecks(t *testing.T) {
 func TestUpdateStagePublishPublisherErrors(t *testing.T) {
 	refused := errors.New("pre-rename check refused")
 	for _, row := range []struct {
-		name    string
-		outcome UpdateSwitchOutcome
-		err     error
+		name          string
+		outcome       UpdateSwitchOutcome
+		firstErr, err error
 	}{
-		{"short-write", UpdateSwitchNotReplaced, ReasonStateIO},
-		{"no-room", UpdateSwitchNotReplaced, ReasonStateIO},
-		{"sync-failed", UpdateSwitchNotReplaced, ReasonStateIO},
-		{"close-failed", UpdateSwitchNotReplaced, ReasonStateIO},
-		{"pre-rename-refused", UpdateSwitchNotReplaced, refused},
-		{"pre-rename-exchanged-old", UpdateSwitchUnproved, refused},
-		{"rename-error", UpdateSwitchUnproved, ReasonStateIO},
-		{"lying-rename", UpdateSwitchUnproved, ReasonStateIO},
-		{"lying-publisher", UpdateSwitchUnproved, ReasonStateIO},
-		{"new-bytes-with-other-identity", UpdateSwitchUnproved, ReasonStateIO},
-		{"trust-identity-changed-after-readback", UpdateSwitchUnproved, ReasonStateIO},
-		{"second-observation-unreadable", UpdateSwitchUnproved, ReasonStateInvalid},
+		{"short-write", UpdateSwitchNotReplaced, ReasonStateIO, ReasonStateIO},
+		{"no-room", UpdateSwitchNotReplaced, ReasonStateIO, ReasonStateIO},
+		{"sync-failed", UpdateSwitchNotReplaced, ReasonStateIO, ReasonStateIO},
+		{"close-failed", UpdateSwitchNotReplaced, ReasonStateIO, ReasonStateIO},
+		{"pre-rename-refused", UpdateSwitchNotReplaced, refused, refused},
+		{"pre-rename-exchanged-old", UpdateSwitchUnproved, refused, refused},
+		{"rename-error", UpdateSwitchUnproved, ReasonStateIO, ReasonStateIO},
+		{"lying-rename", UpdateSwitchUnproved, ReasonStateIO, ReasonStateIO},
+		{"lying-publisher", UpdateSwitchUnproved, nil, ReasonStateIO},
+		{"new-bytes-with-other-identity", UpdateSwitchUnproved, nil, ReasonStateIO},
+		{"trust-identity-changed-after-readback", UpdateSwitchUnproved, nil, ReasonStateIO},
+		{"second-observation-unreadable", UpdateSwitchUnproved, nil, ReasonStateInvalid},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newStageCutFixture(t)
@@ -867,6 +883,9 @@ func TestUpdateStagePublishPublisherErrors(t *testing.T) {
 				}
 				result, err := session.PublishStage(before, anchor, f.request.ReadMembers)
 				requireStagePublishResult(t, result, err, row.err, row.outcome, true)
+				if result.Publication.FirstError != row.firstErr {
+					t.Fatalf("staged publication first error = %v, want %v", result.Publication.FirstError, row.firstErr)
+				}
 				blocked := row.outcome == UpdateSwitchUnproved
 				if private.switchBlocked.Load() != blocked || f.pair.PublicationUnproved() != blocked {
 					t.Fatal("publisher error blocked the wrong owner")
@@ -886,8 +905,8 @@ func TestUpdateStagePublishPublisherErrors(t *testing.T) {
 						t.Fatal("rename fault lost the attempted rename")
 					}
 				case "second-observation-unreadable":
-					if result.Publication.FirstError != nil || result.After.Root != "" {
-						t.Fatal("unreadable second observation was attributed to the publisher")
+					if result.After.Root != "" {
+						t.Fatal("unreadable second observation returned a root")
 					}
 				}
 				if !blocked && (stages.RenameTried || result.After.handoffRecord != before.handoffRecord) {

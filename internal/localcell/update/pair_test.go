@@ -579,9 +579,10 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const projection = "internal/localcell/update/projection.go"
 	const trustProjection = "internal/localcell/trust/update_project_linux.go"
 	const trustSelection = "internal/localcell/trust/update_selection_linux.go"
+	const fault = "internal/localcell/trust/update_fault_linux.go"
 	entries := map[string][]string{
 		"ConsentToDiscard":      {discard},
-		"AdmitDiscard":          {discard},
+		"AdmitDiscard":          {discard, fault},
 		"ReadDiscard":           {discard},
 		"OperationForDiscard":   {discard},
 		"matchesDiscard":        {discard},
@@ -600,7 +601,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"HostMember":            {binding, plan, session, trustProjection, "internal/localcell/trust/update_names_linux.go", "internal/localcell/trust/update_host_linux.go", "internal/localcell/trust/update_read.go"},
 		"EntryIdentity":         {binding, bridge, plan, trustSelection},
 		"EntryText":             {binding, plan, trustProjection},
-		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_reference.go", "internal/localcell/update_transaction.go"},
+		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_reference.go", "internal/localcell/update_transaction.go", fault},
 		"TargetDiscardRevision": {projection, trustProjection},
 
 		"ProgressEvidence":       {progressEvidence, progress},

@@ -62,9 +62,9 @@ type UpdateSession struct {
 
 	PublishActivationIntent func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult
 	PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult
+	// FaultBound faults a settled update intent with consent for the exact operation.
+	FaultBound func(expected UpdateObservation, source HandoffPredecessor, target string, operation update.DiscardOperation, binding update.Binding, consent update.DiscardConsent) (UpdateSwitchResult, error)
 }
-
-// FaultBound is reserved for a later guarded step.
 
 // WithUpdateSession admits one callback under the caller's existing marker
 // and operation holds. The caller retains the outer holds through return.
@@ -115,6 +115,7 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 		SettleHandoff: s.settleHandoff, SettleTrust: s.settleTrust,
 		ProjectEntry: s.projectEntry, ProjectBinding: s.projectBinding,
 		PublishActivationIntent: s.publishActivationIntent, PublishActivationCommit: s.publishActivationCommit,
+		FaultBound:    s.faultBound,
 		ObserveStages: s.observeStages, Sweep: s.sweepStage, GenerationCapacity: s.generationCapacity,
 		ReadUpdateInput: s.readUpdateInput, ReadUpdateSelection: s.readUpdateSelection, StageUpdate: s.stageUpdate, PublishStage: s.publishStage,
 	}, s)

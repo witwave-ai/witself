@@ -1220,18 +1220,11 @@ func newAuthorPublicationFixture(t *testing.T, step string) authorPublicationFix
 			return before, func(check func() error) (UpdateSwitchResult, error) {
 				if step == "X" {
 					authorProbeRenameReady(private, check)
-					result, readErr := private.publishHandoff(before, nil, nil, func(current UpdateObservation) (string, string, error) {
-						fault, err := HandoffUpdateFault(current.Journal, f.source, f.target.Name, f.binding)
-						if err != nil {
-							return "", "", err
-						}
-						next, err := HandoffCanonical(fault)
-						return next, "", err
-					}, nil)
-					if result.Publication.FirstError != nil {
-						return result, result.Publication.FirstError
+					result, readErr := f.fault(t, s, before)
+					if readErr != nil {
+						t.Fatalf("bound fault did not preserve the nil independent reading error: %v", readErr)
 					}
-					return result, readErr
+					return result, result.Publication.FirstError
 				}
 				if check == nil {
 					check = switchTestAccept
@@ -1343,6 +1336,10 @@ func TestUpdateAuthorUntouchedPendingFailures(t *testing.T) {
 				var surviving updateObservedRecord
 				managedTestOK(t, f.run(t, func(s UpdateSession, private *updateSession) {
 					before, publish := f.ready(s, private)
+					var original UpdateHandoffSettlement
+					if step == "X" {
+						original = requireAuthorHandoffSeal(t, s, before)
+					}
 					var source *os.File
 					var check func() error
 					calls := 0
@@ -1390,6 +1387,11 @@ func TestUpdateAuthorUntouchedPendingFailures(t *testing.T) {
 					}
 					surviving = before.handoffRecord
 					authorRequireNoRetry(t, private, result.After, true)
+					if step == "X" {
+						if _, ok := before.SettledHandoff(original); !ok {
+							t.Fatal("a proved untouched X failure invalidated the original I seal")
+						}
+					}
 					authorRequireSettlement(t, s, result.After)
 				}))
 				managedTestOK(t, f.run(t, func(s UpdateSession, private *updateSession) {
@@ -1484,6 +1486,56 @@ func TestUpdateAuthorRenameUncertainty(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestUpdateAuthorFaultEarlyPublication(t *testing.T) {
+	f := newAuthorPublicationFixture(t, "X")
+	pair := f.pair
+	armed, checks := false, 0
+	var restore func()
+	f.pair = updatePairTestAdapter{pair, func(ctx context.Context, root string) error {
+		if armed {
+			checks++
+			switch checks {
+			case 3:
+				// Exchange only the old inode between the prior read and the writer's open.
+				restore = changeUpdateHostName(t, filepath.Join(root, "payload", "handoff.json"), true)
+			case 4:
+				// Restore the old inode before the independent readback.
+				restore()
+				restore = nil
+			}
+		}
+		return pair.RevalidatePair(ctx, root)
+	}}
+	defer func() {
+		if restore != nil {
+			restore()
+		}
+	}()
+	managedTestOK(t, f.run(t, func(s UpdateSession, private *updateSession) {
+		before, fault := f.ready(s, private)
+		seal := requireAuthorHandoffSeal(t, s, before)
+		writes := 0
+		private.switchProbe.at = func(managedPublicationPoint) error { writes++; return nil }
+		armed = true
+		result, err := fault(nil)
+		armed = false
+		evidence := result.Publication
+		if checks != 6 || writes != 0 || evidence.Attempt == 0 || evidence.Stages != (UpdatePublicationStages{}) ||
+			evidence.FirstError != ReasonStateInvalid || err != ReasonStateInvalid || !evidence.Holds {
+			t.Fatal("early fault did not record a spent attempt before the first publisher stage")
+		}
+		requireSwitchOutcome(t, result, UpdateSwitchNotReplaced)
+		if !reflect.DeepEqual(result.Before, before) || !reflect.DeepEqual(result.After, before) ||
+			!pair.PublicationAttempted() || pair.PublicationUnproved() {
+			t.Fatal("early fault did not preserve the exact settled intent and pair evidence")
+		}
+		if _, ok := before.SettledHandoff(seal); !ok {
+			t.Fatal("early fault revoked the original intent seal")
+		}
+		authorRequireNoRetry(t, private, before, true)
+	}))
 }
 
 func TestUpdateAuthorCorrectablePreparationAfterTrust(t *testing.T) {
@@ -1738,50 +1790,75 @@ func TestUpdateAuthorIndependentReadback(t *testing.T) {
 }
 
 func TestUpdateAuthorProvedWriterMismatches(t *testing.T) {
-	for _, row := range []string{"published-inode", "prepared-bytes", "remaining-context"} {
-		t.Run(row, func(t *testing.T) {
-			f := newUpdateSwitchFixture(t)
-			managedTestOK(t, f.run(t, func(s UpdateSession, private *updateSession) {
-				before := f.ready(t, s, false)
-				authorRequireSettlement(t, s, before)
-				var restore func()
-				defer func() {
-					if restore != nil {
-						restore()
+	for _, step := range []string{"I", "X"} {
+		for _, row := range []string{"published-inode", "prepared-bytes", "remaining-context"} {
+			name := row
+			if step == "X" {
+				name = step + "/" + row
+			}
+			t.Run(name, func(t *testing.T) {
+				f := newUpdateSwitchFixture(t)
+				managedTestOK(t, f.run(t, func(s UpdateSession, private *updateSession) {
+					before := f.ready(t, s, false)
+					authorRequireSettlement(t, s, before)
+					if step == "X" {
+						intent := f.apply(s, false, before, nil)
+						requireSwitchOutcome(t, intent, UpdateSwitchReplaced)
+						before = intent.After
 					}
-				}()
-				private.switchProbe.at = func(point managedPublicationPoint) error {
-					if point != managedReopened {
+					var restore func()
+					defer func() {
+						if restore != nil {
+							restore()
+						}
+					}()
+					private.switchProbe.at = func(point managedPublicationPoint) error {
+						if point != managedReopened {
+							return nil
+						}
+						switch row {
+						case "published-inode":
+							restore = changeUpdateHostName(t, f.journal, true)
+						case "prepared-bytes":
+							managedTestWrite(t, f.journal, switchNamedBytes(t, f.journal)+"\n")
+						case "remaining-context":
+							if step == "X" {
+								managedTestWrite(t, f.trust, before.trustRecord.bytes+"\n")
+							} else {
+								channel, err := ReadChannelReceipt(f.root)
+								managedTestOK(t, err)
+								channel.Revision++
+								switchWriteJSON(t, f.channel, channel)
+							}
+						}
 						return nil
 					}
-					switch row {
-					case "published-inode":
-						restore = changeUpdateHostName(t, f.journal, true)
-					case "prepared-bytes":
-						managedTestWrite(t, f.journal, switchNamedBytes(t, f.journal)+"\n")
-					case "remaining-context":
-						channel, err := ReadChannelReceipt(f.root)
-						managedTestOK(t, err)
-						channel.Revision++
-						switchWriteJSON(t, f.channel, channel)
+					var result UpdateSwitchResult
+					if step == "X" {
+						var readErr error
+						result, readErr = f.fault(t, s, before)
+						managedTestOK(t, readErr)
+					} else {
+						result = f.apply(s, false, before, nil)
 					}
-					return nil
-				}
-				result := f.apply(s, false, before, nil)
-				e := result.Publication
-				if !completeUpdateReplacement(e.UpdatePublicationEvidence) || result.After.Root == "" {
-					t.Fatal("fixture did not preserve full publisher proof and an independent observation")
-				}
-				observed := result.After.handoffRecord
-				if (observed.identity != e.PublishedIdentity) != (row == "published-inode") ||
-					(sha256.Sum256([]byte(observed.bytes)) != e.Next) != (row == "prepared-bytes") ||
-					(!sameUpdateSwitchContext(before, result.After)) != (row == "remaining-context") {
-					t.Fatal("fixture did not isolate the designated independent proof")
-				}
-				requireSwitchOutcome(t, result, UpdateSwitchUnproved)
-				authorRequireNoSettlement(t, s, result.After)
-			}))
-		})
+					e := result.Publication
+					if !completeUpdateReplacement(e.UpdatePublicationEvidence) || result.After.Root == "" {
+						t.Fatal("fixture did not preserve full publisher proof and an independent observation")
+					}
+					observed := result.After.handoffRecord
+					if (observed.identity != e.PublishedIdentity) != (row == "published-inode") ||
+						(sha256.Sum256([]byte(observed.bytes)) != e.Next) != (row == "prepared-bytes") ||
+						(!sameUpdateSwitchContext(before, result.After)) != (row == "remaining-context") {
+						t.Fatal("fixture did not isolate the designated independent proof")
+					}
+					requireSwitchOutcome(t, result, UpdateSwitchUnproved)
+					if private.settledHandoff != nil || !private.switchBlocked.Load() || !f.pair.PublicationUnproved() {
+						t.Fatal("discrepant independent read retained the image, session, or pair")
+					}
+					authorRequireNoSettlement(t, s, result.After)
+				}))
+			})
+		}
 	}
 }
 

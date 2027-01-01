@@ -124,6 +124,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["PublishActivationIntent"] = true
 	helpers["PublishActivationCommit"] = true
 	helpers["PublishStage"] = true
+	helpers["FaultBound"] = true
+	helpers["faultBound"] = true
 	helpers["NewSwitchProof"] = true
 	helpers["SwitchMoment"] = true
 	helpers["SwitchIntent"] = true
@@ -1130,6 +1132,9 @@ func TestUpdateStageFoundationEntriesStayUnwired(t *testing.T) {
 	for _, row := range []struct{ name, source, helper string }{
 		{"stage_publication_call", `func shipped(session any) { session.PublishStage(nil, nil, nil) }`, "PublishStage"},
 		{"stage_publication_value", `func shipped(session any) { _ = session.PublishStage }`, "PublishStage"},
+		{"bound_fault_call", `func shipped(session any) { session.FaultBound(nil, nil, "", nil, nil, nil) }`, "FaultBound"},
+		{"bound_fault_value", `func shipped(session any) { _ = session.FaultBound }`, "FaultBound"},
+		{"private_bound_fault_value", `func shipped(session any) { _ = session.faultBound }`, "faultBound"},
 		{"temporary_sweep_call", `func shipped(s updateStore) { s.sweepUpdateStageTemporary() }`, "sweepUpdateStageTemporary"},
 		{"temporary_sweep_value", `func shipped(s updateStore) { _ = s.sweepUpdateStageTemporary }`, "sweepUpdateStageTemporary"},
 	} {
@@ -1649,7 +1654,7 @@ var updateProgressWriteEffects = []string{
 	"removeUpdateCounterPending", "syncUpdateReapDirectory",
 	"spendUpdateGeneration",
 	"writeUpdateStageClaim", "writeUpdateStageTicket", "advanceUpdateStageTicket", "consumeUpdateStageClaim", "ensureUpdateStageDir", "removeUpdateStageRecord", "advanceUpdateStageRecords",
-	"sweepUpdateStageTemporary", "PublishStage",
+	"sweepUpdateStageTemporary", "PublishStage", "FaultBound", "faultBound",
 	"settleUpdateStageTicket", "settleUpdateStageOpener",
 	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "syncUpdateStoreDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
 	"updateTxnEvaluate", "updateTxnSelect", "updateTxnSelectObserved",
@@ -1723,7 +1728,7 @@ var updateAbortStagingEntries = []string{
 	"ObserveStages", "observeStages", "stageCensus", "stageFolderNames", "openStageName", "openStageParent", "stageNames",
 	"inspectStage", "openStageSite", "stageTree", "observeStageObject", "stageMetadata", "checkStageInventory",
 	"Sweep", "sweepStage", "sweepUpdateStage", "StageUpdate", "stageUpdate", "GenerationCapacity", "generationCapacity",
-	"PublishStage", "publishStage", "publishHandoff",
+	"PublishStage", "publishStage", "publishHandoff", "FaultBound", "faultBound",
 	"ReadMembers", "WriteClaim", "StageRecord", "advanceStageTrust", "buildUpdateStage", "introduceUpdateStage",
 	"stageEffect", "stageSync", "syncStageAbsence", "openStageIssuer", "moveStage", "deleteStage", "removeStageNode",
 	"AcquireExisting", "AcquireFirstUse", "acquireSessionFences", "acquireSessionFencesWith", "withUpdatePublication",
@@ -1915,15 +1920,18 @@ func TestUpdateAbortStagePublicationEffects(t *testing.T) {
 	const fixture = `package localcell
 type updateStore struct{}
 func (updateStore) sweepUpdateStageTemporary() {}
-type UpdateSession struct { PublishStage func() }
+type UpdateSession struct { PublishStage, FaultBound func() }
 func (*UpdateSession) publishStage() {}
 func (*UpdateSession) publishHandoff() {}
+func (*UpdateSession) faultBound() {}
 `
 	for _, row := range []struct{ effect, expression string }{
 		{"sweepUpdateStageTemporary", "updateStore.sweepUpdateStageTemporary"},
 		{"PublishStage", "(UpdateSession{}).PublishStage"},
 		{"publishStage", "(*UpdateSession).publishStage"},
 		{"publishHandoff", "(*UpdateSession).publishHandoff"},
+		{"FaultBound", "(UpdateSession{}).FaultBound"},
+		{"faultBound", "(*UpdateSession).faultBound"},
 	} {
 		t.Run(row.effect, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
@@ -2119,9 +2127,11 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 		{"readCommandClaims", "readUpdateStageClaims", "updateStore", "writeUpdateStageClaim"},
 		{"readCommandClaims", "readUpdateStageClaims", "updateStore", "sweepUpdateStageTemporary"},
 		{"readCommandClaims", "readUpdateStageClaims", "UpdateSession", "PublishStage"},
+		{"readCommandClaims", "readUpdateStageClaims", "UpdateSession", "FaultBound"},
+		{"readCommandClaims", "readUpdateStageClaims", "*updateSession", "faultBound"},
 		{"readCommandVolume", "observeUpdateCapacityVolume", "*updateStore", "spendUpdateGeneration"},
 	} {
-		t.Run(row.root, func(t *testing.T) {
+		t.Run(row.root+"/"+row.writer, func(t *testing.T) {
 			var boundary int
 			for _, declaration := range parsed.Decls {
 				if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Name.Name == row.root {
