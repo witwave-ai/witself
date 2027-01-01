@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"go/types"
 	"maps"
@@ -105,49 +104,62 @@ var privateTreeCrossings = map[string]string{
 // the engine reached other than through the boundary, a write of the boundary, and a crossing that is not one
 // walker's pinned statement.
 func privateTreeWalkerContract(sources map[string]string) []string {
+	var parses sourceParses
+	defer parses.close()
 	walker, failures := regexp.MustCompile(`\b(validatePrivateTree|validatePrivateTreeRetried|validateRoot|acquireLock|readShutdownDescriptor)\b`), []string{}
 	boundary, crossings := regexp.MustCompile(`\bvalidatePrivateTreeRetried\b`), map[string][]string{}
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
-		file, err := parser.ParseFile(token.NewFileSet(), name, strings.ReplaceAll(sources[name], "\r\n", "\n"), 0)
-		if err != nil {
+		p := parses.entry(name, strings.ReplaceAll(sources[name], "\r\n", "\n"), 0)
+		if p.err != nil {
 			return []string{"parse:" + name}
 		}
-		for _, declaration := range file.Decls {
-			referencesDeclarations(declaration, func(owner string, part ast.Node) {
-				site, parts := name+":"+owner, []ast.Node{part}
-				if function, ok := part.(*ast.FuncDecl); ok && function.Body != nil {
-					parts = parts[:0]
-					for _, statement := range function.Body.List {
-						parts = append(parts, statement)
+		p.walkerOnce.Do(func() {
+			file := p.file
+			var failures []string
+			crossings := map[string][]string{}
+			for _, declaration := range file.Decls {
+				referencesDeclarations(declaration, func(owner string, part ast.Node) {
+					site, parts := name+":"+owner, []ast.Node{part}
+					if function, ok := part.(*ast.FuncDecl); ok && function.Body != nil {
+						parts = parts[:0]
+						for _, statement := range function.Body.List {
+							parts = append(parts, statement)
+						}
 					}
-				}
-				for _, piece := range parts {
-					if text := serviceBootPublicationText(piece); boundary.MatchString(text) && site != "files.go:validatePrivateTreeRetried" {
-						crossings[site] = append(crossings[site], text)
+					for _, piece := range parts {
+						if text := serviceBootPublicationText(piece); boundary.MatchString(text) && site != "files.go:validatePrivateTreeRetried" {
+							crossings[site] = append(crossings[site], text)
+						}
 					}
-				}
-				ast.Inspect(part, func(node ast.Node) bool {
-					if word, ok := node.(*ast.Ident); ok && word.Name == "validateRootTree" && site != "files.go:validateRootTree" && site != "files.go:validatePrivateTreeRetried" {
-						failures = append(failures, "engine:"+site)
-					}
-					if assign, ok := node.(*ast.AssignStmt); ok && slices.ContainsFunc(assign.Lhs, func(target ast.Expr) bool { return boundary.MatchString(types.ExprString(target)) }) {
-						failures = append(failures, "write:"+site)
-					} else if address, ok := node.(*ast.UnaryExpr); ok && address.Op == token.AND && boundary.MatchString(types.ExprString(address.X)) {
-						failures = append(failures, "write:"+site)
-					}
-					if call, ok := node.(*ast.CallExpr); ok && site != "files.go:validatePrivateTreeRetried" && slices.Contains([]string{"retryPublish",
-						"publishAtomic", "retryCheckpointStep", "validateRootTree", "retryServiceContention", "writeAtomic", "writeAtomicBytes"}, types.ExprString(call.Fun)) &&
-						(owner == "validatePrivateTree" || slices.ContainsFunc(call.Args, func(argument ast.Expr) bool {
-							return walker.MatchString(serviceBootPublicationText(argument))
-						})) {
-						failures = append(failures, "nested:"+site)
-					} else if word, ok := node.(*ast.Ident); ok && word.Name == "validatePrivateTree" && owner != "validatePrivateTree" && site != "files.go:validatePrivateTreeRetried" {
-						failures = append(failures, "direct:"+site)
-					}
-					return true
+					ast.Inspect(part, func(node ast.Node) bool {
+						if word, ok := node.(*ast.Ident); ok && word.Name == "validateRootTree" && site != "files.go:validateRootTree" && site != "files.go:validatePrivateTreeRetried" {
+							failures = append(failures, "engine:"+site)
+						}
+						if assign, ok := node.(*ast.AssignStmt); ok && slices.ContainsFunc(assign.Lhs, func(target ast.Expr) bool { return boundary.MatchString(types.ExprString(target)) }) {
+							failures = append(failures, "write:"+site)
+						} else if address, ok := node.(*ast.UnaryExpr); ok && address.Op == token.AND && boundary.MatchString(types.ExprString(address.X)) {
+							failures = append(failures, "write:"+site)
+						}
+						if call, ok := node.(*ast.CallExpr); ok && site != "files.go:validatePrivateTreeRetried" && slices.Contains([]string{"retryPublish",
+							"publishAtomic", "retryCheckpointStep", "validateRootTree", "retryServiceContention", "writeAtomic", "writeAtomicBytes"}, types.ExprString(call.Fun)) &&
+							(owner == "validatePrivateTree" || slices.ContainsFunc(call.Args, func(argument ast.Expr) bool {
+								return walker.MatchString(serviceBootPublicationText(argument))
+							})) {
+							failures = append(failures, "nested:"+site)
+						} else if word, ok := node.(*ast.Ident); ok && word.Name == "validatePrivateTree" && owner != "validatePrivateTree" && site != "files.go:validatePrivateTreeRetried" {
+							failures = append(failures, "direct:"+site)
+						}
+						return true
+					})
 				})
-			})
+			}
+			p.walkerFailures, p.walkerCrossings = failures, crossings
+		})
+		failures = append(failures, p.walkerFailures...)
+		for site, statements := range p.walkerCrossings {
+			crossings[site] = append(crossings[site], statements...)
 		}
+
 	}
 	for site, statements := range crossings {
 		if want, ok := privateTreeCrossings[site]; !ok || len(statements) != 1 || statements[0] != want {

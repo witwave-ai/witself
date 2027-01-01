@@ -152,6 +152,8 @@ func maintenanceAdmissionOwner(file string, fn *ast.FuncDecl) string {
 // Scan text regardless of build selection: an alternate platform or tagged
 // owner must not silently replace one of the four approved declarations.
 func maintenanceAdmissionOwnerInventory(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
 	var failures []string
 	owners := map[string]int{}
 	for name, source := range sources {
@@ -167,7 +169,7 @@ func maintenanceAdmissionOwnerInventory(sources map[string]string) []string {
 				}
 			}
 		}
-		file, err := admissionReadOnlyParse(name, source)
+		file, err := row.admissionReadOnlyParse(name, source)
 		if err != nil {
 			failures = append(failures, name+"_parse")
 			continue
@@ -211,13 +213,16 @@ func admissionReadSources(t *testing.T) map[string]string {
 			t.Fatal("cannot read local cell source")
 		}
 		sources[name] = string(data)
+		retainSource(name, sources[name])
 	}
 	return sources
 }
 
 func maintenanceAdmissionContract(source string) []string {
+	var row sourceParses
+	defer row.close()
 	source = strings.ReplaceAll(source, "\r\n", "\n")
-	file, err := admissionReadOnlyParse("lifecycle.go", source)
+	file, err := row.admissionReadOnlyParse("lifecycle.go", source)
 	if err != nil {
 		return []string{"parse"}
 	}
@@ -302,6 +307,7 @@ func admissionReadLifecycle(t *testing.T) string {
 	if err != nil {
 		t.Fatal("cannot read lifecycle source")
 	}
+	retainSource("lifecycle.go", string(source))
 	return strings.ReplaceAll(string(source), "\r\n", "\n")
 }
 

@@ -3077,6 +3077,8 @@ func TestPackageReferencesSourceContractMutations(t *testing.T) {
 // importing it fails types:; two checks of one world at once report nothing;
 // and a load writes nothing to the build cache.
 func TestPackageReferencesSourceContractWorld(t *testing.T) {
+	var parses sourceParses
+	defer parses.close()
 	dir, listing, sources := t.TempDir(), `{"ImportPath":"runtime"}{"ImportPath":"zz"}`, map[string]string{"zz.go": "package zz\n\nimport \"zz/broken\"\n\nvar _ = broken.Broken\n"}
 	if os.WriteFile(filepath.Join(dir, "broken.go"), []byte("package broken\n\nvar Broken int = \"zz\"\n"), 0o600) != nil {
 		t.Fatal("cannot write the package references broken dependency")
@@ -3096,7 +3098,7 @@ func TestPackageReferencesSourceContractWorld(t *testing.T) {
 		var world referencesWorld
 		world.admit([]byte(row.output), row.err)
 		world.listed["zz/broken"] = &referencesListed{ImportPath: "zz/broken", Dir: dir, GoFiles: []string{"broken.go"}}
-		expect(world.check("linux", sources, nil), row.key)
+		expect(world.check(&parses, "linux", sources, nil), row.key)
 	}
 	cache := t.TempDir()
 	t.Setenv("GOCACHE", cache)
@@ -3110,7 +3112,7 @@ func TestPackageReferencesSourceContractWorld(t *testing.T) {
 	var group sync.WaitGroup
 	for range 2 {
 		group.Go(func() {
-			view := shared.check("linux", map[string]string{"zz.go": "package zz\n\nimport \"errors\"\n\nvar _ = errors.New\n"}, []string{"strings.Cut"})
+			view := shared.check(&parses, "linux", map[string]string{"zz.go": "package zz\n\nimport \"errors\"\n\nvar _ = errors.New\n"}, []string{"strings.Cut"})
 			if maps.DeleteFunc(view.keys, func(_ string, bad bool) bool { return !bad }); len(view.keys) != 0 || !view.resolved["strings.Cut"] {
 				t.Error("package references world checked twice at once reports keys")
 			}
@@ -3121,5 +3123,5 @@ func TestPackageReferencesSourceContractWorld(t *testing.T) {
 		t.Error("package references world load writes to the build cache")
 	}
 	t.Setenv("PATH", "")
-	expect(missing.check("linux", sources, nil), "world:linux")
+	expect(missing.check(&parses, "linux", sources, nil), "world:linux")
 }

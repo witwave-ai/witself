@@ -2,7 +2,6 @@ package localcell
 
 import (
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"slices"
 	"sort"
@@ -294,9 +293,15 @@ if !reflect.DeepEqual(windowsTaskImmutable(fresh), windowsTaskImmutable(d)) {
 return cell, fresh, func() { _ = lock.Close() }, nil`
 
 func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
+	return row.maintenanceUnixAdapterAdmissionContract(sources)
+}
+
+func (row *sourceParses) maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string {
 	var failures []string
 	for receiver, filename := range maintenanceUnixAdapterFiles {
-		file, err := parser.ParseFile(token.NewFileSet(), filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
+		file, err := row.parse(filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
 		if err != nil {
 			failures = append(failures, receiver+"_parse")
 			continue
@@ -321,7 +326,7 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 				startEffects++
 				bare := *fn
 				bare.Doc = nil
-				pin, err := admissionReadOnlyParse(filename, "package localcell\n"+systemdAdapterEffectDeclaration)
+				pin, err := row.admissionReadOnlyParse(filename, "package localcell\n"+systemdAdapterEffectDeclaration)
 				if err != nil || admissionNodeText(&bare) != admissionNodeText(pin.Decls[0]) {
 					failures = append(failures, "systemd_effect_declaration")
 				}
@@ -418,7 +423,7 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 		}
 		visit("Apply")
 	}
-	file, err := parser.ParseFile(token.NewFileSet(), "service_adapter_admission.go", strings.ReplaceAll(sources["service_adapter_admission.go"], "\r\n", "\n"), 0)
+	file, err := row.parse("service_adapter_admission.go", strings.ReplaceAll(sources["service_adapter_admission.go"], "\r\n", "\n"), 0)
 	if err != nil {
 		failures = append(failures, "helper_parse")
 	} else {
@@ -456,6 +461,8 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 }
 
 func unixServiceDescriptorOwnerSourceContract(t *testing.T) {
+	var row sourceParses
+	defer row.close()
 	t.Helper()
 	sources := admissionReadSources(t)
 	for _, ending := range []string{"LF", "CRLF"} {
@@ -479,7 +486,7 @@ func unixServiceDescriptorOwnerSourceContract(t *testing.T) {
 				if ending == "CRLF" {
 					source = strings.ReplaceAll(source, "\n", "\r\n")
 				}
-				file, err := parser.ParseFile(token.NewFileSet(), filename, source, 0)
+				file, err := row.parse(filename, source, 0)
 				if err != nil {
 					t.Fatal("Descriptor source could not parse")
 				}
@@ -746,9 +753,11 @@ if cut := serviceAdapterReadFailure(ctx, err, nil); cut != nil { return cut }`,
 }
 
 func serviceAdapterCutGuardContract(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
 	sites := map[string][]string{}
 	for _, filename := range maintenanceUnixAdapterFiles {
-		file, err := parser.ParseFile(token.NewFileSet(), filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
+		file, err := row.parse(filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
 		if err != nil {
 			return []string{filename + ":parse"}
 		}
@@ -849,10 +858,12 @@ if err := cell.exitServiceHostForRemoval(ctx); err != nil { return serviceAdapte
 }
 
 func serviceAdapterDrainGuardContract(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
 	var failures []string
 	for key, want := range serviceAdapterDrainGuards {
 		filename, declaration, _ := strings.Cut(key, ":")
-		file, err := parser.ParseFile(token.NewFileSet(), filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
+		file, err := row.parse(filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
 		if err != nil {
 			return []string{filename + ":parse"}
 		}

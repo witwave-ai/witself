@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/parser"
-	"go/token"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -191,6 +189,7 @@ func ownershipWiringSources(t *testing.T) map[string]string {
 			t.Fatal("cannot read ownership wiring source file")
 		}
 		sources[name] = strings.ReplaceAll(string(data), "\r\n", "\n")
+		retainSource(name, sources[name])
 	}
 	return sources
 }
@@ -270,6 +269,8 @@ func ownershipClosedBeforeReturn(block *ast.BlockStmt) bool {
 const ownershipLockOpener = "func(path string, create bool) (*os.File, error) { return openLockFile(context.Background(), path, create) }"
 
 func ownershipFailureWiring(sources map[string]string) string {
+	var parses sourceParses
+	defer parses.close()
 	names := make([]string, 0, len(sources))
 	for name := range sources {
 		names = append(names, name)
@@ -278,7 +279,7 @@ func ownershipFailureWiring(sources map[string]string) string {
 	functions := make(map[string]*ast.FuncDecl)
 	var parsed []*ast.File
 	for _, name := range names {
-		file, err := parser.ParseFile(token.NewFileSet(), name, strings.ReplaceAll(sources[name], "\r\n", "\n"), 0)
+		file, err := parses.parse(name, strings.ReplaceAll(sources[name], "\r\n", "\n"), 0)
 		if err != nil {
 			return "ownership wiring source did not parse"
 		}

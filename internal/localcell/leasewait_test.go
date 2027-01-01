@@ -1512,6 +1512,16 @@ type leaseWaitCall struct {
 	target string
 }
 
+// Each references world's lock also protects its clean result. The exact
+// ordered input to Check must match, including the names (part of each parse
+// key). A row editing only Linux files can thus reuse other systems' checks.
+// Never retain a mutation, a failed check or a partial package analysis.
+var leaseWaitChecks [len(referencesSystems)]struct {
+	files    []*ast.File
+	calls    map[leaseWaitCall]string
+	resolved map[string]bool
+}
+
 // leaseWaitTyped type-checks the sources system builds through the package
 // reference contract's world and returns by kind each call into
 // leaseWaitOpeners, a callee resolved by type (a method by its receiver type,
@@ -1523,7 +1533,8 @@ type leaseWaitCall struct {
 // context, else "released_other"); and any banned SQL history selector
 // ("sql_selector"). It also returns the openers it resolves and whether the
 // world or check failed.
-func leaseWaitTyped(world *referencesWorld, system string, sources map[string]string) (calls map[leaseWaitCall]string, resolved map[string]bool, failed bool) {
+func leaseWaitTyped(index int, sources map[string]string, row *sourceParses) (calls map[leaseWaitCall]string, resolved map[string]bool, failed bool) {
+	world, system, clean := &referencesWorlds[index], referencesSystems[index], &leaseWaitChecks[index]
 	world.Lock()
 	defer world.Unlock()
 	if world.listed == nil {
@@ -1532,17 +1543,25 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 	if calls, resolved = map[leaseWaitCall]string{}, map[string]bool{}; world.failed {
 		return calls, resolved, true
 	}
-	matcher, fset, files := world.context, token.NewFileSet(), []*ast.File(nil)
+	matcher, fset, files := world.context, sourceFileSet, []*ast.File(nil)
+	retained, size := true, 0
 	matcher.OpenFile = func(path string) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(sources[path])), nil }
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
 		if match, err := matcher.MatchFile(".", name); err == nil && match {
-			file, err := parser.ParseFile(fset, name, sources[name], parser.SkipObjectResolution)
-			if failed = failed || err != nil; err == nil {
-				files = append(files, file)
+			parsed := row.entry(name, sources[name], parser.SkipObjectResolution)
+			if parsed.err != nil {
+				failed = true
+			} else {
+				files = append(files, parsed.file)
+				retained = retained && parsed.retained
+				size += len(sources[name])
 			}
 		}
 	}
-	info := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
+	if !failed && clean.calls != nil && slices.Equal(files, clean.files) {
+		return clean.calls, clean.resolved, false
+	}
+	info := &types.Info{Uses: make(map[*ast.Ident]types.Object, size/16), Defs: make(map[*ast.Ident]types.Object, size/80)}
 	config := types.Config{Importer: world.importer(world.listed[world.self].ImportMap, world.listed[world.self].Dir), Sizes: types.SizesFor("gc", "amd64"),
 		Error: func(error) { failed = true }}
 	self, _ := config.Check(world.self, fset, files, info)
@@ -1797,6 +1816,9 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 				})
 			})
 		}
+	}
+	if retained && !failed {
+		clean.files, clean.calls, clean.resolved = files, calls, resolved
 	}
 	return calls, resolved, failed
 }
@@ -2063,14 +2085,16 @@ func leaseWaitNormalize(sources map[string]string) map[string]string {
 // type on every references system (a call counted once) and reports the
 // second per file too.
 func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
-	failures, fset, counts, found := map[string]bool{}, token.NewFileSet(), map[string]int{}, map[string]bool{}
+	var row sourceParses
+	defer row.close()
+	failures, counts, found := map[string]bool{}, map[string]int{}, map[string]bool{}
 	placeholders, typed, group := map[string]int{}, [len(referencesSystems)]map[leaseWaitCall]string{}, sync.WaitGroup{}
 	resolved, failed := [len(referencesSystems)]map[string]bool{}, [len(referencesSystems)]bool{}
 	detached, entries := map[string]int{}, map[string]bool{} // LC-LEASE-2C2's lease_wait_detached
 	values, released, reassigned, carried, read := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
-	for index, system := range referencesSystems {
+	for index := range referencesSystems {
 		group.Go(func() {
-			typed[index], resolved[index], failed[index] = leaseWaitTyped(&referencesWorlds[index], system, lf)
+			typed[index], resolved[index], failed[index] = leaseWaitTyped(index, lf, &row)
 		})
 	}
 	group.Wait()
@@ -2153,10 +2177,92 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		failures["lease_wait_unknown:"+name] = !slices.ContainsFunc(resolved[:], func(names map[string]bool) bool { return names[name] })
 	}
 	for _, name := range names {
-		file, err := parser.ParseFile(fset, name, lf[name], parser.ParseComments)
-		if failures["parse:"+name] = err != nil; err != nil {
+		parsed := row.entry(name, lf[name], parser.ParseComments)
+		if failures["parse:"+name] = parsed.err != nil; parsed.err != nil {
 			continue
 		}
+		facts := leaseWaitWalk(parsed, name, lf[name])
+		for key, bad := range facts.failures {
+			failures[key] = failures[key] || bad
+		}
+		for key, count := range facts.counts {
+			counts[key] += count
+		}
+		// These maps are all keyed by filename and declaration.
+		maps.Copy(found, facts.found)
+		maps.Copy(entries, facts.entries)
+		maps.Copy(detached, facts.detached)
+		maps.Copy(reassigned, facts.reassigned)
+	}
+	for _, site := range leaseWaitSites {
+		failures["lease_wait_caller:"+site] = failures["lease_wait_caller:"+site] || !found[site+":open"]
+	}
+	failures["lease_wait_body"] = failures["lease_wait_body"] || counts["waitOutLease"] != 1
+	failures["lease_wait_values"] = failures["lease_wait_values"] || counts["leaseWait"] != 1
+	failures["lease_wait_lock"] = failures["lease_wait_lock"] || counts["openLockFile"] != 1
+	for _, site := range slices.Concat(slices.Collect(maps.Keys(placeholders)), slices.Collect(maps.Keys(leaseWaitPlaceholders))) {
+		failures["lease_wait_placeholder:"+site] = failures["lease_wait_placeholder:"+site] || placeholders[site] != leaseWaitPlaceholders[site]
+	}
+	for file, texts := range leaseWaitDetachedTexts {
+		for _, text := range texts {
+			failures["lease_wait_detached"] = failures["lease_wait_detached"] || strings.Count(lf[file], text) != 1
+		}
+	}
+	for _, site := range slices.Concat(slices.Collect(maps.Keys(detached)), slices.Collect(maps.Keys(leaseWaitDetachedNames))) {
+		failures["lease_wait_detached"] = failures["lease_wait_detached"] || detached[site] != leaseWaitDetachedNames[site] ||
+			strings.Contains(site, ":(*Cell).") && !entries[site]
+	}
+	for _, site := range slices.Concat(leaseWaitReleased, leaseWaitDetachedHeld) {
+		failures["lease_wait_detached"] = failures["lease_wait_detached"] || placeholders[site] != 0
+	}
+	for _, site := range slices.Concat(slices.Collect(maps.Keys(reassigned)), leaseWaitReleased[:3]) {
+		want := map[bool]int{true: 1}[slices.Contains(leaseWaitReleased[:3], site)]
+		for read := range strings.SplitSeq(leaseWaitUpdateContextReaders[site], "; ") {
+			if read == "ctx = updateOperation(ctx)" {
+				want++
+			}
+		}
+		if site == "service_control_exit.go:(*Cell).ExitServiceHost" || site == "lifecycle.go:(*Cell).Remove" {
+			want = 1 // the transaction or shutdown deadline derives from the caller
+		}
+		if site == "update_pgdepart_linux.go:(updatePGDeparture).recheckUpdatePGDeparture" {
+			want = 1 // the lease context pin requires the saved operation
+		}
+		if site == "service_supervisor.go:(*supervisor).command" {
+			// The whole command body is pinned in maintenanceHostSupervisorPins:
+			// its optional health timeout and command marker both derive from ctx.
+			want = 2
+		}
+		failures["lease_wait_reassigned:"+site] = reassigned[site] != want
+	}
+	for file, texts := range leaseWaitCutText {
+		for _, text := range texts {
+			cut := strings.Count(lf[file], text) != 1
+			failures["lease_wait_cut:"+file] = failures["lease_wait_cut:"+file] || cut
+			failures["lease_wait_cut"] = failures["lease_wait_cut"] || cut // 2A's key, kept
+		}
+	}
+	for key, failed := range failures {
+		if failed {
+			result = append(result, key)
+		}
+	}
+	slices.Sort(result)
+	return result
+}
+
+type leaseWaitFileFacts struct {
+	failures, found, entries     map[string]bool
+	counts, detached, reassigned map[string]int
+}
+
+// Only syntax and pins enter these walks. Keep the package-wide counts,
+// comparisons with typed calls and completeness checks in leaseWaitAnalyze.
+func leaseWaitWalk(parsed *sourceParse, name, source string) *leaseWaitFileFacts {
+	parsed.leaseOnce.Do(func() {
+		file, fset := parsed.file, sourceFileSet
+		failures, found, entries := map[string]bool{}, map[string]bool{}, map[string]bool{}
+		counts, detached, reassigned := map[string]int{}, map[string]int{}, map[string]int{}
 		leaseWaitCheckUpdateContext(fset, name, file, failures)
 		windows := strings.HasSuffix(name, "_windows.go") // or a build line only Windows meets
 		for _, group := range file.Comments {
@@ -2190,7 +2296,10 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 					}
 				}
 			}
-			for _, target := range slices.DeleteFunc(targets, func(target ast.Expr) bool { return target == nil }) {
+			for _, target := range targets {
+				if target == nil {
+					continue
+				}
 				text := strings.TrimLeft(types.ExprString(target), "(")
 				failures["lease_wait_values"] = failures["lease_wait_values"] || text == "leaseWait" || strings.HasPrefix(text, "leaseWait.") || strings.HasPrefix(text, "leaseWait)")
 			}
@@ -2270,7 +2379,7 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 					copyWaits++
 					start, end := fset.PositionFor(call.Pos(), false).Offset, fset.PositionFor(call.End(), false).Offset
 					found[site+":open"] = copyWaits == 1 && len(call.Args) == 4 &&
-						leaseWaitOwnContext(function, call.Args[0]) && lf[name][start:end] == leaseWaitDrillCopyOpen
+						leaseWaitOwnContext(function, call.Args[0]) && source[start:end] == leaseWaitDrillCopyOpen
 				}
 				if selector, ok := call.Fun.(*ast.SelectorExpr); ok && (slices.Contains([]string{"os.Open", "os.OpenFile", "syscall.Open", "unix.Open"}, types.ExprString(selector)) || selector.Sel.Name == "OpenFile") {
 					failures["lease_wait_caller:"+site] = failures["lease_wait_caller:"+site] || !leaseWaitThrough(function, calls, call)
@@ -2281,62 +2390,9 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 				}
 			}
 		}
-	}
-	for _, site := range leaseWaitSites {
-		failures["lease_wait_caller:"+site] = failures["lease_wait_caller:"+site] || !found[site+":open"]
-	}
-	failures["lease_wait_body"] = failures["lease_wait_body"] || counts["waitOutLease"] != 1
-	failures["lease_wait_values"] = failures["lease_wait_values"] || counts["leaseWait"] != 1
-	failures["lease_wait_lock"] = failures["lease_wait_lock"] || counts["openLockFile"] != 1
-	for _, site := range slices.Concat(slices.Collect(maps.Keys(placeholders)), slices.Collect(maps.Keys(leaseWaitPlaceholders))) {
-		failures["lease_wait_placeholder:"+site] = failures["lease_wait_placeholder:"+site] || placeholders[site] != leaseWaitPlaceholders[site]
-	}
-	for file, texts := range leaseWaitDetachedTexts {
-		for _, text := range texts {
-			failures["lease_wait_detached"] = failures["lease_wait_detached"] || strings.Count(lf[file], text) != 1
-		}
-	}
-	for _, site := range slices.Concat(slices.Collect(maps.Keys(detached)), slices.Collect(maps.Keys(leaseWaitDetachedNames))) {
-		failures["lease_wait_detached"] = failures["lease_wait_detached"] || detached[site] != leaseWaitDetachedNames[site] ||
-			strings.Contains(site, ":(*Cell).") && !entries[site]
-	}
-	for _, site := range slices.Concat(leaseWaitReleased, leaseWaitDetachedHeld) {
-		failures["lease_wait_detached"] = failures["lease_wait_detached"] || placeholders[site] != 0
-	}
-	for _, site := range slices.Concat(slices.Collect(maps.Keys(reassigned)), leaseWaitReleased[:3]) {
-		want := map[bool]int{true: 1}[slices.Contains(leaseWaitReleased[:3], site)]
-		for read := range strings.SplitSeq(leaseWaitUpdateContextReaders[site], "; ") {
-			if read == "ctx = updateOperation(ctx)" {
-				want++
-			}
-		}
-		if site == "service_control_exit.go:(*Cell).ExitServiceHost" || site == "lifecycle.go:(*Cell).Remove" {
-			want = 1 // the transaction or shutdown deadline derives from the caller
-		}
-		if site == "update_pgdepart_linux.go:(updatePGDeparture).recheckUpdatePGDeparture" {
-			want = 1 // the lease context pin requires the saved operation
-		}
-		if site == "service_supervisor.go:(*supervisor).command" {
-			// The whole command body is pinned in maintenanceHostSupervisorPins:
-			// its optional health timeout and command marker both derive from ctx.
-			want = 2
-		}
-		failures["lease_wait_reassigned:"+site] = reassigned[site] != want
-	}
-	for file, texts := range leaseWaitCutText {
-		for _, text := range texts {
-			cut := strings.Count(lf[file], text) != 1
-			failures["lease_wait_cut:"+file] = failures["lease_wait_cut:"+file] || cut
-			failures["lease_wait_cut"] = failures["lease_wait_cut"] || cut // 2A's key, kept
-		}
-	}
-	for key, failed := range failures {
-		if failed {
-			result = append(result, key)
-		}
-	}
-	slices.Sort(result)
-	return result
+		parsed.lease = &leaseWaitFileFacts{failures, found, entries, counts, detached, reassigned}
+	})
+	return parsed.lease
 }
 
 // leaseWaitCutStub declares the cut files.go declares, so that files_other.go
@@ -2346,7 +2402,7 @@ const leaseWaitCutStub = "\ntype leaseWaitCut struct{ cause error }\n\nfunc (e *
 // leaseWaitGate type-checks files_other.go alone as goos builds it, standard
 // packages from source, and returns the constant value of the gate that comes
 // before the EWOULDBLOCK test: true returns the first open's result (P4).
-func leaseWaitGate(goos, source string) (first, ok bool) {
+func leaseWaitGate(row *sourceParses, goos, source string) (first, ok bool) {
 	target, fset, packages := build.Default, token.NewFileSet(), map[string]*types.Package{"unsafe": types.Unsafe}
 	target.GOOS, target.GOARCH, target.CgoEnabled = goos, "arm64", false
 	var importer readers4Importer
@@ -2370,7 +2426,7 @@ func leaseWaitGate(goos, source string) (first, ok bool) {
 	matcher := target
 	matcher.OpenFile = func(string) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(source)), nil }
 	match, err := matcher.MatchFile(".", "files_other.go")
-	file, parseErr := parser.ParseFile(fset, "files_other.go", source, 0)
+	file, parseErr := row.parse("files_other.go", source, 0)
 	var wait *ast.FuncDecl
 	for index := 0; err == nil && parseErr == nil && index < len(file.Decls); index++ {
 		if function, isFunction := file.Decls[index].(*ast.FuncDecl); isFunction && function.Name.Name == "waitOutLease" {
@@ -2380,6 +2436,9 @@ func leaseWaitGate(goos, source string) (first, ok bool) {
 	if !match || wait == nil {
 		return false, false
 	}
+	// Add the shared file before the private arm64 imports, keeping their
+	// positions disjoint from the gate's range as in the original check.
+	fset.AddExistingFiles(sourceFileSet.File(wait.Pos()))
 	info, value, seen := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}, constant.Value(nil), false
 	ok = true
 	_, _ = (&types.Config{Importer: importer, Error: func(err error) {
@@ -2566,12 +2625,16 @@ func leaseWaitUpdateAdmissionQuestions(fn ast.Node) []*ast.CallExpr {
 func TestLeaseWaitUpdateContextRows(t *testing.T) {
 	const privatePGContext = "lease_wait_update_context:" + updatePrivatePGOriginSite
 	sources := leaseWaitNormalize(admissionReadSources(t))
+	var originals sourceParses
+	defer originals.close()
 	check := func(t *testing.T, name, edited string, want ...string) {
 		t.Helper()
+		var row sourceParses
+		defer row.close()
 		for _, ending := range []string{"\n", "\r\n"} {
 			raw := strings.ReplaceAll(edited, "\n", ending)
-			fset := token.NewFileSet()
-			file, err := parser.ParseFile(fset, name, strings.ReplaceAll(raw, "\r\n", "\n"), parser.ParseComments)
+			fset := sourceFileSet
+			file, err := row.parse(name, strings.ReplaceAll(raw, "\r\n", "\n"), parser.ParseComments)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2604,9 +2667,9 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 
 	for _, site := range slices.Sorted(maps.Keys(leaseWaitUpdateContextReaders)) {
 		name, owner, _ := strings.Cut(site, ":")
-		fset := token.NewFileSet()
+		fset := sourceFileSet
 		source := sources[name]
-		file, err := parser.ParseFile(fset, name, source, 0)
+		file, err := originals.parse(name, source, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2646,8 +2709,8 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 	// Detach each departure call separately, including the settlement closure's reread.
 	const pgDeparture = "update_pgdepart_linux.go"
 	pgSource := sources[pgDeparture]
-	fset := token.NewFileSet()
-	pgFile, err := parser.ParseFile(fset, pgDeparture, pgSource, 0)
+	fset := sourceFileSet
+	pgFile, err := originals.parse(pgDeparture, pgSource, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2835,8 +2898,10 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	t.Run("update_continuation", func(t *testing.T) {
 		const name = "update_event_linux.go"
 		source := sources[name]
-		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, name, source, 0)
+		var row sourceParses
+		defer row.close()
+		fset := sourceFileSet
+		file, err := row.parse(name, source, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -3282,9 +3347,11 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	}
 	// P4 by type, on every platform: as darwin builds it the gate is the constant
 	// true, so the first open's result returns; as linux builds it, false.
+	var gates sourceParses
+	defer gates.close()
 	for goos, first := range map[string]bool{"darwin": true, "linux": false} {
 		t.Run("gate_"+goos, func(t *testing.T) {
-			if got, ok := leaseWaitGate(goos, sources["files_other.go"]+leaseWaitCutStub); !ok || got != first {
+			if got, ok := leaseWaitGate(&gates, goos, sources["files_other.go"]+leaseWaitCutStub); !ok || got != first {
 				t.Fatal("waitOutLease does not return its first result exactly where the target is not Linux")
 			}
 		})
@@ -3362,9 +3429,9 @@ func (l *writerLease) hold(f *os.File) {
 `
 
 // leaseHolderContract returns the key of each holder rule source breaks.
-func leaseHolderContract(source string) (failures []string) {
-	fset, printed := token.NewFileSet(), map[string]string{}
-	file, err := parser.ParseFile(fset, "readers6_linux_test.go", strings.ReplaceAll(source, "\r\n", "\n"), parser.SkipObjectResolution)
+func leaseHolderContract(parses *sourceParses, source string) (failures []string) {
+	fset, printed := sourceFileSet, map[string]string{}
+	file, err := parses.parse("readers6_linux_test.go", strings.ReplaceAll(source, "\r\n", "\n"), parser.SkipObjectResolution)
 	if err != nil {
 		return []string{"parse:readers6_linux_test.go"}
 	}
@@ -3391,6 +3458,7 @@ func TestLeaseHolderSourceContract(t *testing.T) {
 	if err != nil || from < 0 || to < from {
 		t.Fatal("cannot read the lease holder from its source")
 	}
+	retainSource("readers6_linux_test.go", source)
 	once := func(before, after string) string {
 		if strings.Count(source, before) != 1 {
 			return ""
@@ -3406,8 +3474,10 @@ func TestLeaseHolderSourceContract(t *testing.T) {
 		{"late_release", once("!lost && time.Since(fresh) > first/2", "false"), "lease_holder:retaken"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
+			var parses sourceParses
+			defer parses.close()
 			for _, ending := range []string{"\n", "\r\n"} {
-				failures := leaseHolderContract(strings.ReplaceAll(row.mutated, "\n", ending))
+				failures := leaseHolderContract(&parses, strings.ReplaceAll(row.mutated, "\n", ending))
 				if row.mutated == "" || row.want == "" && len(failures) != 0 || row.want != "" && !slices.Contains(failures, row.want) {
 					t.Fatalf("lease holder source contract reported keys %v, the row wants %q", failures, row.want)
 				}

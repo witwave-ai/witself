@@ -134,9 +134,11 @@ const maintenanceBootWrapperDeclaration = `func (c *Cell) reconcileServiceBoot(c
 }`
 
 func maintenanceBootWrapper(fn *ast.FuncDecl) bool {
+	var row sourceParses
+	defer row.close()
 	bare := *fn
 	bare.Doc = nil
-	pin, err := admissionReadOnlyParse("service_boot.go", "package localcell\n"+maintenanceBootWrapperDeclaration)
+	pin, err := row.admissionReadOnlyParse("service_boot.go", "package localcell\n"+maintenanceBootWrapperDeclaration)
 	return err == nil && admissionNodeText(&bare) == admissionNodeText(pin.Decls[0]) && maintenanceServiceContinuousHold(fn)
 }
 
@@ -184,12 +186,14 @@ const servicePreparationAdmissionText = `func (c *Cell) AdmitServicePreparation(
 }`
 
 func servicePreparationAdmissionOwner(file string, fn *ast.FuncDecl) string {
+	var row sourceParses
+	defer row.close()
 	if file != "service_binding.go" {
 		return "file"
 	}
 	bare := *fn
 	bare.Doc = nil
-	pin, err := parser.ParseFile(token.NewFileSet(), "pin.go", "package localcell\n"+servicePreparationAdmissionText, 0)
+	pin, err := row.parse("pin.go", "package localcell\n"+servicePreparationAdmissionText, 0)
 	if err != nil || admissionNodeText(&bare) != admissionNodeText(pin.Decls[0]) {
 		return "declaration"
 	}
@@ -212,12 +216,14 @@ var repairMaintenanceAdmissionCallers = map[string]int{
 }
 
 func repairMaintenanceAdmissionOwner(file string, fn *ast.FuncDecl) string {
+	var row sourceParses
+	defer row.close()
 	if file != serviceRepairFile {
 		return "file"
 	}
 	bare := *fn
 	bare.Doc = nil
-	pin, err := parser.ParseFile(token.NewFileSet(), "pin.go", "package localcell\n"+repairMaintenanceAdmissionText, 0)
+	pin, err := row.parse("pin.go", "package localcell\n"+repairMaintenanceAdmissionText, 0)
 	if err != nil || admissionNodeText(&bare) != admissionNodeText(pin.Decls[0]) {
 		return "declaration"
 	}
@@ -377,6 +383,12 @@ func maintenanceServiceContinuousHold(fn *ast.FuncDecl) bool {
 
 // Inventory all production text independently of GOOS and build tags.
 func maintenanceServiceAdmissionOwnerInventory(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
+	return row.maintenanceServiceAdmissionOwnerInventory(sources)
+}
+
+func (row *sourceParses) maintenanceServiceAdmissionOwnerInventory(sources map[string]string) []string {
 	var failures []string
 	owners := map[string]int{}
 	for name, source := range sources {
@@ -394,7 +406,7 @@ func maintenanceServiceAdmissionOwnerInventory(sources map[string]string) []stri
 				}
 			}
 		}
-		file, err := admissionReadOnlyParse(name, source)
+		file, err := row.admissionReadOnlyParse(name, source)
 		if err != nil {
 			failures = append(failures, name+"_parse")
 			continue
@@ -424,11 +436,13 @@ func maintenanceServiceAdmissionOwnerInventory(sources map[string]string) []stri
 }
 
 func maintenanceServiceAdmissionContract(sources map[string]string) []string {
-	failures := maintenanceServiceAdmissionOwnerInventory(sources)
-	failures = append(failures, maintenanceTransitionContract(sources)...)
-	failures = append(failures, maintenanceHostAdmissionContract(sources)...)
-	failures = append(failures, maintenanceAdapterAdmissionContract(sources["service_windows_task.go"])...)
-	failures = append(failures, maintenanceUnixAdapterAdmissionContract(sources)...)
+	var row sourceParses
+	defer row.close()
+	failures := row.maintenanceServiceAdmissionOwnerInventory(sources)
+	failures = append(failures, row.maintenanceTransitionContract(sources)...)
+	failures = append(failures, row.maintenanceHostAdmissionContract(sources)...)
+	failures = append(failures, row.maintenanceAdapterAdmissionContract(sources["service_windows_task.go"])...)
+	failures = append(failures, row.maintenanceUnixAdapterAdmissionContract(sources)...)
 	totalReferences := 0
 	drillOwners, drillReferences := 0, 0
 	preparationOwners := 0
@@ -439,7 +453,7 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		file, err := admissionReadOnlyParse(name, strings.ReplaceAll(source, "\r\n", "\n"))
+		file, err := row.admissionReadOnlyParse(name, strings.ReplaceAll(source, "\r\n", "\n"))
 		if err != nil {
 			failures = append(failures, name+"_parse")
 			continue

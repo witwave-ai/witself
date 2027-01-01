@@ -3,7 +3,6 @@ package localcell
 import (
 	"go/ast"
 	"go/parser"
-	"go/token"
 	"go/types"
 	"maps"
 	"slices"
@@ -53,9 +52,11 @@ var (
 // non-test file but the copy's tree naming privateBeneath... or errPrivateBeneath... (R7), and the tree naming exactly
 // privateBeneathTreeNames.
 func privateBeneathContract(sources map[string]string) []string {
+	var parses sourceParses
+	defer parses.close()
 	const walk = "private_beneath_unix.go"
 	keys, calls, texts, roots, called, imports := map[string]bool{}, map[string]int{}, map[string]int{}, map[string]bool{}, map[ast.Expr]string{}, []string{}
-	file, err := parser.ParseFile(token.NewFileSet(), walk, sources[walk], parser.SkipObjectResolution)
+	file, err := parses.parse(walk, sources[walk], parser.SkipObjectResolution)
 	if err != nil {
 		return []string{"private_beneath_parse:" + walk}
 	}
@@ -98,7 +99,7 @@ func privateBeneathContract(sources map[string]string) []string {
 		if name == walk || !strings.Contains(source, "rivateBeneath") {
 			continue // a file that cannot name the walk's declarations is not parsed
 		}
-		other, err := parser.ParseFile(token.NewFileSet(), name, source, parser.SkipObjectResolution)
+		other, err := parses.parse(name, source, parser.SkipObjectResolution)
 		for _, declaration := range other.Decls {
 			owner := ""
 			if fn, ok := declaration.(*ast.FuncDecl); ok {

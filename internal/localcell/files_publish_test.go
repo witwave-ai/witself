@@ -214,12 +214,15 @@ func atomicPublicationSources(t *testing.T) map[string]string {
 	for _, path := range paths {
 		if !strings.HasSuffix(path, "_test.go") {
 			sources[path] = leasePublishReadSource(t, path)
+			retainSource(path, sources[path])
 		}
 	}
 	return sources
 }
 
 func atomicPublicationContract(sources map[string]string) error {
+	var parses sourceParses
+	defer parses.close()
 	fail := errors.New("shared atomic publication retry contract changed")
 	const expected = `package localcell
 func writeAtomic(path string, value any, beforeRename func() error) error {
@@ -263,7 +266,7 @@ func publishAtomic(attempt func() error, h leasePublishHooks) (int, error) {
 	}
 	got := make(map[string]map[string]int)
 	for name, source := range sources {
-		file, err := parser.ParseFile(token.NewFileSet(), name, source, 0)
+		file, err := parses.parse(name, source, 0)
 		if err != nil {
 			return fail
 		}

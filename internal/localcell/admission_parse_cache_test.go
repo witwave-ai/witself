@@ -21,6 +21,7 @@ type admissionParseEntry struct {
 type admissionSourceCache struct {
 	mu          sync.Mutex
 	files       map[string]admissionParseEntry
+	shared      sync.Map // *sourceParse -> original fingerprint
 	fingerprint admissionTreeFingerprint
 	inspect     func(ast.Node) bool
 }
@@ -34,12 +35,28 @@ func newAdmissionSourceCache() *admissionSourceCache {
 
 var admissionParseCache = newAdmissionSourceCache()
 
-// Validators only: callers must never mutate the returned tree. Keep exactly
-// one source version per filename; recompute every validator's verdict.
-func admissionReadOnlyParse(name, source string) (*ast.File, error) {
-	return admissionParseCache.parse(name, source)
+// Validators only. Keep the admission fingerprint check for every shared
+// tree, on eviction for temporary texts and in TestMain for retained ones.
+func (row *sourceParses) admissionEntry(name, source string) *sourceParse {
+	p := row.entry(name, source, 0)
+	p.admissionOnce.Do(func() {
+		admissionParseCache.shared.Store(p, newAdmissionSourceCache().treeFingerprint(p.file))
+	})
+	return p
 }
 
+func (row *sourceParses) admissionReadOnlyParse(name, source string) (*ast.File, error) {
+	p := row.admissionEntry(name, source)
+	return p.file, p.err
+}
+
+func (p *sourceParse) verifyAdmission() {
+	if fingerprint, ok := admissionParseCache.shared.LoadAndDelete(p); ok && newAdmissionSourceCache().treeFingerprint(p.file) != fingerprint {
+		panic("admission parse cache entry mutated")
+	}
+}
+
+// Private fixtures exercise replacement and deliberately mutate their trees.
 func (c *admissionSourceCache) parse(name, source string) (*ast.File, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -64,7 +81,12 @@ func (c *admissionSourceCache) verify() bool {
 			return false
 		}
 	}
-	return true
+	ok := true
+	c.shared.Range(func(key, fingerprint any) bool {
+		ok = c.treeFingerprint(key.(*sourceParse).file) == fingerprint
+		return ok
+	})
+	return ok
 }
 
 // Called only while the owning cache is locked (or by a private test cache).
@@ -260,6 +282,8 @@ func admissionSelectorCall(expression ast.Expr, receiver, method string) (*ast.C
 }
 
 func TestAdmissionParseCachePostRunVerification(t *testing.T) {
+	var row sourceParses
+	defer row.close()
 	source, err := admissionContractSources.ReadFile("process_test.go")
 	if err != nil {
 		t.Fatal("cannot read post-run cache source contract")
@@ -267,7 +291,7 @@ func TestAdmissionParseCachePostRunVerification(t *testing.T) {
 	lf := strings.ReplaceAll(string(source), "\r\n", "\n")
 	for _, variant := range []struct{ name, source string }{{"LF", lf}, {"CRLF", strings.ReplaceAll(lf, "\n", "\r\n")}} {
 		t.Run(variant.name, func(t *testing.T) {
-			file, err := parser.ParseFile(token.NewFileSet(), "process_test.go", variant.source, 0)
+			file, err := row.parse("process_test.go", variant.source, 0)
 			if err != nil {
 				t.Fatal("post-run cache source contract did not parse")
 			}
@@ -354,6 +378,8 @@ func TestAdmissionParseCachePostRunVerification(t *testing.T) {
 }
 
 func TestAdmissionMutableParsersStayFresh(t *testing.T) {
+	var row sourceParses
+	defer row.close()
 	for _, fixture := range []struct {
 		file  string
 		names []string
@@ -372,7 +398,7 @@ func TestAdmissionMutableParsersStayFresh(t *testing.T) {
 		lf := strings.ReplaceAll(string(source), "\r\n", "\n")
 		for _, variant := range []struct{ name, source string }{{"LF", lf}, {"CRLF", strings.ReplaceAll(lf, "\n", "\r\n")}} {
 			t.Run(fixture.file+"/"+variant.name, func(t *testing.T) {
-				file, err := parser.ParseFile(token.NewFileSet(), fixture.file, variant.source, 0)
+				file, err := row.parse(fixture.file, variant.source, 0)
 				if err != nil {
 					t.Fatal("fresh-parser source contract did not parse")
 				}

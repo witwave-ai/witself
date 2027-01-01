@@ -2,7 +2,6 @@ package localcell
 
 import (
 	"go/ast"
-	"go/parser"
 	"go/printer"
 	"go/token"
 	"go/types"
@@ -21,7 +20,9 @@ func drillPortsNode(node ast.Node) string {
 }
 
 func drillPortsCensus(source string) []string {
-	file, err := parser.ParseFile(token.NewFileSet(), drillPortsFile, source, 0)
+	var parses sourceParses
+	defer parses.close()
+	file, err := parses.parse(drillPortsFile, source, 0)
 	if err != nil {
 		return []string{"ports_parse"}
 	}
@@ -103,12 +104,14 @@ func drillPortsCensus(source string) []string {
 }
 
 func drillPortsUncalled(sources map[string]string) []string {
+	var parses sourceParses
+	defer parses.close()
 	var failures []string
 	for name, source := range sources {
 		if name == drillPortsFile {
 			continue
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), name, source, 0)
+		file, err := parses.parse(name, source, 0)
 		if err != nil {
 			failures = append(failures, "port darkness source does not parse")
 			continue

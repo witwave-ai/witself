@@ -8,6 +8,8 @@ import (
 )
 
 func TestUpdateColdAdmissionSourceContract(t *testing.T) {
+	var row sourceParses
+	defer row.close()
 	const guard = "if err := o.source.admitUpdateSource(ctx); err != nil {"
 	const syncEntry = "func (o updateColdObservation) syncUpdateColdWith("
 	references := 0
@@ -15,7 +17,7 @@ func TestUpdateColdAdmissionSourceContract(t *testing.T) {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		file, err := admissionReadOnlyParse(name, source)
+		file, err := row.admissionReadOnlyParse(name, source)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -39,11 +41,13 @@ func TestUpdateColdAdmissionSourceContract(t *testing.T) {
 }
 
 func TestUpdateZeroWaitPollSourceContract(t *testing.T) {
+	var row sourceParses
+	defer row.close()
 	for name, source := range admissionReadSources(t) {
 		if strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		file, err := admissionReadOnlyParse(name, source)
+		file, err := row.admissionReadOnlyParse(name, source)
 		if err != nil {
 			t.Fatal(err)
 		}

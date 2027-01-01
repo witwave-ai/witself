@@ -79,6 +79,8 @@ func updateReceiverName(fn *ast.FuncDecl) string {
 // updateFoundationViolations reads source, not the build-selected package: dark
 // foundations must remain unreachable on every supported operating system.
 func updateFoundationViolations(sourceText map[string]string) []string {
+	var row sourceParses
+	defer row.close()
 	var violations []string
 	sources := make(map[string]*ast.File)
 	helpers := make(map[string]bool)
@@ -211,7 +213,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		}
 		// Windows checkouts use CRLF. Normalize before any source contracts run.
 		source = strings.ReplaceAll(source, "\r\n", "\n")
-		file, err := admissionReadOnlyParse(name, source)
+		file, err := row.admissionReadOnlyParse(name, source)
 		if err != nil {
 			violations = append(violations, name+": cannot parse local cell source")
 			continue
@@ -2331,12 +2333,14 @@ var updateProgressWriteEffects = []string{
 // walk also follows new helpers, method values, and aliases in the update files.
 func updateProgressObservationReferences(t *testing.T, sources map[string]string, root string) (map[string]bool, []string) {
 	t.Helper()
+	var row sourceParses
+	defer row.close()
 	bodies := map[string][]ast.Node{}
 	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go", updateAdmissionSourceFile} {
 		if _, ok := sources[name]; !ok {
 			continue
 		}
-		file, err := admissionReadOnlyParse(name, sources[name])
+		file, err := row.admissionReadOnlyParse(name, sources[name])
 		if err != nil {
 			t.Fatalf("cannot parse observation source %s: %v", name, err)
 		}
@@ -2419,6 +2423,7 @@ func updateAbortPackageSources(t *testing.T, dir string) map[string]string {
 			t.Fatalf("cannot read abort source %s: %v", name, err)
 		}
 		sources[filepath.ToSlash(name)] = strings.ReplaceAll(string(data), "\r\n", "\n")
+		retainSource(filepath.ToSlash(name), sources[filepath.ToSlash(name)])
 	}
 	return sources
 }
@@ -2435,25 +2440,42 @@ func updateAbortTypedSources(t *testing.T, dir string, replacements ...map[strin
 	if world.failed {
 		t.Fatalf("cannot list sources for abort package %s", dir)
 	}
+	// Keep this directory's listing, import map and self-import refusal.
+	// All three directories resolve dependencies in the same linux/amd64,
+	// cgo-off module graph. Only share the checked imports, under its lock.
+	linux := &referencesWorlds[slices.Index(referencesSystems[:], "linux")]
+	linux.Lock()
+	linux.initImports()
+	world.fset, world.packages = linux.fset, linux.packages
+	linux.Unlock()
 	listed := world.listed[world.self]
-	fset := token.NewFileSet()
+	var row sourceParses
+	t.Cleanup(row.close) // The caller walks the returned files.
 	var files []*ast.File
 	for _, name := range listed.GoFiles {
-		var source any
+		path := filepath.Join(listed.Dir, name)
+		var source string
+		var replaced bool
 		for _, replacement := range replacements {
 			if text, ok := replacement[name]; ok {
-				source = text
+				source, replaced = text, true
 			}
 		}
-		file, err := parser.ParseFile(fset, filepath.Join(listed.Dir, name), source, parser.SkipObjectResolution)
+		var file *ast.File
+		var err error
+		if replaced {
+			file, err = row.parse(path, source, parser.SkipObjectResolution)
+		} else {
+			file, err = row.parseDisk(path, parser.SkipObjectResolution)
+		}
 		if err != nil {
 			t.Fatalf("cannot parse abort package %s: %v", dir, err)
 		}
 		files = append(files, file)
 	}
 	info := &types.Info{Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}}
-	config := types.Config{Importer: world.importer(listed.ImportMap, listed.Dir), Sizes: types.SizesFor("gc", "amd64")}
-	if _, err := config.Check(world.self, fset, files, info); err != nil {
+	config := types.Config{Importer: linux.locked(world.importer(listed.ImportMap, listed.Dir)), Sizes: types.SizesFor("gc", "amd64")}
+	if _, err := config.Check(world.self, sourceFileSet, files, info); err != nil {
 		t.Fatalf("cannot resolve abort package %s: %v", dir, err)
 	}
 	return files, info
@@ -2548,8 +2570,9 @@ func TestUpdateHealthProcessReachability(t *testing.T) {
 	const effect = "updateProcessHolds"
 	forbidden := []string{"checkUpdateStore", "checkReadUpdateStore", effect, "RevalidatePair", "RevalidateInstallation", "RevalidateHostSession"}
 	source := admissionReadSources(t)[file]
-	fset := token.NewFileSet()
-	parsed, err := parser.ParseFile(fset, file, source, parser.SkipObjectResolution)
+	var parses sourceParses
+	defer parses.close()
+	parsed, err := parses.parse(file, source, parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2558,7 +2581,7 @@ func TestUpdateHealthProcessReachability(t *testing.T) {
 		if !ok || fn.Recv != nil || fn.Name.Name != root {
 			continue
 		}
-		at := fset.Position(fn.Body.Lbrace).Offset + 1
+		at := sourceFileSet.Position(fn.Body.Lbrace).Offset + 1
 		mutant := source[:at] + "\n\t_ = updateProcessHolds(ctx, updateStore{})\n" + source[at:]
 		for _, ending := range []string{"\n", "\r\n"} {
 			files, info := updateAbortTypedSources(t, ".", referencesEnding(map[string]string{file: source}, ending))
@@ -2662,9 +2685,11 @@ func (*UpdateSession) measureUpdateStage() {}
 
 func updateRemovedStagingReferences(t *testing.T, sources map[string]string) []string {
 	t.Helper()
+	var row sourceParses
+	defer row.close()
 	var violations []string
 	for name, source := range sources {
-		file, err := admissionReadOnlyParse(name, source)
+		file, err := row.admissionReadOnlyParse(name, source)
 		if err != nil {
 			t.Fatalf("cannot parse staging declaration source %s: %v", name, err)
 		}
@@ -2792,8 +2817,9 @@ func TestUpdateEvidenceObservationReachability(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			const file = "update_evidence.go"
 			source := strings.ReplaceAll(sources[file], "\r\n", "\n")
-			fset := token.NewFileSet()
-			parsed, err := parser.ParseFile(fset, file, source, parser.SkipObjectResolution)
+			var parses sourceParses
+			defer parses.close()
+			parsed, err := parses.parse(file, source, parser.SkipObjectResolution)
 			if err != nil {
 				t.Fatal("cannot parse evidence reader")
 			}
@@ -2802,7 +2828,7 @@ func TestUpdateEvidenceObservationReachability(t *testing.T) {
 				if !ok || fn.Name.Name != row.root {
 					continue
 				}
-				offset := fset.Position(fn.Body.Lbrace).Offset + 1
+				offset := sourceFileSet.Position(fn.Body.Lbrace).Offset + 1
 				mutated := source[:offset] + "\n\tupdateEvidenceEffectProbe()\n" + source[offset:] +
 					"\nfunc updateEvidenceEffectProbe() { _ = " + row.helper + " }\n"
 				for _, ending := range []string{"\n", "\r\n"} {
@@ -2835,15 +2861,16 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 	} {
 		t.Run(row.root+"/"+row.writer, func(t *testing.T) {
 			source := strings.ReplaceAll(sources[row.file], "\r\n", "\n")
-			fset := token.NewFileSet()
-			parsed, err := parser.ParseFile(fset, row.file, source, parser.SkipObjectResolution)
+			var parses sourceParses
+			defer parses.close()
+			parsed, err := parses.parse(row.file, source, parser.SkipObjectResolution)
 			if err != nil {
 				t.Fatal(err)
 			}
 			var boundary int
 			for _, declaration := range parsed.Decls {
 				if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Name.Name == row.root {
-					boundary = fset.Position(fn.Body.Lbrace).Offset + 1
+					boundary = sourceFileSet.Position(fn.Body.Lbrace).Offset + 1
 					break
 				}
 			}
@@ -3001,10 +3028,12 @@ func TestUpdateAttemptObservationEffectReversals(t *testing.T) {
 // compares that value so all other observations fail at its boundary.
 func updateCleanTailSourceViolations(t *testing.T, sources map[string]string) []string {
 	t.Helper()
+	var row sourceParses
+	defer row.close()
 	var violations []string
 	var assignments int
 	for name, source := range sources {
-		file, err := admissionReadOnlyParse(name, source)
+		file, err := row.admissionReadOnlyParse(name, source)
 		if err != nil {
 			t.Fatalf("cannot parse clean tail source %s: %v", name, err)
 		}

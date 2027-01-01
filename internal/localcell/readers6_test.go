@@ -7,7 +7,6 @@ import (
 	"errors"
 	"go/ast"
 	"go/build"
-	"go/parser"
 	"go/token"
 	"go/types"
 	"io"
@@ -111,13 +110,13 @@ const writerPinnedOpen = `os.Open(path + string(filepath.Separator) + ".")`
 // does: writer_reference:<file>:<name> per reference in the two files to a forbidden
 // name (a call, a value, a renamed import, a package variable declared as one in any
 // file); writer_reference_types per parse error, or type error there but at a non-standard import.
-func writerReferences(sources map[string]string, failures map[string]bool) {
+func writerReferences(parses *sourceParses, sources map[string]string, failures map[string]bool) {
 	platform, files, own, admit, unresolved := build.Default, []*ast.File(nil), map[string]*ast.File{}, map[string]bool{}, map[token.Pos]bool{}
 	lf := func(name string) string { return strings.ReplaceAll(sources[filepath.Base(name)], "\r\n", "\n") }
 	platform.OpenFile = func(name string) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(lf(name))), nil }
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
 		match, err := platform.MatchFile(".", name)
-		file, parseErr := parser.ParseFile(readers4Fset, name, lf(name), 0)
+		file, parseErr := parses.parse(name, lf(name), 0)
 		if failures["writer_reference_types"] = failures["writer_reference_types"] || err != nil || match && parseErr != nil; !match || parseErr != nil {
 			continue
 		}
@@ -177,12 +176,14 @@ func writerReferences(sources map[string]string, failures map[string]bool) {
 // writerOpenContract returns every failed key of R7 over the non-test sources,
 // read without build constraints, so every platform checks both platform files.
 func writerOpenContract(sources map[string]string) (result []string) {
+	var parses sourceParses
+	defer parses.close()
 	failures, parsed := map[string]bool{}, map[string]map[string][]*ast.FuncDecl{}
 	for name, source := range sources {
 		if !slices.Contains([]string{"files.go", "files_other.go", "files_windows.go", "removal_retention.go"}, name) && !strings.Contains(source, "openPrivateWriter") {
 			continue
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), name, strings.ReplaceAll(source, "\r\n", "\n"), 0)
+		file, err := parses.parse(name, strings.ReplaceAll(source, "\r\n", "\n"), 0)
 		if err != nil {
 			failures["parse:"+name] = true
 			continue
@@ -225,7 +226,7 @@ func writerOpenContract(sources map[string]string) (result []string) {
 	failures["writer_blocking_unix"] = len(other["blockingWriter"]) != 1 || !slices.Equal(syscalls, []string{"syscall.SetNonblock(int(fd), false)"})
 	failures["writer_windows_open"] = writerReturn(windows, "openPrivateWriter") != "return openPrivateFile(path, flags, mode)" || writerReturn(windows, "blockingWriter") != "return nil"
 	failures["writer_check_order"] = !writerCheckOrder(parsed["files.go"]["openRegularWriter"])
-	writerReferences(sources, failures)
+	writerReferences(&parses, sources, failures)
 	for key, failed := range failures {
 		if failed {
 			result = append(result, key)

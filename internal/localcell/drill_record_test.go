@@ -4,11 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"go/ast"
-	"go/importer"
-	"go/parser"
 	"go/token"
 	"go/types"
 	"os"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -433,8 +432,10 @@ func TestDrillRecord(t *testing.T) {
 		check(t, err, "")
 	})
 	t.Run("no_claim_wording", func(t *testing.T) {
+		var row sourceParses
+		defer row.close()
 		for _, name := range []string{"drill_record.go", "drill_record_test.go"} {
-			f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+			f, err := row.parseDisk(name, 0)
 			drillAssert(t, err == nil, "drill wording source unreadable")
 			ast.Inspect(f, func(n ast.Node) bool {
 				word := ""
@@ -482,16 +483,21 @@ func TestDrillRecord(t *testing.T) {
 		check(t, err, drillIdentityInvalid)
 	})
 }
+
+var drillRecordImports = readers4Imports(runtime.Compiler)
+
 func drillContract(sources map[string]string) string {
+	var parses sourceParses
+	defer parses.close()
 	for _, source := range sources {
 		if strings.Contains(source, "go:"+"linkname") {
 			return "linkname"
 		}
 	}
-	fset := token.NewFileSet()
+	fset := sourceFileSet
 	files := map[string]*ast.File{}
 	for name, source := range sources {
-		f, err := parser.ParseFile(fset, name, source, 0)
+		f, err := parses.parse(name, source, 0)
 		if err != nil {
 			return "syntax"
 		}
@@ -586,7 +592,7 @@ func drillContract(sources map[string]string) string {
 		}
 	}
 	info := &types.Info{Uses: map[*ast.Ident]types.Object{}, Types: map[ast.Expr]types.TypeAndValue{}}
-	config := types.Config{Importer: importer.Default()}
+	config := types.Config{Importer: drillRecordImports}
 	if _, err := config.Check("drillcontract", fset, []*ast.File{f}, info); err != nil {
 		return "types"
 	}
@@ -618,7 +624,7 @@ func drillContract(sources map[string]string) string {
 			bad = bad || obj.Name() != "len" && obj.Name() != "delete"
 			return true
 		}
-		if obj.Pos() >= f.Pos() && obj.Pos() <= f.End() {
+		if fset.File(obj.Pos()) == fset.File(f.Pos()) && obj.Pos() >= f.Pos() && obj.Pos() <= f.End() {
 			if _, ok := obj.(*types.Func); !ok {
 				bad = true
 			}
@@ -649,6 +655,7 @@ func TestDrillRecordSourceContract(t *testing.T) {
 		b, err := os.ReadFile(name)
 		drillAssert(t, err == nil, "drill contract source unreadable")
 		sources[name] = strings.ReplaceAll(string(b), "\r\n", "\n")
+		retainSource(name, sources[name])
 	}
 	drillAssert(t, drillContract(sources) == "", "drill source contract rejected")
 	for _, row := range []struct {

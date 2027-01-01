@@ -5,7 +5,6 @@ import (
 	"errors"
 	"go/ast"
 	"go/build"
-	"go/parser"
 	"go/types"
 	"io"
 	"maps"
@@ -268,12 +267,14 @@ func drillStorageReferences(sources map[string]string) []string {
 // name starts with prefix names: a call, a value, a renamed or dot import's member, or a package variable
 // declared as one in any file.
 func drillCalleeReferences(sources map[string]string, prefix string, allowed []string) (failures []string) {
+	var parses sourceParses
+	defer parses.close()
 	platform, files, own, admit := build.Default, []*ast.File(nil), map[string]*ast.File{}, map[string]bool{}
 	lf := func(name string) string { return strings.ReplaceAll(sources[filepath.Base(name)], "\r\n", "\n") }
 	platform.OpenFile = func(name string) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(lf(name))), nil }
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
 		match, err := platform.MatchFile(".", name)
-		file, parseErr := parser.ParseFile(readers4Fset, name, lf(name), 0)
+		file, parseErr := parses.parse(name, lf(name), 0)
 		if err != nil || parseErr != nil || !match {
 			continue
 		}

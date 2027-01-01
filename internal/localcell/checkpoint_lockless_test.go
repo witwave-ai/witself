@@ -5,7 +5,6 @@ import (
 	"errors"
 	"go/ast"
 	"go/build"
-	"go/parser"
 	"go/token"
 	"go/types"
 	"io"
@@ -544,7 +543,7 @@ func locklessClosed(info *types.Info, fn *ast.FuncDecl, allowed []string) bool {
 		case *types.TypeName:
 			name = "convert " + object.Name()
 		case *types.Var:
-			if object.Pos() > fn.Type.Pos() && object.Pos() < fn.Type.End() {
+			if sourceFileSet.File(object.Pos()) == sourceFileSet.File(fn.Pos()) && object.Pos() > fn.Type.Pos() && object.Pos() < fn.Type.End() {
 				name = "param " + object.Name()
 			}
 		}
@@ -572,10 +571,12 @@ func locklessClosed(info *types.Info, fn *ast.FuncDecl, allowed []string) bool {
 // It type-checks the given package sources (as built here) against
 // checkpoint.go's standard imports, read from source as readers4 does.
 func locklessContract(sources map[string]string) []string {
+	var parses sourceParses
+	defer parses.close()
 	var file *ast.File
 	var files []*ast.File
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
-		parsed, err := parser.ParseFile(readers4Fset, name, strings.ReplaceAll(sources[name], "\r\n", "\n"), 0)
+		parsed, err := parses.parse(name, strings.ReplaceAll(sources[name], "\r\n", "\n"), 0)
 		if name == "checkpoint.go" && err != nil {
 			return []string{"parse:checkpoint.go"}
 		} else if name == "checkpoint.go" {

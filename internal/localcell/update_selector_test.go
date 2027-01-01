@@ -3,8 +3,6 @@ package localcell
 import (
 	"errors"
 	"go/ast"
-	"go/parser"
-	"go/token"
 	"maps"
 	"math"
 	"os"
@@ -986,6 +984,8 @@ func TestUpdateTxnTrustPublicationEvidence(t *testing.T) {
 }
 
 func TestUpdateTxnUnwired(t *testing.T) {
+	var row sourceParses
+	defer row.close()
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal("cannot list Local Cell source")
@@ -1001,6 +1001,7 @@ func TestUpdateTxnUnwired(t *testing.T) {
 			t.Fatal("cannot read Local Cell production source")
 		}
 		sources[name] = string(source)
+		retainSource(name, sources[name])
 	}
 	for _, file := range []struct {
 		name, receiver, identifier string
@@ -1017,7 +1018,7 @@ func TestUpdateTxnUnwired(t *testing.T) {
 		{"update_selector.go", "", "updateTxnSelectObserved"},
 		{"update_selector.go", "", "updateTxnClassifyPublication"},
 	} {
-		parsed, err := parser.ParseFile(token.NewFileSet(), file.name, sources[file.name], 0)
+		parsed, err := row.parse(file.name, sources[file.name], 0)
 		if err != nil {
 			t.Fatalf("%s must be valid production source", file.name)
 		}

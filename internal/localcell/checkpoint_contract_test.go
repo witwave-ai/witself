@@ -349,11 +349,20 @@ var checkpointTreeReaderPins = map[string]map[string]string{
 	},
 }
 
-func checkpointTreeReaders(parsed map[string]*ast.File, failures map[string]bool) {
+func checkpointTreeReaders(filename string, file *ast.File, failures map[string]bool) {
 	for site, pins := range checkpointTreeReaderPins {
 		name, owner, _ := strings.Cut(site, ":")
+		if name != filename {
+			continue
+		}
 		var body bytes.Buffer
-		for _, decl := range checkpointTreeDecls(parsed, name, failures) {
+		var decls []ast.Decl
+		if file == nil {
+			failures["checkpoint_tree_parse:"+name] = true
+		} else {
+			decls = file.Decls
+		}
+		for _, decl := range decls {
 			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == owner {
 				_ = printer.Fprint(&body, token.NewFileSet(), fn.Body)
 			}
@@ -523,8 +532,15 @@ func checkpointTreeContract(parsed map[string]*ast.File, failures map[string]boo
 	for _, text := range slices.Concat(slices.Collect(maps.Keys(windowsCheck)), slices.Collect(maps.Keys(checkpointTreeWindowsCheck))) {
 		failures["checkpoint_tree_windows_check:"+text] = windowsCheck[text] != checkpointTreeWindowsCheck[text]
 	}
-	checkpointTreeReaders(parsed, failures)
-	checkpointInventoryReader(parsed, failures)
+	for site := range checkpointTreeReaderPins {
+		name, _, _ := strings.Cut(site, ":")
+		if parsed[name] == nil {
+			checkpointTreeReaders(name, nil, failures)
+		}
+	}
+	if parsed["checkpoint.go"] == nil {
+		checkpointInventoryReader(parsed, failures)
+	}
 }
 
 // checkpointTreeDecls are the declarations of the parsed file name; a missing file is a key.
@@ -605,12 +621,12 @@ var checkpointRootReceivers = []string{"c.holdCheckpoint(checkpointID)", "(ast: 
 // "universe", "package" (a root file's scope), "receiver" (the enclosing
 // *Cell method's, never assigned), else its type if a field, then every value
 // assigned to it; an operand that is not an identifier is its own text.
-func checkpointRootDeclared(parsed map[string]*ast.File, file *ast.File, declaration ast.Decl, expression ast.Expr) string {
+func checkpointRootDeclared(parsed map[string]*ast.File, file *ast.File, values map[any][]ast.Expr, declaration ast.Decl, expression ast.Expr) string {
 	for selector, ok := expression.(*ast.SelectorExpr); ok; selector, ok = expression.(*ast.SelectorExpr) {
 		expression = selector.X
 	}
 	identifier, ok := expression.(*ast.Ident)
-	declared, values := "", checkpointAssignments(file)
+	declared := ""
 	switch {
 	case !ok:
 		return types.ExprString(expression)
@@ -637,6 +653,7 @@ func checkpointRootDeclared(parsed map[string]*ast.File, file *ast.File, declara
 
 // checkpointRootClosed applies the closed lists above to a root file.
 func checkpointRootClosed(parsed map[string]*ast.File, file *ast.File, failures map[string]bool) {
+	values := checkpointAssignments(file)
 	methods := map[string]bool{}
 	for _, file := range parsed {
 		for _, declaration := range file.Decls {
@@ -674,7 +691,7 @@ func checkpointRootClosed(parsed map[string]*ast.File, file *ast.File, failures 
 					typed = isPackage(selector.X) || slices.Contains(checkpointRootMethods, selector.Sel.Name)
 				}
 				if typed && !isPackage(selector.X) {
-					declared := checkpointRootDeclared(parsed, file, declaration, selector.X)
+					declared := checkpointRootDeclared(parsed, file, values, declaration, selector.X)
 					failures["checkpoint_root_receiver:"+owner+":"+types.ExprString(node.Fun)+"="+declared] = !strings.HasPrefix(declared, "*os.Root") &&
 						!slices.Contains(checkpointRootReceivers, declared)
 				}
@@ -683,7 +700,7 @@ func checkpointRootClosed(parsed map[string]*ast.File, file *ast.File, failures 
 				if want, listed := checkpointRootCallees[callee]; !literal && !typed && !listed {
 					failures["checkpoint_root_callee:"+owner+":"+callee] = true
 				} else if listed && !typed {
-					declared := checkpointRootDeclared(parsed, file, declaration, node.Fun)
+					declared := checkpointRootDeclared(parsed, file, values, declaration, node.Fun)
 					failures["checkpoint_root_declared:"+owner+":"+callee+"="+declared] = declared != want
 				}
 			case *ast.AssignStmt:
@@ -1087,13 +1104,8 @@ const drillCopyDeviceGate = `if !ok || !drillCopySameDevice(stat, &parent) {
 
 const drillCopyWindowsWrite = "if write {\n\treturn runtimeconfig.WindowsPrivateBeneathWriter(root, name)\n}"
 
-func checkpointDrillCopyContract(parsed map[string]*ast.File, sources map[string]string, failures map[string]bool) {
-	for name, owners := range drillCopyCalls {
-		source, file := strings.ReplaceAll(sources[name], "\r\n", "\n"), parsed[name]
-		failures["drill_copy_missing:"+name] = file == nil
-		if file == nil {
-			continue
-		}
+func checkpointDrillCopyContract(name, source string, file *ast.File, failures map[string]bool) {
+	if owners, ok := drillCopyCalls[name]; ok {
 		seen, supported := map[string]bool{}, 0
 		for _, declaration := range file.Decls {
 			function, ok := declaration.(*ast.FuncDecl)
@@ -1105,7 +1117,7 @@ func checkpointDrillCopyContract(parsed map[string]*ast.File, sources map[string
 					if name == "drill_copy_other.go" {
 						want = "const drillCopySupported = false"
 					}
-					failures["drill_copy_global:"+name] = failures["drill_copy_global:"+name] || source[group.Pos()-1:group.End()-1] != want
+					failures["drill_copy_global:"+name] = failures["drill_copy_global:"+name] || source[group.Pos()-file.FileStart:group.End()-file.FileStart] != want
 				}
 				continue
 			}
@@ -1143,7 +1155,7 @@ func checkpointDrillCopyContract(parsed map[string]*ast.File, sources map[string
 			for text := range allowed {
 				failures["drill_copy_call:"+name+":"+owner+":"+text] = allowed[text] != counts[text]
 			}
-			body := source[function.Body.Pos()-1 : function.Body.End()-1]
+			body := source[function.Body.Pos()-file.FileStart : function.Body.End()-file.FileStart]
 			switch name + ":" + owner {
 			case "drill_copy_linux.go:drillCopyOpen":
 				failures["drill_copy_flags"] = names["flags"] != 3 || strings.Count(body, drillCopyFlags) != 1
@@ -1178,16 +1190,13 @@ func checkpointDrillCopyContract(parsed map[string]*ast.File, sources map[string
 	}
 }
 
-func checkpointDrillCopySeamContract(parsed map[string]*ast.File, failures map[string]bool) {
+func checkpointDrillCopySeamContract(name string, file *ast.File, failures map[string]bool) {
 	seams := []string{
 		"drillCopyReadAt", "drillCopyWriteAt", "drillCopyWriterOpened", "drillCopyWriterSync", "drillCopyWriterClose",
 		"drillCopyRecordWrite", "drillCopyRecordSync", "drillCopyRenameFault", "drillRootSync",
 		"drillConfigWrite", "drillConfigSync", "drillConfigClose", "drillConfigRenameFault", "drillConfigReopenFault",
 	}
-	for name, file := range parsed {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
+	if !strings.HasSuffix(name, "_test.go") {
 		check := func(expr ast.Expr) {
 			ident, ok := ast.Unparen(expr).(*ast.Ident)
 			if ok && slices.Contains(seams, ident.Name) {
@@ -1276,7 +1285,7 @@ func drillReserveFileTail(file *ast.File, source string, n int) (tail []string) 
 	for _, declaration := range file.Decls {
 		if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Name.Name == "drillReserveFile" && fn.Body != nil {
 			for _, statement := range fn.Body.List[max(0, len(fn.Body.List)-n):] {
-				tail = append(tail, strings.Join(strings.Fields(strings.ReplaceAll(source, "\r\n", "\n")[statement.Pos()-1:statement.End()-1]), " "))
+				tail = append(tail, strings.Join(strings.Fields(strings.ReplaceAll(source, "\r\n", "\n")[statement.Pos()-file.FileStart:statement.End()-file.FileStart]), " "))
 			}
 		}
 	}
@@ -1338,17 +1347,13 @@ func checkpointTreeRecordWrite(name string, file *ast.File) (written *ast.Select
 	return written
 }
 
-// checkpointHeldContract applies the held-root rules (b)-(h) to every
-// checkpoint file but drill_root.go, whose own rules stand.
-func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]bool) {
-	// (b) package functions, Cell methods and package variables declared
-	// outside the checkpoint files that name a pathname removal.
-	removers := map[string]bool{}
-	for name, file := range parsed {
+func (facts *checkpointFileFacts) held(name string, file *ast.File) {
+	if !slices.Contains(checkpointFiles, name) {
+		removers := map[string]bool{}
 		for _, declaration := range file.Decls {
-			if function, ok := declaration.(*ast.FuncDecl); ok && !slices.Contains(checkpointFiles, name) && (function.Recv == nil || updateReceiverName(function) == "Cell") {
+			if function, ok := declaration.(*ast.FuncDecl); ok && (function.Recv == nil || updateReceiverName(function) == "Cell") {
 				removers[function.Name.Name] = removers[function.Name.Name] || checkpointNamesRemoval(function)
-			} else if group, ok := declaration.(*ast.GenDecl); ok && !slices.Contains(checkpointFiles, name) {
+			} else if group, ok := declaration.(*ast.GenDecl); ok {
 				for _, spec := range group.Specs {
 					if value, ok := spec.(*ast.ValueSpec); ok && checkpointNamesRemoval(value) {
 						for _, identifier := range value.Names {
@@ -1358,12 +1363,17 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 				}
 			}
 		}
-	}
-	counted := map[string]int{}
-	for name, file := range parsed {
-		if !slices.Contains(checkpointFiles, name) || name == "drill_root.go" {
-			continue
+		for id, removes := range removers {
+			if removes {
+				facts.removers = append(facts.removers, id)
+			}
 		}
+		return
+	}
+	if name != "drill_root.go" {
+		facts.removalUses = map[string]bool{}
+		facts.rootCalls = map[string]int{}
+		counted, failures := facts.rootCalls, facts.failures
 		for _, spec := range file.Imports {
 			if path := checkpointLiteral(spec.Path); spec.Name != nil && (slices.Contains([]string{"os", "syscall", "golang.org/x/sys/unix", "golang.org/x/sys/windows"}, path) ||
 				path == "github.com/witwave-ai/witself/internal/runtimeconfig" && (strings.HasPrefix(name, "drill_reserve") || drillCopyCalls[name] != nil)) {
@@ -1410,8 +1420,8 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 				selected[node.Sel] = true
 				if slices.Contains([]string{"os.Remove", "os.RemoveAll", "runtimeconfig.WindowsPrivateRemove"}, text) {
 					failures["pathname_removal:"+name+":"+text] = true // (b)
-				} else if receiver == "c" && removers[node.Sel.Name] {
-					failures["pathname_removal:"+name+":"+node.Sel.Name] = true
+				} else if receiver == "c" {
+					facts.removalUses[node.Sel.Name] = true
 				}
 				failures["forbidden_call:"+name+":"+text] = failures["forbidden_call:"+name+":"+text] || slices.Contains(checkpointForbiddenOS, text) // (c)
 				if (slices.Contains([]string{"syscall", "unix", "windows"}, receiver) || receiver == "runtimeconfig" && (strings.HasPrefix(name, "drill_reserve") || drillCopyCalls[name] != nil)) &&
@@ -1427,8 +1437,8 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 					failures["checkpoint_mutating_method:"+name+":"+text] = true // (h)
 				}
 			case *ast.Ident:
-				if !selected[node] && removers[node.Name] {
-					failures["pathname_removal:"+name+":"+node.Name] = true // (b)
+				if !selected[node] {
+					facts.removalUses[node.Name] = true // (b)
 				}
 				if node.Name == "recovery" || node.Name == "checkpoint" {
 					uses[node.Name]++
@@ -1439,6 +1449,28 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 		for _, identifier := range []string{"recovery", "checkpoint"} {
 			failures["checkpoint_root_uses:"+name+":"+identifier] = !rootFile && uses[identifier] != map[string]int{"checkpoint_tree_unix.go:recovery": 36,
 				drillAdmissionFile + ":recovery": 14, drillCopyRecordFile + ":recovery": 1, drillProcessRecordFile + ":recovery": 2, drillPublishFile + ":recovery": 1, "checkpoint_tree_windows.go:recovery": 5, "checkpoint_tree_windows.go:checkpoint": 5}[name+":"+identifier] // (g)
+		}
+	}
+}
+
+// checkpointHeldContract applies the held-root rules (b)-(h) to every
+// checkpoint file but drill_root.go, whose own rules stand.
+func checkpointHeldContract(parsed map[string]*ast.File, files map[string]*checkpointFileFacts, failures map[string]bool) {
+	removers := map[string]bool{}
+	counted := map[string]int{}
+	for _, f := range files {
+		for _, id := range f.removers {
+			removers[id] = true
+		}
+		for text, n := range f.rootCalls {
+			counted[text] += n
+		}
+	}
+	for name, f := range files {
+		for id := range removers {
+			if f.removalUses[id] {
+				failures["pathname_removal:"+name+":"+id] = true
+			}
 		}
 	}
 	for _, text := range slices.Concat(slices.Collect(maps.Keys(counted)), slices.Collect(maps.Keys(checkpointRootCalls))) {
@@ -1453,7 +1485,7 @@ func checkpointHeldContract(parsed map[string]*ast.File, failures map[string]boo
 // or as declared, an import's member under any local or dot name by the import
 // path's last element. A selector marks its name in parts before the name is
 // visited, so a member name never resolves alone.
-func checkpointWaitingReader(file *ast.File, parts map[*ast.Ident]bool, node ast.Node) string {
+func checkpointWaitingReader(imports map[string][]string, parts map[*ast.Ident]bool, node ast.Node) string {
 	var names []string
 	qualifier, member := "", ""
 	switch node := node.(type) {
@@ -1467,12 +1499,8 @@ func checkpointWaitingReader(file *ast.File, parts map[*ast.Ident]bool, node ast
 			qualifier, member = ".", node.Name
 		}
 	}
-	for _, spec := range file.Imports {
-		declared, local := path.Base(checkpointLiteral(spec.Path)), path.Base(checkpointLiteral(spec.Path))
-		if spec.Name != nil {
-			local = spec.Name.Name
-		}
-		if qualifier != "" && local == qualifier {
+	if qualifier != "" {
+		for _, declared := range imports[qualifier] {
 			names = append(names, declared+"."+member)
 		}
 	}
@@ -1492,16 +1520,22 @@ const checkpointDefaultOpen = "func(path string) (*os.File, error) { return open
 // reader, called or not, checkpoint.go gives the inventory's default open, by
 // assignment or as a checkpointOperations key, only as checkpointDefaultOpen, and
 // checkpoint_unix.go uses its PGDATA root only as checkpointSourceRootCalls.
-func checkpointWaitingContract(parsed map[string]*ast.File, failures map[string]bool) {
+func checkpointWaitingContract(name string, file *ast.File, failures map[string]bool) {
 	defaults := 0
-	for _, name := range checkpointWaitingFiles {
-		if parsed[name] == nil {
-			continue
+	if slices.Contains(checkpointWaitingFiles, name) {
+		imports := map[string][]string{}
+		for _, spec := range file.Imports {
+			declared := path.Base(checkpointLiteral(spec.Path))
+			local := declared
+			if spec.Name != nil {
+				local = spec.Name.Name
+			}
+			imports[local] = append(imports[local], declared)
 		}
 		parts := map[*ast.Ident]bool{}
-		ast.Inspect(parsed[name], func(node ast.Node) bool {
+		ast.Inspect(file, func(node ast.Node) bool {
 			var opened []string
-			if reader := checkpointWaitingReader(parsed[name], parts, node); reader != "" {
+			if reader := checkpointWaitingReader(imports, parts, node); reader != "" {
 				failures["waiting_reader:"+name+":"+reader] = true
 			}
 			switch node := node.(type) {
@@ -1529,12 +1563,14 @@ func checkpointWaitingContract(parsed map[string]*ast.File, failures map[string]
 			return true
 		})
 	}
-	failures["waiting_reader:checkpoint.go:ops.open"] = failures["waiting_reader:checkpoint.go:ops.open"] || defaults == 0
+	if name == "checkpoint.go" {
+		failures["waiting_reader:checkpoint.go:ops.open"] = failures["waiting_reader:checkpoint.go:ops.open"] || defaults == 0
+	}
 	// Each os.OpenRoot(c.path("pg") + checkpointRootHere), the pinned PGDATA root
 	// of (e), is assigned to a name used only as the receiver of
 	// checkpointSourceRootCalls: another method, a method value, an alias or an
 	// argument fails.
-	if file := parsed["checkpoint_unix.go"]; file != nil {
+	if name == "checkpoint_unix.go" {
 		const open = `os.OpenRoot(c.path("pg") + checkpointRootHere)`
 		roots, handled, calls, unassigned := map[any]bool{}, map[ast.Node]bool{}, map[ast.Node]string{}, 0
 		lstats, waited := map[ast.Node]bool{}, []ast.Node(nil)
@@ -1583,47 +1619,494 @@ func checkpointWaitingContract(parsed map[string]*ast.File, failures map[string]
 	}
 }
 
-// checkpointSourceContract returns every failed C7 check over production
-// sources, independent of GOOS and build tags.
-func checkpointSourceContract(sources map[string]string) []string {
-	failures := map[string]bool{}
-	declared, parsed := map[string]string{}, map[string]*ast.File{}
-	packageFunctions := map[string]bool{}
-	for name, source := range sources {
-		file, err := parser.ParseFile(token.NewFileSet(), name, strings.ReplaceAll(source, "\r\n", "\n"), 0)
-		if err != nil {
-			failures["parse:"+name] = true
-			continue
-		}
-		parsed[name] = file
+type checkpointReference struct {
+	owner    string
+	admitted bool
+}
+
+type checkpointRootUse struct{ owner, name string }
+
+type checkpointVerifierUse struct {
+	name     string
+	readOnly bool
+}
+
+// checkpointFileFacts contains only observations made from one parsed
+// file. Keep every identifier, including repetitions and names not currently
+// declared. Another file can introduce a new declaration in any row.
+type checkpointFileFacts struct {
+	failures                                                             map[string]bool
+	declared, functions, removers                                        []string
+	verifierUses                                                         []checkpointVerifierUse
+	references                                                           map[string][]checkpointReference
+	rootUses                                                             []checkpointRootUse
+	rootCalls                                                            map[string]int
+	removalUses                                                          map[string]bool
+	repairNames, documentReads, documentReferences                       map[string]int
+	verifierNames, bypasses, drillRootCalled, drillReserveCalled         map[string]int
+	witnessSpellings, inventorySpellings, journalCreates, drillOpenRoots int
+	storageOpenRoots, reserveOpenRoots, listedReferences, removals       int
+	listedUninitialized                                                  bool
+	storageProcs, reserveSteps                                           []string
+	syncDefault                                                          *ast.SelectorExpr
+}
+
+func checkpointVerifierMember(member string, readOnly bool, failures map[string]bool) {
+	switch {
+	case member == "checkpointComplete":
+		failures["verifier_shortcut"] = true
+	case member == "begin" || member == "step" || member == "closeCheckpointFailure" || member == "closeCheckpointLeftover" || strings.Contains(strings.ToLower(member), "journal"):
+		failures["verifier_journal"] = true
+	case slices.Contains([]string{"Remove", "RemoveAll", "removePrivateFile", "discardOwnCheckpoint", "discard", "deleteCheckpointLocked", "DeleteCheckpoint"}, member):
+		failures["verifier_remove"] = true
+	case slices.Contains([]string{"Write", "WriteAt", "WriteString", "WriteFile", "Create", "CreateTemp", "Mkdir", "MkdirAll", "Rename", "Chmod", "Chown", "Chtimes", "Truncate", "Sync",
+		"writeAtomic", "writeAtomicBytes", "createPrivateTemp", "publishPrivateFile", "publish", "syncDirectory", "syncCheckpointTreeDirectory", "syncFile", "privateDir", "mkdir", "createTemp", "sync", "record", "checkpointTree", "failCheckpoint", "Checkpoint", "copyCheckpoint", "inventoryCheckpoint", "witnessCheckpoint"}, member):
+		failures["verifier_write"] = true
+	}
+	if member == "openPrivateFile" && !readOnly {
+		failures["verifier_write"] = true
+	}
+}
+
+func (p *sourceParse) checkpointFacts(name, source string) *checkpointFileFacts {
+	p.checkpointOnce.Do(func() {
+		file, failures := p.file, map[string]bool{}
+		f := &checkpointFileFacts{failures: failures, references: map[string][]checkpointReference{},
+			repairNames: map[string]int{}, documentReads: map[string]int{}, documentReferences: map[string]int{},
+			verifierNames: map[string]int{}, bypasses: map[string]int{}, drillRootCalled: map[string]int{}, drillReserveCalled: map[string]int{}}
+		p.checkpoint = f
 		failures["drill_sequence_linkname:"+name] = drillSequenceLinkname(source)
+		checkpointWaitingContract(name, file, failures)
+		checkpointTreeReaders(name, file, failures)
+		if name == "checkpoint.go" {
+			checkpointInventoryReader(map[string]*ast.File{name: file}, failures)
+		}
+		checkpointDrillCopySeamContract(name, file, failures)
+		checkpointDrillCopyContract(name, source, file, failures)
+		f.held(name, file)
 		// Cell methods and package-level names of the checkpoint files; methods
 		// of checkpoint types are reachable only through those types.
 		ast.Inspect(file, func(node ast.Node) bool {
 			switch node := node.(type) {
 			case *ast.FuncDecl:
 				if node.Recv == nil && !strings.HasSuffix(name, "_test.go") {
-					packageFunctions[node.Name.Name] = true
+					f.functions = append(f.functions, node.Name.Name)
 				}
 				if slices.Contains(checkpointFiles, name) && (node.Recv == nil || updateReceiverName(node) == "Cell") {
-					declared[node.Name.Name] = name
+					f.declared = append(f.declared, node.Name.Name)
 				}
 			case *ast.TypeSpec:
 				if slices.Contains(checkpointFiles, name) {
-					declared[node.Name.Name] = name
+					f.declared = append(f.declared, node.Name.Name)
 				}
 			case *ast.ValueSpec:
 				for _, identifier := range node.Names {
 					if slices.Contains(checkpointFiles, name) {
-						declared[identifier.Name] = name
+						f.declared = append(f.declared, identifier.Name)
 					}
 				}
 			}
 			_, isFunction := node.(*ast.FuncDecl)
 			return !isFunction
 		})
+		var sequencePins map[ast.Node]bool
+		if name == drillSequenceFile {
+			sequencePins = drillCopySequencePins(file, failures)
+		}
+		syncSeams := map[string]string{"drillCopyWriterSync": drillTransferFile, "drillCopyRecordSync": drillCopyRecordFile}
+		var syncName *ast.Ident
+		for seam, origin := range syncSeams {
+			if origin == name {
+				syncName, f.syncDefault = checkpointDrillSyncDefault(file, seam)
+			}
+		}
+		storageCalls, reserveFuns := map[ast.Node]string{}, map[ast.Node]bool{}
+		checkpointFile := slices.Contains(checkpointFiles, name)
+		values, read := checkpointAssignments(file), map[ast.Node]bool{}
+		admission := drillAdmissionPins(name, file, failures)
+		maps.Copy(admission, drillCopyTransferPins(name, file, failures))
+		if name == drillSequenceFile {
+			maps.Copy(admission, sequencePins)
+		}
+		receivers, deferred := map[any]bool{}, map[ast.Node]bool{}
+		if name == "drill_root.go" {
+			receivers, deferred = drillRootReceivers(file, values)
+			for _, spec := range file.Imports {
+				if path := checkpointLiteral(spec.Path); spec.Name != nil || !slices.Contains(drillRootImports, path) {
+					failures["drill_import:"+path] = true
+				}
+			}
+		}
+		selectorNames, readOnlyOpens, drillRootTyped := map[*ast.Ident]bool{}, map[ast.Node]bool{}, map[ast.Node]bool{}
+		var markRead func([]ast.Expr)
+		markRead = func(arguments []ast.Expr) {
+			for _, argument := range arguments {
+				if join, ok := argument.(*ast.CallExpr); ok && types.ExprString(join.Fun) == "filepath.Join" {
+					markRead(join.Args)
+				}
+				// X + checkpointRootHere, exactly that right operand, opens X as a
+				// directory only (the PGDATA root): X is read.
+				if here, ok := argument.(*ast.BinaryExpr); ok && here.Op == token.ADD && types.ExprString(here.Y) == "checkpointRootHere" {
+					markRead([]ast.Expr{here.X})
+				}
+				read[argument] = true
+			}
+		}
+		syncCallees, syncCalls := map[*ast.Ident]int{}, map[string]int{}
+		ast.Inspect(file, func(node ast.Node) bool {
+			if selector, ok := node.(*ast.SelectorExpr); ok {
+				selectorNames[selector.Sel] = true
+			}
+			if call, ok := node.(*ast.CallExpr); ok {
+				if id, ok := ast.Unparen(call.Fun).(*ast.Ident); ok && syncSeams[id.Name] != "" {
+					syncCalls[id.Name]++
+					syncCallees[id] = syncCalls[id.Name]
+				}
+			}
+			if call, ok := node.(*ast.CallExpr); ok && len(call.Args) == 3 && types.ExprString(call.Args[1]) == "os.O_RDONLY" {
+				readOnlyOpens[call], readOnlyOpens[call.Fun] = true, true
+			}
+			if call, ok := node.(*ast.CallExpr); ok && slices.Contains(checkpointReaders, types.ExprString(call.Fun)) &&
+				(types.ExprString(call.Fun) != "readRegular" || len(call.Args) > 1 && types.ExprString(call.Args[1]) == "openPostgresReader") {
+				markRead(call.Args)
+			}
+			if call, ok := node.(*ast.CallExpr); ok && name == drillStartupAdmissionFile && admission[call.Fun] {
+				switch types.ExprString(call) {
+				case `os.ReadDir(c.path("pg"))`:
+					markRead(call.Args)
+				case `c.path("run", "operation.lock")`:
+					read[call] = true // the exact lock handle name comparison
+				}
+			}
+			return true
+		})
+		for _, declaration := range file.Decls {
+			owner := ""
+			var declarationName *ast.Ident
+			if fn, ok := declaration.(*ast.FuncDecl); ok {
+				owner = fn.Name.Name
+				declarationName = fn.Name
+				// G13: an init could wire the dark reservation into a package variable another file calls through.
+				failures["drill_reserve_init:"+name] = failures["drill_reserve_init:"+name] || strings.HasPrefix(name, "drill_reserve") && fn.Recv == nil && owner == "init"
+			}
+			constantNames := map[*ast.Ident]bool{}
+			declarationNames := map[ast.Node]string{}
+			if group, ok := declaration.(*ast.GenDecl); ok {
+				for _, spec := range group.Specs {
+					switch spec := spec.(type) {
+					case *ast.ValueSpec:
+						declarationNames[spec] = spec.Names[0].Name
+						if group.Tok == token.CONST {
+							for _, identifier := range spec.Names {
+								constantNames[identifier] = true
+							}
+						}
+					case *ast.TypeSpec:
+						declarationNames[spec] = spec.Name.Name
+					}
+				}
+			}
+			referenceOwner := owner
+			var forbiddenReaders []string
+			if name == "checkpoint_tree_unix.go" {
+				forbiddenReaders = checkpointTreeBypassed
+			} else if name == "checkpoint.go" && (owner == "validateRecovery" || owner == "listCheckpoints") {
+				forbiddenReaders = checkpointReaderBypassed
+			}
+			boundaryReaders := map[ast.Expr]bool{}
+			ast.Inspect(declaration, func(node ast.Node) bool {
+				if declaredName, ok := declarationNames[node]; ok {
+					referenceOwner = declaredName
+				}
+				if value, ok := node.(*ast.ValueSpec); ok && name == "checkpoint_tree_unix.go" && len(value.Names) == 1 && value.Names[0].Name == "checkpointTreeListed" {
+					f.listedUninitialized = len(value.Values) == 0
+				}
+				if identifier, ok := node.(*ast.Ident); ok {
+					if origin := syncSeams[identifier.Name]; origin != "" {
+						key := "drill_copy_reference:" + name + ":" + identifier.Name
+						// The ordered transfer grants also require the original calls to exist.
+						if call := syncCallees[identifier]; call != 0 {
+							if call > 1 || name != origin && (name != drillProcessRecordFile || !admission[node]) {
+								failures[key] = true
+							}
+						} else if identifier != syncName {
+							failures[key] = true
+						}
+					}
+					if origin := drillSequenceDark[identifier.Name]; origin != "" && !sequencePins[node] && (name != origin || identifier != declarationName) {
+						key := "drill_copy_reference:"
+						if identifier.Name == "reserveDrillLocked" {
+							key = "drill_reserve_reference:"
+						}
+						failures[key+name+":"+identifier.Name] = true
+					}
+					if slices.Contains([]string{"RepairCheckpointJournal", "repairOwnedJournal", "settleCheckpointJournal", "beforeJournalSettlement", "runWindowsJournalBarrier", "syncCheckpointJournalPrefix", "syncLifecycleJournalPrefix",
+						"checkpointTailCompatible", "checkpointJournalSettlementSupported"}, identifier.Name) {
+						f.repairNames[name+":"+owner+":"+identifier.Name]++
+					}
+					if identifier.Name == "checkpointTreeListed" {
+						f.listedReferences++
+					}
+					if !constantNames[identifier] && (identifier.Name == "checkpointWitnessName" || identifier.Name == "checkpointInventoryName") {
+						f.documentReferences[identifier.Name+":"+name+":"+referenceOwner]++
+					}
+					if name == "checkpoint_verify.go" && identifier.Name == "verifyCheckpoint" {
+						f.verifierNames[referenceOwner]++
+					}
+				}
+				// The existing path checks at the cell and recovery boundaries are
+				// direct calls only. A reader value passed to a walker is a bypass too.
+				if call, ok := node.(*ast.CallExpr); ok && name == "checkpoint.go" && owner == "validateRecovery" && types.ExprString(call) == "os.ReadDir(c.cfg.Root)" {
+					boundaryReaders[call.Fun] = true
+				}
+				if expr, ok := node.(ast.Expr); ok && len(forbiddenReaders) != 0 && !boundaryReaders[expr] {
+					if function := types.ExprString(expr); slices.Contains(forbiddenReaders, function) {
+						failures["checkpoint_tree_bypass:"+name+":"+function] = true
+					}
+				}
+				if identifier, ok := node.(*ast.Ident); ok && name != "checkpoint_verify.go" && identifier.Name == "verifyCheckpoint" {
+					failures["verifier_called:"+name+":"+owner] = true
+				}
+				if identifier, ok := node.(*ast.Ident); ok {
+					f.references[identifier.Name] = append(f.references[identifier.Name], checkpointReference{owner, admission[node]})
+					if checkpointFile && slices.Contains(checkpointForbiddenHelpers, identifier.Name) {
+						failures["forbidden_helper:"+name+":"+identifier.Name] = true
+					}
+				}
+				if checkpointLiteral(node) == checkpointWitnessName {
+					f.witnessSpellings++
+				}
+				if checkpointLiteral(node) == checkpointInventoryName {
+					f.inventorySpellings++
+				}
+				if name == "checkpoint_verify.go" {
+					member := ""
+					if call, ok := node.(*ast.CallExpr); ok {
+						function := types.ExprString(call.Fun)
+						member = function[strings.LastIndex(function, ".")+1:]
+					} else if selector, ok := node.(*ast.SelectorExpr); ok {
+						member = selector.Sel.Name
+					} else if identifier, ok := node.(*ast.Ident); ok && !selectorNames[identifier] && (identifier.Obj == nil || identifier.Obj.Kind == ast.Fun) {
+						f.verifierUses = append(f.verifierUses, checkpointVerifierUse{identifier.Name, readOnlyOpens[node]})
+					}
+					checkpointVerifierMember(member, readOnlyOpens[node], failures)
+				}
+				// (h) by name, called or not: an os or syscall name outside
+				// drillRootSelectors, a root's removal, write or open method off a
+				// typed root call (os.OpenRoot off its one call), and another
+				// file's function other than as a call's function. A call is
+				// visited before its function and marks it typed below.
+				if name == "drill_root.go" && !drillRootTyped[node] {
+					if selector, ok := node.(*ast.SelectorExpr); ok {
+						allowed, listed := drillRootSelectors[types.ExprString(selector.X)]
+						if listed && !slices.Contains(allowed, selector.Sel.Name) || slices.Contains(drillRootMutators, selector.Sel.Name) {
+							failures["drill_selector:"+referenceOwner+":"+types.ExprString(selector)] = true
+						}
+					} else if identifier, ok := node.(*ast.Ident); ok && identifier.Obj == nil && !selectorNames[identifier] {
+						f.rootUses = append(f.rootUses, checkpointRootUse{referenceOwner, identifier.Name})
+					}
+				}
+				// (d) by name, called or not; NewProc only as drillStorageProc's call.
+				if strings.HasPrefix(name, "drill_storage") {
+					selector, isSelector := node.(*ast.SelectorExpr)
+					identifier, isIdentifier := node.(*ast.Ident)
+					if call, isCall := node.(*ast.CallExpr); isCall {
+						storageCalls[call.Fun] = types.ExprString(call)
+					}
+					switch {
+					case isSelector && slices.Contains(drillStorageWrites, selector.Sel.Name) &&
+						(name != "drill_storage.go" || storageCalls[selector] == "" || types.ExprString(selector) != "os.OpenRoot"):
+						failures["drill_storage_write:"+name+":"+selector.Sel.Name] = true
+					case isIdentifier && slices.Contains(drillStorageHelpers, identifier.Name):
+						failures["drill_storage_write:"+name+":"+identifier.Name] = true
+					case isSelector && selector.Sel.Name == "NewProc":
+						f.storageProcs = append(f.storageProcs, storageCalls[selector])
+					}
+				}
+				if call, isCall := node.(*ast.CallExpr); isCall {
+					reserveFuns[call.Fun] = true
+				}
+				if selector, isSelector := node.(*ast.SelectorExpr); isSelector && strings.HasPrefix(name, "drill_reserve") && !reserveFuns[selector] &&
+					slices.Contains(drillReserveNamed, selector.Sel.Name) && !slices.Contains([]string{"os", "filepath", "path", "strings", "errors", "json"}, types.ExprString(selector.X)) {
+					failures["drill_reserve_unlisted:"+name+":"+types.ExprString(selector)] = true // a method value escapes the call rule
+				}
+				if assign, isAssign := node.(*ast.AssignStmt); isAssign && name == "drill_reserve.go" && owner == "drillReserveRoot" && types.ExprString(assign.Lhs[len(assign.Lhs)-1]) == "err" {
+					f.reserveSteps = append(f.reserveSteps, types.ExprString(assign.Rhs[0]))
+				} else if returned, isReturn := node.(*ast.ReturnStmt); isReturn && name == "drill_reserve.go" && owner == "drillReserveRoot" { // the parse's offsets
+					f.reserveSteps = append(f.reserveSteps, source[returned.Pos()-file.FileStart:returned.End()-file.FileStart])
+				}
+				call, ok := node.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				function := types.ExprString(call.Fun)
+				if _, bare := call.Fun.(*ast.Ident); bare || function == "os.OpenRoot" {
+					drillRootTyped[call.Fun] = true
+				}
+				if _, listed := drillReserveCalls[name][types.ExprString(call)]; listed {
+					f.drillReserveCalled[name+":"+types.ExprString(call)]++
+				}
+				if selector, ok := call.Fun.(*ast.SelectorExpr); ok && strings.HasPrefix(name, "drill_reserve") && slices.Contains(drillReserveNamed, selector.Sel.Name) &&
+					!slices.Contains([]string{"os", "filepath", "path", "strings", "errors", "json"}, types.ExprString(selector.X)) && drillReserveCalls[name][types.ExprString(call)] == 0 ||
+					strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(function, "os.") && function != "os.SameFile" && function != "os.OpenRoot" && drillReserveCalls[name][types.ExprString(call)] == 0 {
+					failures["drill_reserve_unlisted:"+name+":"+types.ExprString(call)] = true
+				}
+				if name == "drill_storage.go" && function == "os.OpenRoot" { // (b) the one held recovery/, as a directory only
+					f.storageOpenRoots++
+					failures["drill_storage_openroot_target"] = failures["drill_storage_openroot_target"] || types.ExprString(call) != "os.OpenRoot(c.recoveryDir() + drillRootHere)"
+				}
+				if name == "drill_reserve.go" && function == "os.OpenRoot" { // the reservation's one held recovery/, as G4A's
+					f.reserveOpenRoots++
+					failures["drill_reserve_openroot_target"] = failures["drill_reserve_openroot_target"] || types.ExprString(call) != "os.OpenRoot(c.recoveryDir() + drillRootHere)"
+				}
+				if selector, ok := call.Fun.(*ast.SelectorExpr); ok && name == "drill_root.go" && drillRootReceiver(receivers, selector.X) {
+					// (b) a root call is typed by method, argument text and count.
+					drillRootTyped[selector] = true
+					var arguments []string
+					for _, argument := range call.Args {
+						arguments = append(arguments, types.ExprString(argument))
+					}
+					if allowed, known := drillRootCalls[selector.Sel.Name]; !known {
+						failures["drill_root_method:"+selector.Sel.Name] = true
+					} else if !slices.Contains(allowed, strings.Join(arguments, ", ")) {
+						failures["drill_root_call:"+selector.Sel.Name] = true
+					}
+					f.drillRootCalled[selector.Sel.Name]++
+					failures["drill_root_close"] = failures["drill_root_close"] || selector.Sel.Name == "Close" && !deferred[call]
+				} else if ok && name == "drill_root.go" && (selector.Sel.Name == "RemoveAll" || selector.Sel.Name == "Remove") && types.ExprString(selector.X) != "os" {
+					failures["forbidden_call:"+name+":"+function] = true
+				}
+				if name == "drill_root.go" && function == "os.OpenRoot" {
+					// (c) the one pathname root holds recovery/ as a directory only.
+					f.drillOpenRoots++
+					if len(call.Args) != 1 || types.ExprString(call.Args[0]) != "c.recoveryDir() + drillRootHere" {
+						failures["drill_call_target:os.OpenRoot"] = true
+					}
+				}
+				// (d) a held identity comes from a root handle, a current one from
+				// recovery/ or the drill's name without following its last element.
+				if name == "drill_root.go" && (function == "os.Stat" || function == "os.Lstat" && (len(call.Args) != 1 || types.ExprString(call.Args[0]) != "c.recoveryDir()") ||
+					function == "os.SameFile" && (len(call.Args) != 2 || drillRootIdentity(values, receivers, call.Args[0]) != `root.Stat(".")` ||
+						!slices.Contains([]string{"os.Lstat(c.recoveryDir())", "root.Lstat(drillID)"}, drillRootIdentity(values, receivers, call.Args[1])))) {
+					failures["drill_identity:"+owner] = true
+				}
+				if function == "os.RemoveAll" {
+					// (a) each checkpoint deletion targets a local checkpointDir value.
+					f.removals++
+					root, bare := checkpointRoot(values, call.Args[0], 0)
+					if _, local := call.Args[0].(*ast.Ident); name == "checkpoint.go" && (!local || root != "checkpoint" || !bare) {
+						failures["removeall_target:"+name] = true
+					}
+				}
+				// (g) exact document reader inventories, including repeated reads
+				// within an otherwise permitted owner and local path aliases.
+				if name == "checkpoint_verify.go" && owner == "verifyCheckpointDocumentsFrom" && function == "read" || slices.Contains([]string{"readJSON", "openRegular", "openPrivateFile", "readPrivateFile", "readPostgresFile", "os.ReadFile", "os.Open", "ops.open", "checkpointVerifyRead"}, function) {
+					argument := 0
+					switch function {
+					case "checkpointVerifyRead":
+						argument = 3
+					case "readJSON", "openRegular":
+						argument = 1 // after its context
+					}
+					for document, kind := range map[string]string{"checkpointWitnessName": "witness_read:", "checkpointInventoryName": "inventory_read:"} {
+						if len(call.Args) > argument && checkpointDocumentReference(values, call.Args[argument], document, 0) {
+							f.documentReads[kind+name+":"+owner]++
+						}
+					}
+				}
+				if !checkpointFile {
+					return true
+				}
+				cellRootOpen := name == "checkpoint.go" && owner == "recoveryAbsent" && types.ExprString(call) == "os.OpenRoot(c.cfg.Root + checkpointRootHere)"
+				if slices.Contains(checkpointForbiddenOS, function) || (function == "os.OpenRoot" && name != "checkpoint_unix.go" && name != "drill_root.go" && name != "checkpoint_root.go" &&
+					name != "drill_storage.go" && name != "drill_reserve.go" && !cellRootOpen && !admission[call.Fun]) {
+					failures["forbidden_call:"+name+":"+function] = true
+				}
+				// (e) a root open is read-only; the PGDATA source's in checkpoint_unix.go
+				// is exactly read-only and non-blocking, and the drill record's may be.
+				if flags := ""; strings.HasSuffix(function, ".OpenFile") && function != "os.OpenFile" {
+					if len(call.Args) == 3 {
+						flags = types.ExprString(call.Args[1])
+					}
+					nonblocking := flags == "os.O_RDONLY | syscall.O_NONBLOCK"
+					if name == "checkpoint_unix.go" && !nonblocking || name != "checkpoint_unix.go" && flags != "os.O_RDONLY" && (name != "drill_root.go" || !nonblocking) {
+						failures["root_open_not_read_only:"+name] = true
+					}
+				}
+				// (b) each writer's path is rooted in a checkpointDir value, or is
+				// exactly recovery/ (create or sync) or journal/ (one create).
+				paths := map[string]int{"writeAtomic": 1, "writeAtomicBytes": 1, "createPrivateTemp": 1, "removePrivateFile": 1, "syncDirectory": 1,
+					"syncCheckpointTreeDirectory": 1, "os.RemoveAll": 1, "publishPrivateFile": 2, "ops.publish": 2, "privateDir": 1}[function]
+				if function == "privateDir" && types.ExprString(call.Args[1]) == "false" {
+					paths = 0
+				}
+				for _, argument := range call.Args[:min(paths, len(call.Args))] {
+					switch root, bare := checkpointRoot(values, argument, 0); {
+					case root == "checkpoint" && name != "drill_root.go":
+					// The tree's sync seam names the slash path below recovery/ of a directory in its checkpoint.
+					case function == "syncCheckpointTreeDirectory" && strings.HasPrefix(name, "checkpoint_tree_") && types.ExprString(argument) == "t.name(name)":
+					case root == "recovery" && bare && name != "drill_root.go" && (function == "privateDir" || function == "syncDirectory"):
+					case root == "journal" && bare && function == "privateDir" && owner == "deleteCheckpointLocked":
+						f.journalCreates++
+					default:
+						failures["writer_root:"+name+":"+function] = true
+					}
+				}
+				if name == "checkpoint.go" && slices.Contains(checkpointTreeBypassed, function) && len(call.Args) > 0 && (function != "privateDir" || types.ExprString(call.Args[1]) != "false") {
+					if checkpointTreeBypassRooted(values, call.Args[0], 0) {
+						f.bypasses[owner+":"+function]++
+					}
+				}
+				// (b) a path below pg/ or run/, or the manifest, reaches only a reader.
+				if first := ""; function == "c.path" && len(call.Args) > 0 {
+					if first = checkpointLiteral(call.Args[0]); (first == "pg" || first == "run" || first == "manifest.json") && !read[call] {
+						failures["live_path_not_read:"+name+":"+first] = true
+					}
+				}
+				return true
+			})
+		}
+
+	})
+	return p.checkpoint
+}
+
+// checkpointSourceContract returns every failed C7 check over production
+// sources, independent of GOOS and build tags.
+func checkpointSourceContract(sources map[string]string) []string {
+	failures := map[string]bool{}
+	declared, parsed := map[string]string{}, map[string]*ast.File{}
+	packageFunctions := map[string]bool{}
+	var row sourceParses
+	defer row.close()
+	files := make(map[string]*checkpointFileFacts, len(sources))
+	for name, source := range sources {
+		text := strings.ReplaceAll(source, "\r\n", "\n")
+		p := row.entry(name, text, 0)
+		if p.err != nil {
+			failures["parse:"+name] = true
+			continue
+		}
+		f := p.checkpointFacts(name, text)
+		parsed[name], files[name] = p.file, f
+		for _, id := range f.functions {
+			packageFunctions[id] = true
+		}
+		for _, id := range f.declared {
+			declared[id] = name
+		}
+		for key, failed := range f.failures {
+			if failed {
+				failures[key] = true
+			}
+		}
 	}
-	sequencePins := drillCopySequencePins(parsed[drillSequenceFile], failures)
+	if parsed[drillSequenceFile] == nil {
+		drillCopySequencePins(nil, failures)
+	}
+	if parsed["checkpoint.go"] == nil {
+		failures["waiting_reader:checkpoint.go:ops.open"] = true
+	}
 	removals := map[string]int{"checkpoint.go": 0, "lifecycle.go": 0, "drill_root.go": 0, drillSequenceFile: 0}
 	listedReferences, listedUninitialized := 0, false
 	repairNames := map[string]int{}
@@ -1728,416 +2211,107 @@ func checkpointSourceContract(sources map[string]string) []string {
 	}
 	witnessSpellings, inventorySpellings, journalCreates, inspectSummaries, drillHooks, drillOpenRoots := 0, 0, 0, 0, 0, 0
 	drillRootCalled, drillReserveCalled := map[string]int{}, map[string]int{}
-	storageOpenRoots, storageCalls, storageProcs := 0, map[ast.Node]string{}, []string(nil)
-	reserveOpenRoots, reserveFuns := 0, map[ast.Node]bool{}
-	reserveSteps := []string(nil)
-	syncSeams := map[string]string{"drillCopyWriterSync": drillTransferFile, "drillCopyRecordSync": drillCopyRecordFile}
-	syncNames, syncDefaults := map[string]*ast.Ident{}, map[string]*ast.SelectorExpr{}
-	for seam, name := range syncSeams {
-		if file := parsed[name]; file != nil {
-			syncNames[name], syncDefaults[name] = checkpointDrillSyncDefault(file, seam)
-		}
-	}
-	for name, file := range parsed {
+	storageOpenRoots, reserveOpenRoots := 0, 0
+	var storageProcs, reserveSteps []string
+	// Each allowance is keyed by file, owner and spelling. Replay occurrences
+	// in source order within that spelling against this row's declarations.
+	for name, f := range files {
 		checkpointFile := slices.Contains(checkpointFiles, name)
-		values, read := checkpointAssignments(file), map[ast.Node]bool{}
-		admission := drillAdmissionPins(name, file, failures)
-		maps.Copy(admission, drillCopyTransferPins(name, file, failures))
-		if name == drillSequenceFile {
-			maps.Copy(admission, sequencePins)
-		}
-		receivers, deferred := map[any]bool{}, map[ast.Node]bool{}
-		if name == "drill_root.go" {
-			receivers, deferred = drillRootReceivers(file, values)
-			for _, spec := range file.Imports {
-				if path := checkpointLiteral(spec.Path); spec.Name != nil || !slices.Contains(drillRootImports, path) {
-					failures["drill_import:"+path] = true
-				}
+		for id, uses := range f.references {
+			origin := declared[id]
+			if origin == "" {
+				continue
 			}
-		}
-		selectorNames, readOnlyOpens, drillRootTyped := map[*ast.Ident]bool{}, map[ast.Node]bool{}, map[ast.Node]bool{}
-		var markRead func([]ast.Expr)
-		markRead = func(arguments []ast.Expr) {
-			for _, argument := range arguments {
-				if join, ok := argument.(*ast.CallExpr); ok && types.ExprString(join.Fun) == "filepath.Join" {
-					markRead(join.Args)
+			for _, ref := range uses {
+				owner := ref.owner
+				copyCapability := (name == drillAdmissionFile && owner == "admitDrillTree" ||
+					name == drillStartupAdmissionFile && owner == "admitDrillLaunchLocked") && id == "drillCopySupported"
+				if drillCopyCalls[origin] != nil && drillCopyCalls[name] == nil && !ref.admitted && !copyCapability {
+					failures["drill_copy_reference:"+name+":"+id] = true
 				}
-				// X + checkpointRootHere, exactly that right operand, opens X as a
-				// directory only (the PGDATA root): X is read.
-				if here, ok := argument.(*ast.BinaryExpr); ok && here.Op == token.ADD && types.ExprString(here.Y) == "checkpointRootHere" {
-					markRead([]ast.Expr{here.X})
+				if checkpointFile && name != "drill_root.go" && origin == "drill_root.go" && !slices.Contains(drillRootShared[name], id) {
+					failures["drill_reference:"+name+":"+id] = true
 				}
-				read[argument] = true
-			}
-		}
-		syncCallees, syncCalls := map[*ast.Ident]int{}, map[string]int{}
-		ast.Inspect(file, func(node ast.Node) bool {
-			if selector, ok := node.(*ast.SelectorExpr); ok {
-				selectorNames[selector.Sel] = true
-			}
-			if call, ok := node.(*ast.CallExpr); ok {
-				if id, ok := ast.Unparen(call.Fun).(*ast.Ident); ok && syncSeams[id.Name] != "" {
-					syncCalls[id.Name]++
-					syncCallees[id] = syncCalls[id.Name]
+				if name == "drill_root.go" && origin != "drill_root.go" && !slices.Contains([]string{"recoveryDir", "validateRecovery", "checkpointIDPattern"}, id) {
+					failures["drill_checkpoint_reference:"+name+":"+id] = true
 				}
-			}
-			if call, ok := node.(*ast.CallExpr); ok && len(call.Args) == 3 && types.ExprString(call.Args[1]) == "os.O_RDONLY" {
-				readOnlyOpens[call], readOnlyOpens[call.Fun] = true, true
-			}
-			if call, ok := node.(*ast.CallExpr); ok && slices.Contains(checkpointReaders, types.ExprString(call.Fun)) &&
-				(types.ExprString(call.Fun) != "readRegular" || len(call.Args) > 1 && types.ExprString(call.Args[1]) == "openPostgresReader") {
-				markRead(call.Args)
-			}
-			if call, ok := node.(*ast.CallExpr); ok && name == drillStartupAdmissionFile && admission[call.Fun] {
-				switch types.ExprString(call) {
-				case `os.ReadDir(c.path("pg"))`:
-					markRead(call.Args)
-				case `c.path("run", "operation.lock")`:
-					read[call] = true // the exact lock handle name comparison
+				// The reservation is dark: no production file outside it names its declarations (N10).
+				copyWalk := owner == "drillCopyOpen" && (name == "drill_copy_linux.go" && id == "drillPlatformAt" ||
+					name == "drill_copy_windows.go" && id == "drillPlatformOpen")
+				slotName := (name == drillAdmissionFile || name == drillPublishFile) && slices.Contains([]string{"drillReserveClone", "drillReserveAllowance"}, id)
+				if !strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(origin, "drill_reserve") && repairRefs[name+":"+owner+":"+id] == 0 && !copyWalk && !ref.admitted && !slotName && (name != drillTransferFile || id != "drillReserveAllowance") && (name != drillCopyRecordFile || id != "drillReservePending") {
+					failures["drill_reserve_reference:"+name+":"+id] = true
 				}
-			}
-			return true
-		})
-		for _, declaration := range file.Decls {
-			owner := ""
-			var declarationName *ast.Ident
-			if fn, ok := declaration.(*ast.FuncDecl); ok {
-				owner = fn.Name.Name
-				declarationName = fn.Name
-				// G13: an init could wire the dark reservation into a package variable another file calls through.
-				failures["drill_reserve_init:"+name] = failures["drill_reserve_init:"+name] || strings.HasPrefix(name, "drill_reserve") && fn.Recv == nil && owner == "init"
-			}
-			constantNames := map[*ast.Ident]bool{}
-			declarationNames := map[ast.Node]string{}
-			if group, ok := declaration.(*ast.GenDecl); ok {
-				for _, spec := range group.Specs {
-					switch spec := spec.(type) {
-					case *ast.ValueSpec:
-						declarationNames[spec] = spec.Names[0].Name
-						if group.Tok == token.CONST {
-							for _, identifier := range spec.Names {
-								constantNames[identifier] = true
-							}
-						}
-					case *ast.TypeSpec:
-						declarationNames[spec] = spec.Name.Name
-					}
+				if origin == drillAdmissionFile && name != drillAdmissionFile && !ref.admitted &&
+					((name != drillStartupAdmissionFile && name != drillPublishFile) || !slices.Contains([]string{"drillCopyState", "drillCopyError"}, id)) &&
+					(drillCopyTransferGrants[name] == nil || !slices.Contains([]string{"drillCopyState", "drillCopyError"}, id)) {
+					failures["drill_admission_caller:"+name+":"+id] = true
 				}
-			}
-			referenceOwner := owner
-			var forbiddenReaders []string
-			if name == "checkpoint_tree_unix.go" {
-				forbiddenReaders = checkpointTreeBypassed
-			} else if name == "checkpoint.go" && (owner == "validateRecovery" || owner == "listCheckpoints") {
-				forbiddenReaders = checkpointReaderBypassed
-			}
-			boundaryReaders := map[ast.Expr]bool{}
-			ast.Inspect(declaration, func(node ast.Node) bool {
-				if declaredName, ok := declarationNames[node]; ok {
-					referenceOwner = declaredName
+				if drillCopyTransferGrants[origin] != nil &&
+					origin != name && !ref.admitted &&
+					(name != drillPublishFile || id != "drillPortGuard") {
+					failures["drill_transfer_reference:"+name+":"+id] = true
 				}
-				if value, ok := node.(*ast.ValueSpec); ok && name == "checkpoint_tree_unix.go" && len(value.Names) == 1 && value.Names[0].Name == "checkpointTreeListed" {
-					listedUninitialized = len(value.Values) == 0
-				}
-				if identifier, ok := node.(*ast.Ident); ok {
-					if origin := syncSeams[identifier.Name]; origin != "" {
-						key := "drill_copy_reference:" + name + ":" + identifier.Name
-						// The ordered transfer grants also require the original calls to exist.
-						if call := syncCallees[identifier]; call != 0 {
-							if call > 1 || name != origin && (name != drillProcessRecordFile || !admission[node]) {
-								failures[key] = true
-							}
-						} else if identifier != syncNames[name] {
-							failures[key] = true
-						}
-					}
-					if origin := drillSequenceDark[identifier.Name]; origin != "" && !sequencePins[node] && (name != origin || identifier != declarationName) {
-						key := "drill_copy_reference:"
-						if identifier.Name == "reserveDrillLocked" {
-							key = "drill_reserve_reference:"
-						}
-						failures[key+name+":"+identifier.Name] = true
-					}
-					if slices.Contains([]string{"RepairCheckpointJournal", "repairOwnedJournal", "settleCheckpointJournal", "beforeJournalSettlement", "runWindowsJournalBarrier", "syncCheckpointJournalPrefix", "syncLifecycleJournalPrefix",
-						"checkpointTailCompatible", "checkpointJournalSettlementSupported"}, identifier.Name) {
-						repairNames[name+":"+owner+":"+identifier.Name]++
-					}
-					if identifier.Name == "checkpointTreeListed" {
-						listedReferences++
-					}
-					if !constantNames[identifier] && (identifier.Name == "checkpointWitnessName" || identifier.Name == "checkpointInventoryName") {
-						documentReferences[identifier.Name+":"+name+":"+referenceOwner]++
-					}
-					if name == "checkpoint_verify.go" && identifier.Name == "verifyCheckpoint" {
-						verifierNames[referenceOwner]++
-					}
-				}
-				// The existing path checks at the cell and recovery boundaries are
-				// direct calls only. A reader value passed to a walker is a bypass too.
-				if call, ok := node.(*ast.CallExpr); ok && name == "checkpoint.go" && owner == "validateRecovery" && types.ExprString(call) == "os.ReadDir(c.cfg.Root)" {
-					boundaryReaders[call.Fun] = true
-				}
-				if expr, ok := node.(ast.Expr); ok && len(forbiddenReaders) != 0 && !boundaryReaders[expr] {
-					if function := types.ExprString(expr); slices.Contains(forbiddenReaders, function) {
-						failures["checkpoint_tree_bypass:"+name+":"+function] = true
-					}
-				}
-				if identifier, ok := node.(*ast.Ident); ok && name != "checkpoint_verify.go" && identifier.Name == "verifyCheckpoint" {
-					failures["verifier_called:"+name+":"+owner] = true
-				}
-				if identifier, ok := node.(*ast.Ident); ok && declared[identifier.Name] != "" {
-					origin := declared[identifier.Name]
-					copyCapability := (name == drillAdmissionFile && owner == "admitDrillTree" ||
-						name == drillStartupAdmissionFile && owner == "admitDrillLaunchLocked") && identifier.Name == "drillCopySupported"
-					if drillCopyCalls[origin] != nil && drillCopyCalls[name] == nil && !admission[node] && !copyCapability {
-						failures["drill_copy_reference:"+name+":"+identifier.Name] = true
-					}
-					if checkpointFile && name != "drill_root.go" && origin == "drill_root.go" && !slices.Contains(drillRootShared[name], identifier.Name) {
-						failures["drill_reference:"+name+":"+identifier.Name] = true
-					}
-					if name == "drill_root.go" && origin != "drill_root.go" && !slices.Contains([]string{"recoveryDir", "validateRecovery", "checkpointIDPattern"}, identifier.Name) {
-						failures["drill_checkpoint_reference:"+name+":"+identifier.Name] = true
-					}
-					// The reservation is dark: no production file outside it names its declarations (N10).
-					copyWalk := owner == "drillCopyOpen" && (name == "drill_copy_linux.go" && identifier.Name == "drillPlatformAt" ||
-						name == "drill_copy_windows.go" && identifier.Name == "drillPlatformOpen")
-					slotName := (name == drillAdmissionFile || name == drillPublishFile) && slices.Contains([]string{"drillReserveClone", "drillReserveAllowance"}, identifier.Name)
-					if !strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(origin, "drill_reserve") && repairRefs[name+":"+owner+":"+identifier.Name] == 0 && !copyWalk && !admission[node] && !slotName && (name != drillTransferFile || identifier.Name != "drillReserveAllowance") && (name != drillCopyRecordFile || identifier.Name != "drillReservePending") {
-						failures["drill_reserve_reference:"+name+":"+identifier.Name] = true
-					}
-				}
-				if identifier, ok := node.(*ast.Ident); ok && declared[identifier.Name] == drillAdmissionFile && name != drillAdmissionFile && !admission[node] &&
-					((name != drillStartupAdmissionFile && name != drillPublishFile) || !slices.Contains([]string{"drillCopyState", "drillCopyError"}, identifier.Name)) &&
-					(drillCopyTransferGrants[name] == nil || !slices.Contains([]string{"drillCopyState", "drillCopyError"}, identifier.Name)) {
-					failures["drill_admission_caller:"+name+":"+identifier.Name] = true
-				}
-				if identifier, ok := node.(*ast.Ident); ok && drillCopyTransferGrants[declared[identifier.Name]] != nil &&
-					declared[identifier.Name] != name && !admission[node] &&
-					(name != drillPublishFile || identifier.Name != "drillPortGuard") {
-					failures["drill_transfer_reference:"+name+":"+identifier.Name] = true
-				}
-				if identifier, ok := node.(*ast.Ident); ok && !checkpointFile && declared[identifier.Name] != "" {
+				if !checkpointFile {
 					// (f) exact references from inspection, test hooks and dark journal repair.
-					key := name + ":" + owner + ":" + identifier.Name
+					key := name + ":" + owner + ":" + id
 					switch {
 					case repairRefs[key] > 0:
 						repairRefs[key]--
-					case name == "types.go" && (identifier.Name == "checkpointOperations" || identifier.Name == "CheckpointSummary"):
-					case name == "types.go" && identifier.Name == "drillRootOperations":
+					case name == "types.go" && (id == "checkpointOperations" || id == "CheckpointSummary"):
+					case name == "types.go" && id == "drillRootOperations":
 						drillHooks++
-					case name == "lifecycle.go" && identifier.Name == "checkpointSummaries" && owner == "Inspect":
+					case name == "lifecycle.go" && id == "checkpointSummaries" && owner == "Inspect":
 						inspectSummaries++
 					default:
-						failures["reference:"+name+":"+identifier.Name] = true
-					}
-				} else if ok && checkpointFile && slices.Contains(checkpointForbiddenHelpers, identifier.Name) {
-					failures["forbidden_helper:"+name+":"+identifier.Name] = true
-				}
-				if checkpointLiteral(node) == checkpointWitnessName {
-					witnessSpellings++
-				}
-				if checkpointLiteral(node) == checkpointInventoryName {
-					inventorySpellings++
-				}
-				if name == "checkpoint_verify.go" {
-					member := ""
-					if call, ok := node.(*ast.CallExpr); ok {
-						function := types.ExprString(call.Fun)
-						member = function[strings.LastIndex(function, ".")+1:]
-					} else if selector, ok := node.(*ast.SelectorExpr); ok {
-						member = selector.Sel.Name
-					} else if identifier, ok := node.(*ast.Ident); ok && !selectorNames[identifier] && packageFunctions[identifier.Name] && (identifier.Obj == nil || identifier.Obj.Kind == ast.Fun) {
-						member = identifier.Name
-					}
-					switch {
-					case member == "checkpointComplete":
-						failures["verifier_shortcut"] = true
-					case member == "begin" || member == "step" || member == "closeCheckpointFailure" || member == "closeCheckpointLeftover" || strings.Contains(strings.ToLower(member), "journal"):
-						failures["verifier_journal"] = true
-					case slices.Contains([]string{"Remove", "RemoveAll", "removePrivateFile", "discardOwnCheckpoint", "discard", "deleteCheckpointLocked", "DeleteCheckpoint"}, member):
-						failures["verifier_remove"] = true
-					case slices.Contains([]string{"Write", "WriteAt", "WriteString", "WriteFile", "Create", "CreateTemp", "Mkdir", "MkdirAll", "Rename", "Chmod", "Chown", "Chtimes", "Truncate", "Sync",
-						"writeAtomic", "writeAtomicBytes", "createPrivateTemp", "publishPrivateFile", "publish", "syncDirectory", "syncCheckpointTreeDirectory", "syncFile", "privateDir", "mkdir", "createTemp", "sync", "record", "checkpointTree", "failCheckpoint", "Checkpoint", "copyCheckpoint", "inventoryCheckpoint", "witnessCheckpoint"}, member):
-						failures["verifier_write"] = true
-					}
-					if member == "openPrivateFile" && !readOnlyOpens[node] {
-						failures["verifier_write"] = true
+						failures["reference:"+name+":"+id] = true
 					}
 				}
-				// (h) by name, called or not: an os or syscall name outside
-				// drillRootSelectors, a root's removal, write or open method off a
-				// typed root call (os.OpenRoot off its one call), and another
-				// file's function other than as a call's function. A call is
-				// visited before its function and marks it typed below.
-				if name == "drill_root.go" && !drillRootTyped[node] {
-					if selector, ok := node.(*ast.SelectorExpr); ok {
-						allowed, listed := drillRootSelectors[types.ExprString(selector.X)]
-						if listed && !slices.Contains(allowed, selector.Sel.Name) || slices.Contains(drillRootMutators, selector.Sel.Name) {
-							failures["drill_selector:"+referenceOwner+":"+types.ExprString(selector)] = true
-						}
-					} else if identifier, ok := node.(*ast.Ident); ok && identifier.Obj == nil && !selectorNames[identifier] && packageFunctions[identifier.Name] {
-						failures["drill_selector:"+referenceOwner+":"+identifier.Name] = true
-					}
-				}
-				// (d) by name, called or not; NewProc only as drillStorageProc's call.
-				if strings.HasPrefix(name, "drill_storage") {
-					selector, isSelector := node.(*ast.SelectorExpr)
-					identifier, isIdentifier := node.(*ast.Ident)
-					if call, isCall := node.(*ast.CallExpr); isCall {
-						storageCalls[call.Fun] = types.ExprString(call)
-					}
-					switch {
-					case isSelector && slices.Contains(drillStorageWrites, selector.Sel.Name) &&
-						(name != "drill_storage.go" || storageCalls[selector] == "" || types.ExprString(selector) != "os.OpenRoot"):
-						failures["drill_storage_write:"+name+":"+selector.Sel.Name] = true
-					case isIdentifier && slices.Contains(drillStorageHelpers, identifier.Name):
-						failures["drill_storage_write:"+name+":"+identifier.Name] = true
-					case isSelector && selector.Sel.Name == "NewProc":
-						storageProcs = append(storageProcs, storageCalls[selector])
-					}
-				}
-				if call, isCall := node.(*ast.CallExpr); isCall {
-					reserveFuns[call.Fun] = true
-				}
-				if selector, isSelector := node.(*ast.SelectorExpr); isSelector && strings.HasPrefix(name, "drill_reserve") && !reserveFuns[selector] &&
-					slices.Contains(drillReserveNamed, selector.Sel.Name) && !slices.Contains([]string{"os", "filepath", "path", "strings", "errors", "json"}, types.ExprString(selector.X)) {
-					failures["drill_reserve_unlisted:"+name+":"+types.ExprString(selector)] = true // a method value escapes the call rule
-				}
-				if assign, isAssign := node.(*ast.AssignStmt); isAssign && name == "drill_reserve.go" && owner == "drillReserveRoot" && types.ExprString(assign.Lhs[len(assign.Lhs)-1]) == "err" {
-					reserveSteps = append(reserveSteps, types.ExprString(assign.Rhs[0]))
-				} else if returned, isReturn := node.(*ast.ReturnStmt); isReturn && name == "drill_reserve.go" && owner == "drillReserveRoot" { // the parse's offsets
-					reserveSteps = append(reserveSteps, strings.ReplaceAll(sources[name], "\r\n", "\n")[returned.Pos()-1:returned.End()-1])
-				}
-				call, ok := node.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				function := types.ExprString(call.Fun)
-				if _, bare := call.Fun.(*ast.Ident); bare || function == "os.OpenRoot" {
-					drillRootTyped[call.Fun] = true
-				}
-				if _, listed := drillReserveCalls[name][types.ExprString(call)]; listed {
-					drillReserveCalled[name+":"+types.ExprString(call)]++
-				}
-				if selector, ok := call.Fun.(*ast.SelectorExpr); ok && strings.HasPrefix(name, "drill_reserve") && slices.Contains(drillReserveNamed, selector.Sel.Name) &&
-					!slices.Contains([]string{"os", "filepath", "path", "strings", "errors", "json"}, types.ExprString(selector.X)) && drillReserveCalls[name][types.ExprString(call)] == 0 ||
-					strings.HasPrefix(name, "drill_reserve") && strings.HasPrefix(function, "os.") && function != "os.SameFile" && function != "os.OpenRoot" && drillReserveCalls[name][types.ExprString(call)] == 0 {
-					failures["drill_reserve_unlisted:"+name+":"+types.ExprString(call)] = true
-				}
-				if name == "drill_storage.go" && function == "os.OpenRoot" { // (b) the one held recovery/, as a directory only
-					storageOpenRoots++
-					failures["drill_storage_openroot_target"] = failures["drill_storage_openroot_target"] || types.ExprString(call) != "os.OpenRoot(c.recoveryDir() + drillRootHere)"
-				}
-				if name == "drill_reserve.go" && function == "os.OpenRoot" { // the reservation's one held recovery/, as G4A's
-					reserveOpenRoots++
-					failures["drill_reserve_openroot_target"] = failures["drill_reserve_openroot_target"] || types.ExprString(call) != "os.OpenRoot(c.recoveryDir() + drillRootHere)"
-				}
-				if selector, ok := call.Fun.(*ast.SelectorExpr); ok && name == "drill_root.go" && drillRootReceiver(receivers, selector.X) {
-					// (b) a root call is typed by method, argument text and count.
-					drillRootTyped[selector] = true
-					var arguments []string
-					for _, argument := range call.Args {
-						arguments = append(arguments, types.ExprString(argument))
-					}
-					if allowed, known := drillRootCalls[selector.Sel.Name]; !known {
-						failures["drill_root_method:"+selector.Sel.Name] = true
-					} else if !slices.Contains(allowed, strings.Join(arguments, ", ")) {
-						failures["drill_root_call:"+selector.Sel.Name] = true
-					}
-					drillRootCalled[selector.Sel.Name]++
-					failures["drill_root_close"] = failures["drill_root_close"] || selector.Sel.Name == "Close" && !deferred[call]
-				} else if ok && name == "drill_root.go" && (selector.Sel.Name == "RemoveAll" || selector.Sel.Name == "Remove") && types.ExprString(selector.X) != "os" {
-					failures["forbidden_call:"+name+":"+function] = true
-				}
-				if name == "drill_root.go" && function == "os.OpenRoot" {
-					// (c) the one pathname root holds recovery/ as a directory only.
-					drillOpenRoots++
-					if len(call.Args) != 1 || types.ExprString(call.Args[0]) != "c.recoveryDir() + drillRootHere" {
-						failures["drill_call_target:os.OpenRoot"] = true
-					}
-				}
-				// (d) a held identity comes from a root handle, a current one from
-				// recovery/ or the drill's name without following its last element.
-				if name == "drill_root.go" && (function == "os.Stat" || function == "os.Lstat" && (len(call.Args) != 1 || types.ExprString(call.Args[0]) != "c.recoveryDir()") ||
-					function == "os.SameFile" && (len(call.Args) != 2 || drillRootIdentity(values, receivers, call.Args[0]) != `root.Stat(".")` ||
-						!slices.Contains([]string{"os.Lstat(c.recoveryDir())", "root.Lstat(drillID)"}, drillRootIdentity(values, receivers, call.Args[1])))) {
-					failures["drill_identity:"+owner] = true
-				}
-				if function == "os.RemoveAll" {
-					// (a) each checkpoint deletion targets a local checkpointDir value.
-					removals[name]++
-					root, bare := checkpointRoot(values, call.Args[0], 0)
-					if _, local := call.Args[0].(*ast.Ident); name == "checkpoint.go" && (!local || root != "checkpoint" || !bare) {
-						failures["removeall_target:"+name] = true
-					}
-				}
-				// (g) exact document reader inventories, including repeated reads
-				// within an otherwise permitted owner and local path aliases.
-				if name == "checkpoint_verify.go" && owner == "verifyCheckpointDocumentsFrom" && function == "read" || slices.Contains([]string{"readJSON", "openRegular", "openPrivateFile", "readPrivateFile", "readPostgresFile", "os.ReadFile", "os.Open", "ops.open", "checkpointVerifyRead"}, function) {
-					argument := 0
-					switch function {
-					case "checkpointVerifyRead":
-						argument = 3
-					case "readJSON", "openRegular":
-						argument = 1 // after its context
-					}
-					for document, kind := range map[string]string{"checkpointWitnessName": "witness_read:", "checkpointInventoryName": "inventory_read:"} {
-						if len(call.Args) > argument && checkpointDocumentReference(values, call.Args[argument], document, 0) {
-							documentReads[kind+name+":"+owner]++
-						}
-					}
-				}
-				if !checkpointFile {
-					return true
-				}
-				cellRootOpen := name == "checkpoint.go" && owner == "recoveryAbsent" && types.ExprString(call) == "os.OpenRoot(c.cfg.Root + checkpointRootHere)"
-				if slices.Contains(checkpointForbiddenOS, function) || (function == "os.OpenRoot" && name != "checkpoint_unix.go" && name != "drill_root.go" && name != "checkpoint_root.go" &&
-					name != "drill_storage.go" && name != "drill_reserve.go" && !cellRootOpen && !admission[call.Fun]) {
-					failures["forbidden_call:"+name+":"+function] = true
-				}
-				// (e) a root open is read-only; the PGDATA source's in checkpoint_unix.go
-				// is exactly read-only and non-blocking, and the drill record's may be.
-				if flags := ""; strings.HasSuffix(function, ".OpenFile") && function != "os.OpenFile" {
-					if len(call.Args) == 3 {
-						flags = types.ExprString(call.Args[1])
-					}
-					nonblocking := flags == "os.O_RDONLY | syscall.O_NONBLOCK"
-					if name == "checkpoint_unix.go" && !nonblocking || name != "checkpoint_unix.go" && flags != "os.O_RDONLY" && (name != "drill_root.go" || !nonblocking) {
-						failures["root_open_not_read_only:"+name] = true
-					}
-				}
-				// (b) each writer's path is rooted in a checkpointDir value, or is
-				// exactly recovery/ (create or sync) or journal/ (one create).
-				paths := map[string]int{"writeAtomic": 1, "writeAtomicBytes": 1, "createPrivateTemp": 1, "removePrivateFile": 1, "syncDirectory": 1,
-					"syncCheckpointTreeDirectory": 1, "os.RemoveAll": 1, "publishPrivateFile": 2, "ops.publish": 2, "privateDir": 1}[function]
-				if function == "privateDir" && types.ExprString(call.Args[1]) == "false" {
-					paths = 0
-				}
-				for _, argument := range call.Args[:min(paths, len(call.Args))] {
-					switch root, bare := checkpointRoot(values, argument, 0); {
-					case root == "checkpoint" && name != "drill_root.go":
-					// The tree's sync seam names the slash path below recovery/ of a directory in its checkpoint.
-					case function == "syncCheckpointTreeDirectory" && strings.HasPrefix(name, "checkpoint_tree_") && types.ExprString(argument) == "t.name(name)":
-					case root == "recovery" && bare && name != "drill_root.go" && (function == "privateDir" || function == "syncDirectory"):
-					case root == "journal" && bare && function == "privateDir" && owner == "deleteCheckpointLocked":
-						journalCreates++
-					default:
-						failures["writer_root:"+name+":"+function] = true
-					}
-				}
-				if name == "checkpoint.go" && slices.Contains(checkpointTreeBypassed, function) && len(call.Args) > 0 && (function != "privateDir" || types.ExprString(call.Args[1]) != "false") {
-					if checkpointTreeBypassRooted(values, call.Args[0], 0) {
-						bypasses[owner+":"+function]++
-					}
-				}
-				// (b) a path below pg/ or run/, or the manifest, reaches only a reader.
-				if first := ""; function == "c.path" && len(call.Args) > 0 {
-					if first = checkpointLiteral(call.Args[0]); (first == "pg" || first == "run" || first == "manifest.json") && !read[call] {
-						failures["live_path_not_read:"+name+":"+first] = true
-					}
-				}
-				return true
-			})
+			}
+		}
+		for _, use := range f.verifierUses {
+			if packageFunctions[use.name] {
+				checkpointVerifierMember(use.name, use.readOnly, failures)
+			}
+		}
+		for _, use := range f.rootUses {
+			if packageFunctions[use.name] {
+				failures["drill_selector:"+use.owner+":"+use.name] = true
+			}
+		}
+		if f.removals != 0 {
+			removals[name] += f.removals
+		}
+		listedUninitialized = listedUninitialized || f.listedUninitialized
+		witnessSpellings += f.witnessSpellings
+		inventorySpellings += f.inventorySpellings
+		journalCreates += f.journalCreates
+		drillOpenRoots += f.drillOpenRoots
+		storageOpenRoots += f.storageOpenRoots
+		reserveOpenRoots += f.reserveOpenRoots
+		listedReferences += f.listedReferences
+		storageProcs = append(storageProcs, f.storageProcs...)
+		reserveSteps = append(reserveSteps, f.reserveSteps...)
+		for key, count := range f.repairNames {
+			repairNames[key] += count
+		}
+		for key, count := range f.documentReads {
+			documentReads[key] += count
+		}
+		for key, count := range f.documentReferences {
+			documentReferences[key] += count
+		}
+		for key, count := range f.verifierNames {
+			verifierNames[key] += count
+		}
+		for key, count := range f.bypasses {
+			bypasses[key] += count
+		}
+		for key, count := range f.drillRootCalled {
+			drillRootCalled[key] += count
+		}
+		for key, count := range f.drillReserveCalled {
+			drillReserveCalled[key] += count
 		}
 	}
 	for key := range wantedReferences {
@@ -2225,21 +2399,21 @@ func checkpointSourceContract(sources map[string]string) []string {
 		}
 	}
 	failures["drill_transfer_support"] = strings.Count(strings.ReplaceAll(sources[drillTransferFile], "\r\n", "\n"), drillCopySupportedGate) != 1
-	checkpointDrillCopyContract(parsed, sources, failures)
-	checkpointDrillCopySeamContract(parsed, failures)
+	for name := range drillCopyCalls {
+		failures["drill_copy_missing:"+name] = parsed[name] == nil
+	}
 	for _, name := range []string{drillTransferFile, drillCopyRecordFile, drillSequenceFile} {
 		if parsed[name] == nil {
 			continue
 		}
-		defaultSync := syncDefaults[name]
+		defaultSync := files[name].syncDefault
 		for node := range ast.Preorder(parsed[name]) {
 			if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "Sync" && selector != defaultSync {
 				failures["drill_transfer_sync:"+name] = true
 			}
 		}
 	}
-	checkpointHeldContract(parsed, failures)
-	checkpointWaitingContract(parsed, failures)
+	checkpointHeldContract(parsed, files, failures)
 	checkpointTreeContract(parsed, failures)
 	var result []string
 	for failure, failed := range failures {
@@ -2823,33 +2997,62 @@ func checkpointJournalVocabulary(t *testing.T) {
 // the local cell package, or, in any file, a two-argument call of a selector
 // named Checkpoint or DeleteCheckpoint.
 func checkpointAPIWired(sources map[string]string) []string {
-	var wired []string
-	files, importing := map[string]*ast.File{}, map[string]bool{}
-	for _, name := range slices.Sorted(maps.Keys(sources)) {
-		file, err := parser.ParseFile(token.NewFileSet(), name, sources[name], 0)
-		if err != nil {
-			wired = append(wired, "parse:"+name)
-			continue
+	var row sourceParses
+	defer row.close()
+	return row.checkpointAPIWired(sources)
+}
+
+// A selector can become a checkpoint reference when a different file in
+// the directory imports localcell. Resolve that part only after the join.
+type checkpointWiringFacts struct {
+	imports, selects, calls    bool
+	dark, references, linkname bool
+}
+
+func (p *sourceParse) checkpointWiring(source string) checkpointWiringFacts {
+	p.wiringOnce.Do(func() {
+		w := &p.wiring
+		w.linkname = drillSequenceLinkname(source)
+		if p.err != nil {
+			return
 		}
-		files[name] = file
-		importing[path.Dir(name)] = importing[path.Dir(name)] || slices.ContainsFunc(file.Imports, func(spec *ast.ImportSpec) bool {
+		w.imports = slices.ContainsFunc(p.file.Imports, func(spec *ast.ImportSpec) bool {
 			return checkpointLiteral(spec.Path) == "github.com/witwave-ai/witself/internal/localcell"
 		})
-	}
-	for _, name := range slices.Sorted(maps.Keys(files)) {
-		ast.Inspect(files[name], func(node ast.Node) bool {
+		ast.Inspect(p.file, func(node ast.Node) bool {
 			switch node := node.(type) {
 			case *ast.SelectorExpr:
-				if importing[path.Dir(name)] && slices.Contains([]string{"Checkpoint", "DeleteCheckpoint", "RepairCheckpointJournal", "CheckpointOptions", "DeleteCheckpointOptions"}, node.Sel.Name) {
-					wired = append(wired, name)
-				}
+				w.selects = w.selects || slices.Contains([]string{"Checkpoint", "DeleteCheckpoint", "RepairCheckpointJournal", "CheckpointOptions", "DeleteCheckpointOptions"}, node.Sel.Name)
+				w.dark = w.dark || drillSequenceDark[node.Sel.Name] != ""
 			case *ast.CallExpr:
 				if selector, ok := node.Fun.(*ast.SelectorExpr); ok && len(node.Args) == 2 && (selector.Sel.Name == "Checkpoint" || selector.Sel.Name == "DeleteCheckpoint") {
-					wired = append(wired, name)
+					w.calls = true
 				}
+			case *ast.Ident:
+				w.references = w.references || node.Name == "localCheckpointOpen" || node.Name == "localCheckpointCallbacksFor"
 			}
 			return true
 		})
+	})
+	return p.wiring
+}
+
+func (row *sourceParses) checkpointAPIWired(sources map[string]string) []string {
+	var wired []string
+	files, importing := map[string]checkpointWiringFacts{}, map[string]bool{}
+	for _, name := range slices.Sorted(maps.Keys(sources)) {
+		p := row.entry(name, sources[name], 0)
+		if p.err != nil {
+			wired = append(wired, "parse:"+name)
+			continue
+		}
+		files[name] = p.checkpointWiring(sources[name])
+		importing[path.Dir(name)] = importing[path.Dir(name)] || files[name].imports
+	}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if w := files[name]; w.calls || importing[path.Dir(name)] && w.selects {
+			wired = append(wired, name)
+		}
 	}
 	return slices.Compact(wired)
 }
@@ -2878,6 +3081,7 @@ func checkpointWiringSources(t *testing.T, root string) map[string]string {
 		if bytes.Contains(data, []byte("Checkpoint")) || bytes.Contains(data, []byte("github.com/witwave-ai/witself/internal/localcell")) ||
 			slices.ContainsFunc(slices.Collect(maps.Keys(drillSequenceDark)), func(name string) bool { return bytes.Contains(data, []byte(name)) }) {
 			sources[rel] = string(data)
+			retainSource(rel, sources[rel])
 		}
 		return err
 	})
@@ -2894,30 +3098,26 @@ func checkpointWiringSources(t *testing.T, root string) map[string]string {
 func checkpointReleasedCaller(sources map[string]string) []string {
 	const adapter = "cmd/witself/local_checkpoint_adapter.go"
 	failures := map[string]bool{"adapter_missing": true}
-	for _, name := range checkpointAPIWired(sources) {
+	var row sourceParses
+	defer row.close()
+	for _, name := range row.checkpointAPIWired(sources) {
 		failures["caller:"+name] = name != adapter
 	}
 	for name, source := range sources {
 		source = strings.ReplaceAll(source, "\r\n", "\n")
-		failures["drill_sequence_linkname:"+name] = drillSequenceLinkname(source)
-		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, name, source, 0)
-		if err != nil {
+		p := row.entry(name, source, 0)
+		w := p.checkpointWiring(source)
+		failures["drill_sequence_linkname:"+name] = w.linkname
+		if p.err != nil {
 			failures["parse:"+name] = true
 			continue
 		}
-		ast.Inspect(file, func(node ast.Node) bool {
-			if selector, ok := node.(*ast.SelectorExpr); ok && drillSequenceDark[selector.Sel.Name] != "" {
-				failures["drill_sequence_caller:"+name] = true
-			}
-			ident, ok := node.(*ast.Ident)
-			failures["reference:"+name] = failures["reference:"+name] || name != adapter && ok && (ident.Name == "localCheckpointOpen" || ident.Name == "localCheckpointCallbacksFor")
-			return true
-		})
+		failures["drill_sequence_caller:"+name] = w.dark
+		failures["reference:"+name] = name != adapter && w.references
 		if name == adapter {
 			failures["adapter_missing"] = false
-			maps.Copy(failures, checkpointAdapterFlow(file, func(node ast.Node) string {
-				return source[fset.Position(node.Pos()).Offset:fset.Position(node.End()).Offset]
+			maps.Copy(failures, checkpointAdapterFlow(p.file, func(node ast.Node) string {
+				return source[node.Pos()-p.file.FileStart : node.End()-p.file.FileStart]
 			}))
 		}
 	}
@@ -3136,6 +3336,7 @@ func TestCheckpointReleasedCallerContract(t *testing.T) {
 		}
 		input := maps.Clone(sources)
 		input["cmd/witself/main.go"] = string(main)
+		retainSource("cmd/witself/main.go", string(main))
 		if failures := checkpointReleasedCaller(input); len(failures) != 0 {
 			t.Fatalf("the released caller contract reported %v", failures)
 		}
@@ -3232,10 +3433,12 @@ func TestRepairCheckpointJournalDark(t *testing.T) {
 // begin exempts exactly the two checkpoint verbs from its barrier; theirs runs in
 // closeCheckpointLeftover, which must precede every begin naming them (or a computed name).
 func TestCheckpointJournalBarrierExemptCallers(t *testing.T) {
+	var row sourceParses
+	defer row.close()
 	exempt, exempted, calls := []string{`"checkpoint"`, `"checkpoint_delete"`}, []string{}, 0
 	sources, _ := filepath.Glob("*.go")
 	for _, name := range slices.DeleteFunc(sources, func(s string) bool { return strings.HasSuffix(s, "_test.go") }) {
-		file, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.SkipObjectResolution)
+		file, err := row.parseDisk(name, parser.SkipObjectResolution)
 		drillAssert(t, err == nil, "cannot parse a journal writer source")
 		for _, decl := range file.Decls {
 			fn, _ := decl.(*ast.FuncDecl)

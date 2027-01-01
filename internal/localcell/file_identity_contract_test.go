@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
@@ -82,10 +81,12 @@ const fileIdentityInventoryGuidance = "A pathname FileInfo is resolved lazily on
 // Both checks below operate only on supplied bytes. Parsing every selected file
 // deliberately ignores build constraints, including foreign-platform sources.
 func fileIdentityInventory(sources map[string][]byte, expected map[string]fileIdentityCount) (map[string]fileIdentityCount, []fileIdentityProblem) {
+	var parses sourceParses
+	defer parses.close()
 	measured := make(map[string]fileIdentityCount)
 	var problems []fileIdentityProblem
 	for _, name := range fileIdentitySourceNames(sources) {
-		file, imports, problem := fileIdentityParse(name, sources[name])
+		file, imports, problem := parses.fileIdentityParse(name, sources[name])
 		if problem != nil {
 			problems = append(problems, *problem)
 			continue
@@ -134,6 +135,8 @@ func fileIdentityInventory(sources map[string][]byte, expected map[string]fileId
 }
 
 func fileIdentityPinnedSites(sources map[string][]byte, sites []fileIdentitySite) []fileIdentityProblem {
+	var parses sourceParses
+	defer parses.close()
 	var problems []fileIdentityProblem
 	for _, site := range sites {
 		problem := func(rule, detail string) {
@@ -144,7 +147,7 @@ func fileIdentityPinnedSites(sources map[string][]byte, sites []fileIdentitySite
 			problem("site", "registered source is absent")
 			continue
 		}
-		file, imports, parseProblem := fileIdentityParse(site.file, source)
+		file, imports, parseProblem := parses.fileIdentityParse(site.file, source)
 		if parseProblem != nil {
 			problems = append(problems, *parseProblem)
 			continue
@@ -240,8 +243,8 @@ func fileIdentityPinnedSites(sources map[string][]byte, sites []fileIdentitySite
 	return problems
 }
 
-func fileIdentityParse(name string, source []byte) (*ast.File, map[string]string, *fileIdentityProblem) {
-	file, err := parser.ParseFile(token.NewFileSet(), name, source, 0)
+func (parses *sourceParses) fileIdentityParse(name string, source []byte) (*ast.File, map[string]string, *fileIdentityProblem) {
+	file, err := parses.parse(name, string(source), 0)
 	if err != nil {
 		return nil, nil, &fileIdentityProblem{name, "parse", "cannot parse source"}
 	}
@@ -379,6 +382,7 @@ func fileIdentityReadSources(t *testing.T) map[string][]byte {
 			return fmt.Errorf("cannot read source path %s", name)
 		}
 		sources[name] = data
+		retainSource(name, string(data))
 		return nil
 	})
 	if err != nil {

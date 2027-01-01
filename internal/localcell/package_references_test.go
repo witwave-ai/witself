@@ -63,37 +63,6 @@ type referencesViews = [len(referencesSystems)]referencesView
 
 const referencesAll = 1<<len(referencesSystems) - 1
 
-// referencesParsed shares parses across checks, systems and rows, in one file
-// set: per file name and line ending, the last source parsed, reused only while
-// the source is byte-identical.
-var referencesParsed = struct {
-	sync.Mutex
-	fset  *token.FileSet
-	files map[string]referencesParse
-}{fset: token.NewFileSet(), files: map[string]referencesParse{}}
-
-type referencesParse struct {
-	source string
-	file   *ast.File
-	err    error
-}
-
-// referencesParseFile returns the parse of a source, shared while unchanged.
-func referencesParseFile(name, source string) (*ast.File, error) {
-	key := name + "\t" + strconv.FormatBool(strings.Contains(source, "\r"))
-	referencesParsed.Lock()
-	parsed, seen := referencesParsed.files[key]
-	referencesParsed.Unlock()
-	if seen && parsed.source == source {
-		return parsed.file, parsed.err
-	}
-	file, err := parser.ParseFile(referencesParsed.fset, name, source, parser.ParseComments|parser.SkipObjectResolution)
-	referencesParsed.Lock()
-	referencesParsed.files[key] = referencesParse{source, file, err}
-	referencesParsed.Unlock()
-	return file, err
-}
-
 // load lists the package's dependencies for system with the go command (its
 // error output discarded, its module index off so that it writes nothing to
 // the build cache) and admits the listing.
@@ -106,10 +75,20 @@ func (w *referencesWorld) load(system string) {
 	w.admit(command.Output())
 }
 
+// The Linux staging guards may populate the system's import cache before
+// the references or lease checks load their listing. The caller holds the
+// world lock unless the world is private.
+func (w *referencesWorld) initImports() {
+	if w.packages == nil {
+		w.fset, w.packages = token.NewFileSet(), map[string]*types.Package{}
+	}
+}
+
 // admit decodes a listing: a go command error, a listing that does not decode,
 // or one without the package or runtime leaves the world failed.
 func (w *referencesWorld) admit(output []byte, err error) {
-	w.listed, w.fset, w.packages = map[string]*referencesListed{}, token.NewFileSet(), map[string]*types.Package{}
+	w.listed = map[string]*referencesListed{}
+	w.initImports()
 	for decoder := json.NewDecoder(bytes.NewReader(output)); err == nil; {
 		listed := &referencesListed{}
 		if err = decoder.Decode(listed); err == nil {
@@ -198,7 +177,7 @@ func (w *referencesWorld) resolve(self *types.Package, name string) types.Object
 
 // check type-checks the sources this system compiles, chosen by its build
 // context from the sources themselves, and returns its view.
-func (w *referencesWorld) check(system string, sources map[string]string, guarded []string) referencesView {
+func (w *referencesWorld) check(row *sourceParses, system string, sources map[string]string, guarded []string) referencesView {
 	w.Lock()
 	if w.listed == nil {
 		w.load(system)
@@ -206,11 +185,11 @@ func (w *referencesWorld) check(system string, sources map[string]string, guarde
 	w.Unlock()
 	view := referencesView{compiled: map[string]bool{}, keys: map[string]bool{}, resolved: map[string]bool{}, counts: map[string]int{}}
 	fail := func(key string, bad bool) bool { view.keys[key] = view.keys[key] || bad; return bad }
-	context, fset, files, size := w.context, referencesParsed.fset, []*ast.File{}, 0
+	context, fset, files, size := w.context, sourceFileSet, []*ast.File{}, 0
 	context.OpenFile = func(path string) (io.ReadCloser, error) { return io.NopCloser(strings.NewReader(sources[path])), nil }
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
 		if match, err := context.MatchFile(".", name); !fail("parse:"+name, err != nil) && match {
-			file, err := referencesParseFile(name, sources[name])
+			file, err := row.parse(name, sources[name], parser.ParseComments|parser.SkipObjectResolution)
 			if !fail("parse:"+name, err != nil) {
 				view.compiled[name], files, size = true, append(files, file), size+len(sources[name])
 			}
@@ -642,13 +621,16 @@ var referencesSlots = make(chan struct{}, len(referencesSystems))
 // referencesCheck type-checks the sources in parallel on each system of checks
 // and keeps each other system's view from views.
 func referencesCheck(views referencesViews, checks uint8, sources map[string]string, guarded []string) referencesViews {
+	// Hold the row across all systems, including those queued on referencesSlots.
+	var row sourceParses
+	defer row.close()
 	var group sync.WaitGroup
 	for index, system := range referencesSystems {
 		if checks>>index&1 == 1 {
 			group.Go(func() {
 				referencesSlots <- struct{}{}
 				defer func() { <-referencesSlots }()
-				views[index] = referencesWorlds[index].check(system, sources, guarded)
+				views[index] = referencesWorlds[index].check(&row, system, sources, guarded)
 			})
 		}
 	}

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"go/ast"
 	"go/build"
-	"go/parser"
 	"go/types"
 	"maps"
 	"os"
@@ -33,11 +32,13 @@ var readers7Pinned = []string{"ctx", `c.path("logs", component + ".log")`, "os.O
 // package variable declared as one; and logFile's checked open, the file's
 // one reference to it, returned as is with its pinned arguments.
 func readers7Contract(sources map[string]string) []string {
+	var parses sourceParses
+	defer parses.close()
 	failed, admit, files := map[string]bool{}, map[string]bool{}, []*ast.File{}
 	fail := func(key string, bad bool) { failed[key] = failed[key] || bad }
 	var commands *ast.File
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
-		file, err := parser.ParseFile(readers4Fset, name, sources[name], 0)
+		file, err := parses.parse(name, sources[name], 0)
 		if fail("types", err != nil); name == "commands.go" {
 			commands = file
 			for _, spec := range file.Imports {
@@ -130,6 +131,7 @@ func TestLogOpenSourceContract(t *testing.T) {
 	for _, name := range pkg.GoFiles {
 		data, readErr := os.ReadFile(name)
 		sources[name], err = strings.ReplaceAll(string(data), "\r\n", "\n"), errors.Join(err, readErr)
+		retainSource(name, sources[name])
 	}
 	check := func(input map[string]string) (keys []string) {
 		for _, ending := range []string{"\n", "\r\n"} {

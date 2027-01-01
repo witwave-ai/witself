@@ -2,7 +2,6 @@ package localcell
 
 import (
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"sort"
 	"strings"
@@ -206,6 +205,8 @@ func maintenanceRemovalAdmissionOwner(filename string, fn *ast.FuncDecl) string 
 }
 
 func maintenanceRemovalSourceContract(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
 	var failures []string
 	owners := map[string]int{}
 	admissionArguments := map[string]string{
@@ -217,7 +218,7 @@ func maintenanceRemovalSourceContract(sources map[string]string) []string {
 		if strings.HasSuffix(filename, "_test.go") {
 			continue
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), filename, strings.ReplaceAll(source, "\r\n", "\n"), 0)
+		file, err := row.parse(filename, strings.ReplaceAll(source, "\r\n", "\n"), 0)
 		if err != nil {
 			failures = append(failures, "parse")
 			continue

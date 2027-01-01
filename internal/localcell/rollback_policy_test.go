@@ -2,7 +2,6 @@ package localcell
 
 import (
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"go/types"
 	"os"
@@ -16,11 +15,13 @@ import (
 // rollbackSourceContract checks syntax without loading or executing any target.
 // Inputs are normalized so the same mutations exercise LF and Windows checkouts.
 func rollbackSourceContract(sources map[string]string) []string {
+	var parses sourceParses
+	defer parses.close()
 	var failures []string
 	fail := func(reason string) { failures = append(failures, reason) }
 	files := make(map[string]*ast.File, len(sources))
 	for name, source := range sources {
-		file, err := parser.ParseFile(token.NewFileSet(), name, strings.ReplaceAll(source, "\r\n", "\n"), 0)
+		file, err := parses.parse(name, strings.ReplaceAll(source, "\r\n", "\n"), 0)
 		if err != nil {
 			fail("source parse failed")
 			continue
@@ -424,6 +425,7 @@ func TestRollbackPolicySourceContract(t *testing.T) {
 			t.Fatal("contract source read failed")
 		}
 		sources[name] = strings.ReplaceAll(string(source), "\r\n", "\n")
+		retainSource(name, sources[name])
 	}
 	if failures := rollbackSourceContract(sources); len(failures) != 0 {
 		t.Fatalf("source contract violations: %v", failures)

@@ -2,7 +2,6 @@ package localcell
 
 import (
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
@@ -273,16 +272,38 @@ var serviceTransitionMentions = map[string][]string{
 }
 
 func serviceRepairPinned(fn *ast.FuncDecl) bool {
+	var row sourceParses
+	defer row.close()
 	bare := *fn
 	bare.Doc = nil
-	file, err := parser.ParseFile(token.NewFileSet(), "pin.go", "package localcell\n"+serviceRepairPins[fn.Name.Name], 0)
+	file, err := row.parse("pin.go", "package localcell\n"+serviceRepairPins[fn.Name.Name], 0)
 	return err == nil && len(file.Decls) == 1 && admissionNodeText(&bare) == admissionNodeText(file.Decls[0])
+}
+
+// Local walks use only their file and fixed pins. Retain all occurrences
+// (including repeated owners) and let the package checks compare totals.
+type serviceRetirementSummary struct {
+	mentions        map[string][]string
+	pinned, callers map[string]int
+	failures        []string
+}
+
+type serviceTransitionSummary struct {
+	counts, ownerCounts map[string]int
+	setterOwners        int
+	failures            []string
 }
 
 // serviceTransitionRetirementContract inventories every production mention of
 // transition.json, so a removal under a new name or in a new function fails
 // even where no removal primitive takes the literal.
 func serviceTransitionRetirementContract(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
+	return row.serviceTransitionRetirementContract(sources)
+}
+
+func (row *sourceParses) serviceTransitionRetirementContract(sources map[string]string) []string {
 	var failures []string
 	mentions := map[string][]string{}
 	pinned := map[string]int{}
@@ -291,49 +312,67 @@ func serviceTransitionRetirementContract(sources map[string]string) []string {
 		if !strings.HasSuffix(filename, ".go") || strings.HasSuffix(filename, "_test.go") {
 			continue
 		}
-		file, err := admissionReadOnlyParse(filename, strings.ReplaceAll(source, "\r\n", "\n"))
-		if err != nil {
+		p := row.admissionEntry(filename, strings.ReplaceAll(source, "\r\n", "\n"))
+		if p.err != nil {
 			failures = append(failures, filename+"_parse")
 			continue
 		}
-		for _, declaration := range file.Decls {
-			owner := filename + ":initializer"
-			if fn, ok := declaration.(*ast.FuncDecl); ok {
-				owner = filename + ":" + fn.Name.Name
-				if receiver := updateReceiverName(fn); receiver != "" {
-					owner = filename + ":(*" + receiver + ")." + fn.Name.Name
-				}
-				if _, pin := serviceRepairPins[fn.Name.Name]; pin {
-					pinned[fn.Name.Name]++
-					if filename != serviceRepairFile || !serviceRepairPinned(fn) {
-						failures = append(failures, fn.Name.Name+"_declaration")
+		p.retirementOnce.Do(func() {
+			file := p.file
+			var failures []string
+			mentions := map[string][]string{}
+			pinned, callers := map[string]int{}, map[string]int{}
+			for _, declaration := range file.Decls {
+				owner := filename + ":initializer"
+				if fn, ok := declaration.(*ast.FuncDecl); ok {
+					owner = filename + ":" + fn.Name.Name
+					if receiver := updateReceiverName(fn); receiver != "" {
+						owner = filename + ":(*" + receiver + ")." + fn.Name.Name
 					}
-				}
-			}
-			var calls []*ast.CallExpr
-			ast.Inspect(declaration, func(node ast.Node) bool {
-				switch node := node.(type) {
-				case *ast.CallExpr:
-					calls = append(calls, node)
-				case *ast.Ident:
-					if fn, ok := declaration.(*ast.FuncDecl); node.Name == "retireServiceTransition" && (!ok || node != fn.Name) {
-						callers[owner]++
-					}
-				case *ast.BasicLit:
-					value, err := strconv.Unquote(node.Value)
-					if node.Kind != token.STRING || err != nil || !strings.Contains(value, "transition.json") {
-						break
-					}
-					use := "other"
-					for _, call := range calls { // the innermost call that is not the path itself
-						if call.Pos() < node.Pos() && node.End() < call.End() && admissionNodeText(call.Fun) != "c.path" {
-							use = admissionNodeText(call.Fun)
+					if _, pin := serviceRepairPins[fn.Name.Name]; pin {
+						pinned[fn.Name.Name]++
+						if filename != serviceRepairFile || !serviceRepairPinned(fn) {
+							failures = append(failures, fn.Name.Name+"_declaration")
 						}
 					}
-					mentions[owner] = append(mentions[owner], use)
 				}
-				return true
-			})
+				var calls []*ast.CallExpr
+				ast.Inspect(declaration, func(node ast.Node) bool {
+					switch node := node.(type) {
+					case *ast.CallExpr:
+						calls = append(calls, node)
+					case *ast.Ident:
+						if fn, ok := declaration.(*ast.FuncDecl); node.Name == "retireServiceTransition" && (!ok || node != fn.Name) {
+							callers[owner]++
+						}
+					case *ast.BasicLit:
+						value, err := strconv.Unquote(node.Value)
+						if node.Kind != token.STRING || err != nil || !strings.Contains(value, "transition.json") {
+							break
+						}
+						use := "other"
+						for _, call := range calls { // the innermost call that is not the path itself
+							if call.Pos() < node.Pos() && node.End() < call.End() && admissionNodeText(call.Fun) != "c.path" {
+								use = admissionNodeText(call.Fun)
+							}
+						}
+						mentions[owner] = append(mentions[owner], use)
+					}
+					return true
+				})
+			}
+			p.retirement = &serviceRetirementSummary{mentions, pinned, callers, failures}
+		})
+		failures = append(failures, p.retirement.failures...)
+		for owner, uses := range p.retirement.mentions {
+			// The package check sorts each merged slice in place.
+			mentions[owner] = append(mentions[owner], uses...)
+		}
+		for name, count := range p.retirement.pinned {
+			pinned[name] += count
+		}
+		for caller, count := range p.retirement.callers {
+			callers[caller] += count
 		}
 	}
 	for owner, uses := range mentions {
@@ -477,7 +516,13 @@ func maintenanceTransitionDirectReceiver(fn *ast.FuncDecl, expression ast.Expr, 
 // Count selections across all production files, including platform files and
 // package initializers. A method value is a reference but never an approved call.
 func maintenanceTransitionContract(sources map[string]string) []string {
-	failures := serviceTransitionRetirementContract(sources)
+	var row sourceParses
+	defer row.close()
+	return row.maintenanceTransitionContract(sources)
+}
+
+func (row *sourceParses) maintenanceTransitionContract(sources map[string]string) []string {
+	failures := row.serviceTransitionRetirementContract(sources)
 	counts := map[string]int{}
 	ownerCounts := map[string]int{}
 	setterOwners := 0
@@ -485,149 +530,164 @@ func maintenanceTransitionContract(sources map[string]string) []string {
 		if !strings.HasSuffix(filename, ".go") || strings.HasSuffix(filename, "_test.go") {
 			continue
 		}
-		file, err := admissionReadOnlyParse(filename, strings.ReplaceAll(source, "\r\n", "\n"))
-		if err != nil {
+		p := row.admissionEntry(filename, strings.ReplaceAll(source, "\r\n", "\n"))
+		if p.err != nil {
 			failures = append(failures, filename+"_parse")
 			continue
 		}
-		parents := map[ast.Node]ast.Node{}
-		var stack []ast.Node
-		ast.Inspect(file, func(node ast.Node) bool {
-			if node == nil {
-				stack = stack[:len(stack)-1]
-				return true
-			}
-			if len(stack) > 0 {
-				parents[node] = stack[len(stack)-1]
-			}
-			stack = append(stack, node)
-			return true
-		})
-		for _, declaration := range file.Decls {
-			if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Name.Name == "setServiceDesiredStateLocked" {
-				setterOwners++
-				if invariant := maintenanceTransitionSetterOwner(filename, fn); invariant != "" {
-					failures = append(failures, "setServiceDesiredStateLocked_"+invariant)
-				}
-				if !maintenanceTransitionSetterInherits(fn) {
-					failures = append(failures, "setServiceDesiredStateLocked_inherited_hold")
-				}
-				if len(updateOrdinaryAdmissions(filename, fn)) != 1 {
-					failures = append(failures, "setServiceDesiredStateLocked_literal_zero_direct_error_return")
-				}
-				references := 0
-				ast.Inspect(fn, func(node ast.Node) bool {
-					if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "maintenanceFenceAllows" {
-						references++
-					}
+		p.transitionOnce.Do(func() {
+			file := p.file
+			var failures []string
+			counts, ownerCounts := map[string]int{}, map[string]int{}
+			setterOwners := 0
+			parents := map[ast.Node]ast.Node{}
+			var stack []ast.Node
+			ast.Inspect(file, func(node ast.Node) bool {
+				if node == nil {
+					stack = stack[:len(stack)-1]
 					return true
-				})
-				if references != 1 {
-					failures = append(failures, "setServiceDesiredStateLocked_reference_count")
 				}
-			}
-		}
-		ast.Inspect(file, func(node ast.Node) bool {
-			selector, ok := node.(*ast.SelectorExpr)
-			if !ok {
+				if len(stack) > 0 {
+					parents[node] = stack[len(stack)-1]
+				}
+				stack = append(stack, node)
 				return true
-			}
-			method := selector.Sel.Name
-			if method != "setServiceDesiredStateLocked" && method != "setServiceDesiredStateForRemoval" &&
-				method != "writeServiceDescriptor" && method != "setServiceFaulted" && method != "commitServiceFault" &&
-				method != "stopWithServiceFenceLocked" && method != "reconcileServiceBootLocked" {
-				return true
-			}
-			counts[method]++
-			var owner *ast.FuncDecl
-			closure := false
-			for ancestor := parents[selector]; ancestor != nil; ancestor = parents[ancestor] {
-				if _, ok := ancestor.(*ast.FuncLit); ok {
-					closure = true
-				}
-				if fn, ok := ancestor.(*ast.FuncDecl); ok {
-					owner = fn
-					break
-				}
-			}
-			if owner != nil {
-				ownerCounts[method+":"+filename+":"+owner.Name.Name]++
-			}
-			call, direct := parents[selector].(*ast.CallExpr)
-			valid := direct && call.Fun == selector && !call.Ellipsis.IsValid() && owner != nil && !closure
-			if method == "stopWithServiceFenceLocked" || method == "reconcileServiceBootLocked" {
-				switch {
-				case filename == serviceRepairFile && owner != nil && owner.Name.Name == "settle":
-					valid = serviceRepairPinned(owner)
-				case method == "stopWithServiceFenceLocked":
-					valid = valid && filename == "lifecycle.go" && owner.Name.Name == "stopWithServiceFence" && maintenanceTransitionCallerHold(owner)
-				default:
-					valid = valid && filename == "service_boot.go" && owner.Name.Name == "reconcileServiceBoot" && maintenanceBootWrapper(owner)
-				}
-			}
-			if valid {
-				switch method {
-				case "setServiceDesiredStateLocked":
-					expectedFile := "lifecycle.go"
-					if owner.Name.Name == "SetServiceDesiredState" || owner.Name.Name == "setServiceDesiredStateForRemoval" {
-						expectedFile = "service_descriptor.go"
+			})
+			for _, declaration := range file.Decls {
+				if fn, ok := declaration.(*ast.FuncDecl); ok && fn.Name.Name == "setServiceDesiredStateLocked" {
+					setterOwners++
+					if invariant := maintenanceTransitionSetterOwner(filename, fn); invariant != "" {
+						failures = append(failures, "setServiceDesiredStateLocked_"+invariant)
 					}
-					valid = filename == expectedFile && len(call.Args) == 2 && maintenanceTransitionDirectReceiver(owner, selector.X, "c") && maintenanceTransitionCallerHold(owner)
-					if valid && owner.Name.Name == "SetServiceDesiredState" {
-						argument, ok := call.Args[1].(*ast.Ident)
-						valid = ok && leaseWaitOwnContext(owner, call.Args[0]) && len(owner.Type.Params.List) == 2 && len(owner.Type.Params.List[1].Names) == 1 &&
-							argument.Obj != nil && argument.Obj == owner.Type.Params.List[1].Names[0].Obj && argument.Name == "state"
-					} else if valid {
-						argument, ok := call.Args[1].(*ast.BasicLit)
-						contextOK := admissionNodeText(call.Args[0]) == "context.Background()"
-						if owner.Name.Name == "setServiceDesiredStateForRemoval" {
-							contextOK = leaseWaitOwnContext(owner, call.Args[0])
+					if !maintenanceTransitionSetterInherits(fn) {
+						failures = append(failures, "setServiceDesiredStateLocked_inherited_hold")
+					}
+					if len(updateOrdinaryAdmissions(filename, fn)) != 1 {
+						failures = append(failures, "setServiceDesiredStateLocked_literal_zero_direct_error_return")
+					}
+					references := 0
+					ast.Inspect(fn, func(node ast.Node) bool {
+						if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "maintenanceFenceAllows" {
+							references++
 						}
-						valid = ok && contextOK && argument.Kind == token.STRING && argument.Value == `"stopped"`
+						return true
+					})
+					if references != 1 {
+						failures = append(failures, "setServiceDesiredStateLocked_reference_count")
 					}
-				case "setServiceDesiredStateForRemoval":
-					valid = len(call.Args) == 1 && maintenanceTransitionDirectReceiver(owner, selector.X, "c") && leaseWaitOwnContext(owner, call.Args[0]) &&
-						((filename == "service_descriptor.go" && owner.Name.Name == "RepairService") ||
-							(filename == "service_control_exit.go" && owner.Name.Name == "exitServiceHostForRemoval"))
-				case "writeServiceDescriptor":
-					valid = len(call.Args) == 1 && maintenanceTransitionDirectReceiver(owner, selector.X, "c") &&
-						(filename == "service_descriptor.go" && (owner.Name.Name == "PrepareService" || owner.Name.Name == "setServiceDesiredStateLocked" || owner.Name.Name == "commitServiceFault" || owner.Name.Name == "RepairService") ||
-							filename == serviceRepairFile && owner.Name.Name == "clearServiceFault" && serviceRepairPinned(owner))
-				case "setServiceFaulted", "commitServiceFault":
-					if method == "commitServiceFault" && filename == "service_descriptor.go" {
-						// The generic writer passes its original argument through without a receipt.
-						valid = owner.Name.Name == "setServiceFaulted" && maintenanceTransitionDirectReceiver(owner, selector.X, "c") &&
-							len(owner.Body.List) == 2 && admissionNodeText(owner.Body.List[0]) == admissionStatements("if err := ctx.Err(); err != nil { return err }")[0] &&
-							admissionNodeText(owner.Body.List[1]) == "return c.commitServiceFault(ctx, faulted, nil)" &&
-							admissionNodeText(owner.Type) == "func(ctx context.Context, faulted bool) error"
+				}
+			}
+			ast.Inspect(file, func(node ast.Node) bool {
+				selector, ok := node.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				method := selector.Sel.Name
+				if method != "setServiceDesiredStateLocked" && method != "setServiceDesiredStateForRemoval" &&
+					method != "writeServiceDescriptor" && method != "setServiceFaulted" && method != "commitServiceFault" &&
+					method != "stopWithServiceFenceLocked" && method != "reconcileServiceBootLocked" {
+					return true
+				}
+				counts[method]++
+				var owner *ast.FuncDecl
+				closure := false
+				for ancestor := parents[selector]; ancestor != nil; ancestor = parents[ancestor] {
+					if _, ok := ancestor.(*ast.FuncLit); ok {
+						closure = true
+					}
+					if fn, ok := ancestor.(*ast.FuncDecl); ok {
+						owner = fn
 						break
 					}
-					cell, ok := selector.X.(*ast.SelectorExpr)
-					valid = ok && cell.Sel.Name == "cell" && maintenanceTransitionDirectReceiver(owner, cell.X, "s") &&
-						((method == "setServiceFaulted" && filename == "service_supervisor.go" && owner.Name.Name == "fault" && len(call.Args) == 2) ||
-							(method == "commitServiceFault" && filename == "service_shutdown_supervisor.go" && owner.Name.Name == "commitShutdownFault" &&
-								len(call.Args) == 3 && admissionNodeText(call.Args[2]) == "&s.shutdownFaultCommit"))
-					if valid {
-						argument, ok := call.Args[1].(*ast.Ident)
-						ownContext := leaseWaitOwnContext(owner, call.Args[0])
-						if method == "setServiceFaulted" {
-							// Both host-owned fault writes share the context detached from their caller.
-							id, bound := call.Args[0].(*ast.Ident)
-							ownContext = false
-							if bound && id.Obj != nil {
-								binding, ok := id.Obj.Decl.(*ast.AssignStmt)
-								ownContext = ok && admissionNodeText(binding) == "commitCtx := context.WithoutCancel(ctx)"
-							}
-						}
-						valid = ownContext && ok && argument.Name == "true" && argument.Obj == nil
+				}
+				if owner != nil {
+					ownerCounts[method+":"+filename+":"+owner.Name.Name]++
+				}
+				call, direct := parents[selector].(*ast.CallExpr)
+				valid := direct && call.Fun == selector && !call.Ellipsis.IsValid() && owner != nil && !closure
+				if method == "stopWithServiceFenceLocked" || method == "reconcileServiceBootLocked" {
+					switch {
+					case filename == serviceRepairFile && owner != nil && owner.Name.Name == "settle":
+						valid = serviceRepairPinned(owner)
+					case method == "stopWithServiceFenceLocked":
+						valid = valid && filename == "lifecycle.go" && owner.Name.Name == "stopWithServiceFence" && maintenanceTransitionCallerHold(owner)
+					default:
+						valid = valid && filename == "service_boot.go" && owner.Name.Name == "reconcileServiceBoot" && maintenanceBootWrapper(owner)
 					}
 				}
-			}
-			if !valid {
-				failures = append(failures, method+"_caller_shape")
-			}
-			return true
+				if valid {
+					switch method {
+					case "setServiceDesiredStateLocked":
+						expectedFile := "lifecycle.go"
+						if owner.Name.Name == "SetServiceDesiredState" || owner.Name.Name == "setServiceDesiredStateForRemoval" {
+							expectedFile = "service_descriptor.go"
+						}
+						valid = filename == expectedFile && len(call.Args) == 2 && maintenanceTransitionDirectReceiver(owner, selector.X, "c") && maintenanceTransitionCallerHold(owner)
+						if valid && owner.Name.Name == "SetServiceDesiredState" {
+							argument, ok := call.Args[1].(*ast.Ident)
+							valid = ok && leaseWaitOwnContext(owner, call.Args[0]) && len(owner.Type.Params.List) == 2 && len(owner.Type.Params.List[1].Names) == 1 &&
+								argument.Obj != nil && argument.Obj == owner.Type.Params.List[1].Names[0].Obj && argument.Name == "state"
+						} else if valid {
+							argument, ok := call.Args[1].(*ast.BasicLit)
+							contextOK := admissionNodeText(call.Args[0]) == "context.Background()"
+							if owner.Name.Name == "setServiceDesiredStateForRemoval" {
+								contextOK = leaseWaitOwnContext(owner, call.Args[0])
+							}
+							valid = ok && contextOK && argument.Kind == token.STRING && argument.Value == `"stopped"`
+						}
+					case "setServiceDesiredStateForRemoval":
+						valid = len(call.Args) == 1 && maintenanceTransitionDirectReceiver(owner, selector.X, "c") && leaseWaitOwnContext(owner, call.Args[0]) &&
+							((filename == "service_descriptor.go" && owner.Name.Name == "RepairService") ||
+								(filename == "service_control_exit.go" && owner.Name.Name == "exitServiceHostForRemoval"))
+					case "writeServiceDescriptor":
+						valid = len(call.Args) == 1 && maintenanceTransitionDirectReceiver(owner, selector.X, "c") &&
+							(filename == "service_descriptor.go" && (owner.Name.Name == "PrepareService" || owner.Name.Name == "setServiceDesiredStateLocked" || owner.Name.Name == "commitServiceFault" || owner.Name.Name == "RepairService") ||
+								filename == serviceRepairFile && owner.Name.Name == "clearServiceFault" && serviceRepairPinned(owner))
+					case "setServiceFaulted", "commitServiceFault":
+						if method == "commitServiceFault" && filename == "service_descriptor.go" {
+							// The generic writer passes its original argument through without a receipt.
+							valid = owner.Name.Name == "setServiceFaulted" && maintenanceTransitionDirectReceiver(owner, selector.X, "c") &&
+								len(owner.Body.List) == 2 && admissionNodeText(owner.Body.List[0]) == admissionStatements("if err := ctx.Err(); err != nil { return err }")[0] &&
+								admissionNodeText(owner.Body.List[1]) == "return c.commitServiceFault(ctx, faulted, nil)" &&
+								admissionNodeText(owner.Type) == "func(ctx context.Context, faulted bool) error"
+							break
+						}
+						cell, ok := selector.X.(*ast.SelectorExpr)
+						valid = ok && cell.Sel.Name == "cell" && maintenanceTransitionDirectReceiver(owner, cell.X, "s") &&
+							((method == "setServiceFaulted" && filename == "service_supervisor.go" && owner.Name.Name == "fault" && len(call.Args) == 2) ||
+								(method == "commitServiceFault" && filename == "service_shutdown_supervisor.go" && owner.Name.Name == "commitShutdownFault" &&
+									len(call.Args) == 3 && admissionNodeText(call.Args[2]) == "&s.shutdownFaultCommit"))
+						if valid {
+							argument, ok := call.Args[1].(*ast.Ident)
+							ownContext := leaseWaitOwnContext(owner, call.Args[0])
+							if method == "setServiceFaulted" {
+								// Both host-owned fault writes share the context detached from their caller.
+								id, bound := call.Args[0].(*ast.Ident)
+								ownContext = false
+								if bound && id.Obj != nil {
+									binding, ok := id.Obj.Decl.(*ast.AssignStmt)
+									ownContext = ok && admissionNodeText(binding) == "commitCtx := context.WithoutCancel(ctx)"
+								}
+							}
+							valid = ownContext && ok && argument.Name == "true" && argument.Obj == nil
+						}
+					}
+				}
+				if !valid {
+					failures = append(failures, method+"_caller_shape")
+				}
+				return true
+			})
+			p.transition = &serviceTransitionSummary{counts, ownerCounts, setterOwners, failures}
 		})
+		failures = append(failures, p.transition.failures...)
+		setterOwners += p.transition.setterOwners
+		for method, count := range p.transition.counts {
+			counts[method] += count
+		}
+		for owner, count := range p.transition.ownerCounts {
+			ownerCounts[owner] += count
+		}
 	}
 	if setterOwners != 1 {
 		failures = append(failures, "setServiceDesiredStateLocked_owner_count")

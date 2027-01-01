@@ -79,6 +79,7 @@ func recoveryBoundarySources(t *testing.T) map[string]string {
 			return err
 		}
 		sources[filepath.ToSlash(name)] = strings.ReplaceAll(string(data), "\r\n", "\n")
+		retainSource(filepath.ToSlash(name), sources[filepath.ToSlash(name)])
 		return nil
 	})
 	if err != nil {
@@ -167,11 +168,13 @@ func recoveryBoundaryWired(function *ast.FuncDecl) bool {
 // Every source joins the literal inventory; the walk-skip, signature and
 // wiring checks apply to this package's own files.
 func recoveryBoundaryContract(sources map[string]string) []string {
+	var parses sourceParses
+	defer parses.close()
 	var failures []string
 	literals, declarations := map[string]int{}, map[string]int{}
 	skips, wired := 0, false
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
-		file, err := parser.ParseFile(token.NewFileSet(), name, sources[name], parser.SkipObjectResolution)
+		file, err := parses.parse(name, sources[name], parser.SkipObjectResolution)
 		if err != nil {
 			failures = append(failures, "parse:"+name)
 			continue
