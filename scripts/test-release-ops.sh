@@ -1192,6 +1192,15 @@ nearest_stand_in "nearest-application-run: PASS commit=$RO_TEST_PARENT run=59 st
 contains "$OUT/calls" "<merge-base> <--is-ancestor> <$RO_TEST_MERGE> <$RO_TEST_PARENT>"
 # A whole answer from a run of the script that then failed is no answer.
 nearest_stand_in "nearest-application-run: PASS commit=$RO_TEST_HEAD run=64 stepped_over=0" 1
+# An answer that names the merge commit itself is proof too, and the verdict names the commit and
+# the run of that answer, not the later run that was asked about.
+mv "$REPO/scripts/nearest-application-run.sh" "$TEST_ROOT/nearest-application-run.sh.away"
+printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' 'nearest-application-run: PASS commit=$RO_TEST_MERGE run=77 stepped_over=1'" \
+  > "$REPO/scripts/nearest-application-run.sh"
+merge_case post-cancelled-full
+mv "$TEST_ROOT/nearest-application-run.sh.away" "$REPO/scripts/nearest-application-run.sh"
+expect_rc 0
+last_line "release-merge-pr: PASS #12 merged as ${RO_TEST_MERGE:0:8}; post-merge CI run 77 success on ${RO_TEST_MERGE:0:8}, which contains it"
 pass T4
 
 # Keep deploy's earlier v1.2.4 fixture intact until all 125A1 cases have run.
