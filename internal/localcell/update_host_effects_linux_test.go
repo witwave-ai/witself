@@ -550,11 +550,11 @@ func seedStartingUpdateStage(t *testing.T, c *Cell, operation string) {
 }
 
 func TestStartingUpdateDisposalRecovery(t *testing.T) {
-	for _, row := range []string{"after_first_unlink", "before_abort"} {
+	for _, row := range []string{"after_first_unlink", "before_abort", "backout_after_first_unlink"} {
 		t.Run(row, func(t *testing.T) {
 			f := newDisposalFixture(t, nil)
 			f.seedCopy(t)
-			if row == "after_first_unlink" {
+			if row != "before_abort" {
 				f.ticket(t)
 				f.cutFirstUnlink(t)
 				if _, err := os.Lstat(filepath.Join(f.copyDir, "pg", "unlisted-file")); !errors.Is(err, os.ErrNotExist) {
@@ -566,7 +566,24 @@ func TestStartingUpdateDisposalRecovery(t *testing.T) {
 			seedStartingUpdateStage(t, f.store.cell, f.key.operation)
 			startingUpdateTestCopy(t, &f.updateCopyTestFixture)
 			stage := startingUpdateStageTree(t, f.store.cell)
-			f.runToTerminal(t, false)
+			if row == "backout_after_first_unlink" {
+				prep, _, err := f.store.readUpdatePreparationSet(t.Context(), filepath.Dir(f.copyDir))
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(f.store.cell.path("journal", "maintenance.json"), updateMaintenanceBytes(prep.Fence), 0o600))
+				read := func(updateProgressObservation) (updateTxnSelection, error) { return f.read() }
+				updateHoldCheck(t, f.store.backOutUpdate(t.Context(), f.key, read))
+				var reserveSites []string
+				updateReserveTestHook(t, func(site string) error {
+					reserveSites = append(reserveSites, site)
+					return nil
+				})
+				updateHoldCheck(t, f.store.disposeUpdateAbortReserve(t.Context(), f.key, read))
+				if !slices.Equal(reserveSites, []string{"parent-sync"}) {
+					t.Fatalf("starting-host reserve disposal reached sites %v", reserveSites)
+				}
+			} else {
+				f.runToTerminal(t, false)
+			}
 			if _, err := os.Lstat(f.copyDir); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("starting-host disposal left the candidate directory")
 			}

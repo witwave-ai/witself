@@ -1,7 +1,6 @@
 package localcell
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,9 +11,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
 )
@@ -258,7 +259,9 @@ func TestUpdateRemainderWholeCopy(t *testing.T) {
 	}
 	password := inventory.Entries[index]
 	makeCompleteRemainder(t, f)
-	f.runToTerminal(t, true)
+	read := backOutFixtureRead(t, f, 0, false)
+	updateHoldCheck(t, f.store.decideUpdateAbort(t.Context(), f.key, read))
+	updateHoldCheck(t, f.store.backOutUpdate(t.Context(), f.key, read))
 	requireRemainderComplete(t, f)
 	updateHoldCheck(t, filepath.WalkDir(filepath.Dir(f.copyDir), func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || !entry.Type().IsRegular() {
@@ -403,6 +406,15 @@ func TestUpdateRemainderChecksSourceBetweenRemovals(t *testing.T) {
 }
 
 func TestUpdateRemainderSocketLock(t *testing.T) {
+	testUpdateRemainderSocketLock(t, false)
+}
+
+func TestBackOutUpdateSocketLock(t *testing.T) {
+	testUpdateRemainderSocketLock(t, true)
+}
+
+func testUpdateRemainderSocketLock(t *testing.T, throughBackOut bool) {
+	t.Helper()
 	const permittedPID = 2147483647
 	for _, row := range []struct {
 		name, form string
@@ -431,7 +443,24 @@ func TestUpdateRemainderSocketLock(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newDisposalFixture(t, nil)
-			completeRemainderDisposal(t, f)
+			var run func() error
+			var gone *updateAllGone
+			if throughBackOut {
+				read := backOutFixtureRead(t, f, 11, false)
+				if row.form != "no_permit" {
+					intent := backOutEarlierBootIntent(t, f)
+					permitUpdateExitChild(t, f.store, intent, updateExitChild{pid: permittedPID, birth: updateExitOldBoot + ":12"})
+				}
+				updateHoldCheck(t, f.store.decideUpdateAbort(t.Context(), f.key, read))
+				run = func() error { return f.store.backOutUpdate(t.Context(), f.key, read) }
+				// Reopen the composed step from the durable completion, with
+				// no copy/pg for the stop to clear before remainder preflight.
+				updateHoldCheck(t, run())
+			} else {
+				completeRemainderDisposal(t, f)
+				gone = f.gone(t)
+				run = func() error { return applyRemainder(t, f, gone) }
+			}
 			root := filepath.Dir(f.copyDir)
 			socket := filepath.Join(root, updatePGConfigDir, updatePGSocketDir)
 			updateHoldCheck(t, os.MkdirAll(socket, 0o700))
@@ -439,8 +468,7 @@ func TestUpdateRemainderSocketLock(t *testing.T) {
 
 			endpoint, err := filepath.Rel(f.store.cell.cfg.Root, socket)
 			updateHoldCheck(t, err)
-			gone := f.gone(t)
-			if row.form != "no_permit" {
+			if gone != nil && row.form != "no_permit" {
 				gone.postgres = []updatePermitObservation{{
 					State: updatePermitPermitted, Intent: updatePermitIntent{Endpoint: endpoint},
 					Binding: updatePermitBinding{PID: permittedPID},
@@ -492,20 +520,26 @@ func TestUpdateRemainderSocketLock(t *testing.T) {
 				updateHoldCheck(t, os.Chmod(node, 0o755))
 			}
 			if row.refuse {
-				requireRemainderRefusal(t, f, func() error { return applyRemainder(t, f, gone) })
+				requireRemainderRefusal(t, f, run)
 				return
 			}
-			updateHoldCheck(t, applyRemainder(t, f, gone))
+			updateHoldCheck(t, run())
 			requireRemainderComplete(t, f)
 		})
 	}
 }
 
-func TestUpdateRemainderEarlierBootPIDAndRecords(t *testing.T) {
-	f := newDisposalFixture(t, nil)
+// backOutFixtureRead seeds a complete prefix without reacquiring the host hold.
+// A launch row starts exactly at event 11, before any event needs two permits.
+func backOutFixtureRead(t *testing.T, f disposalFixture, count int, nextProof bool) func(updateProgressObservation) (updateTxnSelection, error) {
+	t.Helper()
 	root := filepath.Dir(f.copyDir)
 	prep, plan, err := f.store.readUpdatePreparationSet(t.Context(), root)
 	updateHoldCheck(t, err)
+	writeRemainderFile(t, f.store.cell.path("journal", "maintenance.json"), updateMaintenanceBytes(prep.Fence))
+	if count == 0 {
+		return func(updateProgressObservation) (updateTxnSelection, error) { return f.read() }
+	}
 	progress := updateProgressFixture{updateStore: f.store, dir: root, preparation: prep,
 		events: updateTxnFixture(updateTxnEventLimit).progress.entries}
 	progress.events[0].previous.id = plan.IntentID
@@ -514,15 +548,50 @@ func TestUpdateRemainderEarlierBootPIDAndRecords(t *testing.T) {
 		progress.events[i].proof = ""
 	}
 	log := updateLogContents(t, f.store.cell.path(repairLog))
-	for _, event := range progress.events[:11] {
+	for _, event := range progress.events[:count] {
 		line := progressTestLine(event)
 		progress.seed(t, event, line, true)
 		log += line
 	}
-	next := progress.events[11]
-	progress.seed(t, next, progressTestLine(next), false)
+	if nextProof {
+		next := progress.events[count]
+		progress.seed(t, next, progressTestLine(next), false)
+	}
 	repairSeed(t, f.store.cell, log)
-	writeRemainderFile(t, f.store.cell.path("journal", "maintenance.json"), updateMaintenanceBytes(prep.Fence))
+	evidence := updateEvidenceFixture{updateProgressFixture: progress, plan: plan}
+	return func(seen updateProgressObservation) (updateTxnSelection, error) {
+		if seen.progress.head.revision != uint64(count) || nextProof && seen.replay.number != count+1 {
+			t.Fatal("fixture lacks the expected complete prefix and next-event proof")
+		}
+		image := evidence.selection(update.HandoffOwnStaged, false, seen)
+		selection, ok := updateTxnAdmitSelection(plan.updatePlanIntent(prep).handoff, image)
+		if !ok {
+			t.Fatal("fixture selection did not admit")
+		}
+		return selection, nil
+	}
+}
+
+func backOutEarlierBootIntent(t *testing.T, f disposalFixture) updatePermitIntent {
+	t.Helper()
+	intent := updatePermitFixtureIntent()
+	intent.Role, intent.Scope, intent.Number = updatePGPermitRole(false), f.scope, 1
+	intent.Boot, intent.ParentIdentity = updateExitOldBoot, updateExitOldBoot+":10"
+	intent.Namespace = updateTicketTestNamespace(t)
+	endpoint, err := filepath.Rel(f.store.cell.cfg.Root, filepath.Join(filepath.Dir(f.copyDir), updatePGConfigDir, updatePGSocketDir))
+	updateHoldCheck(t, err)
+	intent.Endpoint = endpoint
+	return intent
+}
+
+func TestUpdateRemainderEarlierBootPIDAndRecords(t *testing.T) {
+	f := newDisposalFixture(t, nil)
+	// Leave a partial copy whose pg directory is absent. The stop must
+	// prove departure but cannot consume these socket members.
+	updateHoldCheck(t, os.Mkdir(f.copyDir, 0o700))
+	writeRemainderFile(t, filepath.Join(f.copyDir, "partial"), []byte("partial copy"))
+	root := filepath.Dir(f.copyDir)
+	read := backOutFixtureRead(t, f, 11, true)
 
 	socket := filepath.Join(root, updatePGConfigDir, updatePGSocketDir)
 	updateHoldCheck(t, os.MkdirAll(socket, 0o700))
@@ -533,57 +602,21 @@ func TestUpdateRemainderEarlierBootPIDAndRecords(t *testing.T) {
 	writeRemainderFile(t, lock, fmt.Appendf(nil, "%d\n%s\n100\n%d\n%s\n", pid, filepath.Join(f.copyDir, "pg"), updatePGPort, updatePGSocketRelative))
 	writeRemainderFile(t, filepath.Join(root, updateProcessLogName), []byte("private log"))
 
-	intent := updatePermitFixtureIntent()
-	intent.Role, intent.Scope = updatePGPermitRole(false), f.scope
-	intent.Boot, intent.ParentIdentity = updateExitOldBoot, updateExitOldBoot+":10"
-	intent.Namespace = updateTicketTestNamespace(t)
-	intent.Endpoint, err = filepath.Rel(f.store.cell.cfg.Root, socket)
-	updateHoldCheck(t, err)
+	intent := backOutEarlierBootIntent(t, f)
 	permitUpdateExitChild(t, f.store, intent, updateExitChild{pid: pid, birth: updateExitOldBoot + ":12"})
-	evidence := updateEvidenceFixture{updateProgressFixture: progress, plan: plan}
-	read := func(seen updateProgressObservation) (updateTxnSelection, error) {
-		image := evidence.selection(update.HandoffOwnStaged, false, seen)
-		selection, ok := updateTxnAdmitSelection(plan.updatePlanIntent(prep).handoff, image)
-		if !ok {
-			t.Fatal("fixture selection did not admit")
-		}
-		return selection, nil
-	}
 	updateHoldCheck(t, f.store.decideUpdateAbort(t.Context(), f.key, read))
-	subject := progress.events[0].subject
-	seen, settledLog, err := f.store.cell.settleUpdateProgress(t.Context(), f.store.hold, updateLogObserve(t, f.store.cell), subject, &f.store)
-	updateHoldCheck(t, err)
-	if seen.progress.head.revision != 11 || seen.replay.number != 12 {
-		t.Fatal("fixture lacks the expected complete prefix and next-event proof")
-	}
-	selection, err := read(seen)
-	updateHoldCheck(t, err)
-	attempts, err := f.store.readUpdateAttempts(t.Context(), subject, seen, false)
-	updateHoldCheck(t, err)
-	input := updatePGDepartureInput{
-		prep: prep, plan: plan, subject: subject, progress: seen, log: settledLog,
-		readSelection: func(context.Context) (updateTxnSelection, error) { return selection, nil },
-		observer:      updateTxnFresh{}, source: updateRecoverySource{location: updateRecoveryAtRoot}, attempts: attempts,
-	}
-	result, err := f.store.departUpdatePostgres(t.Context(), input, nil, nil)
-	updateHoldCheck(t, err)
-	gone := result.stopped.allGone
-	if gone == nil || len(gone.postgres) != 1 || gone.postgres[0].Binding.PID != pid {
-		t.Fatal("the earlier-boot permit did not yield a complete departure")
-	}
 	before := keptRemainderRecords(t, root)
-	for _, name := range []string{updateAbortName, updateOldJournalName, updatePlanName, updatePreparationName} {
+	log := updateLogContents(t, f.store.cell.path(repairLog))
+	for _, name := range []string{updateAbortName, updateOldJournalName, updatePlanName, updatePreparationName, "permits"} {
 		if _, ok := before[name]; !ok {
 			t.Fatalf("fixture lacks %s", name)
 		}
 	}
-	updateHoldCheck(t, f.store.withUpdateDisposal(t.Context(), f.key, func(d *updateDisposalSession) error {
-		updateHoldCheck(t, d.publishUpdateDisposal(gone))
-		updateHoldCheck(t, d.settleUpdateDisposal(update.NextSyncDisposal))
-		updateHoldCheck(t, d.settleUpdateDisposal(update.NextCompleteDisposal))
-		return d.settleUpdateRemainder(gone)
-	}))
+	updateHoldCheck(t, f.store.backOutUpdate(t.Context(), f.key, read))
 	requireRemainderComplete(t, f)
+	if _, err := os.Lstat(f.copyDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("copy survived backout")
+	}
 	after := keptRemainderRecords(t, root)
 	for _, name := range []string{updateDisposalName, updateDisposedName} {
 		if _, ok := after[name]; !ok {
@@ -591,8 +624,8 @@ func TestUpdateRemainderEarlierBootPIDAndRecords(t *testing.T) {
 		}
 		delete(after, name)
 	}
-	if !maps.Equal(before, after) {
-		t.Fatal("remainder settlement changed the retained operation records")
+	if !maps.Equal(before, after) || updateLogContents(t, f.store.cell.path(repairLog)) != log {
+		t.Fatal("backout changed the retained operation records or log")
 	}
 }
 
@@ -608,7 +641,7 @@ func keptRemainderRecords(t *testing.T, root string) map[string]string {
 			return err
 		}
 		switch rel {
-		case updatePGConfigDir:
+		case updateCopyDirectory, updatePGConfigDir:
 			return fs.SkipDir
 		case updateProcessLogName:
 			return nil
@@ -764,6 +797,501 @@ func TestUpdateRemainderResumesPriorDisposalCuts(t *testing.T) {
 			f.renew(t)
 			f.runToTerminal(t, true)
 			requireRemainderComplete(t, f)
+		})
+	}
+}
+
+func TestBackOutUpdateWaysToComplete(t *testing.T) {
+	for _, shape := range []string{"never_copied", "partial_copy", "intent", "bound", "permitted", "profile", "log", "temporary", "all"} {
+		t.Run(shape, func(t *testing.T) {
+			f := newDisposalFixture(t, nil)
+			root := filepath.Dir(f.copyDir)
+			profile := filepath.Join(root, updatePGConfigDir)
+			count := 0
+			switch shape {
+			case "partial_copy":
+				f.seedCopy(t)
+			case "intent", "bound", "permitted":
+				count = 11
+			case "profile", "temporary":
+				updateHoldCheck(t, os.Mkdir(profile, 0o700))
+				if shape == "temporary" {
+					writeRemainderFile(t, filepath.Join(profile, ".pending-1"), nil)
+				}
+			case "log":
+				writeRemainderFile(t, filepath.Join(root, updateProcessLogName), []byte("private log"))
+			case "all":
+				f.seedCopy(t)
+				makeCompleteRemainder(t, f)
+			}
+			read := backOutFixtureRead(t, f, count, false)
+			if count == 11 {
+				intent := backOutEarlierBootIntent(t, f)
+				child := updateExitChild{pid: 2147483647, birth: updateExitOldBoot + ":12"}
+				switch shape {
+				case "intent":
+					updateHoldCheck(t, f.store.beginUpdatePermit(t.Context(), intent))
+				case "bound":
+					updateHoldCheck(t, f.store.beginUpdatePermit(t.Context(), intent))
+					digest := updateProgressDigest(updatePermitTestJSON(t, intent))
+					_, err := f.store.writeUpdatePermit(t.Context(), intent, updatePermitBinding{digest, child.pid, child.birth})
+					updateHoldCheck(t, err)
+				case "permitted":
+					permitUpdateExitChild(t, f.store, intent, child)
+				}
+			}
+			updateHoldCheck(t, f.store.decideUpdateAbort(t.Context(), f.key, read))
+			updateHoldCheck(t, f.store.backOutUpdate(t.Context(), f.key, read))
+			requireRemainderComplete(t, f)
+			if _, err := os.Lstat(f.copyDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("backout left the candidate copy")
+			}
+			for _, name := range []string{updateDisposalName, updateDisposedName} {
+				_, err := os.Lstat(filepath.Join(root, name))
+				updateHoldCheck(t, err)
+			}
+		})
+	}
+}
+
+func TestBackOutUpdateRequiresDepartureWithStandingTicket(t *testing.T) {
+	f := newDisposalFixture(t, nil)
+	f.seedCopy(t)
+	makeCompleteRemainder(t, f)
+	read := backOutFixtureRead(t, f, 11, false)
+	updateHoldCheck(t, f.store.decideUpdateAbort(t.Context(), f.key, read))
+	updateHoldCheck(t, f.apply(t, update.NextPublishDisposal))
+
+	intent := backOutEarlierBootIntent(t, f)
+	boot, err := serviceBootID()
+	updateHoldCheck(t, err)
+	birth, alive, err := processIdentity(os.Getpid())
+	updateHoldCheck(t, err)
+	if !alive {
+		t.Fatal("test coordinator has no live creation identity")
+	}
+	intent.Boot, intent.ParentPID, intent.ParentIdentity = boot, os.Getpid(), birth
+	updateHoldCheck(t, f.store.beginUpdatePermit(t.Context(), intent))
+
+	var effects []string
+	noteRemainderEffects(t, func(site string) error {
+		effects = append(effects, site)
+		return nil
+	})
+	before := remainderNames(t, f)
+	err = f.store.backOutUpdate(t.Context(), f.key, read)
+	if len(effects) != 0 || !maps.Equal(before, remainderNames(t, f)) {
+		t.Fatalf("backout before departure changed the copy or remainder, effects %v", effects)
+	}
+	if !errors.Is(err, errUpdateProcess) {
+		t.Fatalf("backout with an intent of a live launcher returned %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(f.copyDir, "pg", "unlisted-file"))
+	updateHoldCheck(t, err)
+	if string(raw) != "candidate" {
+		t.Fatal("the standing ticket enabled copy removal before departure")
+	}
+}
+
+func TestBackOutUpdateCuts(t *testing.T) {
+	want := []string{
+		"ticket-rename",
+		"unlink", "unlink-sync", // copy/pg/unlisted-file
+		"unlink", "unlink-sync", // copy/pg
+		"copy-sync",
+		"unlink", "unlink-sync", // copy
+		"absence-sync",
+		"completion-rename",
+		"log-unlink", "log-sync", "socket-entries", "profile-sync",
+		"profile-unlink", "profile-unlink-sync", // setting or temporary
+		"profile-unlink", "profile-unlink-sync",
+		"profile-unlink", "profile-unlink-sync",
+		"profile-unlink", "profile-unlink-sync",
+		"profile-unlink", "profile-unlink-sync",
+		"profile-unlink", "profile-unlink-sync", // socket directory
+		"profile-unlink", "profile-unlink-sync", // profile directory
+	}
+	for cut := -1; cut < len(want); cut++ {
+		name := "trace"
+		if cut >= 0 {
+			name = fmt.Sprintf("%02d_%s", cut+1, want[cut])
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newDisposalFixture(t, nil)
+			f.seedCopy(t)
+			makeCompleteRemainder(t, f)
+			read := backOutFixtureRead(t, f, 0, false)
+			updateHoldCheck(t, f.store.decideUpdateAbort(t.Context(), f.key, read))
+			run := func() error { return f.store.backOutUpdate(t.Context(), f.key, read) }
+
+			var effects []string
+			note := func(site string) error {
+				effects = append(effects, site)
+				if cut >= 0 && len(effects) == cut+1 {
+					return unix.EIO
+				}
+				return nil
+			}
+			noteRemainderEffects(t, note)
+			previous := afterUpdateDisposalRecordEffect
+			t.Cleanup(func() { afterUpdateDisposalRecordEffect = previous })
+			afterUpdateDisposalRecordEffect = backOutRecordRenameHook(note)
+
+			first := run()
+			if cut < 0 {
+				updateHoldCheck(t, first)
+				if !slices.Equal(effects, want) {
+					t.Fatalf("held backout effects = %v, want %v", effects, want)
+				}
+				requireRemainderComplete(t, f)
+				return
+			}
+			if first == nil || !slices.Equal(effects, want[:cut+1]) {
+				t.Fatalf("backout crossed cut after %s, effects %v, error %v", want[cut], effects, first)
+			}
+			interrupted := updateHoldTree(t, f.store.cell)
+			if err := run(); err == nil || len(effects) != cut+1 || !maps.Equal(interrupted, updateHoldTree(t, f.store.cell)) {
+				t.Fatalf("the cut holder resumed backout after %s: %v", want[cut], err)
+			}
+
+			// The next holder interrupts its first remaining effect. When
+			// the final unlink already happened, that effect is the sync of
+			// the completion record on readback.
+			f.renew(t)
+			var second int
+			cutAgain := func(string) error {
+				second++
+				return unix.EIO
+			}
+			afterUpdateDisposalEffect = cutAgain
+			afterUpdateDisposalRecordEffect = backOutRecordRenameHook(cutAgain)
+			if len(remainderNames(t, f)) == 0 {
+				afterUpdateDisposalRecordEffect = func(name, site string) error {
+					if name == updateDisposedName && site == "directory-sync" {
+						return cutAgain(site)
+					}
+					return nil
+				}
+			}
+			if err := run(); err == nil || second != 1 {
+				t.Fatalf("second holder crossed its next cut after %d effects: %v", second, err)
+			}
+			afterUpdateDisposalEffect, afterUpdateDisposalRecordEffect = nil, nil
+			f.renew(t)
+			updateHoldCheck(t, run())
+			requireRemainderComplete(t, f)
+		})
+	}
+}
+
+func backOutRecordRenameHook(note func(string) error) func(string, string) error {
+	return func(name, site string) error {
+		if site != "record-rename" {
+			return nil
+		}
+		switch name {
+		case updateDisposalName:
+			return note("ticket-rename")
+		case updateDisposedName:
+			return note("completion-rename")
+		default:
+			return nil
+		}
+	}
+}
+
+func TestBackOutUpdateLeavesStageLeftovers(t *testing.T) {
+	for _, shape := range []string{"none", "builder", "sealed", "unsealed", "own_empty_claim", "older_claim_ticket", "partial_claim", "foreign"} {
+		t.Run(shape, func(t *testing.T) {
+			var preparedCell *Cell
+			if shape == "older_claim_ticket" {
+				preparedCell, _ = unitCell(t)
+				writeUpdateBarrierPG(t, preparedCell)
+				scope := updateStoreScope{"copy-installation", preparedCell.cfg.Root, strconv.Itoa(os.Geteuid())}
+				counter := preparedCell.path("journal", "updates", "high-water.json")
+				updateHoldCheck(t, os.MkdirAll(filepath.Dir(counter), 0o700))
+				stageClaimTestWriteJSON(t, counter, updateCounter{Scope: scope, Value: 2})
+			}
+			f := newDisposalFixture(t, preparedCell)
+			cell := f.store.cell
+			f.seedCopy(t)
+			makeCompleteRemainder(t, f)
+			seedBackOutStageLeftover(t, f, shape)
+			read := backOutFixtureRead(t, f, 0, false)
+			updateHoldCheck(t, f.store.decideUpdateAbort(t.Context(), f.key, read))
+			before := backOutStageTree(t, cell)
+			updateHoldCheck(t, f.store.backOutUpdate(t.Context(), f.key, read))
+			requireRemainderComplete(t, f)
+			after := backOutStageTree(t, cell)
+			if !maps.Equal(before, after) {
+				t.Fatal("backout changed staging names, contents, modes or change times")
+			}
+		})
+	}
+}
+
+func seedBackOutStageLeftover(t *testing.T, f disposalFixture, shape string) {
+	t.Helper()
+	cell := f.store.cell
+	document := update.Digest([]byte("staging leftover"))
+	claim := update.StageClaim{Installation: f.key.installation, Operation: f.key.operation, Maintenance: uint64(f.key.generation),
+		Generation: "stable-7-" + document[:16], Document: document, Location: update.StageBuilder}
+	writeClaim := func(name string, bytes []byte) {
+		path := cell.path("journal", "updates", claim.Operation, "claims", name)
+		updateHoldCheck(t, os.MkdirAll(filepath.Dir(path), 0o700))
+		writeRemainderFile(t, path, bytes)
+	}
+	switch shape {
+	case "builder":
+		builder := cell.path("journal", "updates", claim.Operation, "build", claim.Generation)
+		updateHoldCheck(t, os.MkdirAll(filepath.Join(builder, "app"), 0o700))
+		writeRemainderFile(t, filepath.Join(builder, "app", "member"), []byte("builder content"))
+		writeClaim("builder.json", updatePermitTestJSON(t, claim))
+	case "sealed", "unsealed":
+		stage := newCommandUpdateTestCell(t, "lc_abcdefghijklmnop")
+		clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
+		_, target := stageUpdateSwitchGenerations(t, stage.cfg.Root, clock)
+		generation, err := trust.LoadGeneration(stage.cfg.Root, target)
+		updateHoldCheck(t, err)
+		claim.Generation, claim.Document = generation.Name, generation.ManifestDigest
+		claim.Location = update.StageIntroduced
+		from, tree := stage.path("payload", target), cell.path("payload", target)
+		updateHoldCheck(t, os.MkdirAll(filepath.Dir(tree), 0o700))
+		updateHoldCheck(t, os.Chmod(from, 0o700))
+		updateHoldCheck(t, os.Rename(from, tree))
+		t.Cleanup(func() {
+			updateHoldCheck(t, os.Chmod(tree, 0o700))
+			updateHoldCheck(t, os.Rename(tree, from))
+		})
+		if shape == "sealed" {
+			updateHoldCheck(t, os.Chmod(tree, 0o500))
+		}
+		writeClaim("introduced.json", updatePermitTestJSON(t, claim))
+	case "own_empty_claim":
+		writeClaim("builder.json", updatePermitTestJSON(t, claim))
+	case "older_claim_ticket":
+		claim.Operation, claim.Maintenance = "update_dddddddddddddddd", claim.Maintenance-1
+		writeClaim("builder.json", updatePermitTestJSON(t, claim))
+		ticket := update.StageTicket{ID: "update_ffffffffffffffff", Operation: f.key.operation,
+			Digest: update.Digest([]byte("older staging ticket")), Claims: []update.StageClaim{claim}}
+		if !ticket.Valid() {
+			t.Fatal("fixture older claim and ticket do not describe a valid staging record")
+		}
+		tickets := cell.path("journal", "updates", "tickets")
+		updateHoldCheck(t, os.MkdirAll(tickets, 0o700))
+		stageClaimTestWriteJSON(t, filepath.Join(tickets, "ticket-"+ticket.ID+".json"), ticket)
+	case "partial_claim":
+		raw := updatePermitTestJSON(t, claim)
+		writeClaim(".pending-7", raw[:len(raw)/2])
+	case "foreign":
+		updateHoldCheck(t, os.MkdirAll(cell.path("payload"), 0o700))
+		writeRemainderFile(t, cell.path("payload", "foreign"), []byte("foreign staging content"))
+	}
+}
+
+func backOutStageTree(t *testing.T, cell *Cell) map[string]updateHoldTreeEntry {
+	t.Helper()
+	updates := cell.path("journal", "updates")
+	entries, err := os.ReadDir(updates)
+	updateHoldCheck(t, err)
+	roots := []string{cell.path("payload"), filepath.Join(updates, "tickets")}
+	for _, entry := range entries {
+		if entry.IsDir() && entry.Name() != "tickets" {
+			roots = append(roots, filepath.Join(updates, entry.Name(), "claims"), filepath.Join(updates, entry.Name(), "build"))
+		}
+	}
+	stage := make(map[string]updateHoldTreeEntry)
+	for _, root := range roots {
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(cell.cfg.Root, path)
+			if err != nil {
+				return err
+			}
+			stat := info.Sys().(*syscall.Stat_t)
+			item := updateHoldTreeEntry{mode: info.Mode(), ctime: stat.Ctim, mtime: stat.Mtim}
+			switch {
+			case entry.Type().IsRegular():
+				var raw []byte
+				raw, err = os.ReadFile(path)
+				item.data = string(raw)
+			case entry.Type()&os.ModeSymlink != 0:
+				item.data, err = os.Readlink(path)
+			}
+			stage[rel] = item
+			return err
+		})
+		if !errors.Is(err, os.ErrNotExist) {
+			updateHoldCheck(t, err)
+		}
+	}
+	return stage
+}
+
+func TestDisposeUpdateAbortReserve(t *testing.T) {
+	for _, name := range []string{"remainder_still_present", "whole", "partly_released", "temporary_ledger", "absent", "terminal", "cut"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			fixture := newUpdateCopyTestFixtureWithLayout(t, nil, func(f updateCopyTestFixture) (uint64, uint64) {
+				return 0, 2 * f.block * update.ReservePieces
+			})
+			if _, err := updateReserveVolume(fixture.store.hold.directories[0]); errors.Is(err, errUpdateReserveUnsupported) {
+				t.Skip("reserve disposal needs the supported extent filesystem")
+			} else {
+				updateHoldCheck(t, err)
+			}
+			f := newDisposalFixtureFromCopy(t, fixture)
+			read := backOutFixtureRead(t, f, 0, false)
+			root := filepath.Dir(f.copyDir)
+			reserve := filepath.Join(root, "reserve")
+			switch name {
+			case "absent":
+			case "temporary_ledger":
+				updateHoldCheck(t, os.Mkdir(reserve, 0o700))
+				writeRemainderFile(t, filepath.Join(reserve, ".pending-1"), []byte(`{"Operation":`))
+			default:
+				updateHoldCheck(t, f.store.createUpdateReserve(ctx, f.key, f.block, f.block, 2*f.block*update.ReservePieces))
+			}
+			if name == "partly_released" {
+				updateHoldCheck(t, f.store.shrinkUpdateReserve(ctx, f.key, f.block))
+				updateHoldCheck(t, f.store.releaseUpdateReserve(ctx, f.key, updateReserveAbort, 2*f.block, 1))
+				if _, err := os.Lstat(filepath.Join(reserve, "settlement-1")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("fixture failed to release an allocated settlement piece")
+				}
+			}
+			if name == "remainder_still_present" {
+				makeCompleteRemainder(t, f)
+			}
+			completeRemainderDisposal(t, f)
+			if name == "terminal" {
+				prep, plan, err := f.store.readUpdatePreparationSet(ctx, root)
+				updateHoldCheck(t, err)
+				head := updateTxnLink{id: plan.IntentID}
+				record := updateTerminalRecord{Version: 1, Operation: prep.OperationID, Direction: updateTerminalAborted,
+					Last: head.id, Generation: prep.Fence.Generation, Data: prep.Initial.Data, Writer: prep.Witness, At: time.Now().UTC()}
+				path := filepath.Join(root, "terminal.json")
+				writeRemainderFile(t, path, updateEvidenceTestJSON(t, record))
+				if got, _, err := readUpdateTerminal(ctx, path, prep, head, updateTerminalAborted); err != nil || got != record {
+					t.Fatal("fixture failed to write a canonical abort terminal record")
+				}
+			}
+			var effects []string
+			unlinks := 0
+			updateReserveTestHook(t, func(effect string) error {
+				effects = append(effects, effect)
+				if effect == "unlink" {
+					unlinks++
+					if name == "cut" && unlinks == 2 {
+						return unix.EIO
+					}
+				}
+				return nil
+			})
+			if name == "remainder_still_present" || name == "terminal" {
+				before := keptRemainderRecords(t, reserve)
+				err := f.store.disposeUpdateAbortReserve(ctx, f.key, read)
+				want := error(errUpdateDisposalBoundary)
+				if name == "terminal" {
+					want = errUpdatePartialState
+				}
+				if !errors.Is(err, want) {
+					t.Errorf("reserve refusal returned %v, want %v", err, want)
+				}
+				if len(effects) != 0 || !maps.Equal(before, keptRemainderRecords(t, reserve)) {
+					t.Fatal("reserve refusal attempted an effect or changed allocated bytes")
+				}
+				return
+			}
+			err := f.store.disposeUpdateAbortReserve(ctx, f.key, read)
+			if name == "cut" {
+				if !errors.Is(err, errUpdateReserveEffect) || unlinks != 2 {
+					t.Fatalf("reserve cut returned %v after %d unlink attempts", err, unlinks)
+				}
+				if _, err := os.Lstat(filepath.Join(reserve, updateReserveWorkingName)); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("first reserve unlink did not finish before the cut")
+				}
+				if _, err := os.Lstat(filepath.Join(reserve, "settlement-1")); err != nil {
+					t.Fatal("reserve cut did not preserve the next allocated piece")
+				}
+				f.renew(t)
+				beforeUpdateReserveEffect = nil
+				err = f.store.disposeUpdateAbortReserve(ctx, f.key, read)
+			}
+			updateHoldCheck(t, err)
+			if name == "absent" && !slices.Equal(effects, []string{"parent-sync"}) {
+				t.Fatalf("absent reserve effects = %v, want parent-sync only", effects)
+			}
+			if _, err := os.Lstat(reserve); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("reserve disposal left the reserve directory")
+			}
+			requireRemainderComplete(t, f)
+		})
+	}
+}
+
+func TestBackOutUpdateAndAbortReserveRequireSourceDirection(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		meaning update.HandoffMeaning
+		events  int
+	}{
+		{"activating", update.HandoffActivating, 16},
+		{"committed", update.HandoffCommitted, 17},
+		{"no_abort_record", update.HandoffOwnStaged, 16},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newUpdatePGDirectionFixture(t, row.meaning, row.events, nil)
+			if f.input.progress.progress.head.revision != uint64(row.events) {
+				t.Fatal("direction fixture lacks its complete progress prefix")
+			}
+			if row.meaning != update.HandoffOwnStaged {
+				decision := f.abort(updateAbortFailedStep)
+				decision.Events = 16
+				decision.Revision--
+				if row.meaning == update.HandoffCommitted {
+					decision.Revision--
+				}
+				f.writeAbort(t, updateAbortName, decision)
+			}
+			profile := filepath.Join(filepath.Dir(f.copyDir), updatePGConfigDir)
+			updateHoldCheck(t, os.Mkdir(profile, 0o700))
+			writeRemainderFile(t, filepath.Join(profile, updatePGHBA), nil)
+			before := updateHoldTree(t, f.store.cell)
+			disposalEffects, reserveEffects := 0, 0
+			noteRemainderEffects(t, func(string) error {
+				disposalEffects++
+				return nil
+			})
+			updateReserveTestHook(t, func(string) error {
+				reserveEffects++
+				return nil
+			})
+			read := func(updateProgressObservation) (updateTxnSelection, error) { return f.selection, nil }
+			for _, method := range []struct {
+				name string
+				call func() error
+			}{
+				{"backout", func() error { return f.store.backOutUpdate(t.Context(), f.key, read) }},
+				{"reserve", func() error { return f.store.disposeUpdateAbortReserve(t.Context(), f.key, read) }},
+			} {
+				t.Run(method.name, func(t *testing.T) {
+					if err := method.call(); !errors.Is(err, errUpdateRecoverySelection) {
+						t.Errorf("wrong direction returned %v, want %v", err, errUpdateRecoverySelection)
+					}
+					f.requireSignals(t)
+					f.requireLives(t)
+					updateHoldUnchanged(t, f.store.cell, before)
+					if disposalEffects != 0 || reserveEffects != 0 {
+						t.Fatal("wrong direction reached a disposal or reserve effect")
+					}
+				})
+			}
 		})
 	}
 }

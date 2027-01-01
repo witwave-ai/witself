@@ -2,6 +2,7 @@ package localcell
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -10,6 +11,91 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
 )
+
+func (s updateStore) backOutUpdate(ctx context.Context, key updateTxnKey,
+	read func(updateProgressObservation) (updateTxnSelection, error)) error {
+	return s.withUpdateDisposal(ctx, key, func(d *updateDisposalSession) error {
+		input, err := d.readUpdateAbortDeparture(read)
+		if err != nil {
+			return err
+		}
+		result, err := s.departUpdatePostgres(d.ctx, input, nil, nil)
+		if err != nil {
+			return err
+		}
+		gone := result.stopped.allGone
+		if gone == nil {
+			return errUpdateProcess
+		}
+		for range 6 {
+			proof, state := d.readUpdateDisposal()
+			if proof != update.NextExact {
+				return errUpdateDisposalBoundary
+			}
+			switch state {
+			case update.NextNoDisposal:
+				err = d.publishUpdateDisposal(gone)
+			case update.NextDisposalTicket:
+				err = d.settleUpdateDisposal(update.NextRemoveCandidate)
+			case update.NextDisposalRemoved:
+				err = d.settleUpdateDisposal(update.NextSyncDisposal)
+			case update.NextDisposalDurable:
+				err = d.settleUpdateDisposal(update.NextCompleteDisposal)
+			case update.NextDisposalRemainder:
+				err = d.settleUpdateRemainder(gone)
+			case update.NextDisposalComplete:
+				return nil
+			default:
+				return errUpdateDisposalBoundary
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return errUpdateDisposalBoundary
+	})
+}
+
+// disposeUpdateAbortReserve is a separate step so the command classifier can
+// require the entry and binding to be settled after the disposal is complete.
+func (s updateStore) disposeUpdateAbortReserve(ctx context.Context, key updateTxnKey,
+	read func(updateProgressObservation) (updateTxnSelection, error)) error {
+	return s.withUpdateDisposal(ctx, key, func(d *updateDisposalSession) error {
+		input, err := d.readUpdateAbortDeparture(read)
+		if err != nil {
+			return err
+		}
+		if _, err := s.checkUpdatePGDeparture(d.ctx, input); err != nil {
+			return err
+		}
+		if proof, state := d.readUpdateDisposal(); proof != update.NextExact || state != update.NextDisposalComplete {
+			return errUpdateDisposalBoundary
+		}
+		return s.disposeUpdateReserve(d.ctx, key)
+	})
+}
+
+func (d *updateDisposalSession) readUpdateAbortDeparture(read func(updateProgressObservation) (updateTxnSelection, error)) (updatePGDepartureInput, error) {
+	facts, err := d.store.settleUpdateAbortFacts(d.ctx, d.parent, d.prep, read)
+	if err != nil {
+		return updatePGDepartureInput{}, err
+	}
+	attempts, err := d.store.readUpdateAttempts(d.ctx, facts.subject, facts.observation, false)
+	if err != nil {
+		return updatePGDepartureInput{}, err
+	}
+	log, err := d.store.cell.readUpdateLog(d.ctx)
+	if err != nil {
+		return updatePGDepartureInput{}, err
+	}
+	return updatePGDepartureInput{
+		prep: d.prep, plan: facts.plan, subject: facts.subject, progress: facts.observation, log: log,
+		readSelection: func(context.Context) (updateTxnSelection, error) { return read(facts.observation) },
+		observer:      updateEvidenceObserver(facts.plan.updatePlanIntent(d.prep).handoff, facts.selection),
+		attempts:      attempts,
+		source:        updateRecoverySource{location: updateRecoveryAtRoot},
+	}, nil
+}
 
 func (d *updateDisposalSession) settleUpdateRemainder(gone *updateAllGone) error {
 	if err := d.checkDisposalDeparture(gone); err != nil {

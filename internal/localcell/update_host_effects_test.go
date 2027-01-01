@@ -265,7 +265,7 @@ var hostEffectOpenByFile = map[string]string{
 		readUpdateLandingNames
 		publishUpdateReference
 	`,
-	"update_remainder_linux.go": "settleUpdateRemainder",
+	"update_remainder_linux.go": "settleUpdateRemainder readUpdateAbortDeparture backOutUpdate disposeUpdateAbortReserve",
 	"update_reserve_linux.go": `
 		withUpdateReserve
 		useUpdateReserve

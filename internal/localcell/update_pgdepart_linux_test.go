@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -23,6 +24,136 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
 )
+
+func TestBackOutUpdateNativePostgres(t *testing.T) {
+	updateColdNativeBin(t, os.Getenv("WITSELF_LOCALCELL_PGBIN"), "postgres", "pg_controldata", "initdb", "pg_ctl", "psql")
+	for _, name := range []string{"living", "killed_dirty", "cut_after_copy_pg_removal"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("DSH_HOME", t.TempDir())
+			f := newUpdatePGNativeFixture(t, []updatePGRole{updatePGBootstrap})
+			cell, ctx := f.store.cell, f.ctx
+			subject := f.progress.events[0].subject
+			f.selectDeparture(t, update.HandoffOwnStaged)
+			reader := updateEventTestReader(t, cell, false, nil)
+			read := func(seen updateProgressObservation) (updateTxnSelection, error) {
+				image := reader.selection(ctx, 0, updatePreparationInput{}, seen)
+				selection, ok := updateTxnAdmitSelection(f.plan.updatePlanIntent(f.progress.preparation).handoff, image)
+				if !ok {
+					return updateTxnSelection{}, errUpdateRecoverySelection
+				}
+				return selection, nil
+			}
+			updateHoldCheck(t, f.store.decideUpdateAbort(ctx, subject.key, read))
+			assertUpdatePGNativeLiving(t, f.process)
+			before := snapshotUpdateCopyNative(ctx, t, cell)
+			requireExit := func(message string) {
+				events := []unix.PollFd{{Fd: int32(f.process.Handle.Fd()), Events: unix.POLLIN}}
+				_, err := pollUpdateNow(events)
+				updateHoldCheck(t, err)
+				if events[0].Revents&unix.POLLIN == 0 {
+					t.Fatal(message)
+				}
+			}
+			prior := afterUpdateDisposalRecordEffect
+			t.Cleanup(func() { afterUpdateDisposalRecordEffect = prior })
+			afterUpdateDisposalRecordEffect = func(record, site string) error {
+				if record == updateDisposalName && site == "record-create" {
+					requireExit("the disposal ticket began with its private postmaster still alive")
+				}
+				return nil
+			}
+			if name == "killed_dirty" {
+				updateHoldCheck(t, unix.PidfdSendSignal(int(f.process.Handle.Fd()), unix.SIGKILL, nil, 0))
+				waitUpdateSQLNativeBackend(ctx, t, f.process.PID)
+				waitBackOutNativeChildren(t, f)
+				control, _, err := cell.readUpdatePGControl(ctx, f.copyDir)
+				updateHoldCheck(t, err)
+				if classifyUpdatePGStop(control.State, false) != updatePGStopDirty {
+					t.Fatal("the killed private postmaster did not leave a dirty candidate")
+				}
+			}
+			if name == "cut_after_copy_pg_removal" {
+				cut := false
+				noteRemainderEffects(t, func(site string) error {
+					if _, err := os.Lstat(f.copyDir); site == "unlink" && errors.Is(err, os.ErrNotExist) {
+						cut = true
+						return errUpdateDisposalEffect
+					}
+					return nil
+				})
+				if err := f.store.backOutUpdate(ctx, subject.key, read); !cut || !errors.Is(err, errUpdateDisposalEffect) {
+					t.Fatalf("cut after removing the candidate database returned %v", err)
+				}
+				if _, err := os.Lstat(filepath.Dir(f.copyDir)); err != nil {
+					t.Fatal("the copy directory did not survive the selected inner cut")
+				}
+				afterUpdateDisposalEffect = nil
+				f.reacquire(t)
+			}
+			updateHoldCheck(t, f.store.backOutUpdate(ctx, subject.key, read))
+			requireExit("backout left its private postmaster alive")
+			seen, _ := f.settledDepartureProgress(t)
+			attempts, err := f.store.readUpdateAttempts(ctx, subject, seen, false)
+			updateHoldCheck(t, err)
+			if attempts.state != updateAttemptDeparted || attempts.full.Answer != censusEmpty {
+				t.Fatal("a process of the operation survived backout")
+			}
+			for _, path := range []string{filepath.Dir(f.copyDir), f.profileDir, filepath.Join(f.progress.dir, updateProcessLogName)} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("a disposable member survived backout")
+				}
+			}
+			updateHoldCheck(t, f.store.withUpdateDisposal(ctx, subject.key, func(d *updateDisposalSession) error {
+				if proof, state := d.readUpdateDisposal(); proof != update.NextExact || state != update.NextDisposalComplete {
+					t.Fatal("completed native backout failed disposal readback")
+				}
+				return nil
+			}))
+			if !maps.Equal(before, snapshotUpdateCopyNative(ctx, t, cell)) {
+				t.Fatal("native backout changed the ordinary database")
+			}
+			readBackOutNativeSource(t, f)
+		})
+	}
+}
+
+func waitBackOutNativeChildren(t *testing.T, f updatePGNativeFixture) {
+	t.Helper()
+	survey := f.store.cell.processSurvey(processCensusProc{})
+	survey.root = f.progress.dir
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		seen, err := survey.runUpdatePass(f.ctx)
+		updateHoldCheck(t, err)
+		if seen.Answer == censusEmpty {
+			return
+		}
+		select {
+		case <-f.ctx.Done():
+			t.Fatal("the killed private postmaster left surviving children")
+		case <-tick.C:
+		}
+	}
+}
+
+func readBackOutNativeSource(t *testing.T, f updatePGNativeFixture) {
+	t.Helper()
+	cell, ctx := f.store.cell, f.ctx
+	socket, err := os.MkdirTemp("/tmp", "ub-")
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, os.RemoveAll(socket)) })
+	updateHoldCheck(t, os.Mkdir(cell.path("logs"), 0o700))
+	stop := startUpdateCopyNative(ctx, t, cell, cell.path("pg"), socket, "backout-source")
+	defer stop()
+	cmd := exec.CommandContext(ctx, filepath.Join(cell.cfg.Binaries.PostgresDir, "psql"), "-X", "-w", "-Atq", "-v", "ON_ERROR_STOP=1",
+		"-h", socket, "-p", "15432", "-U", "localcell", "-d", "postgres", "-c", "SELECT datname FROM pg_database WHERE datname = 'witself'")
+	cmd.Env = []string{"LC_ALL=C", "LANG=C"}
+	out, err := cmd.Output()
+	if err != nil || strings.TrimSpace(string(out)) != "witself" {
+		t.Fatal("the restarted ordinary database did not return its fixture row")
+	}
+}
 
 type updatePGDirectionCommitBody struct {
 	Version         int    `json:"version"`

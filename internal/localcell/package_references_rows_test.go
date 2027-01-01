@@ -326,6 +326,12 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:disposalDepartureProbe:(*updateDisposalSession).checkDisposalDeparture"}},
 	{"update_disposal_remainder_alias", [][4]string{{"process_linux.go", "append", "", "\nvar disposalRemainderProbe = (*updateDisposalSession).settleUpdateRemainder\n"}},
 		[]string{"ref:process_linux.go:disposalRemainderProbe:(*updateDisposalSession).settleUpdateRemainder"}},
+	{"update_backout_alias", [][4]string{{"process_linux.go", "append", "", "\nvar backOutProbe = (updateStore).backOutUpdate\n"}},
+		[]string{"ref:process_linux.go:backOutProbe:(updateStore).backOutUpdate"}},
+	{"update_abort_reserve_alias", [][4]string{{"process_linux.go", "append", "", "\nvar abortReserveProbe = (updateStore).disposeUpdateAbortReserve\n"}},
+		[]string{"ref:process_linux.go:abortReserveProbe:(updateStore).disposeUpdateAbortReserve"}},
+	{"update_abort_departure_input_alias", [][4]string{{"process_linux.go", "append", "", "\nvar abortDepartureProbe = (*updateDisposalSession).readUpdateAbortDeparture\n"}},
+		[]string{"ref:process_linux.go:abortDepartureProbe:(*updateDisposalSession).readUpdateAbortDeparture"}},
 	{"update_disposal_remainder_profile_alias", [][4]string{{"process_linux.go", "append", "", "\nvar remainderProfileProbe = updateRemainderProfileMember\n"}},
 		[]string{"ref:process_linux.go:remainderProfileProbe:updateRemainderProfileMember"}},
 	{"update_disposal_remainder_socket_alias", [][4]string{{"process_linux.go", "append", "", "\nvar remainderSocketProbe = readUpdateRemainderSocket\n"}},
@@ -634,10 +640,22 @@ func updateNextReferences(path string, file *ast.File, names map[string]bool) ma
 
 const updateRemainderPath = "internal/localcell/update_remainder_linux.go"
 const updateRemainderOwner = "(*updateDisposalSession).settleUpdateRemainder"
+const updateBackOutOwner = "(updateStore).backOutUpdate"
+const updateAbortReserveOwner = "(updateStore).disposeUpdateAbortReserve"
 
 func updateNextDisposalReference(path, owner, name string) bool {
 	if path == updateRemainderPath {
-		return owner == updateRemainderOwner && (name == "NextExact" || name == "NextDisposalRemainder")
+		switch owner {
+		case updateBackOutOwner:
+			return slices.Contains([]string{"NextExact", "NextNoDisposal", "NextDisposalTicket", "NextDisposalRemoved",
+				"NextDisposalDurable", "NextDisposalRemainder", "NextDisposalComplete", "NextRemoveCandidate",
+				"NextSyncDisposal", "NextCompleteDisposal"}, name)
+		case updateRemainderOwner:
+			return name == "NextExact" || name == "NextDisposalRemainder"
+		case updateAbortReserveOwner:
+			return name == "NextExact" || name == "NextDisposalComplete"
+		}
+		return false
 	}
 	if path != "internal/localcell/update_dispose_linux.go" {
 		return false
@@ -920,6 +938,14 @@ func TestUpdateDisposalNextReferenceFixtures(t *testing.T) {
 		{updateRemainderPath, updateRemainderOwner, "NextDisposalComplete", false},
 		{updateRemainderPath, settle, "NextDisposalRemainder", false},
 		{file, updateRemainderOwner, "NextDisposalRemainder", false},
+		{updateRemainderPath, updateBackOutOwner, "NextRemoveCandidate", true},
+		{updateRemainderPath, updateBackOutOwner, "NextPublishDisposal", false},
+		{updateRemainderPath, settle, "NextRemoveCandidate", false},
+		{file, updateBackOutOwner, "NextRemoveCandidate", false},
+		{updateRemainderPath, updateAbortReserveOwner, "NextDisposalComplete", true},
+		{updateRemainderPath, updateAbortReserveOwner, "NextDisposalRemainder", false},
+		{updateRemainderPath, read, "NextDisposalComplete", false},
+		{file, updateAbortReserveOwner, "NextDisposalComplete", false},
 	} {
 		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
 			if got := updateNextDisposalReference(row.path, row.owner, row.name); got != row.allowed {

@@ -51,6 +51,9 @@ const leaseWaitForwardPGReader = "session := updateCopySession{ctx: ctx, store: 
 const leaseWaitForwardPGScope = leaseWaitForwardPGFile + ":readUpdateForwardPassword:reader"
 const leaseWaitRemainderFile = "update_remainder_linux.go"
 const leaseWaitRemainderSite = leaseWaitRemainderFile + ":(*updateDisposalSession).settleUpdateRemainder"
+const leaseWaitBackOutSite = leaseWaitRemainderFile + ":" + updateBackOutOwner
+const leaseWaitAbortReserveSite = leaseWaitRemainderFile + ":" + updateAbortReserveOwner
+const leaseWaitAbortDepartureSite = leaseWaitRemainderFile + ":(*updateDisposalSession).readUpdateAbortDeparture"
 
 func TestLeaseWaitUpdateCapacity(t *testing.T) {
 	source := strings.ReplaceAll(admissionReadSources(t)["update_capacity.go"], "\r\n", "\n")
@@ -246,6 +249,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).withUpdateTargetPostgres",
 	"(*Cell).verifyUpdateTicketCold",
 	"(updateStore).decideUpdateAbort", "(updateStore).settleUpdateAbortFacts",
+	updateBackOutOwner, updateAbortReserveOwner,
 	"(updateStore).recordUpdateAbort", "(updateStore).readUpdateDisposalProgress", "(updateStore).readUpdateDisposalRecords", "(updateStore).writeUpdateDisposalRecord", "(updateStore).syncUpdateDisposalRecord", "(updateStore).saveUpdatePrivateRecord", "readUpdateDisposalRecord",
 	"(updateStore).checkUpdateSQLRecord", "(updateStore).readUpdateSQL", "(updateStore).publishUpdateSQL", "(updateStore).useUpdateSQL",
 	"(updateStore).readUpdateFinalSQL",
@@ -650,7 +654,10 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_cold_linux.go:(updateColdSource).observeUpdateCold":              "observeUpdateColdWithPrior",
 	"update_cold_linux.go:(updateColdSource).observeUpdateColdWithPrior":     "checkUpdateColdHolds observeUpdateColdData updateColdFenceMatches",
 	"update_cold_linux.go:(updateColdSource).observeUpdateDisposalSource":    "observeUpdateColdWithPrior",
-	leaseWaitRemainderSite: "reapUpdatePGStopEntries",
+	leaseWaitRemainderSite:      "reapUpdatePGStopEntries",
+	leaseWaitBackOutSite:        "departUpdatePostgres withUpdateDisposal",
+	leaseWaitAbortReserveSite:   "checkUpdatePGDeparture disposeUpdateReserve withUpdateDisposal",
+	leaseWaitAbortDepartureSite: "readUpdateAttempts readUpdateLog settleUpdateAbortFacts",
 
 	"update_port_linux.go:(*Cell).WithCommandUpdate":                             "admitUpdateCold withUpdateStore",
 	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":                       "withUpdateStore",
@@ -2245,8 +2252,15 @@ func leaseWaitTyped(index int, sources map[string]string, row *sourceParses) (ca
 						"update_dispose_linux.go:(*updateDisposalSession).publishUpdateDisposal/writeUpdateDisposalRecord",
 						"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal/readUpdateDisposalRecords",
 						"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal/writeUpdateDisposalRecord",
-						leaseWaitRemainderSite + "/reapUpdatePGStopEntries":
-						own = leaseWaitDisposalContext(info, holder, call)
+						leaseWaitRemainderSite + "/reapUpdatePGStopEntries",
+						leaseWaitAbortDepartureSite + "/settleUpdateAbortFacts",
+						leaseWaitAbortDepartureSite + "/readUpdateAttempts",
+						leaseWaitAbortDepartureSite + "/readUpdateLog":
+						own = leaseWaitDisposalContext(info, holder.Recv, call)
+					case leaseWaitBackOutSite + "/departUpdatePostgres",
+						leaseWaitAbortReserveSite + "/checkUpdatePGDeparture",
+						leaseWaitAbortReserveSite + "/disposeUpdateReserve":
+						own = leaseWaitUpdateCallbackContext(info, self, holder, call, "withUpdateDisposal", 3)
 					case "update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource/observeUpdateStoppedProcesses",
 						"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource/readMaintenanceFence",
 						"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource/readUpdatePreparationSet",
@@ -2364,7 +2378,8 @@ func leaseWaitSQLHistorySelector(info *types.Info, holder *ast.FuncDecl, site st
 }
 
 // The reviewed helper receives its caller's context directly. Its final
-// argument is the callback, which hands its own parameter through unchanged.
+// argument is the callback, which hands through its own context or the context
+// held by its disposal session.
 func leaseWaitUpdateCallbackContext(info *types.Info, self *types.Package, holder *ast.FuncDecl, nested *ast.CallExpr, name string, arity int) bool {
 	valid := false
 	ast.Inspect(holder.Body, func(node ast.Node) bool {
@@ -2376,7 +2391,11 @@ func leaseWaitUpdateCallbackContext(info *types.Info, self *types.Package, holde
 		callback, _ := call.Args[arity-1].(*ast.FuncLit)
 		if helper != nil && helper.Pkg() == self && helper.Name() == name &&
 			callback != nil && callback.Pos() < nested.Pos() && nested.End() < callback.End() {
-			valid = leaseWaitOwnTyped(info, &ast.FuncDecl{Type: callback.Type}, nested.Args) && !leaseWaitExposed(info, callback, nested.Args)
+			if name == "withUpdateDisposal" {
+				valid = leaseWaitDisposalContext(info, callback.Type.Params, nested)
+			} else {
+				valid = leaseWaitOwnTyped(info, &ast.FuncDecl{Type: callback.Type}, nested.Args) && !leaseWaitExposed(info, callback, nested.Args)
+			}
 		}
 		return true
 	})
@@ -2561,8 +2580,9 @@ func leaseWaitOwnTyped(info *types.Info, function *ast.FuncDecl, arguments []ast
 	return false
 }
 
-func leaseWaitDisposalContext(info *types.Info, function *ast.FuncDecl, call *ast.CallExpr) bool {
-	if function == nil || function.Recv == nil || len(function.Recv.List[0].Names) != 1 || len(call.Args) == 0 {
+func leaseWaitDisposalContext(info *types.Info, owner *ast.FieldList, call *ast.CallExpr) bool {
+	if owner == nil || len(owner.List) != 1 || len(owner.List[0].Names) != 1 ||
+		types.ExprString(owner.List[0].Type) != "*updateDisposalSession" || len(call.Args) == 0 {
 		return false
 	}
 	field, ok := ast.Unparen(call.Args[0]).(*ast.SelectorExpr)
@@ -2570,7 +2590,7 @@ func leaseWaitDisposalContext(info *types.Info, function *ast.FuncDecl, call *as
 		return false
 	}
 	receiver, ok := ast.Unparen(field.X).(*ast.Ident)
-	return ok && info.Uses[receiver] != nil && info.Uses[receiver] == info.Defs[function.Recv.List[0].Names[0]]
+	return ok && info.Uses[receiver] != nil && info.Uses[receiver] == info.Defs[owner.List[0].Names[0]]
 }
 
 // leaseWaitExposed: lit assigns to the object of the first argument or takes its
@@ -3932,6 +3952,14 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_disposal_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).proveDisposalSource"},
 		{"update_disposal_ticket_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{control: source.control})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{control: source.control})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).recheckDisposalSource"},
 		{"update_remainder_socket_detached", leaseWaitRemainderFile, "reapUpdatePGStopEntries(d.ctx,", "reapUpdatePGStopEntries(nil,", "lease_wait_live:" + leaseWaitRemainderSite},
+		{"update_backout_session_detached", leaseWaitRemainderFile, "return s.withUpdateDisposal(ctx, key, func(d *updateDisposalSession) error {\n\t\tinput, err := d.readUpdateAbortDeparture(read)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tresult, err := s.departUpdatePostgres", "return s.withUpdateDisposal(nil, key, func(d *updateDisposalSession) error {\n\t\tinput, err := d.readUpdateAbortDeparture(read)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tresult, err := s.departUpdatePostgres", "lease_wait_live:" + leaseWaitBackOutSite},
+		{"update_backout_departure_detached", leaseWaitRemainderFile, "s.departUpdatePostgres(d.ctx,", "s.departUpdatePostgres(nil,", "lease_wait_live:" + leaseWaitBackOutSite},
+		{"update_abort_reserve_session_detached", leaseWaitRemainderFile, "return s.withUpdateDisposal(ctx, key, func(d *updateDisposalSession) error {\n\t\tinput, err := d.readUpdateAbortDeparture(read)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tif _, err := s.checkUpdatePGDeparture", "return s.withUpdateDisposal(nil, key, func(d *updateDisposalSession) error {\n\t\tinput, err := d.readUpdateAbortDeparture(read)\n\t\tif err != nil {\n\t\t\treturn err\n\t\t}\n\t\tif _, err := s.checkUpdatePGDeparture", "lease_wait_live:" + leaseWaitAbortReserveSite},
+		{"update_abort_reserve_direction_detached", leaseWaitRemainderFile, "s.checkUpdatePGDeparture(d.ctx,", "s.checkUpdatePGDeparture(nil,", "lease_wait_live:" + leaseWaitAbortReserveSite},
+		{"update_abort_reserve_disposal_detached", leaseWaitRemainderFile, "s.disposeUpdateReserve(d.ctx,", "s.disposeUpdateReserve(nil,", "lease_wait_live:" + leaseWaitAbortReserveSite},
+		{"update_abort_departure_facts_detached", leaseWaitRemainderFile, "d.store.settleUpdateAbortFacts(d.ctx,", "d.store.settleUpdateAbortFacts(nil,", "lease_wait_live:" + leaseWaitAbortDepartureSite},
+		{"update_abort_departure_attempts_detached", leaseWaitRemainderFile, "d.store.readUpdateAttempts(d.ctx,", "d.store.readUpdateAttempts(nil,", "lease_wait_live:" + leaseWaitAbortDepartureSite},
+		{"update_abort_departure_log_detached", leaseWaitRemainderFile, "d.store.cell.readUpdateLog(d.ctx)", "d.store.cell.readUpdateLog(nil)", "lease_wait_live:" + leaseWaitAbortDepartureSite},
 		{"update_recovery_command_detached", recoveryFile, "s.withCommandRead(ctx,", "s.withCommandRead(context.Background(),", recoveryEntry},
 		{"update_recovery_operation_detached", recoveryFile, "withUpdateOperation(ctx, op.intent.key", "withUpdateOperation(context.Background(), op.intent.key", recoveryEntry},
 		{"update_recovery_session_detached", recoveryFile, "updateDisposalSession{ctx: ctx,", "updateDisposalSession{ctx: context.Background(),", recoveryScope + "readUpdateRecoverySource:held"},

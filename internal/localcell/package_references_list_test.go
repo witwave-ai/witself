@@ -167,6 +167,8 @@ newUpdateStore (updateStore).checkUpdateStore (updateStore).checkReadUpdateStore
 updateDisposalRecordBytes updateMaintenanceBytes updateTerminalLine github.com/witwave-ai/witself/internal/localcell/servicebinding.Encode
 (updateStore).recordUpdateAbort (updateStore).readUpdateDisposalProgress (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord (updateStore).syncUpdateDisposalRecord (updateStore).saveUpdatePrivateRecord readUpdateDisposalRecord
 (updateStore).decideUpdateAbort (updateStore).settleUpdateAbortFacts updateAbortFor updateEvidenceObserver
+(updateStore).backOutUpdate (updateStore).disposeUpdateAbortReserve
+(*updateDisposalSession).readUpdateAbortDeparture
 (updateStore).withUpdateDisposal (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalAbsent (*updateDisposalSession).syncDisposalRecord
 (*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).projectUpdateDisposal (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).settleUpdateRemainder
 readUpdateRemainderSocket readUpdateRemainderSocketEntry updateRemainderProfileMember
@@ -1335,7 +1337,10 @@ update_record.go
 	writeUpdateJournalBytes (*os.File).Write
 	writeUpdateJournalLine writeUpdateJournalBytes
 update_remainder_linux.go
-	import bytes errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath
+	import bytes context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath
+	(updateStore).backOutUpdate (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).readUpdateAbortDeparture (*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).settleUpdateDisposal x3 (*updateDisposalSession).settleUpdateRemainder (updatePGDeparture).checkUpdatePGDepartureFinal (updateStore).departUpdatePostgres (updateStore).withUpdateDisposal
+	(updateStore).disposeUpdateAbortReserve (*updateDisposalSession).readUpdateAbortDeparture (*updateDisposalSession).readUpdateDisposal (updateStore).checkUpdatePGDeparture (updateStore).disposeUpdateReserve (updateStore).withUpdateDisposal
+	(*updateDisposalSession).readUpdateAbortDeparture (*Cell).readUpdateLog (updateStore).readUpdateAttempts (updateStore).settleUpdateAbortFacts updateEvidenceObserver
 	(*updateDisposalSession).settleUpdateRemainder (*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).disposalEffect x8 (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalSourceInPlace x2 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).readUpdateDisposal golang.org/x/sys/unix.Unlinkat x3 openUpdatePGDir x2 readUpdateRemainderSocket statUpdateDisposal x2 updateRemainderProfileMember x3 walkUpdateDisposal
 	readUpdateRemainderSocket readUpdateRemainderSocketEntry x2
 	readUpdateRemainderSocketEntry openUpdateCapacityEntry statUpdateDisposal updatePGStopEntry

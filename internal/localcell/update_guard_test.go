@@ -1891,6 +1891,7 @@ func (s updateStore) proveUpdateExitWithMode() updateExitResult { return updateE
 		{"remainder_other_parameter", "update_remainder_linux.go", "package localcell\nfunc (*updateDisposalSession) settleUpdateRemainder(proof *updateAllGone) {}\n", "update_remainder_linux.go: (*updateDisposalSession).settleUpdateRemainder can author an update departure proof"},
 		{"remainder_constructor", "update_remainder_linux.go", "package localcell\nfunc (*updateDisposalSession) settleUpdateRemainder(gone *updateAllGone) { _ = new(updateAllGone) }\n", "update_remainder_linux.go: (*updateDisposalSession).settleUpdateRemainder can author an update departure proof"},
 		{"remainder_result", "update_remainder_linux.go", "package localcell\nfunc (*updateDisposalSession) settleUpdateRemainder(gone *updateAllGone) *updateAllGone { return gone }\n", "update_remainder_linux.go: (*updateDisposalSession).settleUpdateRemainder can author an update departure proof"},
+		{"backout_constructor", "update_remainder_linux.go", "package localcell\nfunc (updateStore) backOutUpdate() { _ = new(updateAllGone) }\n", "update_remainder_linux.go: (updateStore).backOutUpdate can author an update departure proof"},
 		{"ticket_consumer", "update_ticket_linux.go", "package localcell\nfunc (updateStore) proveUpdateTicket(gone *updateAllGone) {}\n", ""},
 		{"ticket_constructor", "update_ticket_linux.go", "package localcell\nfunc (updateStore) proveUpdateTicket(gone *updateAllGone) { _ = new(updateAllGone) }\n", "update_ticket_linux.go: (updateStore).proveUpdateTicket can author an update departure proof"},
 		{"custody_constructor", "update_custody_linux.go", "package localcell\nfunc (updateStore) settleUpdateCustody(stop updatePGStopResult) { _ = new(updateAllGone) }\n", "update_custody_linux.go: (updateStore).settleUpdateCustody can author an update departure proof"},
@@ -2095,6 +2096,8 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 		{"update_dispose_linux.go", "*updateDisposalSession", "checkDisposalDeparture"},
 		{"update_dispose_linux.go", "*updateDisposalSession", "settleUpdateDisposal"},
 		{"update_remainder_linux.go", "*updateDisposalSession", "settleUpdateRemainder"},
+		{"update_remainder_linux.go", "updateStore", "backOutUpdate"},
+		{"update_remainder_linux.go", "updateStore", "disposeUpdateAbortReserve"},
 		{"update_dispose_linux.go", "*updateDisposalSession", "readUpdateDisposal"},
 		{"update_dispose_linux.go", "*updateDisposalSession", "projectUpdateDisposal"},
 		{"update_dispose_linux.go", "*updateDisposalSession", "proveDisposalSource"},
@@ -2926,6 +2929,8 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 			{"publishUpdateDisposal", "writeUpdateDisposalRecord", "walkUpdateDisposal"},
 			{"settleUpdateDisposal", "syncDisposalRecord", "disposalEffect"},
 			{"settleUpdateRemainder", "checkDisposalDeparture", "readUpdateDisposal", "proveDisposalSource", "disposalEffect"},
+			{"backOutUpdate", "settleUpdateAbortFacts", "departUpdatePostgres", "settleUpdateRemainder"},
+			{"disposeUpdateAbortReserve", "settleUpdateAbortFacts", "checkUpdatePGDeparture", "readUpdateDisposal", "disposeUpdateReserve"},
 			{"advanceUpdateTerminal", "writeUpdateStoreRecord", "closeUpdateLog", "syncUpdateJournalDirectory"},
 		}},
 		{"host", "./trust", hostForbidden, [][]string{{"WithUpdateHost", "withUpdateHost", "readUpdateTrust", "settleObservedUpdateRecord", "readUpdateNames"}}},
@@ -2950,9 +2955,13 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 	}
 	const effect = "settleUpdateStageOpener"
 	sources := admissionReadSources(t)
-	for _, row := range []struct{ name, file, receiver, root, call string }{
-		{"abort_step_with_staging", "update_abort_linux.go", "updateStore", "decideUpdateAbort", `s.settleUpdateStageOpener(ctx, "")`},
-		{"remainder_with_staging", "update_remainder_linux.go", "updateDisposalSession", "settleUpdateRemainder", `d.store.settleUpdateStageOpener(d.ctx, "")`},
+	for _, row := range []struct {
+		name, file, receiver, function, call string
+		roots                                []string
+	}{
+		{"abort_step_with_staging", "update_abort_linux.go", "updateStore", "decideUpdateAbort", `s.settleUpdateStageOpener(ctx, "")`, []string{"decideUpdateAbort"}},
+		{"remainder_with_staging", "update_remainder_linux.go", "updateDisposalSession", "settleUpdateRemainder", `d.store.settleUpdateStageOpener(d.ctx, "")`, []string{"settleUpdateRemainder"}},
+		{"abort_departure_with_staging", "update_remainder_linux.go", "updateDisposalSession", "readUpdateAbortDeparture", `d.store.settleUpdateStageOpener(d.ctx, "")`, []string{"backOutUpdate", "disposeUpdateAbortReserve"}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			source := strings.ReplaceAll(sources[row.file], "\r\n", "\n")
@@ -2964,21 +2973,23 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 			}
 			for _, declaration := range parsed.Decls {
 				fn, ok := declaration.(*ast.FuncDecl)
-				if !ok || updateReceiverName(fn) != row.receiver || fn.Name.Name != row.root {
+				if !ok || updateReceiverName(fn) != row.receiver || fn.Name.Name != row.function {
 					continue
 				}
 				at := sourceFileSet.Position(fn.Body.Lbrace).Offset + 1
 				mutant := source[:at] + "\n\t_ = " + row.call + "\n" + source[at:]
 				for _, ending := range []string{"\n", "\r\n"} {
 					index := indexUpdateAbortSources(updateAbortTypedSources(t, ".", referencesEnding(map[string]string{row.file: mutant}, ending)))
-					_, effects := index.reachable(row.root, storeForbidden)
-					if !slices.Equal(effects, []string{effect}) {
-						t.Fatalf("%s with line ending %q reached %v, want only %s", row.root, ending, effects, effect)
+					for _, root := range row.roots {
+						_, effects := index.reachable(root, storeForbidden)
+						if !slices.Equal(effects, []string{effect}) {
+							t.Fatalf("%s with line ending %q reached %v, want only %s", root, ending, effects, effect)
+						}
 					}
 				}
 				return
 			}
-			t.Fatalf("cannot find %s in %s", row.root, row.file)
+			t.Fatalf("cannot find %s in %s", row.function, row.file)
 		})
 	}
 }
