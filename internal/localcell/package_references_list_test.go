@@ -183,6 +183,7 @@ validateUpdateProgressProof updateTxnSwitchBinding
 (*Cell).checkUpdateDerived (*Cell).readUpdateDerivedIntent (*Cell).updateRecordPath (*Cell).updateIntentPath (updateStore).writeUpdateDerived (updateStore).advanceUpdateTerminal
 observeUpdatePermit readUpdatePermit readUpdatePermits (updateStore).beginUpdatePermit (updateStore).reapUpdatePermit (updateStore).checkUpdatePermitScope (updateStore).writeUpdatePermit
 updatePermitNextNumber (updateStore).readUpdateFinalSQL updateSQLPrincipals
+(updateStore).recoverUpdatePostgres (updateStore).removeUpdateProofRole
 (updateStore).readUpdateAttempts (updateStore).readUpdateAttemptsWith (updateStore).checkUpdateAttemptPreparation updateAttemptExpectations
 (updateStore).observeUpdateAttempts compareUpdateExitExpectations
 (updateStore).updatePrivatePGOrigin
@@ -999,6 +1000,11 @@ update_custody_linux.go
 	(updateStore).settleUpdateCustody (*updateCopySession).readUpdateTicketInventory (*updateCopySession).settleUpdateCopyCustody (updateStore).readUpdateFinalSQL (updateStore).readUpdateTicketProgress (updateStore).removeUpdatePGSettings (updateStore).withUpdateOperation readUpdatePermits updateProcessHolds x2 updateTicketSQLTargetMatches x2
 	(*updateCopySession).settleUpdateCopyCustody golang.org/x/sys/unix.Unlinkat x3 readUpdateCustody updateCustodyAbsent x2 updateProcessHolds
 	readUpdateCustody updateCustodyAbsent x3
+update_forward_pg_linux.go
+	import context errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update os strings
+	(updateStore).withUpdateForwardPG (*Cell).readUpdateLog (updateStore).checkUpdatePGDeparture (updateStore).readUpdateAttempts (updateStore).readUpdateTicketProgress (updateStore).withUpdateOperation
+	(updateStore).recoverUpdateForwardPG (updateStore).readUpdateFinalSQL (updateStore).recoverUpdatePostgres updatePGPermitRole
+	(updateStore).readUpdateForwardPassword (*updateCopySession).readCopyMember (*updateCopySession).readUpdateTicketInventory
 update_dispose_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os reflect
 	(*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld statUpdateDisposal

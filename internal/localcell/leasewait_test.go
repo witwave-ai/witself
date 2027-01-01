@@ -36,6 +36,11 @@ const leaseWaitLandStepReader = "&updateCopySession{ctx: ctx, dir: copyDir}"
 const leaseWaitUpdateAdmissionSource = updateAdmissionSourceFile + ":(*updateCommandScope).readUpdateSource"
 const leaseWaitUpdateAdmissionCold = updateAdmissionSourceFile + ":(*updateCommandScope).admitUpdateCold"
 const leaseWaitUpdateServiceArtifacts = updateAdmissionSourceFile + ":(*updateCommandScope).readUpdateServiceArtifacts"
+const leaseWaitForwardPGFile = "update_forward_pg_linux.go"
+const leaseWaitForwardPGEntry = leaseWaitForwardPGFile + ":(updateStore).withUpdateForwardPG"
+const leaseWaitForwardPGRecovery = leaseWaitForwardPGFile + ":(updateStore).recoverUpdateForwardPG"
+const leaseWaitForwardPGReader = "session := updateCopySession{ctx: ctx, store: s, key: key, prep: prep, parent: parent}"
+const leaseWaitForwardPGScope = leaseWaitForwardPGFile + ":readUpdateForwardPassword:reader"
 
 func TestLeaseWaitUpdateCapacity(t *testing.T) {
 	source := strings.ReplaceAll(admissionReadSources(t)["update_capacity.go"], "\r\n", "\n")
@@ -266,6 +271,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).proveUpdateExitStage", "(updateStore).observeUpdateExitAttempt", "(updateStore).stopUpdateExitProcess", "(*processSurvey).runUpdatePass",
 	"(*processSurvey).look",
 	"(updateStore).checkUpdatePGDeparture", "(updatePGDeparture).recheckUpdatePGDeparture",
+	"(updateStore).withUpdateForwardPG", "(updateStore).recoverUpdateForwardPG", "(updateStore).readUpdateForwardPassword", "(updateStore).recoverUpdatePostgres",
 	"(updatePGDeparture).readUpdatePGDeparture", "(updatePGDeparture).readUpdatePGDepartureProgress", "(updatePGDeparture).updatePGDepartureHeld",
 	"(updateStore).departUpdatePostgres", "(updatePGDeparture).readUpdatePGDepartureAttempts", "(updatePGDeparture).readUpdatePGDepartureFinal", "(updatePGDeparture).finishUpdatePGDeparture", updatePrivatePGOriginOwner,
 	"(updateStore).stopUpdatePostgres", "(updateStore).hardAbortUpdatePostgres", "(updateStore).finishUpdatePGStop", "(updateStore).readStoppedUpdatePostgres", "(updateStore).reapUpdatePGStopEntries",
@@ -572,6 +578,9 @@ var leaseWaitServiceCalls = map[string]string{
 	leaseWaitUpdateAdmissionSource:                                         "currentUpdateReference readManifestBy readUpdateLog readUpdateReapInventory withCommandRead",
 	leaseWaitUpdateAdmissionCold:                                           "admitCommandCold measureUpdateBudget readUpdateServiceArtifacts",
 	leaseWaitUpdateServiceArtifacts:                                        "ownedUnit readUpdateAdmissionDescriptor",
+
+	leaseWaitForwardPGEntry:    "checkUpdatePGDeparture readUpdateAttempts readUpdateLog readUpdateSQL readUpdateTicketProgress withUpdateOperation",
+	leaseWaitForwardPGRecovery: "readUpdateFinalSQL readUpdateForwardPassword recoverUpdatePostgres withUpdateForwardPG",
 
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicket":           "prepareUpdateMoveTicketAt updateProcessHolds updateProcessHolds withUpdateOperation",
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicketAt":         "checkExistingUpdateMoveTicket digestUpdateLandTree digestUpdateLandTree proveUpdateTicket readUpdateLandOldControl readUpdateStoreBytes saveUpdatePrivateRecord updateProcessHolds updateProgressFenceAllows",
@@ -2611,6 +2620,7 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		"update_recovery_source_linux.go:observeUpdateRecoveryTicket:layout":      "l.observeUpdateLand(ctx, 0)",
 		"update_recovery_source_linux.go:observeUpdateRecoveryTicket:hold":        "check: s.updateLandingScope(ticket, true)",
 		updateLandStepFile + ":landUpdateOperation:reader":                        leaseWaitLandStepReader,
+		leaseWaitForwardPGScope: leaseWaitForwardPGReader,
 	} {
 		file, _, _ := strings.Cut(site, ":")
 		failures["lease_wait_scope:"+site] = strings.Count(lf[file], text) != 1
@@ -3628,6 +3638,8 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	const recoveryTicket = "lease_wait_live:" + recoveryFile + ":(*updateDisposalSession).observeUpdateRecoveryTicket"
 	const recoveryScope = "lease_wait_scope:" + recoveryFile + ":"
 	const landStepLive = "lease_wait_live:" + leaseWaitLandStepSite
+	const forwardPGEntryLive = "lease_wait_live:" + leaseWaitForwardPGEntry
+	const forwardPGRecoveryLive = "lease_wait_live:" + leaseWaitForwardPGRecovery
 	// WU (LC-LEASE-2E7, n4): a step loop runs its step on an alias of the step context taken before the carry.
 	alias := func(file, from, run string) (string, string) {
 		_, rest, _ := strings.Cut(sources[file], from)
@@ -3832,6 +3844,17 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_target_ticket_detached", "update_ticket_linux.go", "s.withUpdateTargetPostgres(ctx, intent", "s.withUpdateTargetPostgres(context.Background(), intent", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicketData"},
 		{"update_target_digest_detached", "update_target_linux.go", "checkpointContextReader{ctx: ctx, reader: f}", "checkpointContextReader{ctx: context.Background(), reader: f}", "lease_wait_scope:update_target_linux.go:withUpdateTargetPostgres:reader"},
 		{"update_target_command_detached", "update_target_linux.go", "s.withCommandRead(ctx,", "s.withCommandRead(context.Background(),", "lease_wait_live:update_target_linux.go:(*updateCommandScope).useCommandTarget"},
+		{"update_forward_pg_operation_detached", leaseWaitForwardPGFile, "s.withUpdateOperation(ctx, ", "s.withUpdateOperation(context.Background(), ", forwardPGEntryLive},
+		{"update_forward_pg_progress_detached", leaseWaitForwardPGFile, "s.readUpdateTicketProgress(ctx, ", "s.readUpdateTicketProgress(context.Background(), ", forwardPGEntryLive},
+		{"update_forward_pg_log_detached", leaseWaitForwardPGFile, "s.cell.readUpdateLog(ctx)", "s.cell.readUpdateLog(context.Background())", forwardPGEntryLive},
+		{"update_forward_pg_target_detached", leaseWaitForwardPGFile, "s.readUpdateSQL(ctx, ", "s.readUpdateSQL(context.Background(), ", forwardPGEntryLive},
+		{"update_forward_pg_attempts_detached", leaseWaitForwardPGFile, "s.readUpdateAttempts(ctx, ", "s.readUpdateAttempts(context.Background(), ", forwardPGEntryLive},
+		{"update_forward_pg_direction_detached", leaseWaitForwardPGFile, "s.checkUpdatePGDeparture(ctx, ", "s.checkUpdatePGDeparture(context.Background(), ", forwardPGEntryLive},
+		{"update_forward_pg_entry_detached", leaseWaitForwardPGFile, "s.withUpdateForwardPG(ctx, ", "s.withUpdateForwardPG(context.Background(), ", forwardPGRecoveryLive},
+		{"update_forward_pg_final_detached", leaseWaitForwardPGFile, "s.readUpdateFinalSQL(ctx, ", "s.readUpdateFinalSQL(context.Background(), ", forwardPGRecoveryLive},
+		{"update_forward_pg_password_detached", leaseWaitForwardPGFile, "s.readUpdateForwardPassword(ctx, ", "s.readUpdateForwardPassword(context.Background(), ", forwardPGRecoveryLive},
+		{"update_forward_pg_recovery_detached", leaseWaitForwardPGFile, "s.recoverUpdatePostgres(ctx, ", "s.recoverUpdatePostgres(context.Background(), ", forwardPGRecoveryLive},
+		{"update_forward_pg_reader_detached", leaseWaitForwardPGFile, leaseWaitForwardPGReader, strings.Replace(leaseWaitForwardPGReader, "ctx: ctx", "ctx: context.Background()", 1), "lease_wait_scope:" + leaseWaitForwardPGScope},
 		{"update_manifest_readback_detached", "update_manifest_linux.go", "readManifest(ctx, s.scope.Root)",
 			"readManifest(context.Background(), s.scope.Root)", "lease_wait_live:update_manifest_linux.go:(updateStore).publishUpdateManifest"},
 		{"update_reference_readback_detached", "update_reference.go", "got, err := s.updateLandingReference(ctx,",
@@ -4016,6 +4039,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
 					strings.HasPrefix(row.name, "update_attempt_") || strings.HasPrefix(row.name, "update_ticket_") ||
+					strings.HasPrefix(row.name, "update_forward_pg_") ||
 					strings.HasPrefix(row.name, "update_migration_") || row.name == "update_process_observe_detached" ||
 					strings.HasPrefix(row.name, "update_land_step_") || strings.HasPrefix(row.name, "update_target_") ||
 					row.name == "update_sql_history_read_detached" {
