@@ -52,6 +52,8 @@ func TestPortLocalDeclarations(t *testing.T) {
 		"Room": {"struct", "WorkingBytes uint64", "SettlementBytes uint64", "BlockSize uint64",
 			"DueBlocks uint64", "DueNames uint64", "CopyNames uint64"},
 		"Prepared": {"struct", "UpdateID string", "Generation uint64"},
+		"Program":  {"struct", "Path string", "Digest string"},
+		"Programs": {"struct", "PostgreSQL Program", "Server Program", "Worker Program"},
 		"Local": {"struct", "Recovery",
 			"ReadSwitch func(context.Context, Subject) (Switch, error)",
 			"DecideAbort func(context.Context, Subject, func(Switch) (update.HandoffSelection, error)) error",
@@ -79,7 +81,10 @@ func TestPortLocalDeclarations(t *testing.T) {
 			"CheckSweptRoom func(context.Context, func(context.Context, uint64) (uint64, uint64, error)) error",
 			"FinishCopy func(context.Context, string) error",
 			"CheckMigrationRoom func(context.Context) error",
-			"CheckColdSource func(context.Context) error"},
+			"CheckColdSource func(context.Context) error",
+			"MeasureTarget func(context.Context, Programs) (Versions, error)",
+			"StartCandidate func(context.Context, Program) error",
+			"MigrateCandidate func(context.Context, update.Pair, Program) error"},
 	})
 }
 

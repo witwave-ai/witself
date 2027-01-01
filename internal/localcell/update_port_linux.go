@@ -30,6 +30,7 @@ type updateCommandScope struct {
 	preparation       *updatePreparationInput
 	eventHead         updateTxnLink
 	quietProfile      *updatePGConfig
+	candidate         updateCommandCandidate
 }
 
 // WithCommandUpdate borrows the caller's installation, operation and writer
@@ -76,6 +77,9 @@ func (c *Cell) WithCommandUpdate(
 			CheckMigrationRoom:  scope.checkCommandMigrationRoom,
 			CheckColdSource:     scope.recheckCommandSource,
 			Room:                scope.readCommandRoom,
+			MeasureTarget:       scope.measureCommandTarget,
+			StartCandidate:      scope.startCommandCandidate,
+			MigrateCandidate:    scope.migrateCommandCandidate,
 			Reap:                scope.reapCommandPreparations,
 			Prepare:             scope.prepareCommandUpdate,
 			Open:                scope.openCommandUpdate,
@@ -139,6 +143,7 @@ func (c *Cell) withUpdateStore(ctx context.Context, hold *UpdateHold, installati
 		if reader != nil {
 			<-reader
 		}
+		scope.closeCommandCandidate()
 		// Closing admission and joining the reader makes its failure state final.
 		if err := scope.checkCommandScope(updateOperation(ctx)); result == nil {
 			result = err

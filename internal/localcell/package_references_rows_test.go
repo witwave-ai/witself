@@ -94,6 +94,10 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:copyStartProbe:(*updateCommandScope).startCommandCopy"}},
 	{"command_cold_copy_escape", [][4]string{{"process_linux.go", "append", "", "\nvar coldCopyProbe = (*updateCommandScope).copyCommandCold\n"}},
 		[]string{"ref:process_linux.go:coldCopyProbe:(*updateCommandScope).copyCommandCold"}},
+	{"command_candidate_start_escape", [][4]string{{"process_linux.go", "append", "", "\nvar candidateStartProbe = (*updateCommandScope).startCommandCandidate\n"}},
+		[]string{"ref:process_linux.go:candidateStartProbe:(*updateCommandScope).startCommandCandidate"}},
+	{"command_candidate_migration_escape", [][4]string{{"process_linux.go", "append", "", "\nvar candidateMigrationProbe = (*updateCommandScope).migrateCommandCandidate\n"}},
+		[]string{"ref:process_linux.go:candidateMigrationProbe:(*updateCommandScope).migrateCommandCandidate"}},
 	{"command_copy_progress_escape", [][4]string{{"update_copy_port_linux.go", "append", "", "\nvar copyProgressProbe = update.CopyProgress\n"}},
 		[]string{"ref:update_copy_port_linux.go:copyProgressProbe:" + updateNextImport + ".CopyProgress"}},
 	{"command_cold_unit_reader_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandUnitProbe = (*systemdUserAdapter).ownedUnit\n"}},
@@ -3200,6 +3204,8 @@ const (
 	updatePhysicalTest      = "internal/localcell/update_physical_read_linux_test.go"
 	updateCommandSwitchFile = "internal/localcell/" + updateDiscardFile
 	updateCommandSwitchTest = "internal/localcell/update_discard_linux_test.go"
+	updateCandidateFile     = "internal/localcell/" + updateCandidateSourceFile
+	updateCandidateTest     = "internal/localcell/update_candidate_linux_test.go"
 	updateReserveTest       = "internal/localcell/update_reserve_linux_test.go"
 	updateStartingEntryName = "WithStartingUpdate"
 	updateStartingFile      = "internal/localcell/update_start_hold_linux.go"
@@ -3309,7 +3315,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 	allowedImport := path == updateCommandFile || path == updateCommandTest || path == updateStartingFile || path == updateStartingTest ||
 		path == updateAdmissionFile || path == updateAdmissionTest || path == updatePreparationFile || path == updatePreparationTest ||
 		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" || path == updateOpeningFile || path == updateOpeningTest ||
-		path == updateCommandSwitchFile || path == updateCommandSwitchTest ||
+		path == updateCommandSwitchFile || path == updateCommandSwitchTest || path == updateCandidateFile || path == updateCandidateTest ||
 		path == updateDiscardRunFile || path == updateDiscardRunTest ||
 		path == updateNormalizeFile || path == updateNormalizeTest ||
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
@@ -3452,6 +3458,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"switch_import", updateCommandSwitchFile, "import \"" + updateCommandPort + "\"", ""},
 		{"switch_test_import", updateCommandSwitchTest, "import \"" + updateCommandPort + "\"", ""},
 		{"switch_renamed_import", updateCommandSwitchFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"candidate_import", updateCandidateFile, "import \"" + updateCommandPort + "\"", ""},
+		{"candidate_test_import", updateCandidateTest, "import \"" + updateCommandPort + "\"", ""},
+		{"candidate_renamed_import", updateCandidateFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"discard_port_import", updateDiscardRunFile, "import \"" + updateCommandPort + "\"", ""},
 		{"discard_test_port_import", updateDiscardRunTest, "import \"" + updateCommandPort + "\"", ""},
 		{"discard_renamed_port_import", updateDiscardRunFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},

@@ -777,6 +777,60 @@ func TestCommandUpdateCopyMembers(t *testing.T) {
 	}))
 }
 
+func TestCommandUpdateCandidateMembers(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		members := []struct {
+			method string
+			value  func(port.Local) any
+			call   func(port.Local) error
+			want   error
+		}{
+			{"measureCommandTarget", func(l port.Local) any { return l.MeasureTarget }, func(l port.Local) error {
+				versions, err := l.MeasureTarget(ctx, port.Programs{})
+				if versions != (port.Versions{}) {
+					t.Fatal("refused measurement returned version lines")
+				}
+				return err
+			}, errUpdateTargetVersions},
+			{"startCommandCandidate", func(l port.Local) any { return l.StartCandidate }, func(l port.Local) error {
+				return l.StartCandidate(ctx, port.Program{})
+			}, errUpdateColdChanged},
+			{"migrateCommandCandidate", func(l port.Local) any { return l.MigrateCandidate }, func(l port.Local) error {
+				return l.MigrateCandidate(ctx, update.Pair{}, port.Program{})
+			}, errUpdateStoreScope},
+		}
+		var saved port.Local
+		before := updateHoldTree(t, c)
+		updateHoldCheck(t, c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			saved = local
+			for _, member := range members {
+				fn := runtime.FuncForPC(reflect.ValueOf(member.value(local)).Pointer())
+				if fn == nil || !strings.HasSuffix(fn.Name(), "(*updateCommandScope)."+member.method+"-fm") {
+					t.Fatalf("candidate port member does not bind directly to %s", member.method)
+				}
+				if err := member.call(local); err != member.want {
+					t.Fatalf("%s without an open update = %v, want %v", member.method, err, member.want)
+				}
+				if prefix, err := local.ReadPrefix(ctx); err != nil || !prefix.Absent {
+					t.Fatalf("prefix reader failed after the refusal of %s: %v", member.method, err)
+				}
+			}
+			return nil
+		}))
+		for _, member := range members {
+			if err := member.call(saved); err != errUpdateCommandUnavailable {
+				t.Fatalf("escaped %s = %v, want command unavailable", member.method, err)
+			}
+		}
+		updateHoldUnchanged(t, c, before)
+		return nil
+	}))
+}
+
 func TestCommandUpdatePrefix(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	const installation = "lc_abcdefghijklmnop"

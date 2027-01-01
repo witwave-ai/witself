@@ -244,6 +244,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*updateCommandScope).sweepCommandStageRecord", "(*updateCommandScope).consumeCommandStageClaim", "(*updateCommandScope).advanceCommandStageTicket", "(*updateCommandScope).admitUpdateCold", "(*updateCommandScope).readUpdateServiceArtifacts",
 	"(*updateCommandScope).startCommandCopy", "(*updateCommandScope).checkCommandCopyRoom", "(*updateCommandScope).copyCommandCold", "(*updateCommandScope).checkCommandStageRoom", "(*updateCommandScope).checkCommandRoom", "(*updateCommandScope).readCommandCopyEvent",
 	"(*updateCommandScope).checkCommandSweptRoom", "(*updateCommandScope).finishCommandCopy", "(*updateCommandScope).checkCommandMigrationRoom", "(*updateCommandScope).recheckCommandSource",
+	"(*updateCommandScope).measureCommandTarget", "(*updateCommandScope).startCommandCandidate", "(*updateCommandScope).migrateCommandCandidate", "(*updateCommandScope).readCommandMigrationCopy",
 	"(*updateCommandScope).admitCommandCold", "(*updateCommandScope).recheckCommandCold",
 	"(*updateCommandScope).readUpdateRecoverySource",
 	"(*updateCommandScope).measureUpdateBudget", "measureUpdateBudgetVolume", "measureUpdateCapacityTree", "walkUpdateCapacityTree", "measureUpdateCopy",
@@ -713,6 +714,11 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_copy_port_linux.go:(*updateCommandScope).readCommandCopyEvent":       "observeUpdateProgress readUpdateEventStart withUpdateOperation",
 	"update_copy_port_linux.go:(*updateCommandScope).recheckCommandSource":       "checkUpdateColdBeforeActivation readCommandCopyEvent withCommandRead",
 	"update_copy_port_linux.go:(*updateCommandScope).startCommandCopy":           "appendUpdateProgress readCommandCopyEvent withCommandRead",
+
+	updateCandidateSourceFile + ":(*updateCommandScope).measureCommandTarget":     "measureTargetVersions withCommandRead",
+	updateCandidateSourceFile + ":(*updateCommandScope).startCommandCandidate":    "appendUpdateProgress readCommandCopyEvent withCommandRead",
+	updateCandidateSourceFile + ":(*updateCommandScope).migrateCommandCandidate":  "readCommandCopyEvent readCommandMigrationCopy readUpdateLog runUpdateMigration settleUpdateProgress withCommandRead",
+	updateCandidateSourceFile + ":(*updateCommandScope).readCommandMigrationCopy": "withUpdateOperation",
 
 	leaseWaitPhysicalFile + ":(*updateCommandScope).readCommandPhysical":            "observeCommandPhysical withCommandRead",
 	leaseWaitPhysicalFile + ":(*updateCommandScope).observeCommandPhysical":         "readClosedUpdateDirection readUpdateAttemptsWith readUpdateOpening readUpdateOpening readUpdatePhysicalData readUpdatePhysicalReserve readUpdatePhysicalTerminal settleUpdateProgress updatePrivatePGOrigin withUpdateOperation",
@@ -1303,7 +1309,8 @@ var leaseWaitUpdateContextPins = map[string][]string{
 				SweepStageRecord: scope.sweepCommandStageRecord, ConsumeStageClaim: scope.consumeCommandStageClaim, AdvanceStageTicket: scope.advanceCommandStageTicket,
 				StartCopy: scope.startCommandCopy, CheckCopyRoom: scope.checkCommandCopyRoom, CopyCold: scope.copyCommandCold, CheckStageRoom: scope.checkCommandStageRoom,
 				CheckSweptRoom: scope.checkCommandSweptRoom, FinishCopy: scope.finishCommandCopy, CheckMigrationRoom: scope.checkCommandMigrationRoom, CheckColdSource: scope.recheckCommandSource,
-				Room: scope.readCommandRoom, Reap: scope.reapCommandPreparations, Prepare: scope.prepareCommandUpdate, Open: scope.openCommandUpdate, Begin: scope.beginCommandUpdate, Quiesce: scope.quiesceCommandUpdate,
+				Room: scope.readCommandRoom, MeasureTarget: scope.measureCommandTarget, StartCandidate: scope.startCommandCandidate, MigrateCandidate: scope.migrateCommandCandidate,
+				Reap: scope.reapCommandPreparations, Prepare: scope.prepareCommandUpdate, Open: scope.openCommandUpdate, Begin: scope.beginCommandUpdate, Quiesce: scope.quiesceCommandUpdate,
 				AdmitCold: func(work context.Context, registration func(context.Context) (string, string, error)) error {
 					adapter, _ := NewServiceAdapter().(*systemdUserAdapter)
 					return scope.admitUpdateCold(work, adapter, registration)
@@ -1354,6 +1361,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		reader := scope.reader
 		scope.mu.Unlock()
 		if reader != nil { <-reader }
+		scope.closeCommandCandidate()
 		if err := scope.checkCommandScope(updateOperation(ctx)); result == nil {
 			result = err
 			if result == nil && scope.failed { result = errUpdateStoreScope }
@@ -1860,7 +1868,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
-	"update_port_linux.go:(*Cell).WithCommandUpdate":                 32,
+	"update_port_linux.go:(*Cell).WithCommandUpdate":                 35,
 	updateDiscardFile + ":(*updateCommandScope).decideCommandAbort":  1,
 	updateDiscardFile + ":(*updateCommandScope).backOutCommandAbort": 1,
 	updateDiscardFile + ":(*updateCommandScope).releaseCommandAbort": 1,
@@ -2772,6 +2780,8 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		"update_copy_port_linux.go:checkCommandRoom:measure":                      "measure(ctx, plan.ReserveBlockSize, beforeAllocation)",
 		"update_copy_port_linux.go:checkCommandSweptRoom:measure":                 "measure(ctx, unit)",
 		updatePreparationSourceFile + ":readCommandRoom:measure":                  "measure(ctx, block, claims)",
+		updateCandidateSourceFile + ":readCommandMigrationCopy:copied":            "copied := updateCopySession{ctx: ctx, key: key, prep: prep,",
+		updateCandidateSourceFile + ":startCommandCandidate:start":                "s.store.startUpdatePostgres(ctx, start)",
 		"update_witness_linux.go:publishUpdateCopyWitness":                        "c.compareAdmittedCopyMembers(inv)",
 		"update_witness_linux.go:compareAdmittedCopyMembers":                      "c.compareCopyMember(root, e.Path, st, e)",
 		"update_witness_linux.go:withCopyMember":                                  "read(io.LimitReader(checkpointContextReader{c.ctx, f}, before.Size+1))",
@@ -3820,6 +3830,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	t.Run("update_command_preparation", func(t *testing.T) { checkDetached(t, updatePreparationSourceFile) })
 	t.Run("update_command_quiesce", func(t *testing.T) { checkDetached(t, updateQuiesceSourceFile) })
 	t.Run("update_command_copy", func(t *testing.T) { checkDetached(t, "update_copy_port_linux.go") })
+	t.Run("update_command_candidate", func(t *testing.T) { checkDetached(t, updateCandidateSourceFile) })
 	t.Run("update_physical", func(t *testing.T) { checkDetached(t, leaseWaitPhysicalFile) })
 	const reader, writer = "os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)", "os.OpenFile(path, flags|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, mode)"
 	const tree = "\treturn waitOutLease(ctx, label, func(string) (fs.FileInfo, error) { return privateBeneathLstat(t.recovery, t.name(name), t.want) },\n" +
@@ -3896,6 +3907,8 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"command_room_measure_detached", updatePreparationSourceFile, "measure(ctx, block, claims)", "measure(context.Background(), block, claims)", "lease_wait_scope:" + updatePreparationSourceFile + ":readCommandRoom:measure"},
 		{"command_finish_copy_detached", "update_copy_port_linux.go", "appendUpdateProgress(ctx, event, line, kind, body,", "appendUpdateProgress(context.Background(), event, line, kind, body,", "lease_wait_live:update_copy_port_linux.go:(*updateCommandScope).finishCommandCopy"},
 		{"command_cold_source_detached", "update_copy_port_linux.go", "checkUpdateColdBeforeActivation(ctx, prep.Fence)", "checkUpdateColdBeforeActivation(context.Background(), prep.Fence)", "lease_wait_live:update_copy_port_linux.go:(*updateCommandScope).recheckCommandSource"},
+		{"command_migration_copy_detached", updateCandidateSourceFile, "updateCopySession{ctx: ctx, key: key,", "updateCopySession{ctx: context.Background(), key: key,", "lease_wait_scope:" + updateCandidateSourceFile + ":readCommandMigrationCopy:copied"},
+		{"command_candidate_start_detached", updateCandidateSourceFile, "startUpdatePostgres(ctx, start)", "startUpdatePostgres(context.Background(), start)", "lease_wait_scope:" + updateCandidateSourceFile + ":startCommandCandidate:start"},
 		{"update_command_cold_budget_detached", updateAdmissionSourceFile, "measureUpdateBudget(ctx,", "measureUpdateBudget(context.Background(),", "lease_wait_live:" + leaseWaitUpdateAdmissionCold},
 		{"update_command_cold_read_detached", updateAdmissionSourceFile, "admitCommandCold(ctx,", "admitCommandCold(context.Background(),", "lease_wait_live:" + leaseWaitUpdateAdmissionCold},
 		{"update_command_cold_service_detached", updateAdmissionSourceFile, "readUpdateServiceArtifacts(work,", "readUpdateServiceArtifacts(context.Background(),", "lease_wait_live:" + leaseWaitUpdateAdmissionCold},
@@ -4269,7 +4282,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 					t.Fatalf("SQL history selector reported keys %v, want only %s", failures, row.want)
 				}
 				if row.name == "pg_departure_reassigned_again" || row.name == "command_prefix_detached" || row.name == "command_copy_measure_detached" || row.name == "update_switch_plan_detached" ||
-					row.name == "command_swept_measure_detached" || row.name == "command_finish_copy_detached" || row.name == "command_cold_source_detached" ||
+					row.name == "command_swept_measure_detached" || row.name == "command_finish_copy_detached" || row.name == "command_cold_source_detached" || row.name == "command_migration_copy_detached" || row.name == "command_candidate_start_detached" ||
 					strings.HasPrefix(row.name, "update_source_admission_") || strings.HasPrefix(row.name, "update_command_cold_") || row.name == "update_admission_reap_detached" || row.name == "update_command_abort_step_detached" ||
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||

@@ -40,6 +40,8 @@ var hostEffectRefusals = []hostEffectCheck{
 	{hostEffectName{"update_admit_linux.go", "admitUpdateCold"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_admit_linux.go", "readUpdateSource"}, "s.store.heldByStartingHost()", "port.Layouts{}, errUpdateStartingHost"},
 	{hostEffectName{"update_admit_linux.go", "reapCommandPreparations"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
+	{hostEffectName{updateCandidateSourceFile, "migrateCommandCandidate"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
+	{hostEffectName{updateCandidateSourceFile, "startCommandCandidate"}, "s.store.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_claim.go", "advanceUpdateStageTicket"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_claim.go", "consumeUpdateStageClaim"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_claim.go", "readUpdateStageClaims"}, "s.heldByStartingHost()", "nil, errUpdateStartingHost"},
@@ -128,8 +130,9 @@ var hostEffectOpenByFile = map[string]string{
 		readUpdateSettlementRoom
 		readUpdateBudgetRoom
 	`,
-	"update_claim.go":      "updateStageClaimPath",
-	"update_cold_linux.go": "rebuildUpdateCopyPlan checkUpdateColdBeforeSwitch",
+	updateCandidateSourceFile: "keptCommandCold measureCommandTarget closeCommandCandidate readCommandMigrationCopy",
+	"update_claim.go":         "updateStageClaimPath",
+	"update_cold_linux.go":    "rebuildUpdateCopyPlan checkUpdateColdBeforeSwitch",
 	"update_copy_linux.go": `
 		setInventoryTemplate
 		withUpdateCopy
@@ -393,6 +396,7 @@ var hostEffectCommandMembers = map[string]bool{
 	"decideCommandAbort": true, "backOutCommandAbort": true, "releaseCommandAbort": true,
 	"prepareCommandUpdate": true, "openCommandUpdate": true, "beginCommandUpdate": true, "quiesceCommandUpdate": true,
 	"startCommandCopy": true, "copyCommandCold": true, "finishCommandCopy": true,
+	"startCommandCandidate": true, "migrateCommandCandidate": true,
 	"writeCommandStageClaim": true, "issueCommandStageTicket": true, "settleCommandStageTicket": true,
 	"sweepCommandStageRecord": true, "consumeCommandStageClaim": true, "advanceCommandStageTicket": true,
 }
@@ -637,6 +641,7 @@ var hostEffectScopedJournal = map[hostEffectName]bool{
 	{"update_prefix_linux.go", "settleCommandOpening"}:             true,
 	{"update_physical_read_linux.go", "observeCommandPhysical"}:    true,
 	{"update_physical_read_linux.go", "readClosedUpdateDirection"}: true,
+	{updateCandidateSourceFile, "migrateCommandCandidate"}:         true,
 }
 
 func (r *hostEffectReview) checkJournalCall(owner hostEffectName, ref hostEffectReference) {

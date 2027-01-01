@@ -123,6 +123,13 @@ type Prepared struct {
 	Generation uint64
 }
 
+// Program names one file of the target below the root. Path has slashes and no
+// leading one. Digest is the lower-case sha256 of the file.
+type Program struct{ Path, Digest string }
+
+// Programs are the target's three programs that the command starts.
+type Programs struct{ PostgreSQL, Server, Worker Program }
+
 // Local provides the local observations and effects scoped to one command callback.
 type Local struct {
 	Recovery
@@ -167,4 +174,13 @@ type Local struct {
 	FinishCopy         func(context.Context, string) error
 	CheckMigrationRoom func(context.Context) error
 	CheckColdSource    func(context.Context) error
+	// MeasureTarget returns the version lines of the three programs. It opens
+	// and compares all three files before the first one runs.
+	MeasureTarget func(context.Context, Programs) (Versions, error)
+	// StartCandidate writes event 11 and starts the private PostgreSQL on the
+	// copy. Event 11 is its one turn. Beside an error it can have started a server.
+	StartCandidate func(context.Context, Program) error
+	// MigrateCandidate carries out the one migration with the target's server
+	// program, up to the durable event 12.
+	MigrateCandidate func(context.Context, update.Pair, Program) error
 }

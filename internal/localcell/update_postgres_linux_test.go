@@ -842,6 +842,18 @@ func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan f
 
 func newUpdatePGNativeFixtureWithCopy(t *testing.T, roles []updatePGRole, plan func(*updatePlan), witnessed bool) updatePGNativeFixture {
 	t.Helper()
+	f := newUpdatePGNativeStoppedFixture(t, roles, plan, witnessed, 11)
+	var err error
+	f.process, f.inc, err = f.store.startUpdatePostgres(f.ctx, f.start)
+	f.register(f.process)
+	updateHoldCheck(t, err)
+	return f
+}
+
+// newUpdatePGNativeStoppedFixture has the first lines of the operation and
+// everything that the private start takes, but it starts no server.
+func newUpdatePGNativeStoppedFixture(t *testing.T, roles []updatePGRole, plan func(*updatePlan), witnessed bool, lines int) updatePGNativeFixture {
+	t.Helper()
 	bin := updateColdNativeBin(t, os.Getenv("WITSELF_LOCALCELL_PGBIN"), "initdb", "postgres", "pg_controldata")
 	if os.Geteuid() == 0 {
 		t.Skip("the native PostgreSQL lifecycle requires an ordinary user")
@@ -1034,16 +1046,13 @@ func newUpdatePGNativeFixtureWithCopy(t *testing.T, roles []updatePGRole, plan f
 		ctx: ctx, store: store, holds: holds, progress: progress, plan: prep.plan, start: start,
 		copyDir: copyDir, profileDir: profileDir, socketDir: socketDir, prove: prove, register: register, poison: poison,
 	}
-	for number := 1; number <= 11; number++ {
+	for number := 1; number <= lines; number++ {
 		kind, body := progressTestBody(uint64(number))
 		if number == 10 && witnessed {
 			kind, body = updateTicketProgressBody(10, witnessDigest)
 		}
 		f.appendProgress(t, number, kind, body)
 	}
-	f.process, f.inc, err = store.startUpdatePostgres(ctx, start)
-	register(f.process)
-	updateHoldCheck(t, err)
 	return f
 }
 

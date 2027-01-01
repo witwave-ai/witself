@@ -736,7 +736,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"MigrationFirstAttemptDeparted": {migration, migrateAttempt},
 
 		"ProgressEvidence":       {progressEvidence, progress},
-		"ProgressEvidenceKind":   {progressEvidence, progress, migrateAttempt, "internal/localcell/update_copy_port_linux.go", "internal/localcell/update_quiesce_linux.go"},
+		"ProgressEvidenceKind":   {progressEvidence, progress, migrateAttempt, "internal/localcell/update_copy_port_linux.go", "internal/localcell/update_quiesce_linux.go", "internal/localcell/update_candidate_linux.go"},
 		"DecodeProgressEvidence": {progressEvidence, progress},
 		"MigratedProgress":       {progressEvidence, migrateAttempt},
 		"ProgramsProgress":       {progressEvidence, health},
