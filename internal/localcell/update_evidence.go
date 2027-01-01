@@ -56,8 +56,11 @@ func (c *Cell) readUpdateEvidenceScope(ctx context.Context) (updateStoreScope, e
 }
 
 func (c *Cell) readUpdateEvidence(ctx context.Context, hold, preparedHold *UpdateHold, reader updateEvidenceReader) updateEvidence {
-	if hold == nil || hold.RevalidatePair(ctx, c.cfg.Root) != nil {
+	if hold == nil || hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
 		return updateEvidence{reason: updateEvidenceHoldLost}
+	}
+	if ctx.Err() != nil {
+		return updateEvidence{reason: updateEvidenceChanged}
 	}
 	return c.collectUpdateEvidence(ctx, hold, preparedHold, reader, func(log updateLog, subject updateTxnSubject) (updateProgressObservation, updateLog, error) {
 		return c.settleUpdateProgress(ctx, hold, log, subject, nil)
@@ -92,7 +95,7 @@ func (c *Cell) collectUpdateEvidence(ctx context.Context, hold, preparedHold *Up
 		if hold != nil && log.updateComplete {
 			_, log, err = progress(log, updateTxnSubject{})
 			if err != nil {
-				if hold.RevalidatePair(ctx, c.cfg.Root) != nil {
+				if hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
 					return updateEvidence{reason: updateEvidenceHoldLost}
 				}
 				return updateEvidence{reason: updateEvidenceChanged}
@@ -128,6 +131,9 @@ func (c *Cell) collectUpdateEvidence(ctx context.Context, hold, preparedHold *Up
 		if failure == updateTxnMissingExclusion {
 			return updateEvidence{reason: updateEvidenceHoldLost}
 		}
+		if ctx.Err() != nil {
+			return updateEvidence{reason: updateEvidenceChanged}
+		}
 	}
 	evaluator, evalErr := currentUpdateEvaluator()
 	if failure != 0 || err != nil || evalErr != nil || owner.Evidence() != prep.Owner.Evidence() {
@@ -135,13 +141,13 @@ func (c *Cell) collectUpdateEvidence(ctx context.Context, hold, preparedHold *Up
 	}
 	subject := updateTxnSubject{plan.IntentID, updateTxnKey{scope.InstallationID, prep.OperationID, prep.Initial.Counter}, prep.updateTxnOwner()}
 	seen, log, err := progress(log, subject)
-	if hold != nil && hold.RevalidatePair(ctx, c.cfg.Root) != nil {
+	if hold != nil && hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
 		return updateEvidence{reason: updateEvidenceHoldLost}
 	}
-	if err == errUpdateProgress {
+	if err == errUpdateProgress && ctx.Err() == nil {
 		return updateEvidence{reason: updateEvidenceProgress}
 	}
-	if err != nil {
+	if err != nil || ctx.Err() != nil {
 		return updateEvidence{reason: updateEvidenceChanged}
 	}
 	if hold != nil {
@@ -163,8 +169,11 @@ func (c *Cell) joinUpdateEvidence(ctx context.Context, store updateStore, prepar
 	required := seen.progress.head.revision == updateTxnEventLimit
 	current, err := store.currentUpdateReference(ctx, plan.updateReferenceSource(), &prep, required)
 	if err != nil {
-		if hold != nil && hold.RevalidatePair(ctx, c.cfg.Root) != nil {
+		if hold != nil && hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
 			return updateEvidence{reason: updateEvidenceHoldLost}
+		}
+		if ctx.Err() != nil {
+			return updateEvidence{reason: updateEvidenceChanged}
 		}
 		switch err {
 		case errUpdateReferenceImage:
@@ -179,13 +188,16 @@ func (c *Cell) joinUpdateEvidence(ctx context.Context, store updateStore, prepar
 		return updateEvidence{reason: updateEvidenceSelection}
 	}
 	selection := reader.selection(ctx, prep.Initial.Counter, prepared, seen)
-	if hold != nil && hold.RevalidatePair(ctx, c.cfg.Root) != nil {
+	if hold != nil && hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
 		return updateEvidence{reason: updateEvidenceHoldLost}
 	}
 	if last, err := c.readUpdateLog(ctx); err != nil || !c.sameUpdateEvidenceLog(log, last) {
 		return updateEvidence{reason: updateEvidenceChanged}
 	}
 	revision, confirmed := reader.revision(ctx)
+	if hold != nil && hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
+		return updateEvidence{reason: updateEvidenceHoldLost}
+	}
 	if selection != (update.HandoffSelection{}) && (!confirmed || selection.Revision != revision) {
 		return updateEvidence{reason: updateEvidenceChanged}
 	}
@@ -219,8 +231,8 @@ func (c *Cell) joinUpdateEvidence(ctx context.Context, store updateStore, prepar
 		_, settlement, _ := updateTxnRebuildPrevious(model.expected.handoff, admitted.journal)
 		observer = updateTxnContinuous{previous: admitted.bridge.previous, settlement: settlement}
 	}
-	if hold != nil && hold.RevalidatePair(ctx, c.cfg.Root) != nil {
-		return updateEvidence{reason: updateEvidenceHoldLost}
+	if ctx.Err() != nil {
+		return updateEvidence{reason: updateEvidenceChanged}
 	}
 	if successor && update.BindingCommitment(current.binding) != selection.Current.Target.Binding {
 		return updateEvidence{reason: updateEvidenceReferenceImage}
@@ -246,22 +258,28 @@ func (c *Cell) readUpdateIdleEvidence(ctx context.Context, hold *UpdateHold, log
 	}
 	expected, err := c.readUpdateEvidenceScope(ctx)
 	store, ownerErr := newUpdateStore(ctx, c, hold)
-	if hold.RevalidatePair(ctx, c.cfg.Root) != nil {
+	if hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
 		return updateEvidence{reason: updateEvidenceHoldLost}
+	}
+	if ctx.Err() != nil {
+		return updateEvidence{reason: updateEvidenceChanged}
 	}
 	if err != nil || ownerErr != nil || expected != store.scope {
 		return updateEvidence{reason: updateEvidenceStableOwner}
 	}
 	view, err := store.readUpdateReapInventory(ctx)
-	if hold.RevalidatePair(ctx, c.cfg.Root) != nil {
+	if hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
 		return updateEvidence{reason: updateEvidenceHoldLost}
+	}
+	if ctx.Err() != nil {
+		return updateEvidence{reason: updateEvidenceChanged}
 	}
 	if err != nil {
 		return updateEvidence{reason: updateEvidencePreparation}
 	}
 	last, err := c.readUpdateLog(ctx)
 	fence, fenceErr := c.readMaintenanceFence(ctx)
-	if err != nil || fenceErr != nil || fence != nil || !c.sameUpdateEvidenceLog(log, view.log) || !c.sameUpdateEvidenceLog(log, last) {
+	if ctx.Err() != nil || err != nil || fenceErr != nil || fence != nil || !c.sameUpdateEvidenceLog(log, view.log) || !c.sameUpdateEvidenceLog(log, last) {
 		return updateEvidence{reason: updateEvidenceChanged}
 	}
 	for _, folder := range view.folders {

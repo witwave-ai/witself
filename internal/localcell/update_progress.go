@@ -301,6 +301,10 @@ func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log u
 			return updateProgressObservation{}, updateLog{}, errUpdateProgress
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return updateProgressObservation{}, updateLog{}, err
+	}
+	ctx = updateOperation(ctx)
 	log, err := c.settleUpdateLog(ctx, hold, log, suffix, store)
 	if err != nil {
 		return updateProgressObservation{}, updateLog{}, err
@@ -310,11 +314,11 @@ func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log u
 		prefix.pending = &Interruption{Operation: "update"}
 	}
 	seen, err := c.observeUpdateProgressPrefix(ctx, prefix, subject, terminal)
+	if store != nil && !store.checkUpdateStore(ctx) || store == nil && hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
+		return updateProgressObservation{}, updateLog{}, errUpdatePartialState
+	}
 	if err != nil {
 		return updateProgressObservation{}, updateLog{}, err
-	}
-	if store != nil && !store.checkUpdateStore(ctx) || store == nil && hold.RevalidatePair(ctx, c.cfg.Root) != nil {
-		return updateProgressObservation{}, updateLog{}, errUpdatePartialState
 	}
 	seen.progress.tail = updateTxnCleanTail
 	return seen, log, nil
@@ -400,6 +404,10 @@ func (s updateStore) appendUpdateProgress(ctx context.Context, event updateTxnEv
 		return errUpdateProgress
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx = updateOperation(ctx)
 	// An inconclusive publication can be settled only by an independent hold.
 	defer func() { s.hold.failUpdatePublication(err) }()
 	log, err = s.cell.settleUpdateLog(ctx, s.hold, log, seen.suffix, &s)

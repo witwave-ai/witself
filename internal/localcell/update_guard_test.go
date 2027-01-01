@@ -184,7 +184,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			"update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go",
-			"update_recovery_source_linux.go", updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
+			"update_recovery_source_linux.go", "update_context_linux.go", updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
 			return false
@@ -232,11 +232,12 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 				helpers[declaration.Name.Name] = true
 				helperEntry := key.receiver == "" && key.name == updateHelperEntryName &&
 					(key.file == updateHelperEntryLinuxFile || key.file == updateHelperEntryOtherFile)
+				contextEntry := key == (updateDeclarationKey{"update_context_linux.go", "", "WithUpdateOperation"})
 				commandEntry := false
 				if key == (updateDeclarationKey{"update_port_linux.go", "Cell", updateCommandEntryName}) {
 					_, commandEntry = declaration.Recv.List[0].Type.(*ast.StarExpr)
 				}
-				if declaration.Name.IsExported() && !helperEntry && !commandEntry {
+				if declaration.Name.IsExported() && !helperEntry && !commandEntry && !contextEntry {
 					violations = append(violations, name+": update helper became public")
 				}
 				if declaration.Name.Name == "init" {
@@ -1045,6 +1046,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 		{"shipped_stage_claim_classifier", `var result = update.ClassifyStageClaim`, "", true},
 		{"shipped_stage_claim_consumer", `var result = updateStore.consumeUpdateStageClaim`, `func (s updateStore) consumeUpdateStageClaim() {}`, true},
 		{"shipped_stage_ticket_settlement", `var result = updateStore.settleUpdateStageTicket`, `func (s updateStore) settleUpdateStageTicket() {}`, true},
+		{"shipped_update_operation_setter", `var result = WithUpdateOperation`, "", true},
 		{"shipped_update_history_listing", `var result = readUpdateHistoryNames`, `func readUpdateHistoryNames() {}`, true},
 		{"shipped_stage_ticket_place", `var result = update.StageTicket.SweepPlace`, "", true},
 		{"shipped_probe_supplier_import", `import candidate "` + updateProbeImport + `"; var result = candidate.Dial`, "", true},
@@ -1092,6 +1094,7 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 			sources := map[string]string{
 				"update_fence.go":          foundation + tc.extraFoundation,
 				"update_cold_linux.go":     "package localcell\nfunc (updateColdSource) admitUpdateSource() {}\n",
+				"update_context_linux.go":  "package localcell\nfunc WithUpdateOperation() {}\n",
 				"update_log.go":            "package localcell\nfunc (c *Cell) readUpdateLog() {}\n",
 				"update_exit_linux.go":     "package localcell\nfunc (s updateStore) proveUpdateExit() {}\nfunc (s updateStore) proveUpdateRestrictedExit() {}\n",
 				"update_process_linux.go":  "package localcell\nfunc launchUpdateProcess() {}\nfunc (updateLaunchedProcess) verifyUpdateProofPeer() {}\nfunc (updateLaunchedProcess) sendUpdateProofGrant() {}\ntype updateProcessLog struct{}\nfunc (*updateProcessLog) Write(p []byte) (int, error) { return len(p), nil }\n",
@@ -1455,7 +1458,7 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go"} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_context_linux.go"} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{

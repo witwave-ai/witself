@@ -237,6 +237,7 @@ func (s updateStore) writeUpdateStageClaim(ctx context.Context, c update.StageCl
 	if !s.settleUpdateStageOpener(ctx, c.Operation) {
 		return errUpdateStageClaim
 	}
+	ctx = updateOperation(ctx)
 	defer func() { s.hold.failUpdatePublication(err) }()
 	if !s.ensureUpdateStageDir(ctx, filepath.Dir(path)) {
 		return errUpdateStageClaim
@@ -247,10 +248,10 @@ func (s updateStore) writeUpdateStageClaim(ctx context.Context, c update.StageCl
 
 func (s updateStore) settleUpdateStageOpener(ctx context.Context, operation string) bool {
 	log, err := s.cell.readUpdateLog(ctx)
-	if err != nil || log.updateID != operation || log.pending == nil || log.competing || log.tornTail {
+	if err != nil || log.updateID != operation || log.pending == nil || log.competing || log.tornTail || ctx.Err() != nil {
 		return false
 	}
-	_, err = s.cell.settleUpdateLog(ctx, s.hold, log, updateLogSuffix{}, &s)
+	_, err = s.cell.settleUpdateLog(updateOperation(ctx), s.hold, log, updateLogSuffix{}, &s)
 	return err == nil
 }
 
@@ -272,6 +273,7 @@ func (s updateStore) writeUpdateStageTicket(ctx context.Context, t update.StageT
 	if !s.settleUpdateStageOpener(ctx, t.Operation) {
 		return errUpdateStageClaim
 	}
+	ctx = updateOperation(ctx)
 	dir := s.cell.path("journal", "updates", "tickets")
 	defer func() { s.hold.failUpdatePublication(err) }()
 	for _, claim := range t.Claims {
@@ -295,6 +297,10 @@ func (s updateStore) settleUpdateStageTicket(ctx context.Context, object string)
 	}
 	m = members[object]
 	if m.Ticket != nil {
+		if err := ctx.Err(); err != nil {
+			return update.StageMember{}, err
+		}
+		ctx = updateOperation(ctx)
 		defer func() { s.hold.failUpdatePublication(err) }()
 		name := "ticket-" + m.Ticket.ID
 		if m.Retiring {
@@ -374,9 +380,10 @@ func (s updateStore) consumeUpdateStageClaim(ctx context.Context, c update.Stage
 	members, ok := s.updateStageWriteView(ctx)
 	m := members[c.Object()]
 	_, step := update.ClassifyStageClaim(m, o, false)
-	if !ok || !c.Valid() || c.Installation != s.scope.InstallationID || m.Ticket != nil {
+	if !ok || !c.Valid() || c.Installation != s.scope.InstallationID || m.Ticket != nil || ctx.Err() != nil {
 		return errUpdateStageClaim
 	}
+	ctx = updateOperation(ctx)
 	path := s.updateStageClaimPath(c)
 	// A prior unlink can be visible before its parent was synced.
 	if len(m.Claims) == 0 && o.StageAbsence(c.Object(), "") && !o.Needed && !o.Retained {
@@ -411,6 +418,7 @@ func (s updateStore) advanceUpdateStageTicket(ctx context.Context, id string, o 
 		return errUpdateStageClaim
 	}
 	if m.Ticket != nil {
+		ctx = updateOperation(ctx)
 		_, step := update.ClassifyStageClaim(m, o, false)
 		if step != update.StageConsume && step != update.StageRetire {
 			return errUpdateStageClaim
@@ -418,8 +426,11 @@ func (s updateStore) advanceUpdateStageTicket(ctx context.Context, id string, o 
 		defer func() { s.hold.failUpdatePublication(err) }()
 		return s.advanceUpdateStageRecords(ctx, m, step)
 	}
-	if len(m.Claims) == 0 &&
-		s.checkUpdateStore(ctx) && syncUpdateJournalDirectory(s.cell.path("journal", "updates", "tickets")) == nil {
+	if len(m.Claims) != 0 || !s.checkUpdateStore(ctx) || ctx.Err() != nil {
+		return errUpdateStageClaim
+	}
+	ctx = updateOperation(ctx)
+	if s.checkUpdateStore(ctx) && syncUpdateJournalDirectory(s.cell.path("journal", "updates", "tickets")) == nil {
 		return nil
 	}
 	return errUpdateStageClaim

@@ -50,6 +50,10 @@ var packageReferencesRows = []struct {
 	edits [][4]string
 	keys  []string
 }{
+	{"update_operation_setter_value", [][4]string{{"process_linux.go", "append", "", "\nvar updateContextProbe = WithUpdateOperation\n"}},
+		[]string{"ref:process_linux.go:updateContextProbe:WithUpdateOperation"}},
+	{"update_operation_setter_call", [][4]string{{"process_linux.go", "append", "", "\nfunc updateContextProbe() { _ = WithUpdateOperation(nil, nil) }\n"}},
+		[]string{"ref:process_linux.go:updateContextProbe:WithUpdateOperation"}},
 	{"command_entry_method_expression", [][4]string{{"process_linux.go", "append", "", "\nvar commandProbe = (*Cell).WithCommandUpdate\n"}},
 		[]string{"ref:process_linux.go:commandProbe:(*Cell).WithCommandUpdate"}},
 	{"command_scope_escape", [][4]string{{"process_linux.go", "append", "", "\nvar commandScopeProbe = (*updateCommandScope).withCommandRead\n"}},
@@ -837,6 +841,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = true
 					case updateCommandEntryName:
 						referenced = path != updateCommandFile || owner != "(*Cell).WithCommandUpdate" || !isFunction || id != function.Name
+					case "WithUpdateOperation":
+						referenced = path != "internal/localcell/update_context_linux.go" || !isFunction || function.Recv != nil || id != function.Name
 					case "OrdinaryWriterAdvice":
 						referenced = (path != startGuard || !isFunction || id != function.Name) && (path != repairEntry || owner != "republishRepairEntry")
 					case "PublishActivationIntent", "PublishActivationCommit":

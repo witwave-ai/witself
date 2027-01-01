@@ -123,7 +123,7 @@ func (s updateStore) advanceUpdateTerminal(ctx context.Context, prep updatePrepa
 	fence, fenceErr := readUpdateStoreBytes(ctx, fencePath)
 	absent := errors.Is(fenceErr, os.ErrNotExist)
 	expected := updateMaintenanceBytes(prep.Fence)
-	if !absent && (fenceErr != nil || !bytes.Equal(fence, expected)) ||
+	if ctx.Err() != nil || !absent && (fenceErr != nil || !bytes.Equal(fence, expected)) ||
 		closed && (!absent || raw == nil || log.closureID != closing.operationID || log.closureLine != closing.line) {
 		return 0, errUpdatePartialState
 	}
@@ -134,6 +134,7 @@ func (s updateStore) advanceUpdateTerminal(ctx context.Context, prep updatePrepa
 		suffix = closing
 	}
 
+	ctx = updateOperation(ctx)
 	defer func() {
 		if err != nil {
 			step = 0

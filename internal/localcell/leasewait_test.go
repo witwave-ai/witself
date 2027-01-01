@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -388,17 +389,17 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_claim.go:(updateStore).removeUpdateStageRecord":       "checkUpdateStore readUpdateStoreBytes",
 	"update_claim.go:(updateStore).consumeUpdateStageClaim":       "checkUpdateStore checkUpdateStore removeUpdateStageRecord updateStageWriteView",
 	"update_claim.go:(updateStore).sweepUpdateStageTemporary":     "readUpdateStoreBytes removeUpdateStageRecord updateStageWriteView",
-	"update_claim.go:(updateStore).advanceUpdateStageTicket":      "advanceUpdateStageRecords checkUpdateStore settleUpdateStageTicket",
+	"update_claim.go:(updateStore).advanceUpdateStageTicket":      "advanceUpdateStageRecords checkUpdateStore checkUpdateStore settleUpdateStageTicket",
 	"update_claim.go:(updateStore).advanceUpdateStageRecords":     "checkUpdateStore ensureUpdateStoreRecord ensureUpdateStoreRecord removeUpdateStageRecord removeUpdateStageRecord settleUpdateStoreRecord settleUpdateStoreRecord",
 	"update_reference.go:(updateStore).currentUpdateReference":    "checkReadUpdateStore checkReadUpdateStore checkReadUpdateStore readUpdateLog readUpdateReapInventory readUpdateReference readUpdateStoreBytes",
 	"update_reference.go:(updateStore).readUpdateReference":       "readUpdateStoreBytes",
 	"update_reap.go:(updateStore).readUpdateReapFolder":           "readUpdateStoreFile readUpdateStoreFileLimited",
 	"update_reap.go:(updateStore).readUpdateReapInventory":        "checkReadUpdateStore checkReadUpdateStore readUpdateHistoryNames readUpdateLog readUpdateReapFolder readUpdateReference readUpdateStageMembers readUpdateStoreFile",
-	"update_reap.go:(updateStore).reapUpdatePreparations":         "canInitializeUpdateCounter checkUpdateStore readUpdateReapInventory readUpdateReapInventory removeUpdateCounterPending removeUpdateReapMember removeUpdateReapMember settleUpdateLog syncUpdateReapDirectory syncUpdateReapDirectory syncUpdateReapDirectory syncUpdateReapDirectory",
+	"update_reap.go:(updateStore).reapUpdatePreparations":         "canInitializeUpdateCounter checkUpdateStore readUpdateReapInventory readUpdateReapInventory removeUpdateCounterPending removeUpdateReapMember removeUpdateReapMember settleUpdateLog syncUpdateReapDirectory syncUpdateReapDirectory",
 	"update_owner.go:(*Cell).matchesUpdatePreparation":            "readUpdatePreparationSet",
 	"update_reap.go:(updateStore).removeUpdateCounterPending":     "checkUpdateStore readUpdateReapInventory syncUpdateReapDirectory",
 	"update_reap.go:(updateStore).syncUpdateReapDirectory":        "checkUpdateStore",
-	"update_reap.go:(updateStore).removeUpdateReapMember":         "checkUpdateStore readUpdateReapInventory",
+	"update_reap.go:(updateStore).removeUpdateReapMember":         "checkUpdateStore readUpdateReapInventory syncUpdateReapDirectory",
 	"update_permit.go:observeUpdatePermit":                        "readUpdateStoreBytes",
 	"update_permit.go:readUpdatePermit":                           "observeUpdatePermit",
 	"update_permit.go:readUpdatePermits":                          "observeUpdatePermit",
@@ -730,6 +731,9 @@ var leaseWaitDetachedTexts = map[string][]string{"files.go": {"type leaseWaitDet
 // its own context into each step's, once, by these texts and these helpers.
 var leaseWaitCarried = []string{"lifecycle.go:(*Cell).Start", "reinstall.go:(*Cell).reinstallLocked"}
 var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\t\tstepCtx = withBindOperation(stepCtx, ctx)\n", "reinstall.go": "defer cancel()\n\t\t\tstepCtx = withBindOperation(stepCtx, ctx)\n",
+	leaseWaitUpdateContextFile: "type updateOperationKey struct{}\n\n// WithUpdateOperation carries the update's operation context through a work or step context.\n" +
+		"func WithUpdateOperation(ctx, operation context.Context) context.Context {\n\treturn context.WithValue(ctx, updateOperationKey{}, operation)\n}\n\n" +
+		"func updateOperation(ctx context.Context) context.Context {\n\tif operation, ok := ctx.Value(updateOperationKey{}).(context.Context); ok {\n\t\treturn operation\n\t}\n\treturn ctx\n}\n",
 	"update_dispose_linux.go": "return use(&updateDisposalSession{ctx: ctx,",
 	"update_copy_linux.go":    "c := updateCopySession{ctx: ctx,",
 	"service_boot.go": "type bindOperationKey struct{}\n\n// Nothing nests: a step loop run inside another's step would carry its own\n" +
@@ -737,6 +741,417 @@ var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\
 		"func withBindOperation(step, operation context.Context) context.Context {\n\treturn context.WithValue(step, bindOperationKey{}, operation)\n}\n\n" +
 		"// bindOperation is the operation's context that ctx carries, else ctx itself.\nfunc bindOperation(ctx context.Context) context.Context {\n" +
 		"\tif operation, ok := ctx.Value(bindOperationKey{}).(context.Context); ok {\n\t\treturn operation\n\t}\n\treturn ctx\n}\n"}
+
+const leaseWaitUpdateContextFile = "update_context_linux.go"
+
+// List the immediate destination of every OPERATION read in source order.
+var leaseWaitUpdateContextReaders = map[string]string{
+	"update_claim.go:(updateStore).writeUpdateStageClaim":            "ctx = updateOperation(ctx)",
+	"update_claim.go:(updateStore).writeUpdateStageTicket":           "ctx = updateOperation(ctx)",
+	"update_claim.go:(updateStore).advanceUpdateStageTicket":         "ctx = updateOperation(ctx); ctx = updateOperation(ctx)",
+	"update_claim.go:(updateStore).consumeUpdateStageClaim":          "ctx = updateOperation(ctx)",
+	"update_claim.go:(updateStore).settleUpdateStageOpener":          "s.cell.settleUpdateLog(updateOperation(ctx))",
+	"update_claim.go:(updateStore).settleUpdateStageTicket":          "ctx = updateOperation(ctx)",
+	"update_cold_linux.go:(updateColdSource).checkUpdateColdHolds":   "operation := updateOperation(ctx)",
+	"update_copy_linux.go:(*updateCopySession).fill":                 "c.ctx = updateOperation(c.ctx)",
+	"update_copy_linux.go:(*updateCopySession).giveBack":             "c.ctx = updateOperation(ctx)",
+	"update_evidence.go:(*Cell).collectUpdateEvidence":               "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
+	"update_evidence.go:(*Cell).joinUpdateEvidence":                  "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
+	"update_evidence.go:(*Cell).readUpdateEvidence":                  "hold.RevalidatePair(updateOperation(ctx))",
+	"update_evidence.go:(*Cell).readUpdateIdleEvidence":              "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
+	"update_log.go:(*Cell).changeUpdateLog":                          "hold.RevalidatePair(updateOperation(ctx)); ctx = updateOperation(ctx)",
+	"update_log.go:(updateStore).publishUpdateMaintenance":           "ctx = updateOperation(ctx)",
+	"update_log.go:(updateStore).settleUpdateStoreRecord":            "ctx = updateOperation(ctx)",
+	"update_owner.go:(*Cell).readUpdateStableOwner":                  "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
+	"update_permit.go:(updateStore).beginUpdatePermit":               "ctx = updateOperation(ctx)",
+	"update_port_linux.go:(*Cell).WithCommandUpdate":                 "scope.checkCommandScope(updateOperation(ctx))",
+	"update_port_linux.go:(*updateCommandScope).checkCommandScope":   "updateOperation(parent); s.store.checkUpdateStore(updateOperation(ctx))",
+	"update_postgres_linux.go:(updateStore).prepareUpdatePGProfile":  "dirCtx = updateOperation(ctx)",
+	"update_process_linux.go:updateProcessHolds":                     "op := updateOperation(ctx)",
+	"update_progress.go:(*Cell).settleUpdateProgress":                "ctx = updateOperation(ctx); hold.RevalidatePair(updateOperation(ctx))",
+	"update_progress.go:(updateStore).appendUpdateProgress":          "ctx = updateOperation(ctx)",
+	"update_reap.go:(updateStore).removeUpdateCounterPending":        "ctx = updateOperation(ctx)",
+	"update_reap.go:(updateStore).removeUpdateReapMember":            "ctx = updateOperation(ctx)",
+	"update_reserve_linux.go:(updateStore).createUpdateReserve":      "recordCtx := updateOperation(ctx)",
+	"update_reserve_linux.go:(updateStore).shrinkUpdateReserve":      "r.syncReserveWorking(updateOperation(ctx))",
+	"update_reserve_linux.go:(updateStore).useUpdateReserve":         "ctx = updateOperation(ctx)",
+	"update_store.go:(*updateStore).publishUpdatePreparation":        "ctx = updateOperation(ctx)",
+	"update_store.go:(*updateStore).spendUpdateGeneration":           "operation := updateOperation(ctx)",
+	"update_store.go:(updateStore).checkReadUpdateStore":             "operation := updateOperation(ctx)",
+	"update_store.go:(updateStore).ensureUpdateStoreRecord":          "ctx = updateOperation(ctx)",
+	"update_store.go:(updateStore).observeUpdatePreparation":         "ctx = updateOperation(ctx)",
+	"update_store.go:(updateStore).useUpdateSQL":                     "ctx = updateOperation(ctx)",
+	"update_store.go:(updateStore).writeUpdateStoreRecord":           "ctx = updateOperation(ctx)",
+	"update_terminal.go:(updateStore).advanceUpdateTerminal":         "ctx = updateOperation(ctx)",
+	"update_witness_linux.go:(updateStore).publishUpdateCopyWitness": "c.ctx = updateOperation(c.ctx)",
+}
+
+// Pin each admission beside its first effect, and preserve the work context for
+// separate publications and productive steps.
+var leaseWaitUpdateContextPins = map[string][]string{
+	"update_claim.go:(updateStore).settleUpdateStageOpener": {
+		`log, err := s.cell.readUpdateLog(ctx)
+		if err != nil || log.updateID != operation || log.pending == nil || log.competing || log.tornTail || ctx.Err() != nil {
+			return false
+		}
+		_, err = s.cell.settleUpdateLog(updateOperation(ctx),`,
+	},
+	"update_claim.go:(updateStore).writeUpdateStageClaim": {
+		`if !s.settleUpdateStageOpener(ctx, c.Operation) { return errUpdateStageClaim }
+		ctx = updateOperation(ctx)
+		defer func() { s.hold.failUpdatePublication(err) }()`,
+	},
+	"update_claim.go:(updateStore).writeUpdateStageTicket": {
+		`if !s.settleUpdateStageOpener(ctx, t.Operation) { return errUpdateStageClaim }
+		ctx = updateOperation(ctx)
+		dir := s.cell.path("journal", "updates", "tickets")`,
+	},
+	"update_claim.go:(updateStore).settleUpdateStageTicket": {
+		`if err := ctx.Err(); err != nil { return update.StageMember{}, err }
+		ctx = updateOperation(ctx)
+		defer func() { s.hold.failUpdatePublication(err) }()
+		name := "ticket-" + m.Ticket.ID`,
+	},
+	"update_claim.go:(updateStore).consumeUpdateStageClaim": {
+		`m.Ticket != nil || ctx.Err() != nil {
+			return errUpdateStageClaim
+		}
+		ctx = updateOperation(ctx)
+		path := s.updateStageClaimPath(c)`,
+	},
+	"update_claim.go:(updateStore).advanceUpdateStageTicket": {
+		`m, err := s.settleUpdateStageTicket(ctx, o.Object)
+		if err != nil { return errUpdateStageClaim }
+		if m.Ticket != nil {
+			ctx = updateOperation(ctx)
+			_, step := update.ClassifyStageClaim(m, o, false)`,
+		`if len(m.Claims) != 0 || !s.checkUpdateStore(ctx) || ctx.Err() != nil {
+			return errUpdateStageClaim
+		}
+		ctx = updateOperation(ctx)
+		if s.checkUpdateStore(ctx) && syncUpdateJournalDirectory(`,
+	},
+	"update_cold_linux.go:(updateColdSource).checkUpdateColdHolds": {
+		`pairErr := s.hold.RevalidatePair(operation, s.cell.cfg.Root)
+		hostErr := s.hostSession.RevalidateHostSession(operation, s.cell.cfg.Root)`,
+	},
+	"update_copy_linux.go:(*updateCopySession).giveBack": {
+		`func() error {
+			c.ctx = updateOperation(ctx)
+			defer func() { c.ctx = ctx }()
+			if err := c.checkCopyHolds(); err != nil { return err }
+			return c.checkCopyTarget(parent, file)
+		}`,
+	},
+	"update_copy_linux.go:(*updateCopySession).fill": {
+		`data, _ := json.Marshal(c.inventory)
+		if err := c.ctx.Err(); err != nil { return err }
+		c.ctx = updateOperation(c.ctx)
+		defer func() {`,
+	},
+	"update_log.go:(updateStore).settleUpdateStoreRecord": {
+		`if !s.checkUpdateStore(ctx) || ctx.Err() != nil { return errUpdatePartialState }
+		ctx = updateOperation(ctx)
+		if syncUpdateJournalDirectory(filepath.Dir(path)) == nil {
+			if got, err := readUpdateStoreBytes(ctx, path);`,
+	},
+	"update_log.go:(updateStore).publishUpdateMaintenance": {
+		`s.checkUpdateMaintenancePreparation(ctx, prep) != nil || ctx.Err() != nil {
+			return errUpdatePartialState
+		}
+		ctx = updateOperation(ctx)
+		settled, err := s.cell.settleUpdateLog(ctx,`,
+	},
+	"update_log.go:(*Cell).changeUpdateLog": {
+		`if (appendLine != "" || current.tornTail) && !check() || ctx.Err() != nil { return updateLog{}, errUpdatePartialState }
+		ctx = updateOperation(ctx)
+		defer func() { hold.failUpdatePublication(err) }()
+		if appendLine != "" {`,
+		`after, err := c.observeUpdateLog(ctx, f)`,
+	},
+	"update_permit.go:(updateStore).beginUpdatePermit": {
+		`!updateProcessHolds(ctx, s) || ctx.Err() != nil { return errUpdateStoreRecord }
+		ctx = updateOperation(ctx)
+		if err := os.Mkdir(dir, 0o700);`,
+	},
+	"update_port_linux.go:(*Cell).WithCommandUpdate": {
+		`scope := &updateCommandScope{store: &s, ctx: ctx}
+		if err := scope.checkCommandScope(ctx); err != nil { return err }
+		defer func() {`,
+		`if reader != nil { <-reader }
+		if err := scope.checkCommandScope(updateOperation(ctx)); result == nil {`,
+	},
+	"update_port_linux.go:(*updateCommandScope).checkCommandScope": {
+		`if err := s.ctx.Err(); err != nil {
+			parent := &struct{ context.Context }{s.ctx}
+			if updateOperation(parent) == parent { return err }
+		}`,
+	},
+	"update_postgres_linux.go:(updateStore).runUpdatePostgres": {
+		`recovering := gone != nil
+		limit := s.cell.cfg.Timeout
+		if recovering { limit = updatePGRecoveryReadyLimit }
+		startCtx, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()`,
+	},
+	"update_postgres_linux.go:(updateStore).prepareUpdatePGProfile": {
+		`dirCtx := ctx
+		if !recovering {
+			if err := ctx.Err(); err != nil { return err }
+			dirCtx = updateOperation(ctx)
+			if err := os.Mkdir(name, 0o700);`,
+		`if !updateProcessHolds(dirCtx, s) { return errUpdateStoreScope }
+		if syncUpdateJournalDirectory(filepath.Dir(name))`,
+	},
+	"update_postgres_linux.go:(updateStore).waitUpdatePG": {
+		`if started != 0 {
+			connectCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+			id, sqlStart, err := connectUpdatePG(connectCtx, socket, config, process, filepath.Join(filepath.Dir(filepath.Dir(dir)), updatePGConfigDir), system, recovering)
+			cancel()
+			if err == nil {`,
+	},
+	"update_postgres_linux.go:dialUpdatePG": {
+		`dialer := net.Dialer{}
+		if err := ctx.Err(); err != nil { return nil, id, err }
+		conn, err := dialer.DialContext(ctx,`,
+	},
+	"update_postgres_linux.go:withUpdatePGSession": {
+		`if used.Swap(true) || ctx.Err() != nil { return nil, errUpdatePGLogin }
+		return conn, nil`,
+	},
+	"update_process_linux.go:updateProcessHolds": {
+		`return s.checkUpdateStore(op) && s.hold.RevalidatePair(op, s.cell.cfg.Root) == nil && ctx.Err() == nil`,
+	},
+	"update_process_linux.go:launchUpdateProcess": {
+		`cmd.SysProcAttr = &syscall.SysProcAttr{PidFD: &pidfd, Setpgid: true}`,
+		`binding, err := s.writeUpdatePermit(launchCtx, intent, updatePermitBinding{`,
+		`step("bound")
+		if !updateProcessHolds(launchCtx, s) { return p, errUpdateStoreScope }
+		step("rechecked")
+		if launchCtx.Err() != nil { return p, errUpdateProcessUnverified }
+		grant.Permission, err = s.writeUpdatePermit(launchCtx,`,
+		`step("permitted")
+		packet, _ = json.Marshal(grant)
+		if !updateProcessHolds(launchCtx, s) { return p, errUpdateStoreScope }
+		if n, err := permit.Write(packet);`,
+	},
+	"update_progress.go:(*Cell).settleUpdateProgress": {
+		`if err := ctx.Err(); err != nil { return updateProgressObservation{}, updateLog{}, err }
+		ctx = updateOperation(ctx)
+		log, err := c.settleUpdateLog(ctx,`,
+		`seen, err := c.observeUpdateProgressPrefix(ctx, prefix, subject, terminal)`,
+	},
+	"update_progress.go:(updateStore).appendUpdateProgress": {
+		`if err := ctx.Err(); err != nil { return err }
+		ctx = updateOperation(ctx)
+		defer func() { s.hold.failUpdatePublication(err) }()
+		log, err = s.cell.settleUpdateLog(ctx,`,
+		`final, err := s.cell.observeUpdateProgress(ctx, log, subject)`,
+	},
+	"update_reap.go:(updateStore).removeUpdateCounterPending": {
+		`!sameUpdateLogFile(view.pendingFile, named) || !s.checkUpdateStore(ctx) || ctx.Err() != nil { return false }
+		ctx = updateOperation(ctx)
+		if removeUpdateReap(path) != nil || !s.syncUpdateReapDirectory(ctx, parent, view.parent)`,
+	},
+	"update_reap.go:(updateStore).removeUpdateReapMember": {
+		`if !s.checkUpdateStore(ctx) || ctx.Err() != nil { return false }
+		ctx = updateOperation(ctx)
+		dir, info := filepath.Dir(path), want.dir`,
+		`removeUpdateReap(path) != nil || !s.syncUpdateReapDirectory(ctx, dir, info)`,
+	},
+	"update_reserve_linux.go:(updateStore).useUpdateReserve": {
+		`if settle {
+			if err := ctx.Err(); err != nil { return err }
+			ctx = updateOperation(ctx)
+			r.reserveEffect(ctx, "observe-sync", parent.Sync)`,
+	},
+	"update_reserve_linux.go:(updateStore).createUpdateReserve": {
+		`if err := ctx.Err(); err != nil { return err }
+		recordCtx := updateOperation(ctx)
+		effect := func(stage string, fn func() error) { r.reserveEffect(recordCtx, stage, fn) }`,
+		`got, err := readUpdateStoreBytes(recordCtx, filepath.Join(r.path, updateReserveRecordName))`,
+		`for i, name := range updateReserveNames() {
+			if r.err != nil { return r.err }
+			if err := ctx.Err(); err != nil { return err }
+			r.allocateReserveFile(`,
+	},
+	"update_reserve_linux.go:(updateStore).shrinkUpdateReserve": {
+		`if err := ctx.Err(); err != nil { return err }
+		return r.syncReserveWorking(updateOperation(ctx), size, want)`,
+	},
+	"update_store.go:(updateStore).checkReadUpdateStore": {
+		`s.installation.RevalidateInstallation(operation, s.scope.Root)`,
+		`current, err := newUpdateStore(operation, s.cell, s.hold)`,
+		`s.cold.checkUpdateColdHolds(operation)`,
+	},
+	"update_store.go:(*updateStore).spendUpdateGeneration": {
+		`if err := ctx.Err(); err != nil { return 0, err }
+		operation := updateOperation(ctx)
+		if !s.checkUpdateStore(operation) || privateDir(dir, true)`,
+		`s.writeUpdateStoreRecord(operation, path, nil, prior)`,
+		`s.writeUpdateStoreRecord(ctx, path, prior, next)`,
+	},
+	"update_store.go:(updateStore).writeUpdateStoreRecord": {
+		`if len(next) > updateStoreMaxBytes || check() != nil || checkPrior() != nil || ctx.Err() != nil { return errUpdateStoreRecord }
+		ctx = updateOperation(ctx)
+		if writeAtomicRecord(path, next, checkPrior, check, policy) != nil { return errUpdateStoreRecord }
+		if got, err := readUpdateStoreBytes(ctx, path);`,
+	},
+	"update_store.go:(updateStore).ensureUpdateStoreRecord": {
+		`!s.checkUpdateStore(ctx) || ctx.Err() != nil { return errUpdateStoreRecord }
+		ctx = updateOperation(ctx)
+		defer func() { s.hold.failUpdatePublication(err) }()
+		if syncUpdateJournalDirectory(dir)`,
+	},
+	"update_store.go:(updateStore).useUpdateSQL": {
+		`!s.checkUpdateSQLRecord(ctx, dir, prep, e) || !check() || ctx.Err() != nil { return errUpdateStoreRecord }
+		ctx = updateOperation(ctx)
+		if errors.Is(readErr, os.ErrNotExist) {
+			if final {
+				if _, err := s.readUpdateSQL(ctx,`,
+	},
+	"update_store.go:(updateStore).observeUpdatePreparation": {
+		`if !sameUpdateReapDir(dir, info) || !s.checkUpdateStore(ctx) || ctx.Err() != nil {
+			return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
+		}
+		ctx = updateOperation(ctx)
+		if syncUpdateJournalDirectory(dir)`,
+		`prep, _, err := s.readUpdatePreparationSet(ctx, dir)`,
+	},
+	"update_store.go:(*updateStore).publishUpdatePreparation": {
+		`if !sameUpdateReapDir(parent, parentInfo) || !s.checkUpdateStore(ctx) || ctx.Err() != nil {
+			return errUpdateStoreRecord
+		}
+		ctx = updateOperation(ctx)
+		if os.Mkdir(dir, 0o700)`,
+		`stored, _, err := s.readUpdatePreparationSet(ctx, dir)`,
+	},
+	"update_terminal.go:(updateStore).advanceUpdateTerminal": {
+		`if ctx.Err() != nil || !absent && (fenceErr != nil || !bytes.Equal(fence, expected)) ||`,
+		`suffix = closing
+		}
+		ctx = updateOperation(ctx)
+		defer func() {`,
+	},
+	"update_witness_linux.go:(updateStore).publishUpdateCopyWitness": {
+		`if err := c.ctx.Err(); err != nil { return err }
+		c.ctx = updateOperation(c.ctx)
+		defer func() { c.store.hold.failUpdatePublication(err) }()
+		if err := c.writeUpdateCopyWitness(canonical);`,
+	},
+}
+
+func leaseWaitUpdateContextReads(fn *ast.FuncDecl) string {
+	var seen []string
+	ast.PreorderStack(fn.Body, nil, func(node ast.Node, stack []ast.Node) bool {
+		id, ok := node.(*ast.Ident)
+		if !ok || id.Name != "updateOperation" {
+			return true
+		}
+		call, _ := stack[len(stack)-1].(*ast.CallExpr)
+		if call == nil || id != call.Fun || len(call.Args) != 1 {
+			seen = append(seen, "updateOperation value")
+			return true
+		}
+		argument := call.Args[0]
+		own := leaseWaitOwnContext(fn, argument) || leaseWaitUpdateFieldContext(fn, stack, argument)
+		if id, ok := argument.(*ast.Ident); fn.Name.Name == "giveBack" && ok && id.Obj != nil {
+			if assign, ok := id.Obj.Decl.(*ast.AssignStmt); ok && len(assign.Rhs) == 1 {
+				own = leaseWaitUpdateFieldContext(fn, stack, assign.Rhs[0])
+			}
+		}
+		if id, ok := argument.(*ast.Ident); fn.Name.Name == "checkCommandScope" && ok && id.Obj != nil {
+			if assign, ok := id.Obj.Decl.(*ast.AssignStmt); ok {
+				own = own || leaseWaitPrint(token.NewFileSet(), assign) == "parent := &struct{ context.Context }{s.ctx}"
+			}
+		}
+		if !own {
+			seen = append(seen, "foreign context")
+			return true
+		}
+		text := types.ExprString(call)
+		switch outer := stack[len(stack)-2].(type) {
+		case *ast.CallExpr:
+			if len(outer.Args) == 0 || outer.Args[0] != call {
+				text = "unexpected argument: " + text
+			}
+			text = types.ExprString(outer.Fun) + "(" + text + ")"
+		case *ast.AssignStmt:
+			text = types.ExprString(outer.Lhs[0]) + " " + outer.Tok.String() + " " + text
+		case *ast.ReturnStmt:
+			text = "return " + text
+		case *ast.SelectorExpr:
+			text += "." + outer.Sel.Name
+		}
+		seen = append(seen, text)
+		return true
+	})
+	return strings.Join(seen, "; ")
+}
+
+func leaseWaitUpdateFieldContext(fn *ast.FuncDecl, stack []ast.Node, argument ast.Expr) bool {
+	field, _ := argument.(*ast.SelectorExpr)
+	if field == nil || field.Sel.Name != "ctx" {
+		return false
+	}
+	receiver, _ := field.X.(*ast.Ident)
+	if receiver == nil || receiver.Obj == nil {
+		return false
+	}
+	if fn.Recv != nil && len(fn.Recv.List[0].Names) == 1 && receiver.Obj == fn.Recv.List[0].Names[0].Obj {
+		return true
+	}
+	for _, parent := range stack {
+		if literal, ok := parent.(*ast.FuncLit); ok {
+			for _, parameter := range literal.Type.Params.List {
+				if types.ExprString(parameter.Type) == "*updateCopySession" && len(parameter.Names) == 1 && receiver.Obj == parameter.Names[0].Obj {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func leaseWaitCheckUpdateContext(fset *token.FileSet, name string, file *ast.File, failures map[string]bool) {
+	keyUses := 0
+	ast.Inspect(file, func(node ast.Node) bool {
+		if id, ok := node.(*ast.Ident); ok && id.Name == "updateOperationKey" {
+			keyUses++
+		}
+		return true
+	})
+	failures["lease_wait_update_key:"+name] = keyUses != map[bool]int{true: 3}[name == leaseWaitUpdateContextFile]
+	if name == "update_postgres_linux.go" {
+		pinned := slices.ContainsFunc(file.Decls, func(node ast.Decl) bool {
+			decl, ok := node.(*ast.GenDecl)
+			return ok && decl.Tok == token.CONST && slices.ContainsFunc(decl.Specs, func(spec ast.Spec) bool {
+				return leaseWaitPrint(fset, spec) == "updatePGRecoveryReadyLimit = 5 * time.Minute"
+			})
+		})
+		failures["lease_wait_update_recovery_limit"] = !pinned
+	}
+	for _, decl := range file.Decls {
+		referencesDeclarations(decl, func(owner string, node ast.Node) {
+			fn, ok := node.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				return
+			}
+			site := name + ":" + owner
+			want := leaseWaitUpdateContextReaders[site]
+			if reads := leaseWaitUpdateContextReads(fn); reads != "" || want != "" {
+				failures["lease_wait_update_context:"+site] = reads != want
+			}
+			if pins := leaseWaitUpdateContextPins[site]; len(pins) != 0 {
+				body := strings.Join(strings.Fields(leaseWaitPrint(fset, fn.Body)), " ")
+				for _, pin := range pins {
+					failures["lease_wait_update_context:"+site] = failures["lease_wait_update_context:"+site] ||
+						strings.Count(body, strings.Join(strings.Fields(pin), " ")) != 1
+				}
+			}
+		})
+	}
+}
 
 // The boot bindings and the two dark drill entries each read the carried
 // operation once with bindOperation of their own context.
@@ -907,7 +1322,7 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						own = leaseWaitBoundContext(info, holder, call, "ctx := h.ctx")
 					}
 					if use.site == "update_postgres_linux.go:(updateStore).runUpdatePostgres" {
-						own = own || leaseWaitBoundContext(info, holder, call, "startCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
+						own = own || leaseWaitBoundContext(info, holder, call, "startCtx, cancel := context.WithTimeout(ctx, limit)")
 					}
 					switch use.site + "/" + use.target {
 					case drillPublishFile + ":(*Cell).prepareDrillStartupWithSource/allocateDrillPort",
@@ -925,8 +1340,35 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						own = leaseWaitBoundContext(info, holder, call, "drainCtx, cancel := s.hooks.shutdownContext(ctx, serviceHostExitPhaseBudget(ctx, ServiceShutdownTimeout))")
 					case "update_hold_linux.go:(*Cell).HoldUpdateForStart/holdUpdate":
 						own = leaseWaitUpdateCallbackContext(info, self, holder, call, "retryServiceContention", 2)
-					case "update_process_linux.go:launchUpdateProcess/updateProcessHolds":
+					case "update_process_linux.go:launchUpdateProcess/updateProcessHolds",
+						"update_process_linux.go:launchUpdateProcess/writeUpdatePermit":
 						own = own || leaseWaitBoundContext(info, holder, call, "launchCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
+					case "update_postgres_linux.go:(updateStore).waitUpdatePG/connectUpdatePG":
+						own = leaseWaitUpdateBoundContext(info, holder, call, "connectCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
+					case "update_postgres_linux.go:(updateStore).prepareUpdatePGProfile/updateProcessHolds":
+						own = own || leaseWaitUpdateProfileContext(info, holder, call)
+					case "update_port_linux.go:(*Cell).WithCommandUpdate/checkCommandScope",
+						"update_port_linux.go:(*updateCommandScope).checkCommandScope/checkUpdateStore",
+						"update_reserve_linux.go:(updateStore).shrinkUpdateReserve/syncReserveWorking",
+						"update_claim.go:(updateStore).settleUpdateStageOpener/settleUpdateLog":
+						inner, _ := call.Args[0].(*ast.CallExpr)
+						if inner != nil {
+							helper, _ := referencesNamed(info, inner.Fun).(*types.Func)
+							own = helper != nil && helper.Pkg() == self && helper.Name() == "updateOperation" && leaseWaitOwnTyped(info, holder, inner.Args)
+						}
+					case "update_store.go:(updateStore).checkReadUpdateStore/RevalidateInstallation",
+						"update_store.go:(updateStore).checkReadUpdateStore/newUpdateStore",
+						"update_store.go:(updateStore).checkReadUpdateStore/checkUpdateColdHolds",
+						"update_cold_linux.go:(updateColdSource).checkUpdateColdHolds/RevalidateHostSession":
+						own = leaseWaitBoundContext(info, holder, call, "operation := updateOperation(ctx)")
+					case "update_process_linux.go:updateProcessHolds/checkUpdateStore":
+						own = leaseWaitBoundContext(info, holder, call, "op := updateOperation(ctx)")
+					case "update_store.go:(*updateStore).spendUpdateGeneration/checkUpdateStore",
+						"update_store.go:(*updateStore).spendUpdateGeneration/writeUpdateStoreRecord":
+						own = own || leaseWaitUpdateBoundContext(info, holder, call, "operation := updateOperation(ctx)")
+					case "update_reserve_linux.go:(updateStore).createUpdateReserve/readUpdateStoreBytes",
+						"update_reserve_linux.go:(updateStore).createUpdateReserve/reserveEffect":
+						own = leaseWaitUpdateBoundContext(info, holder, call, "recordCtx := updateOperation(ctx)")
 					case "update_owner.go:(*Cell).loadUpdateStableOwner/openUpdateOwnerRecord":
 						own = own || leaseWaitUpdateCallbackContext(info, self, holder, call, "readManifestBy", 3)
 					case "update_copy_linux.go:(*updateCopySession).checkCopyHolds/checkUpdateStore",
@@ -1114,6 +1556,37 @@ func leaseWaitBoundContext(info *types.Info, function *ast.FuncDecl, call *ast.C
 		return !overwritten
 	})
 	return bound && !overwritten
+}
+
+func leaseWaitUpdateBoundContext(info *types.Info, function *ast.FuncDecl, call *ast.CallExpr, definition string) bool {
+	for block := range ast.Preorder(function.Body) {
+		if body, ok := block.(*ast.BlockStmt); ok && body.Pos() < call.Pos() && call.End() < body.End() &&
+			leaseWaitBoundContext(info, &ast.FuncDecl{Body: body}, call, definition) {
+			return true
+		}
+	}
+	return false
+}
+
+func leaseWaitUpdateProfileContext(info *types.Info, function *ast.FuncDecl, call *ast.CallExpr) bool {
+	arg, _ := call.Args[0].(*ast.Ident)
+	if arg == nil || info.Uses[arg] == nil {
+		return false
+	}
+	uses, bound, admitted := 0, false, false
+	for node := range ast.Preorder(function.Body) {
+		switch node := node.(type) {
+		case *ast.AssignStmt:
+			id, _ := node.Lhs[0].(*ast.Ident)
+			bound = bound || info.Defs[id] == info.Uses[arg] && leaseWaitPrint(token.NewFileSet(), node) == "dirCtx := ctx"
+			admitted = admitted || info.Uses[id] == info.Uses[arg] && leaseWaitPrint(token.NewFileSet(), node) == "dirCtx = updateOperation(ctx)"
+		case *ast.Ident:
+			if info.Uses[node] == info.Uses[arg] {
+				uses++
+			}
+		}
+	}
+	return bound && admitted && uses == 2
 }
 
 // leaseWaitCarriedInto (LC-LEASE-2E7, n4; F1, m1): carry is the whole right side
@@ -1365,6 +1838,7 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 		if failures["parse:"+name] = err != nil; err != nil {
 			continue
 		}
+		leaseWaitCheckUpdateContext(fset, name, file, failures)
 		windows := strings.HasSuffix(name, "_windows.go") // or a build line only Windows meets
 		for _, group := range file.Comments {
 			for _, comment := range group.List {
@@ -1512,6 +1986,11 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 	}
 	for _, site := range slices.Concat(slices.Collect(maps.Keys(reassigned)), leaseWaitReleased[:3]) {
 		want := map[bool]int{true: 1}[slices.Contains(leaseWaitReleased[:3], site)]
+		for read := range strings.SplitSeq(leaseWaitUpdateContextReaders[site], "; ") {
+			if read == "ctx = updateOperation(ctx)" {
+				want++
+			}
+		}
 		if site == "service_control_exit.go:(*Cell).ExitServiceHost" || site == "lifecycle.go:(*Cell).Remove" {
 			want = 1 // the transaction or shutdown deadline derives from the caller
 		}
@@ -1721,6 +2200,179 @@ func TestLeaseWaitContractPair(t *testing.T) {
 	})
 }
 
+// Find the WORK question just before each local OPERATION admission.
+// Stop at a nested block so that its own preceding statement defines its boundary.
+func leaseWaitUpdateAdmissionQuestions(fn ast.Node) []*ast.CallExpr {
+	var questions []*ast.CallExpr
+	for node := range ast.Preorder(fn) {
+		block, ok := node.(*ast.BlockStmt)
+		if !ok {
+			continue
+		}
+		for index := 1; index < len(block.List); index++ {
+			prior, ok := block.List[index-1].(*ast.IfStmt)
+			if !ok {
+				continue
+			}
+			var admits bool
+			ast.Inspect(block.List[index], func(node ast.Node) bool {
+				if call, ok := node.(*ast.CallExpr); ok && types.ExprString(call.Fun) == "updateOperation" {
+					admits = true
+				}
+				_, nested := node.(*ast.BlockStmt)
+				return !nested
+			})
+			if admits {
+				ast.Inspect(prior, func(node ast.Node) bool {
+					if call, ok := node.(*ast.CallExpr); ok {
+						switch types.ExprString(call.Fun) {
+						case "ctx.Err", "c.ctx.Err":
+							questions = append(questions, call)
+						}
+					}
+					_, nested := node.(*ast.BlockStmt)
+					return !nested
+				})
+			}
+		}
+	}
+	return questions
+}
+
+// Exercise the source checks on a fresh in-memory copy of each edited file.
+// Every transformation preserves Go syntax and the types of the changed expressions.
+func TestLeaseWaitUpdateContextRows(t *testing.T) {
+	sources := leaseWaitNormalize(admissionReadSources(t))
+	check := func(t *testing.T, name, edited string, want ...string) {
+		t.Helper()
+		for _, ending := range []string{"\n", "\r\n"} {
+			raw := strings.ReplaceAll(edited, "\n", ending)
+			fset := token.NewFileSet()
+			file, err := parser.ParseFile(fset, name, strings.ReplaceAll(raw, "\r\n", "\n"), parser.ParseComments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			failed := map[string]bool{}
+			leaseWaitCheckUpdateContext(fset, name, file, failed)
+			if name == leaseWaitUpdateContextFile {
+				failed["lease_wait_carry"] = strings.Count(strings.ReplaceAll(raw, "\r\n", "\n"), leaseWaitCarryTexts[name]) != 1
+			}
+			var keys []string
+			for _, key := range slices.Sorted(maps.Keys(failed)) {
+				if failed[key] {
+					keys = append(keys, key)
+				}
+			}
+			if !slices.Equal(keys, want) {
+				t.Fatalf("line ending %q reported %v, want %v", ending, keys, want)
+			}
+		}
+	}
+
+	for _, site := range slices.Sorted(maps.Keys(leaseWaitUpdateContextReaders)) {
+		name, owner, _ := strings.Cut(site, ":")
+		fset := token.NewFileSet()
+		source := sources[name]
+		file, err := parser.ParseFile(fset, name, source, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		num := 0
+		for _, declaration := range file.Decls {
+			referencesDeclarations(declaration, func(declared string, node ast.Node) {
+				if declared != owner {
+					return
+				}
+				for index, question := range leaseWaitUpdateAdmissionQuestions(node) {
+					t.Run(site+"/admission/"+strconv.Itoa(index+1), func(t *testing.T) {
+						start, end := fset.Position(question.Pos()).Offset, fset.Position(question.End()).Offset
+						ctx := strings.TrimSuffix(types.ExprString(question.Fun), ".Err")
+						edited := source[:start] + "context.WithoutCancel(" + ctx + ").Err()" + source[end:]
+						check(t, name, edited, "lease_wait_update_context:"+site)
+					})
+				}
+				for child := range ast.Preorder(node) {
+					call, _ := child.(*ast.CallExpr)
+					if call == nil || types.ExprString(call.Fun) != "updateOperation" {
+						continue
+					}
+					num++
+					t.Run(site+"/"+strconv.Itoa(num), func(t *testing.T) {
+						start, end := fset.Position(call.Pos()).Offset, fset.Position(call.End()).Offset
+						edited := source[:start] + types.ExprString(call.Args[0]) + source[end:]
+						check(t, name, edited, "lease_wait_update_context:"+site)
+					})
+				}
+			})
+		}
+		if num == 0 {
+			t.Errorf("no OPERATION reads at %s", site)
+		}
+	}
+
+	for _, row := range []struct {
+		name, file, before, after string
+		want                      []string
+	}{
+		{"second_key_reader", "update_owner.go", "", "\nvar _ = context.Background().Value(updateOperationKey{})\n",
+			[]string{"lease_wait_update_key:update_owner.go"}},
+		{"setter_carries_work", leaseWaitUpdateContextFile, "context.WithValue(ctx, updateOperationKey{}, operation)", "context.WithValue(ctx, updateOperationKey{}, ctx)",
+			[]string{"lease_wait_carry"}},
+		{"getter_returns_work", leaseWaitUpdateContextFile, "return operation", "_ = operation\n\t\treturn ctx",
+			[]string{"lease_wait_carry"}},
+		{"helper_as_value", "update_owner.go", "if hold == nil || hold.RevalidatePair(updateOperation(ctx)", "if carried := updateOperation; hold == nil || hold.RevalidatePair(carried(ctx)",
+			[]string{"lease_wait_update_context:update_owner.go:(*Cell).readUpdateStableOwner"}},
+		{"detached_hold", "update_owner.go", "if hold == nil || hold.RevalidatePair(updateOperation(ctx)", "if hold == nil || hold.RevalidatePair(updateOperation(context.Background())",
+			[]string{"lease_wait_update_context:update_owner.go:(*Cell).readUpdateStableOwner"}},
+		{"shadowed_hold", "update_owner.go", "if hold == nil || hold.RevalidatePair(updateOperation(ctx)", "if ctx := context.WithoutCancel(ctx); hold == nil || hold.RevalidatePair(updateOperation(ctx)",
+			[]string{"lease_wait_update_context:update_owner.go:(*Cell).readUpdateStableOwner"}},
+		{"productive_operation", "update_evidence.go", "log, err := c.readUpdateLog(ctx)", "log, err := c.readUpdateLog(updateOperation(ctx))",
+			[]string{"lease_wait_update_context:update_evidence.go:(*Cell).collectUpdateEvidence"}},
+		{"command_operation_too_early", "update_port_linux.go", "if err := scope.checkCommandScope(ctx); err != nil", "if err := scope.checkCommandScope(updateOperation(ctx)); err != nil",
+			[]string{"lease_wait_update_context:update_port_linux.go:(*Cell).WithCommandUpdate"}},
+		{"launch_group", "update_process_linux.go", ", Setpgid: true", "",
+			[]string{"lease_wait_update_context:update_process_linux.go:launchUpdateProcess"}},
+		{"pre_permission", "update_process_linux.go", "if launchCtx.Err() != nil {\n\t\treturn p, errUpdateProcessUnverified\n\t}\n\tgrant.Permission",
+			"grant.Permission", []string{"lease_wait_update_context:update_process_linux.go:launchUpdateProcess"}},
+		{"pre_grant", "update_process_linux.go", "if !updateProcessHolds(launchCtx, s) {\n\t\treturn p, errUpdateStoreScope\n\t}\n\tif n, err := permit.Write(packet)",
+			"if n, err := permit.Write(packet)", []string{"lease_wait_update_context:update_process_linux.go:launchUpdateProcess"}},
+		{"pre_dial", "update_postgres_linux.go", "if err := ctx.Err(); err != nil {\n\t\treturn nil, id, err\n\t}\n\tconn, err := dialer",
+			"conn, err := dialer", []string{"lease_wait_update_context:update_postgres_linux.go:dialUpdatePG"}},
+		{"pre_handoff", "update_postgres_linux.go", "used.Swap(true) || ctx.Err() != nil", "used.Swap(true)",
+			[]string{"lease_wait_update_context:update_postgres_linux.go:withUpdatePGSession"}},
+		{"recovery_timeout", "update_postgres_linux.go", "startCtx, cancel := context.WithTimeout(ctx, limit)", "_ = limit\n\tstartCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)",
+			[]string{"lease_wait_update_context:update_postgres_linux.go:(updateStore).runUpdatePostgres"}},
+		{"recovery_limit", "update_postgres_linux.go", "updatePGRecoveryReadyLimit = 5 * time.Minute", "updatePGRecoveryReadyLimit = time.Minute",
+			[]string{"lease_wait_update_recovery_limit"}},
+		{"connection_timeout", "update_postgres_linux.go", "connectUpdatePG(connectCtx, socket", "connectUpdatePG(func(_ context.Context) context.Context { return ctx }(connectCtx), socket",
+			[]string{"lease_wait_update_context:update_postgres_linux.go:(updateStore).waitUpdatePG"}},
+		{"permit_admission", "update_permit.go", "!updateProcessHolds(ctx, s) || ctx.Err() != nil", "!updateProcessHolds(ctx, s)",
+			[]string{"lease_wait_update_context:update_permit.go:(updateStore).beginUpdatePermit"}},
+		{"log_admission_order", "update_log.go", "\tif appendLine != \"\" {\n\t\tif current.tornTail", "\tctx = updateOperation(ctx)\n\tif appendLine != \"\" {\n\t\tif current.tornTail",
+			[]string{"lease_wait_update_context:update_log.go:(*Cell).changeUpdateLog"}},
+		{"reserve_admission_between_files", "update_reserve_linux.go", "if err := ctx.Err(); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tr.allocateReserveFile",
+			"r.allocateReserveFile", []string{"lease_wait_update_context:update_reserve_linux.go:(updateStore).createUpdateReserve"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			source := sources[row.file]
+			edited := source + row.after
+			if row.before != "" {
+				if strings.Count(source, row.before) != 1 {
+					t.Fatal("mutation anchor does not match once")
+				}
+				edited = strings.Replace(source, row.before, row.after, 1)
+			}
+			if row.name == "log_admission_order" {
+				edited = strings.Replace(edited, "\tctx = updateOperation(ctx)\n\tdefer func()", "\tdefer func()", 1)
+			}
+			if row.name == "command_operation_too_early" {
+				edited = strings.Replace(edited, "scope.checkCommandScope(updateOperation(ctx)); result == nil", "scope.checkCommandScope(ctx); result == nil", 1)
+			}
+			check(t, row.file, edited, row.want...)
+		})
+	}
+}
+
 // The every-platform contract of the lease wait (R6), with LF and CRLF endings;
 // each row's mutation reports its key with both.
 func TestLeaseWaitSourceContract(t *testing.T) {
@@ -1840,7 +2492,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_temporary_view_detached", "update_claim.go", "s.updateStageWriteView(ctx)\n\tm, found := members[path]", "s.updateStageWriteView(context.Background())\n\tm, found := members[path]", "lease_wait_live:update_claim.go:(updateStore).sweepUpdateStageTemporary"},
 		{"update_temporary_unlink_detached", "update_claim.go", "effect, removed := s.removeUpdateStageRecord(ctx, path, raw)", "effect, removed := s.removeUpdateStageRecord(context.Background(), path, raw)", "lease_wait_live:update_claim.go:(updateStore).sweepUpdateStageTemporary"},
 		{"update_reap_history_detached", "update_reap.go", `readUpdateHistoryNames(ctx, parent, view.parent)`, `readUpdateHistoryNames(context.Background(), parent, view.parent)`, "lease_wait_live:update_reap.go:(updateStore).readUpdateReapInventory"},
-		{"update_installation_hold_detached", "update_store.go", `s.installation.RevalidateInstallation(ctx, s.scope.Root)`, `s.installation.RevalidateInstallation(context.Background(), s.scope.Root)`, "lease_wait_live:update_store.go:(updateStore).checkReadUpdateStore"},
+		{"update_installation_hold_detached", "update_store.go", `s.installation.RevalidateInstallation(operation, s.scope.Root)`, `s.installation.RevalidateInstallation(context.Background(), s.scope.Root)`, "lease_wait_live:update_store.go:(updateStore).checkReadUpdateStore"},
 		{"update_preparation_set_read_detached", "update_store.go", "raw[i], err = readUpdateStoreBytes(ctx,", "raw[i], err = readUpdateStoreBytes(context.Background(),",
 			"lease_wait_live:update_store.go:(updateStore).readUpdatePreparationSet"},
 		{"update_preparation_pending_read_detached", "update_store.go", "readUpdateStoreFileLimited(ctx, filepath.Join(dir, pending),", "readUpdateStoreFileLimited(context.Background(), filepath.Join(dir, pending),",

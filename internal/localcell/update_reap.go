@@ -340,17 +340,12 @@ func (s updateStore) reapUpdatePreparations(ctx context.Context) error {
 		}
 		for len(folder.members) > 0 {
 			last := len(folder.members) - 1
-			if !s.removeUpdateReapMember(ctx, view, folder, filepath.Join(dir, folder.members[last].name)) ||
-				!s.syncUpdateReapDirectory(ctx, dir, folder.dir) {
+			if !s.removeUpdateReapMember(ctx, view, folder, filepath.Join(dir, folder.members[last].name)) {
 				return errUpdateStoreRecord
 			}
 			folder.members = folder.members[:last]
 		}
-		if !s.removeUpdateReapMember(ctx, view, folder, dir) ||
-			!s.syncUpdateReapDirectory(ctx, parent, view.parent) {
-			return errUpdateStoreRecord
-		}
-		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+		if !s.removeUpdateReapMember(ctx, view, folder, dir) {
 			return errUpdateStoreRecord
 		}
 		synced = true
@@ -385,8 +380,11 @@ func (s updateStore) removeUpdateCounterPending(ctx context.Context, view update
 		return false
 	}
 	named, err := updateLockNamedFile(path)
-	if err != nil || !sameUpdateLogFile(view.pendingFile, named) || !s.checkUpdateStore(ctx) || removeUpdateReap(path) != nil ||
-		!s.syncUpdateReapDirectory(ctx, parent, view.parent) {
+	if err != nil || !sameUpdateLogFile(view.pendingFile, named) || !s.checkUpdateStore(ctx) || ctx.Err() != nil {
+		return false
+	}
+	ctx = updateOperation(ctx)
+	if removeUpdateReap(path) != nil || !s.syncUpdateReapDirectory(ctx, parent, view.parent) {
 		return false
 	}
 	_, err = os.Lstat(path)
@@ -426,7 +424,19 @@ func (s updateStore) removeUpdateReapMember(ctx context.Context, view updateReap
 				return false
 			}
 		}
-		return s.checkUpdateStore(ctx) && removeUpdateReap(path) == nil
+		if !s.checkUpdateStore(ctx) || ctx.Err() != nil {
+			return false
+		}
+		ctx = updateOperation(ctx)
+		dir, info := filepath.Dir(path), want.dir
+		if dir == parent {
+			info = view.parent
+		}
+		if removeUpdateReap(path) != nil || !s.syncUpdateReapDirectory(ctx, dir, info) {
+			return false
+		}
+		_, err := os.Lstat(path)
+		return errors.Is(err, os.ErrNotExist)
 	}
 	return false
 }

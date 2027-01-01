@@ -105,6 +105,10 @@ func (s updateStore) useUpdateReserve(ctx context.Context, key updateTxnKey, par
 		return err
 	}
 	if settle {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		ctx = updateOperation(ctx)
 		r.reserveEffect(ctx, "observe-sync", parent.Sync)
 		if r.err != nil {
 			return r.err
@@ -276,7 +280,11 @@ func (s updateStore) createUpdateReserve(ctx context.Context, key updateTxnKey, 
 		if reason != update.BudgetFits || blockSize != r.block || seen.ledger != "" {
 			return errUpdateReserveInvalid
 		}
-		effect := func(stage string, fn func() error) { r.reserveEffect(ctx, stage, fn) }
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		recordCtx := updateOperation(ctx)
+		effect := func(stage string, fn func() error) { r.reserveEffect(recordCtx, stage, fn) }
 		if r.dir == nil {
 			effect("mkdir", func() error { return unix.Mkdirat(int(r.parent.Fd()), "reserve", 0o700) })
 			if r.err != nil {
@@ -294,13 +302,19 @@ func (s updateStore) createUpdateReserve(ctx context.Context, key updateTxnKey, 
 		data, _ := json.Marshal(record)
 		publishUpdateReserveRecord(r.path, data, r.dir.Sync, effect)
 		if r.err == nil {
-			got, err := readUpdateStoreBytes(ctx, filepath.Join(r.path, updateReserveRecordName))
+			got, err := readUpdateStoreBytes(recordCtx, filepath.Join(r.path, updateReserveRecordName))
 			if err != nil || !bytes.Equal(got, data) {
 				r.err = errUpdateReserveInvalid
 				return r.err
 			}
 		}
 		for i, name := range updateReserveNames() {
+			if r.err != nil {
+				return r.err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			r.allocateReserveFile(name, record.reserveFileLimit(i), effect)
 		}
 		return r.err
@@ -342,7 +356,10 @@ func (s updateStore) shrinkUpdateReserve(ctx context.Context, key updateTxnKey, 
 		if len(guard) != 0 {
 			r.guard = guard[0]
 		}
-		return r.syncReserveWorking(ctx, size, want)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return r.syncReserveWorking(updateOperation(ctx), size, want)
 	})
 }
 func (r *updateReserveSession) syncReserveWorking(ctx context.Context, size, want uint64) error {

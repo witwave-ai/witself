@@ -75,7 +75,7 @@ func (c *Cell) WithCommandUpdate(
 			<-reader
 		}
 		// Closing admission and joining the reader makes its failure state final.
-		if err := scope.checkCommandScope(ctx); result == nil {
+		if err := scope.checkCommandScope(updateOperation(ctx)); result == nil {
 			result = err
 			if result == nil && scope.failed {
 				result = errUpdateStoreScope
@@ -93,15 +93,16 @@ func (s *updateCommandScope) checkCommandScope(ctx context.Context) error {
 		return errUpdateStoreScope
 	}
 	if err := s.ctx.Err(); err != nil {
-		return err
+		// An uncarried command retains its scope-level cancellation check.
+		parent := &struct{ context.Context }{s.ctx}
+		if updateOperation(parent) == parent {
+			return err
+		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if !s.store.checkUpdateStore(ctx) {
+	if !s.store.checkUpdateStore(updateOperation(ctx)) {
 		return errUpdateStoreScope
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (s *updateCommandScope) withCommandRead(ctx context.Context, read func() error) (result error) {
@@ -128,10 +129,12 @@ func (s *updateCommandScope) withCommandRead(ctx context.Context, read func() er
 		s.mu.Unlock()
 	}()
 	if err := s.checkCommandScope(ctx); err != nil {
+		checked = err != errUpdateStoreScope
 		return err
 	}
 	defer func() {
 		if err := s.checkCommandScope(ctx); err != nil {
+			checked = err != errUpdateStoreScope
 			result = err
 			return
 		}

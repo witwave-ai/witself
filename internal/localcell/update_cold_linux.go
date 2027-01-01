@@ -62,15 +62,16 @@ func (s updateColdSource) checkUpdateColdHolds(ctx context.Context) error {
 	if s.cell == nil || missingUpdateColdHold(s.hold) || missingUpdateColdHold(s.hostSession) || s.installationID == "" {
 		return errUpdateColdHold
 	}
-	pairErr := s.hold.RevalidatePair(ctx, s.cell.cfg.Root)
-	hostErr := s.hostSession.RevalidateHostSession(ctx, s.cell.cfg.Root)
-	if err := ctx.Err(); err != nil {
+	operation := updateOperation(ctx)
+	pairErr := s.hold.RevalidatePair(operation, s.cell.cfg.Root)
+	hostErr := s.hostSession.RevalidateHostSession(operation, s.cell.cfg.Root)
+	if err := operation.Err(); err != nil {
 		return errors.Join(errUpdateColdHold, err)
 	}
 	if pairErr != nil || hostErr != nil {
 		return errUpdateColdHold
 	}
-	return nil
+	return ctx.Err()
 }
 
 func missingUpdateColdHold(hold any) bool {

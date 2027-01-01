@@ -270,6 +270,8 @@ func (c *updateCopySession) giveBack(n uint64, parent, file *os.File) error {
 	}
 	c.returned += rounded
 	return c.store.shrinkUpdateReserve(ctx, c.key, c.returned, func() error {
+		c.ctx = updateOperation(ctx)
+		defer func() { c.ctx = ctx }()
 		if err := c.checkCopyHolds(); err != nil {
 			return err
 		}
@@ -479,6 +481,10 @@ func (c *updateCopySession) fill(buffer []byte) (err error) {
 		item.SHA256 = byName[item.Path]
 	}
 	data, _ := json.Marshal(c.inventory)
+	if err := c.ctx.Err(); err != nil {
+		return err
+	}
+	c.ctx = updateOperation(c.ctx)
 	defer func() {
 		if c.inventoryCreateAttempted {
 			c.store.hold.failUpdatePublication(err)

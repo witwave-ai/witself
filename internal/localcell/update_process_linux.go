@@ -107,7 +107,8 @@ func readUpdateProcessMessage(r io.Reader, message any, limit int64) bool {
 }
 
 func updateProcessHolds(ctx context.Context, s updateStore) bool {
-	return s.checkUpdateStore(ctx) && s.hold.RevalidatePair(ctx, s.cell.cfg.Root) == nil
+	op := updateOperation(ctx)
+	return s.checkUpdateStore(op) && s.hold.RevalidatePair(op, s.cell.cfg.Root) == nil && ctx.Err() == nil
 }
 
 func validUpdateProcessPath(program string) bool {
@@ -195,7 +196,7 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 	// A nil proof leaves descriptor 3 closed. The helper's ready pipe uses 4.
 	cmd.Env, cmd.Stdin, cmd.ExtraFiles = []string{}, input, []*os.File{proofFile, output}
 	cmd.Dir = s.cell.path("journal", "updates", intent.Scope.Operation)
-	cmd.SysProcAttr = &syscall.SysProcAttr{PidFD: &pidfd}
+	cmd.SysProcAttr = &syscall.SysProcAttr{PidFD: &pidfd, Setpgid: true}
 	var log *updateProcessLog
 	if isUpdatePGPermitRole(intent.Role) {
 		if !updateProcessHolds(launchCtx, s) {
@@ -238,16 +239,19 @@ func launchUpdateProcess(ctx context.Context, s updateStore, intent updatePermit
 	p.Identity = child.Identity
 	step("opened")
 	intentBytes, _ := json.Marshal(intent)
-	binding, err := s.writeUpdatePermit(ctx, intent, updatePermitBinding{Intent: updateProgressDigest(intentBytes), PID: p.PID, Identity: p.Identity})
+	binding, err := s.writeUpdatePermit(launchCtx, intent, updatePermitBinding{Intent: updateProgressDigest(intentBytes), PID: p.PID, Identity: p.Identity})
 	if err != nil {
 		return p, err
 	}
 	step("bound")
-	if !updateProcessHolds(ctx, s) {
+	if !updateProcessHolds(launchCtx, s) {
 		return p, errUpdateStoreScope
 	}
 	step("rechecked")
-	grant.Permission, err = s.writeUpdatePermit(ctx, intent, updatePermitPermission{Binding: binding})
+	if launchCtx.Err() != nil {
+		return p, errUpdateProcessUnverified
+	}
+	grant.Permission, err = s.writeUpdatePermit(launchCtx, intent, updatePermitPermission{Binding: binding})
 	if err != nil {
 		return p, errUpdateProcessUnverified
 	}

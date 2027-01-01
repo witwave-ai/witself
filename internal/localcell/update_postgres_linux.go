@@ -20,6 +20,8 @@ import (
 )
 
 const (
+	updatePGRecoveryReadyLimit = 5 * time.Minute
+
 	errUpdatePGDirty    fixedCause = "update_postgres_dirty"
 	errUpdatePGForeign  fixedCause = "update_postgres_foreign_postmaster"
 	errUpdatePGReadyPID fixedCause = "update_postgres_pid_file_mismatch"
@@ -69,10 +71,14 @@ func (s updateStore) runUpdatePostgres(ctx context.Context, start updatePGStart,
 	if s.cell == nil || s.cold == nil || !updateProcessHolds(ctx, s) {
 		return p, ready, errUpdateStoreScope
 	}
-	startCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+	recovering := gone != nil
+	limit := s.cell.cfg.Timeout
+	if recovering {
+		limit = updatePGRecoveryReadyLimit
+	}
+	startCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	intent := start.intent
-	recovering := gone != nil
 	intent.Role = updatePGPermitRole(recovering)
 	var departed []string
 	if gone != nil {
@@ -158,7 +164,12 @@ func (s updateStore) prepareUpdatePGProfile(ctx context.Context, config, endpoin
 		if !updateProcessHolds(ctx, s) {
 			return errUpdateStoreScope
 		}
+		dirCtx := ctx
 		if !recovering {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			dirCtx = updateOperation(ctx)
 			if err := os.Mkdir(name, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 				return errUpdatePGProfile
 			}
@@ -166,7 +177,7 @@ func (s updateStore) prepareUpdatePGProfile(ctx context.Context, config, endpoin
 		if privateDir(name, false) != nil {
 			return errUpdatePGProfile
 		}
-		if !updateProcessHolds(ctx, s) {
+		if !updateProcessHolds(dirCtx, s) {
 			return errUpdateStoreScope
 		}
 		if syncUpdateJournalDirectory(filepath.Dir(name)) != nil {
@@ -533,7 +544,9 @@ func (s updateStore) waitUpdatePG(ctx context.Context, process updateLaunchedPro
 			return updatePGIncarnation{}, err
 		}
 		if started != 0 {
-			id, sqlStart, err := connectUpdatePG(ctx, socket, config, process, filepath.Join(filepath.Dir(filepath.Dir(dir)), updatePGConfigDir), system, recovering)
+			connectCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+			id, sqlStart, err := connectUpdatePG(connectCtx, socket, config, process, filepath.Join(filepath.Dir(filepath.Dir(dir)), updatePGConfigDir), system, recovering)
+			cancel()
 			if err == nil {
 				next, nextErr := readUpdateStoreBytes(ctx, name)
 				epoch, pidErr := updatePGReadPID(next, left, dir, process.PID)
@@ -600,6 +613,9 @@ func dialUpdatePG(ctx context.Context, dir *os.File, process updateLaunchedProce
 		return nil, id, errUpdatePGPeer
 	}
 	dialer := net.Dialer{}
+	if err := ctx.Err(); err != nil {
+		return nil, id, err
+	}
 	conn, err := dialer.DialContext(ctx, "unix", updatePGSocketPath(dir))
 	if err != nil {
 		return nil, id, errUpdatePGPeer
@@ -673,7 +689,7 @@ func withUpdatePGSession(ctx context.Context, dir *os.File, config *pgconn.Confi
 	config = config.Copy()
 	var used atomic.Bool
 	config.DialFunc = func(context.Context, string, string) (net.Conn, error) {
-		if used.Swap(true) {
+		if used.Swap(true) || ctx.Err() != nil {
 			return nil, errUpdatePGLogin
 		}
 		return conn, nil

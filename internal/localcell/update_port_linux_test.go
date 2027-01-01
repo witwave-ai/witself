@@ -1066,3 +1066,118 @@ func TestCommandUpdateLifetimeBusyPairMutex(t *testing.T) {
 		})
 	}))
 }
+
+func TestCommandUpdateCarriedCancellation(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	for _, row := range []struct {
+		name                                             string
+		endWork, loseHold, endOperation, operationParent bool
+	}{
+		{name: "member"},
+		{name: "work", endWork: true},
+		{name: "member-lost-hold", loseHold: true},
+		{name: "work-lost-hold", endWork: true, loseHold: true},
+		{name: "operation-end", endOperation: true},
+		{name: "operation-parent-end", endOperation: true, operationParent: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+			work, operation, held, endWork, endOperation := updateCancellationContexts(t)
+			var contexts []context.Context
+			var restore func()
+			lost := row.loseHold || row.endOperation
+			err := trust.WithUpdateSession(held, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+				host := updateColdTestHost(func(ctx context.Context, root string) error {
+					contexts = append(contexts, ctx)
+					return session.HostSession.RevalidateHostSession(ctx, root)
+				})
+				command := work
+				if row.operationParent {
+					command = operation
+				}
+				return c.WithCommandUpdate(command, pair, marker, host, func(local port.Local) error {
+					first, err := local.ReadPrefix(work)
+					updateHoldCheck(t, err)
+					member := expiredUpdateStep(work, t)
+					if row.endWork {
+						endWork()
+						member = work
+					}
+					if row.endOperation {
+						endOperation()
+					}
+					if row.loseHold {
+						restore = commandAuthorityExchange(t, c, updateHoldRunFile)
+					}
+					got, err := local.ReadPrefix(member)
+					want := member.Err()
+					if lost {
+						want = errUpdateStoreScope
+					}
+					if !reflect.DeepEqual(got, port.Prefix{}) || err != want {
+						t.Fatalf("ended read returned answer = %v and error %v, want %v", !reflect.DeepEqual(got, port.Prefix{}), err, want)
+					}
+					got, err = local.ReadPrefix(operation)
+					if lost {
+						if !reflect.DeepEqual(got, port.Prefix{}) || err != errUpdateCommandUnavailable {
+							t.Fatalf("member reopened failed command scope: %v", err)
+						}
+					} else if err != nil || !reflect.DeepEqual(first, got) {
+						t.Fatalf("canceled member prevented the same-scope reread: %v", err)
+					}
+					return nil
+				})
+			})
+			if restore != nil {
+				restore()
+			}
+			if (err != nil) != lost {
+				t.Fatalf("closing scope returned %v, want failure = %v", err, lost)
+			}
+			if len(contexts) < 3 || slices.ContainsFunc(contexts, func(ctx context.Context) bool { return ctx != held }) {
+				t.Fatal("command scope revalidation did not use the underlying operation context")
+			}
+		})
+	}
+}
+
+func TestCommandUpdateCarriedPostReadCheck(t *testing.T) {
+	for _, row := range []string{"work-canceled", "hold-lost"} {
+		t.Run(row, func(t *testing.T) {
+			s := newUpdateStoreFixture(t)
+			work, operation, held, endWork, _ := updateCancellationContexts(t)
+			s.cold = &updateColdSource{cell: s.cell, hold: s.hold, installationID: s.scope.InstallationID,
+				hostSession: updateColdTestHost(func(ctx context.Context, _ string) error {
+					if ctx != held {
+						t.Fatal("post-read check did not receive operation context")
+					}
+					return nil
+				}),
+			}
+			scope := updateCommandScope{store: &s, ctx: work}
+			want := error(context.Canceled)
+			if row == "hold-lost" {
+				want = errUpdateStoreScope
+			}
+			var restore func()
+			err := scope.withCommandRead(work, func() error {
+				endWork()
+				if row == "hold-lost" {
+					restore = commandAuthorityExchange(t, s.cell, updateHoldRunFile)
+				}
+				return nil
+			})
+			if restore != nil {
+				restore()
+			}
+			if err != want {
+				t.Fatalf("post-read error = %v, want %v", err, want)
+			}
+			entered := false
+			err = scope.withCommandRead(operation, func() error { entered = true; return nil })
+			if row == "hold-lost" && (err != errUpdateCommandUnavailable || entered) || row != "hold-lost" && (err != nil || !entered) {
+				t.Fatalf("post-cut read entered = %v, error = %v", entered, err)
+			}
+		})
+	}
+}

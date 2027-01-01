@@ -161,7 +161,11 @@ func (s updateStore) checkUpdateMaintenancePreparation(ctx context.Context, prep
 }
 
 func (s updateStore) settleUpdateStoreRecord(ctx context.Context, path string, want []byte) error {
-	if s.checkUpdateStore(ctx) && syncUpdateJournalDirectory(filepath.Dir(path)) == nil {
+	if !s.checkUpdateStore(ctx) || ctx.Err() != nil {
+		return errUpdatePartialState
+	}
+	ctx = updateOperation(ctx)
+	if syncUpdateJournalDirectory(filepath.Dir(path)) == nil {
 		if got, err := readUpdateStoreBytes(ctx, path); err == nil && bytes.Equal(got, want) && s.checkUpdateStore(ctx) {
 			return nil
 		}
@@ -171,9 +175,10 @@ func (s updateStore) settleUpdateStoreRecord(ctx context.Context, path string, w
 
 func (s updateStore) publishUpdateMaintenance(ctx context.Context, prep updatePreparation, log updateLog) (err error) {
 	if log.pending == nil || log.pending.Operation != "update" || log.updateID != prep.OperationID ||
-		s.checkUpdateMaintenancePreparation(ctx, prep) != nil {
+		s.checkUpdateMaintenancePreparation(ctx, prep) != nil || ctx.Err() != nil {
 		return errUpdatePartialState
 	}
+	ctx = updateOperation(ctx)
 	settled, err := s.cell.settleUpdateLog(ctx, s.hold, log, updateLogSuffix{}, &s)
 	if err != nil || settled.pending == nil || settled.updateID != prep.OperationID {
 		return errUpdatePartialState
@@ -338,7 +343,7 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 		if store != nil {
 			return store.checkUpdateStore(ctx)
 		}
-		return hold.RevalidatePair(ctx, c.cfg.Root) == nil
+		return hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) == nil && ctx.Err() == nil
 	}
 	if !check() {
 		return updateLog{}, errUpdatePartialState
@@ -365,7 +370,6 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 	if closure != (updateLogClosure{}) && (current.updateID != closure.settled.operationID || !c.updateFenceAbsent()) {
 		return updateLog{}, errUpdatePartialState
 	}
-	defer func() { hold.failUpdatePublication(err) }()
 	if appendLine != "" {
 		if current.tornTail || current.pending == nil || current.pending.Operation != "update" {
 			return updateLog{}, errUpdatePartialState
@@ -377,15 +381,19 @@ func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updat
 				return updateLog{}, errUpdatePartialState
 			}
 		}
-		if !check() {
-			return updateLog{}, errUpdatePartialState
-		}
+	}
+	if (appendLine != "" || current.tornTail) && !check() || ctx.Err() != nil {
+		return updateLog{}, errUpdatePartialState
+	}
+	ctx = updateOperation(ctx)
+	defer func() { hold.failUpdatePublication(err) }()
+	if appendLine != "" {
 		if err := writeUpdateJournalBytes(f, []byte(appendLine)); err != nil {
 			return updateLog{}, err
 		}
 		_, _ = current.prefix.Write([]byte(appendLine))
 	} else if current.tornTail {
-		if !check() || f.Truncate(current.durableBytes) != nil {
+		if f.Truncate(current.durableBytes) != nil {
 			return updateLog{}, errUpdatePartialState
 		}
 	}

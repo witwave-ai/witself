@@ -16,13 +16,16 @@ import (
 const errUpdateOwnerUnreadable fixedCause = "localcell: update owner member unreadable"
 
 func (c *Cell) readUpdateStableOwner(ctx context.Context, hold *UpdateHold) (update.StableOwner, updateTxnReason) {
-	if hold == nil || hold.RevalidatePair(ctx, c.cfg.Root) != nil {
+	if hold == nil || hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
 		return update.StableOwner{}, updateTxnMissingExclusion
 	}
 	for range 2 {
 		owner, err := c.loadUpdateStableOwner(ctx)
-		if hold.RevalidatePair(ctx, c.cfg.Root) != nil {
+		if hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
 			return update.StableOwner{}, updateTxnMissingExclusion
+		}
+		if ctx.Err() != nil {
+			break
 		}
 		if err == nil {
 			return owner, 0

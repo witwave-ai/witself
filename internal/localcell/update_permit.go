@@ -346,9 +346,10 @@ func (s updateStore) beginUpdatePermit(ctx context.Context, intent updatePermitI
 			return errUpdateStoreRecord
 		}
 	}
-	if !updateProcessHolds(ctx, s) {
+	if !updateProcessHolds(ctx, s) || ctx.Err() != nil {
 		return errUpdateStoreRecord
 	}
+	ctx = updateOperation(ctx)
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return errUpdateStoreRecord
 	}

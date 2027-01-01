@@ -248,6 +248,10 @@ func (s updateStore) publishUpdateCopyWitness(ctx context.Context, key updateTxn
 		if c.compareCopyTree(inv, true) != nil || c.compareAdmittedCopyMembers(inv) != nil {
 			return errUpdateCopyInvalid
 		}
+		if err := c.ctx.Err(); err != nil {
+			return err
+		}
+		c.ctx = updateOperation(c.ctx)
 		defer func() { c.store.hold.failUpdatePublication(err) }()
 		if err := c.writeUpdateCopyWitness(canonical); err != nil {
 			return err

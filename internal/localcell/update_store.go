@@ -85,19 +85,20 @@ func (s updateStore) checkReadUpdateStore(ctx context.Context) bool {
 	if s.cell == nil || s.hold == nil {
 		return false
 	}
-	if !missingUpdateColdHold(s.installation) && s.installation.RevalidateInstallation(ctx, s.scope.Root) != nil {
+	operation := updateOperation(ctx)
+	if !missingUpdateColdHold(s.installation) && s.installation.RevalidateInstallation(operation, s.scope.Root) != nil {
 		s.hold.failUpdatePublication(errUpdateStoreScope)
 		return false
 	}
-	current, err := newUpdateStore(ctx, s.cell, s.hold)
+	current, err := newUpdateStore(operation, s.cell, s.hold)
 	if err != nil || current.scope != s.scope || current.owner != s.owner || privateDir(s.cell.path("journal"), false) != nil {
 		return false
 	}
-	if s.cold != nil && s.cold.checkUpdateColdHolds(ctx) != nil {
+	if s.cold != nil && s.cold.checkUpdateColdHolds(operation) != nil {
 		s.hold.failUpdatePublication(errUpdateColdHold)
 		return false
 	}
-	return true
+	return ctx.Err() == nil
 }
 
 // withUpdateOperation binds a prepared operation to a directory under the held root.
@@ -213,12 +214,16 @@ func (s *updateStore) spendUpdateGeneration(ctx context.Context, minimum int) (i
 		if !s.canInitializeUpdateCounter(ctx, minimum) {
 			return 0, errUpdateHistoryMissing
 		}
-		if !s.checkUpdateStore(ctx) || privateDir(dir, true) != nil ||
-			!s.checkUpdateStore(ctx) || syncDirectory(s.cell.path("journal")) != nil {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		operation := updateOperation(ctx)
+		if !s.checkUpdateStore(operation) || privateDir(dir, true) != nil ||
+			!s.checkUpdateStore(operation) || syncDirectory(s.cell.path("journal")) != nil {
 			return 0, errUpdateStoreRecord
 		}
 		prior, _ = json.Marshal(counter)
-		if err := s.writeUpdateStoreRecord(ctx, path, nil, prior); err != nil {
+		if err := s.writeUpdateStoreRecord(operation, path, nil, prior); err != nil {
 			return 0, err
 		}
 	} else if err != nil {
@@ -279,8 +284,11 @@ func (s updateStore) writeUpdateStoreRecord(ctx context.Context, path string, pr
 		invalid: errUpdateStoreRecord, create: errUpdateStoreRecord, persist: errUpdateStoreRecord,
 		beforeWrite: func(*os.File) { effected = true }, syncRecordDirectory: syncUpdateStoreDirectory,
 	}
-	if len(next) > updateStoreMaxBytes || check() != nil || checkPrior() != nil ||
-		writeAtomicRecord(path, next, checkPrior, check, policy) != nil {
+	if len(next) > updateStoreMaxBytes || check() != nil || checkPrior() != nil || ctx.Err() != nil {
+		return errUpdateStoreRecord
+	}
+	ctx = updateOperation(ctx)
+	if writeAtomicRecord(path, next, checkPrior, check, policy) != nil {
 		return errUpdateStoreRecord
 	}
 	if got, err := readUpdateStoreBytes(ctx, path); check() != nil || err != nil || !bytes.Equal(got, next) {
@@ -300,9 +308,10 @@ func (s updateStore) ensureUpdateStoreRecord(ctx context.Context, path string, n
 	if errors.Is(err, os.ErrNotExist) {
 		return s.writeUpdateStoreRecord(ctx, path, nil, next)
 	}
-	if err != nil || !bytes.Equal(got, next) || !s.checkUpdateStore(ctx) {
+	if err != nil || !bytes.Equal(got, next) || !s.checkUpdateStore(ctx) || ctx.Err() != nil {
 		return errUpdateStoreRecord
 	}
+	ctx = updateOperation(ctx)
 	defer func() { s.hold.failUpdatePublication(err) }()
 	if syncUpdateJournalDirectory(dir) != nil {
 		return errUpdateStoreRecord
@@ -625,9 +634,10 @@ func (s updateStore) useUpdateSQL(ctx context.Context, key updateTxnKey, start u
 			sameStart = e.Start.Attempt == historicalAttempt
 		}
 		if err != nil || e.Final != final || !sameStart ||
-			!s.checkUpdateSQLRecord(ctx, dir, prep, e) || !check() {
+			!s.checkUpdateSQLRecord(ctx, dir, prep, e) || !check() || ctx.Err() != nil {
 			return errUpdateStoreRecord
 		}
+		ctx = updateOperation(ctx)
 		if errors.Is(readErr, os.ErrNotExist) {
 			if final {
 				if _, err := s.readUpdateSQL(ctx, key, update.SQLStart{}, false); err != nil {
@@ -788,7 +798,11 @@ func (s updateStore) observeUpdatePreparation(ctx context.Context, dir string, e
 	if len(entries) != len(expected) {
 		return updateTxnUnknown, updatePreparation{}, nil
 	}
-	if !sameUpdateReapDir(dir, info) || !s.checkUpdateStore(ctx) || syncUpdateJournalDirectory(dir) != nil {
+	if !sameUpdateReapDir(dir, info) || !s.checkUpdateStore(ctx) || ctx.Err() != nil {
+		return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
+	}
+	ctx = updateOperation(ctx)
+	if syncUpdateJournalDirectory(dir) != nil {
 		return updateTxnUnknown, updatePreparation{}, errUpdateStoreRecord
 	}
 	prep, _, err := s.readUpdatePreparationSet(ctx, dir)
@@ -822,7 +836,11 @@ func (s *updateStore) publishUpdatePreparation(ctx context.Context, input update
 	if err != nil || !bytes.Equal(counter, wantCounter) {
 		return errUpdateStoreRecord
 	}
-	if !sameUpdateReapDir(parent, parentInfo) || !s.checkUpdateStore(ctx) || os.Mkdir(dir, 0o700) != nil {
+	if !sameUpdateReapDir(parent, parentInfo) || !s.checkUpdateStore(ctx) || ctx.Err() != nil {
+		return errUpdateStoreRecord
+	}
+	ctx = updateOperation(ctx)
+	if os.Mkdir(dir, 0o700) != nil {
 		return errUpdateStoreRecord
 	}
 	defer func() { s.hold.failUpdatePublication(err) }()
