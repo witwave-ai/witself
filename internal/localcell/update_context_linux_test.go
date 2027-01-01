@@ -1607,3 +1607,40 @@ func finishUpdateCancellationNativeFirst(ctx context.Context, t *testing.T, f di
 		}
 	}
 }
+
+// A temporary record that is already unlinked keeps its parent sync when the
+// work ends there. A sweep that has not begun unlinks nothing.
+func TestUpdateRecordCancellationTemporarySweep(t *testing.T) {
+	for _, row := range []string{"before", "unlinked"} {
+		t.Run(row, func(t *testing.T) {
+			s, path, o := stageClaimTestTemporary(t)
+			work, operation, _, cancel, _ := updateCancellationContexts(t)
+			held, calls := s.installation, 0
+			s.installation = updateStoreTestInstallation(func(ctx context.Context, root string) error {
+				calls++
+				_, err := os.Lstat(path)
+				if row == "before" && calls == 2 || row == "unlinked" && errors.Is(err, os.ErrNotExist) {
+					cancel()
+				}
+				return held.RevalidateInstallation(ctx, root)
+			})
+			syncs := stageClaimTestSyncs(t)
+			err := s.sweepUpdateStageTemporary(work, path, o, false)
+			if work.Err() == nil {
+				t.Fatal("fixture did not cancel during the sweep")
+			}
+			if row == "before" {
+				if _, statErr := os.Lstat(path); !errors.Is(err, errUpdateStageClaim) || statErr != nil || len(syncs) != 0 {
+					t.Fatal("a canceled sweep began its removal")
+				}
+				updateHoldCheck(t, s.sweepUpdateStageTemporary(operation, path, o, false))
+			} else if err != nil || syncs[filepath.Dir(path)] != 1 {
+				t.Fatalf("an admitted sweep did not sync its parent: %v", err)
+			}
+			stageClaimTestAbsent(t, path)
+			if s.hold.PublicationUnproved() || !s.checkUpdateStore(operation) {
+				t.Fatal("a canceled sweep ended the hold")
+			}
+		})
+	}
+}

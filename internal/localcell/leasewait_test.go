@@ -752,6 +752,7 @@ var leaseWaitUpdateContextReaders = map[string]string{
 	"update_claim.go:(updateStore).consumeUpdateStageClaim":          "ctx = updateOperation(ctx)",
 	"update_claim.go:(updateStore).settleUpdateStageOpener":          "s.cell.settleUpdateLog(updateOperation(ctx))",
 	"update_claim.go:(updateStore).settleUpdateStageTicket":          "ctx = updateOperation(ctx)",
+	"update_claim.go:(updateStore).sweepUpdateStageTemporary":        "ctx = updateOperation(ctx)",
 	"update_cold_linux.go:(updateColdSource).checkUpdateColdHolds":   "operation := updateOperation(ctx)",
 	"update_copy_linux.go:(*updateCopySession).fill":                 "c.ctx = updateOperation(c.ctx)",
 	"update_copy_linux.go:(*updateCopySession).giveBack":             "c.ctx = updateOperation(ctx)",
@@ -818,6 +819,13 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		}
 		ctx = updateOperation(ctx)
 		path := s.updateStageClaimPath(c)`,
+	},
+	"update_claim.go:(updateStore).sweepUpdateStageTemporary": {
+		`step != update.StageSweep || ctx.Err() != nil {
+			return errUpdateStageClaim
+		}
+		ctx = updateOperation(ctx)
+		effect, removed := s.removeUpdateStageRecord(`,
 	},
 	"update_claim.go:(updateStore).advanceUpdateStageTicket": {
 		`m, err := s.settleUpdateStageTicket(ctx, o.Object)

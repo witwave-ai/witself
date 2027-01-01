@@ -895,7 +895,7 @@ update_claim.go
 	(updateStore).removeUpdateStageRecord (updateStore).checkUpdateStore readUpdateStoreBytes removePrivateFile syncDirectory
 	(updateStore).settleUpdateStageOpener (*Cell).readUpdateLog (*Cell).settleUpdateLog updateOperation
 	(updateStore).settleUpdateStageTicket (updateStore).settleUpdateStoreRecord (updateStore).updateStageWriteView updateOperation
-	(updateStore).sweepUpdateStageTemporary (updateStore).removeUpdateStageRecord (updateStore).updateStageWriteView readUpdateStoreBytes
+	(updateStore).sweepUpdateStageTemporary (updateStore).removeUpdateStageRecord (updateStore).updateStageWriteView readUpdateStoreBytes updateOperation
 	(updateStore).updateStageWriteView (updateStore).readUpdateStageClaims
 	(updateStore).writeUpdateStageClaim (updateStore).checkUpdateStore (updateStore).ensureUpdateStageDir (updateStore).ensureUpdateStoreRecord (updateStore).settleUpdateStageOpener (updateStore).updateStageClaimPath (updateStore).updateStageWriteView privateDir x2 readUpdateStoreBytes updateStageObligations updateOperation
 	(updateStore).writeUpdateStageTicket (updateStore).ensureUpdateStageDir (updateStore).ensureUpdateStoreRecord (updateStore).settleUpdateStageOpener (updateStore).settleUpdateStoreRecord (updateStore).updateStageClaimPath (updateStore).updateStageWriteView updateOperation

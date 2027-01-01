@@ -339,9 +339,10 @@ func (s updateStore) sweepUpdateStageTemporary(ctx context.Context, path string,
 	members, ok := s.updateStageWriteView(ctx)
 	m, found := members[path]
 	_, step := update.ClassifyStageClaim(m, o, false)
-	if !ok || !found || o.Object != path || step != update.StageSweep {
+	if !ok || !found || o.Object != path || step != update.StageSweep || ctx.Err() != nil {
 		return errUpdateStageClaim
 	}
+	ctx = updateOperation(ctx)
 	effect, removed := s.removeUpdateStageRecord(ctx, path, raw)
 	if !removed {
 		if effect {
