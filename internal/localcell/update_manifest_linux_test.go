@@ -401,6 +401,7 @@ func TestUpdateReferenceLandingBindingRefusals(t *testing.T) {
 				pending := []byte("publication interrupted before rename")
 				updateReferenceTestWrite(t, f.store, ".pending-47", pending)
 				f.fresh(t)
+				f.reland(t)
 				if err := f.publishReference(t, updateManifestRejectEffects(t)); err != errUpdateStoreRecord {
 					t.Fatalf("incorrect supplied binding returned %v", err)
 				}
@@ -435,6 +436,7 @@ func TestUpdateReferenceAdvancedBindingRefusals(t *testing.T) {
 			pending := []byte("publication interrupted before rename")
 			updateReferenceTestWrite(t, f.store, ".pending-47", pending)
 			f.fresh(t)
+			f.reland(t)
 			path := f.store.cell.path("journal", "updates", ".pending-47")
 			prior, err := os.Lstat(path)
 			updateHoldCheck(t, err)
@@ -485,6 +487,7 @@ func TestUpdateReferencePriorBindingRechecked(t *testing.T) {
 	f.assertRecords(t, f.target, replacement)
 	updateReferenceTestWrite(t, f.store, updateReferenceName, f.prior)
 	f.fresh(t)
+	f.reland(t)
 	updateHoldCheck(t, f.publishReference(t, updateLandHooks{}))
 	f.assertRecords(t, f.target, f.successor(t))
 }
@@ -523,6 +526,7 @@ func TestUpdateReferencePostSyncBindingFailureEndsHold(t *testing.T) {
 				t.Fatalf("holder could still publish after mismatched post-sync reference: %v", err)
 			}
 			f.fresh(t)
+			f.reland(t)
 			var trace []string
 			updateHoldCheck(t, f.publishReference(t, updateManifestTrace(&trace)))
 			updateLandAssertTrace(t, trace, updateManifestSettleEffects)
@@ -563,6 +567,7 @@ func TestUpdateReferencePendingCleanupThenOpenFailureEndsHold(t *testing.T) {
 	const pending = ".pending-7"
 	updateReferenceTestWrite(t, f.store, pending, []byte("{"))
 	f.fresh(t)
+	f.reland(t)
 	cell := f.store.cell
 	path := cell.path("journal", "updates", updateReferenceName)
 	var trace []string
