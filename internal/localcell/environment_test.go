@@ -443,6 +443,7 @@ import "os"
 func main() {
   if os.Getenv("LC_ALL") != "C" || os.Getenv("LANG") != "C" { os.Exit(1) }
   if _, ok := os.LookupEnv("WITSELF_HOST_HANDOVER"); ok { os.Exit(2) }
+  if _, ok := os.LookupEnv("PGPASSWORD"); ok && os.Getenv("PGREQUIREAUTH") != "scram-sha-256" { os.Exit(3) }
 }
 `
 	if err := os.WriteFile(source, []byte(child), 0o600); err != nil {
@@ -468,7 +469,7 @@ func main() {
 				_, err = c.databaseCommand(t.Context(), m, "locale-check")
 			}
 			if err != nil {
-				t.Fatal("PostgreSQL tool failed the locale or handover marker check")
+				t.Fatal("PostgreSQL tool failed the locale, handover marker or login method check")
 			}
 		})
 	}

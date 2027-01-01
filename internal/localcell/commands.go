@@ -267,7 +267,7 @@ func (c *Cell) databaseCommand(ctx context.Context, m *Manifest, tool string, ar
 	if err != nil {
 		return "", err
 	}
-	cmd.Env = appendEnvironment(cmd.Env, "PGPASSWORD="+password, "PGCONNECT_TIMEOUT=3", "LC_ALL=C", "LANG=C")
+	cmd.Env = appendEnvironment(cmd.Env, "PGPASSWORD="+password, "PGREQUIREAUTH="+localDatabaseAuth, "PGCONNECT_TIMEOUT=3", "LC_ALL=C", "LANG=C")
 	release, err := configurePostgresCommand(cmd)
 	if err != nil {
 		return "", err
