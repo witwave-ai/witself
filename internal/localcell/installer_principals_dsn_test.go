@@ -305,8 +305,10 @@ func TestStatusSpeaksOnlyToItsOwnPostgreSQL(t *testing.T) {
 			if row.change(&record) && writeAtomic(c.path("run", "postgres.json"), &record, nil) != nil {
 				t.Fatal("could not publish the process record")
 			}
-			if row.name != "no_process_file" {
-				checkpointWrite(t, c, "pg/postmaster.pid", strconv.Itoa(os.Getpid())+"\n"+c.path("pg")+"\n1\n")
+			// PostgreSQL writes this file itself, so it follows the rules of its own folder.
+			if row.name != "no_process_file" && testWriteFile(c.path("pg", "postmaster.pid"),
+				[]byte(strconv.Itoa(os.Getpid())+"\n"+c.path("pg")+"\n1\n"), 0600) != nil {
+				t.Fatal("could not publish the PostgreSQL process file")
 			}
 			status, err := c.Status(t.Context())
 			if err != nil || status.PrincipalTopology != "unverified" {
