@@ -116,6 +116,24 @@ var packageReferencesRows = []struct {
 			"ref:update_sql_linux.go:misplacedCatalog:installerStartupGrantsSQL", "ref:update_sql_linux.go:misplacedCatalog:installerStartupAccessGrantSQL"}},
 	{"update_barrier_boot_reader_swap", [][4]string{{"update_barrier.go", "replace", "openRegularBy(ctx, openUpdateColdReader, ", "openRegularBy(ctx, openPrivateReader, "}},
 		[]string{"ref:update_barrier.go:(*Cell).readUpdateBarrierBoot:openPrivateReader"}},
+	{"update_open_log_unlisted_caller", [][4]string{{"update_log.go", "append", "", "\nvar openLogOutsideAdmission = (*updateStore).openUpdateLog\n"}},
+		[]string{"ref:update_log.go:openLogOutsideAdmission:(*updateStore).openUpdateLog"}},
+	{"update_open_log_unlisted_writer", [][4]string{{"update_log.go", "append", "", "\nvar openLogSecondWriter = writeUpdateOpenBytes\n"}},
+		[]string{"ref:update_log.go:openLogSecondWriter:(*os.File).Write"}},
+	{"update_open_log_hash_omitted", [][4]string{{"update_log.go", "replace", "_, _ = settled.prefix.Write(line)", ""}},
+		[]string{"ref:update_log.go:(*updateStore).openUpdateLog:(*os.File).Write"}},
+	{"update_open_log_directory_sync_omitted", [][4]string{{"update_log.go", "replace", "!checkJournalName(written) ||\n\t\tsyncUpdateJournalDirectory(c.path(\"journal\")) != nil", "!checkJournalName(written)"}},
+		[]string{"ref:update_log.go:(*updateStore).openUpdateLog:syncDirectory"}},
+	{"update_open_log_legacy_opener", [][4]string{{"update_log.go", "append", "", "\nvar openLogLegacyOpener = (*Cell).appendUpdateJournalEntry\n"}},
+		[]string{"ref:update_log.go:openLogLegacyOpener:(*Cell).appendUpdateJournalEntry"}},
+	{"update_open_log_legacy_record", [][4]string{{"update_log.go", "append", "", "\nvar openLogLegacyRecord = (*Cell).writeUpdateRecord\n"}},
+		[]string{"ref:update_log.go:openLogLegacyRecord:(*Cell).writeUpdateRecord"}},
+	{"update_open_log_legacy_record_path", [][4]string{{"update_log.go", "append", "", "\nvar openLogLegacyRecordPath = (*Cell).updateRecordPath\n"}},
+		[]string{"ref:update_log.go:openLogLegacyRecordPath:(*Cell).updateRecordPath"}},
+	{"update_open_log_legacy_intent_path", [][4]string{{"update_log.go", "append", "", "\nvar openLogLegacyIntentPath = (*Cell).updateIntentPath\n"}},
+		[]string{"ref:update_log.go:openLogLegacyIntentPath:(*Cell).updateIntentPath"}},
+	{"update_open_log_legacy_derived", [][4]string{{"update_log.go", "append", "", "\nvar openLogLegacyDerived = updateStore.writeUpdateDerived\n"}},
+		[]string{"ref:update_log.go:openLogLegacyDerived:(updateStore).writeUpdateDerived"}},
 	{"update_process_pidfd_lookup", [][4]string{{"update_process_linux.go", "after", "p.PID = cmd.Process.Pid\n", "\t_, _ = unix.PidfdOpen(p.PID, 0)\n"}},
 		[]string{"ref:update_process_linux.go:launchUpdateProcess:golang.org/x/sys/unix.PidfdOpen"}},
 	{"update_process_pidfd_signal_outside_exit", [][4]string{{"update_process_linux.go", "append", "", "\nvar signalWithoutDepartureProof = unix.PidfdSendSignal\n"}},
@@ -1093,6 +1111,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != host || owner != "withUpdateHost") &&
 							(path != progressEvent || owner != "(updateStore).updateEventHeld") &&
+							(path != log || owner != "(*updateStore).openUpdateLog") &&
 							(path != updateCommandFile || owner != "(*updateCommandScope).checkCommandScope") &&
 							(path != pgDeparture || owner != "(updatePGDeparture).updatePGDepartureHeld")
 					case "UpdateOperationPair":

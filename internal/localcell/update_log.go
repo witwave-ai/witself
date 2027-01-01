@@ -316,6 +316,190 @@ func (h *UpdateHold) failUpdatePublication(err error) {
 // hold without keeping the pair's mutex across those checks.
 var activeUpdateLogWriters sync.Map
 
+var writeUpdateOpenBytes = (*os.File).Write
+
+// The caller serializes reap, spend, preparation and opening under the
+// command scope. This reservation covers the journal effects.
+func (s *updateStore) openUpdateLog(ctx context.Context, input updatePreparationInput, seen updateLog) (_ updateLog, err error) {
+	if s == nil || s.cell == nil || s.hold == nil || s.cold == nil || missingUpdateColdHold(ctx) {
+		return updateLog{}, errUpdateStoreScope
+	}
+	if err := ctx.Err(); err != nil {
+		return updateLog{}, err
+	}
+	c, hold, cold := s.cell, s.hold, s.cold
+	p := input.updatePreparation
+	if cold.cell != c || cold.hold != hold || cold.installationID != s.scope.InstallationID ||
+		!validUpdateOperationID(p.OperationID) {
+		return updateLog{}, errUpdateStoreScope
+	}
+	if _, busy := activeUpdateLogWriters.LoadOrStore(hold, struct{}{}); busy {
+		return updateLog{}, errUpdatePartialState
+	}
+	defer activeUpdateLogWriters.Delete(hold)
+	checkStore := func() bool {
+		return s.cell == c && s.hold == hold && s.cold == cold && s.issued == p.Initial.Counter &&
+			s.operation == p.OperationID && s.owner == p.Owner.Evidence() &&
+			!hold.PublicationUnproved() && s.checkUpdateStore(ctx)
+	}
+	if !checkStore() {
+		return updateLog{}, errUpdateStoreScope
+	}
+	// Exact matches for these canonical images authenticate the plan and
+	// preparation as well as the saved journal they bind.
+	expected, err := s.updatePreparationRecords(p, input.plan, input.journal)
+	if err != nil {
+		return updateLog{}, err
+	}
+	parent := c.path("journal", "updates")
+	dir := filepath.Join(parent, p.OperationID)
+	parentInfo, err := updateLockDirectory(parent)
+	if err != nil {
+		return updateLog{}, errUpdateStoreRecord
+	}
+	dirInfo, err := updateLockDirectory(dir)
+	if err != nil {
+		return updateLog{}, errUpdateStoreRecord
+	}
+	wantCounter, _ := json.Marshal(updateCounter{s.scope, p.Initial.Counter})
+	counterPath := filepath.Join(parent, "high-water.json")
+	var counterInfo os.FileInfo
+	var members [len(updatePreparationNames)]os.FileInfo
+	intactPreparation := func() bool {
+		counter, info, err := readUpdateStoreFile(ctx, counterPath)
+		if err != nil || !bytes.Equal(counter, wantCounter) {
+			return false
+		}
+		counterInfo = info
+		for i, name := range updatePreparationNames {
+			raw, info, err := readUpdateStoreFile(ctx, filepath.Join(dir, name))
+			if err != nil || !bytes.Equal(raw, expected[i]) ||
+				members[i] != nil && !sameUpdateLogFile(members[i], info) {
+				return false
+			}
+			members[i] = info
+		}
+		return true
+	}
+	checkPreparationNames := func() bool {
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != len(members) {
+			return false
+		}
+		for i, entry := range entries {
+			name := updatePreparationNames[i]
+			named, err := updateLockNamedFile(filepath.Join(dir, name))
+			if entry.Name() != name || err != nil || !sameUpdateLogFile(members[i], named) {
+				return false
+			}
+		}
+		named, err := updateLockNamedFile(counterPath)
+		return err == nil && sameUpdateLogFile(counterInfo, named) &&
+			sameUpdateReapDir(dir, dirInfo) && sameUpdateReapDir(parent, parentInfo)
+	}
+	idle := func(log updateLog) bool {
+		_, opened := log.history[p.OperationID]
+		return !log.absent && log.pending == nil && !log.competing && log.cleanup == nil && !log.cleanupOnly &&
+			!log.tornTail && !log.tornOpener && log.tail == "" && log.padding == 0 && !opened
+	}
+	if !idle(seen) {
+		return updateLog{}, errUpdatePartialState
+	}
+	f, err := openRegularWriter(ctx, c.path("journal", "operations.jsonl"), os.O_RDWR|os.O_APPEND, 0, errUpdatePartialState, errUpdatePartialState)
+	if err != nil {
+		return updateLog{}, err
+	}
+	defer func() { _ = f.Close() }()
+	current, err := c.observeUpdateLog(ctx, f)
+	if err != nil {
+		return updateLog{}, err
+	}
+	matchesIdle := func(log updateLog) bool {
+		return idle(log) && sameUpdateLogFile(seen.nameFile, log.readFile) && seen.length == log.length &&
+			seen.digest == log.digest && seen.tail == log.tail && seen.padding == log.padding
+	}
+	if !matchesIdle(current) || !os.SameFile(seen.directory, current.directory) {
+		return updateLog{}, errUpdatePartialState
+	}
+	checkJournalName := func(expected os.FileInfo) bool {
+		opened, statErr := f.Stat()
+		named, nameErr := updateLockNamedFile(f.Name())
+		return statErr == nil && privateUpdateLockFile(opened) && nameErr == nil &&
+			sameUpdateLogFile(opened, named) && sameUpdateLogFile(expected, named) && c.sameUpdateLogDirectory(current.directory)
+	}
+	manifestPath := c.path("manifest.json")
+	var manifestInfo os.FileInfo
+	unobstructed := func() bool {
+		info, err := updateLockNamedFile(manifestPath)
+		if err != nil {
+			return false
+		}
+		cleanup, cleanupErr := c.cleanupInterruption(ctx)
+		fence, fenceErr := c.readMaintenanceFence(ctx)
+		manifestInfo = info
+		return cleanupErr == nil && cleanup == nil && fenceErr == nil && fence == nil
+	}
+	obstructionsStillAbsent := func() bool {
+		named, nameErr := updateLockNamedFile(manifestPath)
+		_, fenceErr := os.Lstat(c.path("journal", "maintenance.json"))
+		return nameErr == nil && sameUpdateLogFile(manifestInfo, named) && errors.Is(fenceErr, os.ErrNotExist)
+	}
+	line, err := json.Marshal(updateJournalEntry{
+		Operation: "update", Step: "operation", State: "started", At: time.Now().UTC(), UpdateID: p.OperationID,
+	})
+	line = append(line, '\n')
+	if err != nil || len(line) > 64*1024 {
+		return updateLog{}, errUpdatePartialState
+	}
+	ready := intactPreparation() && unobstructed() && checkStore() &&
+		checkPreparationNames() && obstructionsStillAbsent() && checkJournalName(current.nameFile)
+	if err := ctx.Err(); err != nil {
+		return updateLog{}, err
+	}
+	if !ready {
+		return updateLog{}, errUpdatePartialState
+	}
+	ctx = updateOperation(ctx)
+	defer func() { hold.failUpdatePublication(err) }()
+	if ctx.Err() != nil || syncFile(f) != nil || !checkStore() || !checkJournalName(current.nameFile) ||
+		syncUpdateJournalDirectory(c.path("journal")) != nil {
+		return updateLog{}, errUpdatePartialState
+	}
+	settled, err := c.observeUpdateLog(ctx, f)
+	if err != nil {
+		return updateLog{}, err
+	}
+	if !matchesIdle(settled) || !intactPreparation() || !unobstructed() ||
+		!checkStore() || !checkPreparationNames() || !obstructionsStillAbsent() ||
+		!checkJournalName(settled.nameFile) || ctx.Err() != nil {
+		return updateLog{}, errUpdatePartialState
+	}
+	if n, err := writeUpdateOpenBytes(f, line); err != nil || n != len(line) {
+		return updateLog{}, errUpdatePartialState
+	}
+	_, _ = settled.prefix.Write(line)
+	wantLength := settled.length + int64(len(line))
+	written, err := f.Stat()
+	if err != nil || written.Size() != wantLength || !checkStore() || !checkJournalName(written) ||
+		syncFile(f) != nil || !checkStore() || !checkJournalName(written) ||
+		syncUpdateJournalDirectory(c.path("journal")) != nil {
+		return updateLog{}, errUpdatePartialState
+	}
+	after, err := c.observeUpdateLog(ctx, f)
+	if err != nil {
+		return updateLog{}, err
+	}
+	closed, opened := after.history[p.OperationID]
+	if after.length != wantLength || !bytes.Equal(after.digest[:], settled.prefix.Sum(nil)) ||
+		after.tornTail || after.tail != "" || after.padding != 0 || after.competing || after.cleanup != nil ||
+		after.cleanupOnly || after.pending == nil || after.pending.Operation != "update" || after.pending.Step != "operation" ||
+		after.updateID != p.OperationID || !opened || closed || len(after.lines) != 0 ||
+		!unobstructed() || !checkStore() || !obstructionsStillAbsent() || !checkJournalName(after.nameFile) {
+		return updateLog{}, errUpdatePartialState
+	}
+	return after, nil
+}
+
 func (c *Cell) changeUpdateLog(ctx context.Context, hold *UpdateHold, seen updateLog, closure updateLogClosure, progress updateLogAppend, store *updateStore) (_ updateLog, err error) {
 	if hold == nil || hold.root != c.cfg.Root || store != nil && (store.cell != c || store.hold != hold) {
 		return updateLog{}, errUpdatePartialState

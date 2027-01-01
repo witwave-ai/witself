@@ -213,7 +213,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).checkUpdateSQLRecord", "(updateStore).readUpdateSQL", "(updateStore).publishUpdateSQL", "(updateStore).useUpdateSQL",
 	"(updateStore).readUpdateFinalSQL",
 	"observeUpdateSQL", "verifyUpdateSQLCatalog", "(updateStore).recordUpdateSQL", "(updateStore).updateSQLVersions", "(updateStore).checkUpdateSQLShutdown",
-	"(*Cell).readUpdateLog", "(*Cell).observeUpdateLog", "(*Cell).observeUpdateLogCleanup", "(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog",
+	"(*Cell).readUpdateLog", "(*Cell).observeUpdateLog", "(*Cell).observeUpdateLogCleanup", "(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog", "(*updateStore).openUpdateLog",
 	"openUpdateColdReader", "readUpdateColdRecord", "walkUpdateColdPG", "(*Cell).observeUpdateStopped", "(*Cell).observeUpdateStoppedProcesses", "(*Cell).observeUpdateService",
 	"(updateColdSource).checkUpdateColdHolds", "(updateStore).checkUpdateMaintenancePreparation", "(updateStore).publishUpdateMaintenance", "(updateStore).acknowledgeUpdateMaintenance",
 	"(updateStore).settleUpdateStoreRecord",
@@ -369,6 +369,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_log.go:(*Cell).settleUpdateLog":                       "changeUpdateLog",
 	"update_log.go:(*Cell).closeUpdateLog":                        "changeUpdateLog",
 	"update_log.go:(*Cell).changeUpdateLog":                       "checkUpdateStore observeUpdateLog observeUpdateLog openRegularWriter",
+	"update_log.go:(*updateStore).openUpdateLog":                  "checkUpdateStore cleanupInterruption observeUpdateLog observeUpdateLog observeUpdateLog openRegularWriter readMaintenanceFence readUpdateStoreFile readUpdateStoreFile",
 	"update_progress.go:(*Cell).observeUpdateProgress":            "observeUpdateProgressPrefix",
 	"update_progress.go:(*Cell).observeUpdateProgressPrefix":      "checkUpdateDerived matchesUpdatePreparation readUpdateProgressRecord readUpdateProgressRecord updateProgressFenceAllows",
 	"update_progress.go:(*Cell).settleUpdateProgress":             "checkUpdateStore observeUpdateProgressPrefix observeUpdateProgressPrefix readUpdateTerminal settleUpdateLog settleUpdateLog",
@@ -785,6 +786,7 @@ var leaseWaitUpdateContextReaders = map[string]string{
 	"update_evidence.go:(*Cell).readUpdateEvidence":                  "hold.RevalidatePair(updateOperation(ctx))",
 	"update_evidence.go:(*Cell).readUpdateIdleEvidence":              "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
 	"update_log.go:(*Cell).changeUpdateLog":                          "hold.RevalidatePair(updateOperation(ctx)); ctx = updateOperation(ctx)",
+	"update_log.go:(*updateStore).openUpdateLog":                     "ctx = updateOperation(ctx)",
 	"update_log.go:(updateStore).publishUpdateMaintenance":           "ctx = updateOperation(ctx)",
 	"update_log.go:(updateStore).settleUpdateStoreRecord":            "ctx = updateOperation(ctx)",
 	"update_owner.go:(*Cell).readUpdateStableOwner":                  "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
@@ -907,6 +909,15 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		defer func() { hold.failUpdatePublication(err) }()
 		if appendLine != "" {`,
 		`after, err := c.observeUpdateLog(ctx, f)`,
+	},
+	"update_log.go:(*updateStore).openUpdateLog": {
+		`if err := ctx.Err(); err != nil { return updateLog{}, err }
+		if !ready { return updateLog{}, errUpdatePartialState }
+		ctx = updateOperation(ctx)
+		defer func() { hold.failUpdatePublication(err) }()
+		if ctx.Err() != nil || syncFile(f) != nil`,
+		`!checkJournalName(settled.nameFile) || ctx.Err() != nil { return updateLog{}, errUpdatePartialState }
+		if n, err := writeUpdateOpenBytes(f, line); err != nil || n != len(line)`,
 	},
 	"update_permit.go:(updateStore).beginUpdatePermit": {
 		`!updateProcessHolds(ctx, s) || ctx.Err() != nil { return errUpdateStoreRecord }
@@ -2634,6 +2645,13 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			[]string{"lease_wait_update_context:" + pgDeparture + ":(updatePGDeparture).recheckUpdatePGDeparture"}},
 		{"log_admission_order", "update_log.go", "\tif appendLine != \"\" {\n\t\tif current.tornTail", "\tctx = updateOperation(ctx)\n\tif appendLine != \"\" {\n\t\tif current.tornTail",
 			[]string{"lease_wait_update_context:update_log.go:(*Cell).changeUpdateLog"}},
+		{"open_log_first_sync_removed", "update_log.go", "if ctx.Err() != nil || syncFile(f) != nil || ", "if ctx.Err() != nil || ",
+			[]string{"lease_wait_update_context:update_log.go:(*updateStore).openUpdateLog"}},
+		{"open_log_admission_detached", "update_log.go", "if err := ctx.Err(); err != nil {\n\t\treturn updateLog{}, err\n\t}\n\tif !ready",
+			"if err := context.WithoutCancel(ctx).Err(); err != nil {\n\t\treturn updateLog{}, err\n\t}\n\tif !ready",
+			[]string{"lease_wait_update_context:update_log.go:(*updateStore).openUpdateLog"}},
+		{"open_log_before_write_cut", "update_log.go", "!checkJournalName(settled.nameFile) || ctx.Err() != nil", "!checkJournalName(settled.nameFile)",
+			[]string{"lease_wait_update_context:update_log.go:(*updateStore).openUpdateLog"}},
 		{"reserve_admission_between_files", "update_reserve_linux.go", "if err := ctx.Err(); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tr.allocateReserveFile",
 			"r.allocateReserveFile", []string{"lease_wait_update_context:update_reserve_linux.go:(updateStore).createUpdateReserve"}},
 		{"update_continuation_revision_detached", "update_event_linux.go", "reader.revision(ctx)", "reader.revision(context.Background())",
@@ -2651,7 +2669,11 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 				edited = strings.Replace(source, row.before, row.after, 1)
 			}
 			if row.name == "log_admission_order" {
-				edited = strings.Replace(edited, "\tctx = updateOperation(ctx)\n\tdefer func()", "\tdefer func()", 1)
+				const oldAdmission = "\tctx = updateOperation(ctx)\n\tdefer func() { hold.failUpdatePublication(err) }()\n\tif appendLine != \"\" {"
+				if strings.Count(edited, oldAdmission) != 1 {
+					t.Fatal("old log admission must occur exactly once")
+				}
+				edited = strings.Replace(edited, oldAdmission, strings.TrimPrefix(oldAdmission, "\tctx = updateOperation(ctx)\n"), 1)
 			}
 			if row.name == "command_operation_too_early" {
 				edited = strings.Replace(edited, "scope.checkCommandScope(updateOperation(ctx)); result == nil", "scope.checkCommandScope(ctx); result == nil", 1)
@@ -2771,6 +2793,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"command_prefix_detached", "update_port_linux.go", "readUpdateLog(ctx)", "readUpdateLog(context.Background())", "lease_wait_live:update_port_linux.go:(*updateCommandScope).readCommandPrefix"},
 		{"pg_departure_reassigned_again", "update_pgdepart_linux.go", "\tctx = d.operation\n", "\tctx = d.operation\n\tctx = context.WithoutCancel(ctx)\n",
 			"lease_wait_reassigned:update_pgdepart_linux.go:(updatePGDeparture).recheckUpdatePGDeparture"},
+		{"update_open_log_settlement_detached", "update_log.go", "settled, err := c.observeUpdateLog(ctx, f)", "settled, err := c.observeUpdateLog(context.WithoutCancel(ctx), f)", "lease_wait_live:update_log.go:(*updateStore).openUpdateLog"},
 		{"update_fresh_scope_detached", "update_admit_cold_linux.go", "var admission updateColdAdmission\n\terr := s.withCommandRead(ctx,", "var admission updateColdAdmission\n\terr := s.withCommandRead(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).admitCommandCold"},
 		{"update_fresh_recheck_scope_detached", "update_admit_cold_linux.go", "var current updateColdAdmission\n\terr := s.withCommandRead(ctx,", "var current updateColdAdmission\n\terr := s.withCommandRead(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).recheckCommandCold"},
 		{"update_fresh_observation_detached", "update_admit_cold_linux.go", "source.observeUpdateCold(ctx,", "source.observeUpdateCold(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).admitCommandCold"},

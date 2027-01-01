@@ -83,6 +83,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers := make(map[string]bool)
 	ordinaryWriter := updateDeclarationKey{"update_writer.go", "Cell", "OrdinaryWriterAdvice"}
 	markReader := updateDeclarationKey{"update_mark.go", "Cell", "readUpdateMark"}
+	opener := updateDeclarationKey{"update_log.go", "updateStore", "openUpdateLog"}
 	inventory := map[updateDeclarationKey]bool{
 		{"files.go", "Cell", "readUpdateJournal"}:                          true,
 		{"files.go", "", "validUpdateJournalStep"}:                         true,
@@ -106,6 +107,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		{"process_census_linux.go", "processSurvey", "unrestrictedUpdateProc"}: true,
 		{"process_census_linux.go", "processSurvey", "isUpdatePostgres"}:       true,
 		ordinaryWriter: true,
+		opener:         true,
 	}
 	for key := range inventory {
 		helpers[key.name] = true
@@ -398,6 +400,10 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 					violations = append(violations, name+": public update or Repair bridge was reintroduced")
 				}
 				key := updateDeclarationKey{name, updateReceiverName(declaration), declaration.Name.Name}
+				if key.name == opener.name && key != opener {
+					violations = append(violations, name+": declares the update journal opener outside update_log.go on updateStore")
+					continue
+				}
 				if inventory[key] && key != ordinaryWriter && key != markReader || key.file == updateWriterFile && key.receiver == "Cell" &&
 					(key.name == "RemovalAllows" || key.name == "RemovalBegun") {
 					continue
@@ -1771,6 +1777,43 @@ func TestUpdateRecoverySourceFoundationGuard(t *testing.T) {
 	}
 }
 
+func TestUpdateOpenFoundationEntryStaysUnwired(t *testing.T) {
+	const declaration = "func (*updateStore) openUpdateLog() {}"
+	for _, row := range []struct {
+		name, file, source string
+		want               []string
+	}{
+		{"held_opener", "update_log.go", declaration, nil},
+		{"moved_opener", "update_store.go", declaration, []string{
+			"update_store.go: declares the update journal opener outside update_log.go on updateStore",
+		}},
+		{"shipped_call", "shipped.go", "func start(s *updateStore) { s.openUpdateLog() }", []string{
+			"shipped.go: start references update helper openUpdateLog",
+			"shipped.go: start selects update helper openUpdateLog",
+		}},
+		{"saved_method", "shipped.go", "var opener = (*updateStore).openUpdateLog", []string{
+			"shipped.go: package initializer references update helper openUpdateLog",
+			"shipped.go: package initializer selects update helper openUpdateLog",
+		}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+				"update_log.go":   "package localcell\n",
+				row.file:          "package localcell\n" + row.source + "\n",
+			}
+			if row.file == "shipped.go" {
+				sources["update_log.go"] += declaration + "\n"
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, row.want) {
+					t.Fatalf("line ending %q: update journal opener findings = %v, want %v", ending, got, row.want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateCommandFoundationDeclarations(t *testing.T) {
 	for _, row := range []struct{ name, declaration, want string }{
 		{"entry", "func (*Cell) WithCommandUpdate() {}", ""},
@@ -1982,8 +2025,8 @@ func TestUpdateLandTreeFoundationGuard(t *testing.T) {
 var updateProgressWriteEffects = []string{
 	"continueUpdateProgress", "appendUpdateProgress", "ensureUpdateStoreRecord", "settleUpdateStoreRecord", "writeUpdateStoreRecord", "writeUpdateDerived",
 	"reapUpdatePreparations", "publishUpdatePreparation", "publishUpdatePrivateRecord", "publishUpdateMaintenance", "advanceUpdateTerminal", "removePrivateFile",
-	"settleUpdateLog", "settleUpdateProgress", "closeUpdateLog", "changeUpdateLog", "appendUpdateJournalEntry",
-	"writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes", "writeAtomicBytesOnce", "writeAtomicRecord",
+	"settleUpdateLog", "settleUpdateProgress", "closeUpdateLog", "changeUpdateLog", "openUpdateLog", "appendUpdateJournalEntry",
+	"writeUpdateJournalBytes", "writeUpdateOpenBytes", "openRegularWriter", "writeAtomicBytes", "writeAtomicBytesOnce", "writeAtomicRecord",
 	"removeUpdateCounterPending", "syncUpdateReapDirectory",
 	"spendUpdateGeneration",
 	"writeUpdateStageClaim", "writeUpdateStageTicket", "advanceUpdateStageTicket", "consumeUpdateStageClaim", "ensureUpdateStageDir", "removeUpdateStageRecord", "advanceUpdateStageRecords",
@@ -2413,6 +2456,8 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"reap_value", "updateStore.reapUpdatePreparations", "", "reapUpdatePreparations"},
 		{"reap_sync_value", "syncUpdateReap", "", "syncUpdateReap"},
 		{"settled_progress", "(*Cell).settleUpdateProgress", "", "settleUpdateProgress"},
+		{"open_log_value", "(*updateStore).openUpdateLog", "", "openUpdateLog"},
+		{"open_log_writer", "writeUpdateOpenBytes", "", "writeUpdateOpenBytes"},
 		{"stage_ticket_advance_value", "updateStore.advanceUpdateStageTicket", "", "advanceUpdateStageTicket"},
 		{"derived_writer", "updateStore.writeUpdateDerived", "", "writeUpdateDerived"},
 		{"terminal_writer", "updateStore.advanceUpdateTerminal", "", "advanceUpdateTerminal"},

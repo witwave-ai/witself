@@ -54,7 +54,7 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"update_cold_linux.go":               {1, 0}, // Linux compares run directory identities before and after reading launch records.
 	"update_hold_linux.go":               {4, 0}, // Linux compares the pinned directories during partial acquisition and revalidation, and each lock against its before-open and current name.
 	"update_land_linux.go":               {1, 0}, // Linux compares two open directory handles for parent and moved-tree continuity.
-	"update_log.go":                      {5, 0}, // Linux-only journal file and directory checks, including terminal closure settlement.
+	"update_log.go":                      {6, 0}, // Linux journal file and directory checks for admission, settlement and closure.
 	"update_manifest_linux.go":           {2, 0}, // Linux binds both published database names to the landing proof.
 	"update_postgres_linux.go":           {1, 0}, // Linux compares held directories with the descriptors reopened without following links.
 	"update_reap.go":                     {6, 0}, // Linux pins the paged listing and rechecks the updates parent, tickets and operation directories before removals.
@@ -824,6 +824,8 @@ func TestFileIdentitySourceContractRejectsMutations(t *testing.T) {
 		{"inventory_update_switch_prior_reopen_removed", "trust/managed_publication_unix.go", " || !os.SameFile(prior, named)", "",
 			nil, true, false, false, false},
 		{"inventory_update_closure_directory_removed", "update_log.go", "!os.SameFile(current.directory, after.directory) || ", "",
+			nil, true, false, false, false},
+		{"inventory_update_open_directory_removed", "update_log.go", "if !matchesIdle(current) || !os.SameFile(seen.directory, current.directory) {", "if !matchesIdle(current) {",
 			nil, true, false, false, false},
 		{"inventory_ordinary_update_closure_file_removed", "update_writer.go", " || !os.SameFile(seen, opened)", "",
 			nil, true, false, false, false},
