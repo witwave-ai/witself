@@ -52,12 +52,14 @@ TODAY = ['\t$(MAKE) check-localcell-stream',
          'converter=$$(go tool -n test2json 2>/dev/null); '
          'if [[ $$? -ne 0 || $$converter != /* || ! -f $$converter || ! -x $$converter ]]; '
          'then printf "%s\\n" "store-runner: FAIL test2json resolution failed" >&2; exit 1; fi; '
+         'parts_args=; if [[ "$(LOCALCELL_TEST_PARTS)" != 1 ]]; then part=1; while bash scripts/ci-localcell-tests.sh "$$part" "$(LOCALCELL_TEST_PARTS)" >>"$$coverage_dir/localcell-parts" '
+         '|| exit $$?; [[ $$part != "$(LOCALCELL_TEST_PARTS)" ]]; do part=$$((part + 1)); done; parts_args=" -parts \\"$$coverage_dir/localcell-parts\\""; fi; '
          '"$$coverage_dir/storealloc" create -dir "$$coverage_dir" -workers "$(STORE_TEST_WORKERS)" || exit $$?; '
          'allocation_args=; if [[ -f $$coverage_dir/allocation ]]; then allocation_args=" -allocation \\"$$coverage_dir/allocation\\""; fi; '
          'export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; '
          'exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic '
          '-coverprofile="$$coverage_dir/coverage.out" '
-         '-exec "\\"$$coverage_dir/storetest\\" -converter \\"$$converter\\" -workers \\"$(STORE_TEST_WORKERS)\\"$$allocation_args"; } <&0 & wait "$$!" || exit $$?; '
+         '-exec "\\"$$coverage_dir/storetest\\" -converter \\"$$converter\\" -workers \\"$(STORE_TEST_WORKERS)\\"$$allocation_args$$parts_args"; } <&0 & wait "$$!" || exit $$?; '
          'bash scripts/check-store-ledger.sh "$$coverage_dir/store-ledger.txt"\'',
          '\t$(MAKE) check-infra']
 TRACES = ('CHECK_GATE_', 'CHECK_GO_', 'check-go-phase', 'check-gate.py')
@@ -103,6 +105,12 @@ case ${0##*/} in
   storetest)
     printf '%s\n' "$@" >"$d/runner.args"
     printf '%s' "${WITSELF_TEST_DATABASE_URL-}" >"$d/runner.address"
+    while [ "$#" -gt 1 ]; do  # A copy of the parts file, by builtins alone.
+      if [ "$1" = -parts ]; then
+        while IFS= read -r line; do printf '%s\n' "$line"; done <"$2" >"$d/runner.parts"
+      fi
+      shift
+    done
     exit 0 ;;
   storealloc)  # The allocator: records each call and its directory; fails or holds a call when asked to.
     printf 'storealloc %s\n' "$1" >>"$d/events"
@@ -154,6 +162,11 @@ esac
 [ "$name" = gofmt ] || printf '%s ran\n' "$name"  # check reads gofmt's output as the unformatted files.
 : >"$d/$name.ended"
 printf 'end %s\n' "$name" >>"$d/events"
+'''
+PARTS = r'''# The lister of the parts of internal/localcell: records each call and can fail for one part. Builtins alone.
+printf 'parts %s\n' "$*" >>"$CHECK_GATE_MAKE_TEST_DIR/events"
+if [ "${STANDIN_PARTS_FAIL-}" = "$1" ]; then printf 'stand-in parts: FAIL\n' >&2; exit 1; fi
+printf '^(TestPart%s)$\n' "$1"
 '''
 HOLDER = r'''# The held test job: records its process group and any signal that reaches it.
 import os
@@ -305,6 +318,8 @@ class Harness:
         for name, short in scripts.items():
             (self.tree / 'scripts' / f'{name}.sh').write_text(f'exec {shlex.quote(str(self.standin))} {short}\n')
         (self.tree / 'scripts' / 'check-store-ledger.sh').write_text('exit 0\n')
+        self.parts = self.tree / 'scripts' / 'ci-localcell-tests.sh'
+        self.parts.write_text(PARTS)
         self.prefix = ['conflict-markers', 'test-conflict-markers'] + static + [
             'docs', 'cell-secrets', 'backup-image', 'tidy', 'gofmt', 'vet', 'vet-tagged', 'build']
         self.candidate = '\n'.join(stand_in(lines, str(self.standin)))
@@ -964,10 +979,54 @@ def worker_default_cases(h):
             require(status == 0 and runner_args.is_file(), 'the gate did not run the store runner successfully', case)
             allocation_args = ['-allocation', str(directory / 'allocation')] if workers > 1 else []
             runner = runner_args.read_text().splitlines()
-            require(runner[:1] == ['-converter'] and runner[2:] == worker_args + allocation_args,
-                    f'the runner did not receive {workers} worker(s) and the expected allocation arguments', case)
+            parts_args = ['-parts', str(directory / 'localcell-parts')]
+            require(runner[:1] == ['-converter'] and runner[2:] == worker_args + allocation_args + parts_args,
+                    f'the runner did not receive {workers} worker(s) and the expected allocation and parts arguments', case)
             require((h.events / 'runner.address').read_bytes() == (address or '').encode(),
                     'the test job received a changed database address', case)
+
+
+def parts_cases(h):
+    """LOCALCELL_TEST_PARTS: who lists the parts, when, and what the runner gets of them."""
+    created = ('storealloc', 'create')
+
+    def go_phase(args=(), extra=None):
+        status, output, events = h.run(h.candidate, ['-s', 'check-go-phase', *args],
+                                       dict(extra or {}, STANDIN_WORKER_PROBE='1'))
+        directory = Path((h.events / 'allocation.dir').read_text().strip())  # The drop names it too.
+        runner = h.events / 'runner.args'
+        return status, output.decode().splitlines(), parse(events), directory, runner.exists() and runner.read_text().splitlines()
+
+    case = 'four parts by default'
+    status, _, steps, directory, runner = go_phase()
+    require(status == 0 and runner, 'the gate did not run the store runner successfully', case)
+    require([step for step in steps if step[0] == 'parts' or step == created] ==
+            [('parts', f'{part} 4') for part in range(1, 5)] + [created],
+            'the parts were not listed in order, once each, before the allocation was created', case)
+    require(runner[-2:] == ['-parts', str(directory / 'localcell-parts')], 'the runner did not receive the parts file', case)
+    require((h.events / 'runner.parts').read_text() == ''.join(f'^(TestPart{part})$\n' for part in range(1, 5)),
+            'the parts file does not hold the four patterns in order', case)
+
+    for case, args, extra in (('one part on the command line', ['LOCALCELL_TEST_PARTS=1'], {}),
+                              ('one part in the environment', [], {'LOCALCELL_TEST_PARTS': '1'})):
+        status, _, steps, _, runner = go_phase(args, extra)
+        require(status == 0 and runner, 'the gate did not run the store runner successfully', case)
+        require('parts' not in [kind for kind, _ in steps] and runner[:1] == ['-converter'] and runner[2:] == ['-workers', '1'],
+                "one part did not give the runner the arguments of a gate without parts", case)
+
+    def refused(case, sentence, args=(), extra=None):
+        status, output, steps, directory, _ = go_phase(args, extra)
+        require(status != 0 and ('start', 'race') not in steps and created not in steps,
+                'the gate went on after the parts could not be listed', case)
+        require(sentence in output, 'the lister did not say why', case)
+        require(not directory.exists(), 'the gate left its directory behind', case)
+
+    refused('the lister fails for part 2', 'stand-in parts: FAIL', extra={'STANDIN_PARTS_FAIL': '2'})
+    shutil.copy2(ROOT / 'scripts' / 'ci-localcell-tests.sh', h.parts)  # It refuses these before it calls go.
+    for number in ('0', '', 'abc'):
+        refused(f'LOCALCELL_TEST_PARTS={number}', 'ci-localcell-tests: FAIL PART and OF are plain numbers from 1 to 9999',
+                [f'LOCALCELL_TEST_PARTS={number}'])
+    h.parts.write_text(PARTS)
 
 
 def skip(skipped, what):
@@ -982,6 +1041,7 @@ def main():
         harness = Harness(scratch)
         skipped = []
         worker_default_cases(harness)
+        parts_cases(harness)
         serial_cases(harness, skipped)
         if sys.platform.startswith('linux') and harness.make4:
             overlap_cases(harness)

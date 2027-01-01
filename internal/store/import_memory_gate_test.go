@@ -41,11 +41,12 @@ func TestImportPeakMemoryGateIsWired(t *testing.T) {
 		`go build -o "$$coverage_dir/storealloc" ./internal/tools/storealloc >/dev/null 2>&1 || { printf "%s\n" "store-allocation: FAIL build failed" >&2; exit 1; }; ` +
 		`converter=$$(go tool -n test2json 2>/dev/null); ` +
 		`if [[ $$? -ne 0 || $$converter != /* || ! -f $$converter || ! -x $$converter ]]; then printf "%s\n" "store-runner: FAIL test2json resolution failed" >&2; exit 1; fi; ` +
+		`parts_args=; if [[ "$(LOCALCELL_TEST_PARTS)" != 1 ]]; then part=1; while bash scripts/ci-localcell-tests.sh "$$part" "$(LOCALCELL_TEST_PARTS)" >>"$$coverage_dir/localcell-parts" || exit $$?; [[ $$part != "$(LOCALCELL_TEST_PARTS)" ]]; do part=$$((part + 1)); done; parts_args=" -parts \"$$coverage_dir/localcell-parts\""; fi; ` +
 		`"$$coverage_dir/storealloc" create -dir "$$coverage_dir" -workers "$(STORE_TEST_WORKERS)" || exit $$?; ` +
 		`allocation_args=; if [[ -f $$coverage_dir/allocation ]]; then allocation_args=" -allocation \"$$coverage_dir/allocation\""; fi; ` +
 		`export WITSELF_STORE_TEST_LEDGER="$$coverage_dir/store-ledger.txt"; ` +
 		`exec go test ./... -race -shuffle=on -timeout=$(STORE_TEST_TIMEOUT) -covermode=atomic -coverprofile="$$coverage_dir/coverage.out" ` +
-		`-exec "\"$$coverage_dir/storetest\" -converter \"$$converter\" -workers \"$(STORE_TEST_WORKERS)\"$$allocation_args"; } <&0 & wait "$$!" || exit $$?; ` +
+		`-exec "\"$$coverage_dir/storetest\" -converter \"$$converter\" -workers \"$(STORE_TEST_WORKERS)\"$$allocation_args$$parts_args"; } <&0 & wait "$$!" || exit $$?; ` +
 		`bash scripts/check-store-ledger.sh "$$coverage_dir/store-ledger.txt"'`
 	want := append([]string{"override CHECK_GO_STREAM = $(MAKE) check-localcell-stream", race},
 		strings.Split(goPhase+"\t+$(CHECK_GO_STREAM)\n\t$(CHECK_GO_RACE)", "\n")...)
