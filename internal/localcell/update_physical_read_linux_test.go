@@ -259,7 +259,9 @@ func TestReadUpdatePhysicalReserveThroughEntrance(t *testing.T) {
 	if volume.Type != unix.EXT4_SUPER_MAGIC {
 		t.Skip("physical reserve fixture needs ext4 temporary storage")
 	}
-	f := newDisposalFixtureFromCopy(t, newUpdateCopyTestFixture(t, nil, updateCopyTestWorking))
+	f := newDisposalFixtureFromCopy(t, newUpdateCopyTestFixture(t, nil, updateCopyTestWorking, func(prep *updatePreparationInput) {
+		prep.Initial.Lineage, prep.Initial.Data = update.FirstReference(prep.Initial.Scope.InstallationID, prep.plan.SourceGeneration, prep.plan.SourceReceipt)
+	}))
 	updateHoldCheck(t, os.Remove(f.store.cell.path("journal", "maintenance.json")))
 	s := normalizeTestScope(t, f.store)
 	subject := physicalTestQuiet(t, s)
@@ -805,12 +807,14 @@ func physicalTestOpenData(events int, programs update.NextPrograms) update.NextF
 	f.Abort, f.Disposal = update.NextAbsent, update.NextNoDisposal
 	f.TerminalAbort, f.TerminalForward = update.NextAbsent, update.NextAbsent
 	f.Programs = programs
+	// The copy fixture makes its reserve in full before it copies.
+	f.Reserve = update.NextExact
 	return f
 }
 
 func physicalTestJudge(t *testing.T, facts update.NextFacts, selection update.NextSelection, want update.NextStep, checkZero bool) {
 	t.Helper()
-	facts.Selection, facts.Admission, facts.Reserve, facts.Asker = selection, update.NextExact, update.NextAbsent, update.NextCommand
+	facts.Selection, facts.Admission, facts.Asker = selection, update.NextExact, update.NextCommand
 	facts.Entry, facts.Binding = update.NextOriginal, update.NextOriginal
 	if selection == update.NextCommit {
 		facts.Entry, facts.Binding = update.NextResult, update.NextResult
@@ -866,11 +870,7 @@ func physicalTestAssertData(t *testing.T, s *updateCommandScope, selection updat
 	if sqlSync {
 		syncs.file++
 	}
-	opening, err := s.store.cell.readUpdateOpening(s.ctx, s.store, s.opening)
-	updateHoldCheck(t, err)
-	dir := s.store.cell.path("journal", "updates", opening.subject.key.operation)
-	return physicalTestAssert(t, s, subject, selection, port.Shortage{}, census,
-		physicalTestAbsentReserve(t, s, dir, port.Physical{Facts: want, Cause: cause}), syncs)
+	return physicalTestAssert(t, s, subject, selection, port.Shortage{}, census, port.Physical{Facts: want, Cause: cause}, syncs)
 }
 
 func TestReadUpdatePhysicalForwardData(t *testing.T) {
@@ -1146,9 +1146,11 @@ func TestReadUpdatePhysicalTicketBoundary(t *testing.T) {
 			case "unreadable":
 				updateHoldCheck(t, os.Remove(f.ticketPath()))
 				updateHoldCheck(t, os.Symlink(f.finalPath(), f.ticketPath()))
+				t.Cleanup(func() {
+					updateHoldCheck(t, os.Remove(f.ticketPath()))
+					updateHoldCheck(t, os.WriteFile(f.ticketPath(), original, 0o600))
+				})
 				read(t, 17, errUpdateCopyInvalid)
-				updateHoldCheck(t, os.Remove(f.ticketPath()))
-				updateHoldCheck(t, os.WriteFile(f.ticketPath(), original, 0o600))
 				return
 			}
 			updateHoldCheck(t, os.WriteFile(f.ticketPath(), raw, 0o600))
