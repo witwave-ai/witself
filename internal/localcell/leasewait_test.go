@@ -247,6 +247,8 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).checkUpdateDerived", "(*Cell).readUpdateDerivedIntent", "(updateStore).writeUpdateDerived", "(updateStore).advanceUpdateTerminal",
 	"observeUpdatePermit", "readUpdatePermit", "readUpdatePermits", "(updateStore).beginUpdatePermit", "(updateStore).reapUpdatePermit", "(updateStore).checkUpdatePermitScope", "(updateStore).writeUpdatePermit", "updateProcessHolds", "runUpdateProcessHelper",
 	"(updateStore).readUpdateAttempts", "(updateStore).readUpdateAttemptsWith", "(updateStore).checkUpdateAttemptPreparation", "(updateStore).observeUpdateAttempts",
+	updatePrivatePGOriginOwner, updateMigrationAttemptOwner, "(updateStore).checkHeldUpdateProgress", "(updateStore).checkUpdateMigrationStart",
+	updateMigrationSender, updateMigrationReceiver,
 	"launchUpdateProcess", "observeUpdateProcess", "(updateStore).runUpdatePostgres", "(updateStore).prepareUpdatePGProfile", "(updateStore).checkUpdatePGCopy", "(updateStore).waitUpdatePG", "connectUpdatePG", "withUpdatePGSession", "dialUpdatePG",
 	"(updateStore).withUpdateProofAdmin", "(updateStore).createUpdateProofRole", "(updateStore).removeUpdateProofRole", "removeUpdateProofSQL", "validateUpdateProofRights", "updateProofBool",
 	"(updateStore).proveUpdateRestrictedExit", "(updateStore).proveUpdateExit", "(updateStore).observeUpdateMigrationExit", "(updateStore).proveUpdateDeparture", "(updateStore).proveUpdateExitWithMode",
@@ -339,6 +341,10 @@ var leaseWaitServiceCalls = map[string]string{
 	updatePrivatePGOriginSite:                                "checkUpdateAttemptPreparation checkUpdateAttemptPreparation look readUpdatePermits updateProcessHolds updateProcessHolds withUpdateOperation",
 	"process_census_linux.go:(*processSurvey).excludeFamily": "look",
 	"process_census_linux.go:(*processSurvey).pass":          "look",
+
+	updateMigrationAttemptSite: "checkHeldUpdateProgress checkUpdateMigrationStart launchUpdateProcess readUpdateAttempts receiveUpdateMigrationAnswer sendUpdateMigrationGrant updateEventHeld updateEventHeld updatePrivatePGOrigin updateProcessHolds updateProcessHolds updateProcessHolds",
+	updateMigrationAttemptFile + ":(updateStore).checkHeldUpdateProgress": "observeUpdateProgress readUpdateEventStart updateEventHeld updateEventHeld withUpdateOperation",
+	updateMigrationReadSite: "connectUpdatePG updateProcessHolds",
 
 	"service_adapter_admission.go:serviceAdapterAdmission":        "serviceAdapterAdmissionForStep",
 	"service_adapter_admission.go:serviceAdapterRemovalAdmission": "serviceAdapterAdmissionForStep",
@@ -783,10 +789,14 @@ var leaseWaitCarryTexts = map[string]string{"lifecycle.go": "defer cancel()\n\t\
 
 const leaseWaitUpdateContextFile = "update_context_linux.go"
 const updatePrivatePGOriginSite = updatePrivatePGOriginFile + ":" + updatePrivatePGOriginOwner
+const updateMigrationAttemptSite = updateMigrationAttemptFile + ":" + updateMigrationAttemptOwner
+const updateMigrationReadSite = updateMigrationAttemptFile + ":(updateStore).checkUpdateMigrationStart"
+const updateMigrationReceiveSite = "update_process_linux.go:" + updateMigrationReceiver
 
 // List the immediate destination of every OPERATION read in source order.
 var leaseWaitUpdateContextReaders = map[string]string{
 	"update_event_linux.go:(updateStore).continueUpdateProgress": "ctx = updateOperation(ctx)",
+	updateMigrationAttemptSite:                                   "operation := updateOperation(ctx)",
 
 	"update_claim.go:(updateStore).writeUpdateStageClaim":            "ctx = updateOperation(ctx)",
 	"update_claim.go:(updateStore).writeUpdateStageTicket":           "ctx = updateOperation(ctx)",
@@ -954,6 +964,41 @@ var leaseWaitUpdateContextPins = map[string][]string{
 	},
 	"update_hold_linux.go:(*Cell).HoldUpdate": {
 		`{ return c.holdUpdate(ctx) }`,
+	},
+	"update_hold_linux.go:(*UpdateHold).takeUpdateMigrationTurn": {
+		`{
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.migrationTurnTaken || h.unproved || h.failure != nil || h.lock == nil { return false }
+		h.migrationTurnTaken = true
+		return true
+		}`,
+	},
+	updateMigrationAttemptSite: {
+		`if err := ctx.Err(); err != nil { return updateMigrationAttempt{}, err }
+		operation := updateOperation(ctx)`,
+		`s.checkHeldUpdateProgress(operation, input.prep, input.plan, input.subject, input.progress, 11)`,
+		`s.readUpdateAttempts(operation, input.subject, input.progress, false)`,
+		`s.updatePrivatePGOrigin(operation, input.subject, input.progress, facts, &original)`,
+		`bound, cancelBound := context.WithTimeout(ctx, w+input.wait)
+		defer cancelBound()`,
+		`launch, cancelLaunch := context.WithTimeout(bound, w)
+		migrator, err := launchUpdateProcess(launch,`,
+		`answerCtx, cancelAnswer := context.WithTimeout(bound, input.wait)
+		defer cancelAnswer()
+		delivery, cancelDelivery := context.WithTimeout(answerCtx, 5*time.Second)`,
+		`!s.updateEventHeld(operation) || !updateSQLLive(original, inc, directory, endpoint) || !updateProcessHolds(delivery, s)`,
+		`migrator.sendUpdateMigrationGrant(delivery, exchange.line, exchange.grant, exchange.order)`,
+		`exchange.receiveUpdateMigrationAnswer(answerCtx)`,
+		`err != nil || !s.updateEventHeld(operation) || !updateProcessHolds(ctx, s)`,
+	},
+	updateMigrationReadSite: {
+		`read, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)
+		defer cancel()`,
+		`connectUpdatePG(read, directory, config, p, filepath.Dir(endpoint), start.inventory.system, false)`,
+	},
+	updateMigrationReceiveSite: {
+		`return l.line.ReceiveMigrationAnswer(ctx)`,
 	},
 	"update_port_linux.go:(*Cell).WithCommandUpdate": {
 		`if hold == nil || hold.starting || use == nil || missingUpdateColdHold(installation) || missingUpdateColdHold(host) {
@@ -1600,6 +1645,19 @@ func leaseWaitTyped(world *referencesWorld, system string, sources map[string]st
 						own = own || leaseWaitBoundContext(info, holder, call, "launchCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
 					case "update_postgres_linux.go:(updateStore).waitUpdatePG/connectUpdatePG":
 						own = leaseWaitUpdateBoundContext(info, holder, call, "connectCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
+					case updateMigrationAttemptSite + "/checkHeldUpdateProgress", updateMigrationAttemptSite + "/readUpdateAttempts",
+						updateMigrationAttemptSite + "/updatePrivatePGOrigin", updateMigrationAttemptSite + "/updateEventHeld":
+						own = leaseWaitBoundContext(info, holder, call, "operation := updateOperation(ctx)")
+					case updateMigrationAttemptSite + "/launchUpdateProcess":
+						own = leaseWaitBoundContext(info, holder, call, "launch, cancelLaunch := context.WithTimeout(bound, w)")
+					case updateMigrationAttemptSite + "/sendUpdateMigrationGrant":
+						own = leaseWaitBoundContext(info, holder, call, "delivery, cancelDelivery := context.WithTimeout(answerCtx, 5*time.Second)")
+					case updateMigrationAttemptSite + "/receiveUpdateMigrationAnswer":
+						own = leaseWaitBoundContext(info, holder, call, "answerCtx, cancelAnswer := context.WithTimeout(bound, input.wait)")
+					case updateMigrationAttemptSite + "/updateProcessHolds":
+						own = own || leaseWaitBoundContext(info, holder, call, "delivery, cancelDelivery := context.WithTimeout(answerCtx, 5*time.Second)")
+					case updateMigrationReadSite + "/connectUpdatePG", updateMigrationReadSite + "/updateProcessHolds":
+						own = leaseWaitBoundContext(info, holder, call, "read, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)")
 					case "update_postgres_linux.go:(updateStore).prepareUpdatePGProfile/updateProcessHolds":
 						own = own || leaseWaitUpdateSelectedContext(info, holder, call, "dirCtx := ctx", "dirCtx = updateOperation(ctx)")
 					case "update_port_linux.go:(*Cell).withUpdateStore/checkCommandScope",
@@ -2629,6 +2687,34 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			[]string{"lease_wait_update_context:update_port_linux.go:(*Cell).withUpdateStore"}},
 		{"launch_group", "update_process_linux.go", ", Setpgid: true", "",
 			[]string{"lease_wait_update_context:update_process_linux.go:launchUpdateProcess"}},
+		{"migration_turn_unlocked", "update_hold_linux.go", "h.mu.Lock()\n\tdefer h.mu.Unlock()\n\tif h.migrationTurnTaken",
+			"if h.migrationTurnTaken", []string{"lease_wait_update_context:update_hold_linux.go:(*UpdateHold).takeUpdateMigrationTurn"}},
+		{"migration_turn_reopens", "update_hold_linux.go", "if h.migrationTurnTaken || h.unproved", "if h.unproved",
+			[]string{"lease_wait_update_context:update_hold_linux.go:(*UpdateHold).takeUpdateMigrationTurn"}},
+		{"migration_operation_detached", updateMigrationAttemptFile, "operation := updateOperation(ctx)", "operation := updateOperation(context.WithoutCancel(ctx))",
+			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
+		{"migration_guard_uses_work", updateMigrationAttemptFile, "s.checkHeldUpdateProgress(operation,", "s.checkHeldUpdateProgress(ctx,",
+			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
+		{"migration_attempts_use_work", updateMigrationAttemptFile, "s.readUpdateAttempts(operation,", "s.readUpdateAttempts(ctx,",
+			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
+		{"migration_origin_uses_work", updateMigrationAttemptFile, "s.updatePrivatePGOrigin(operation,", "s.updatePrivatePGOrigin(ctx,",
+			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
+		{"migration_bound_detached", updateMigrationAttemptFile, "context.WithTimeout(ctx, w+input.wait)", "context.WithTimeout(context.WithoutCancel(ctx), w+input.wait)",
+			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
+		{"migration_launch_detached", updateMigrationAttemptFile, "context.WithTimeout(bound, w)", "context.WithTimeout(context.WithoutCancel(bound), w)",
+			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
+		{"migration_answer_detached", updateMigrationAttemptFile, "context.WithTimeout(bound, input.wait)", "context.WithTimeout(context.WithoutCancel(bound), input.wait)",
+			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
+		{"migration_delivery_detached", updateMigrationAttemptFile, "context.WithTimeout(answerCtx, 5*time.Second)", "context.WithTimeout(context.WithoutCancel(answerCtx), 5*time.Second)",
+			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
+		{"migration_send_context_detached", updateMigrationAttemptFile, "migrator.sendUpdateMigrationGrant(delivery,", "migrator.sendUpdateMigrationGrant(context.WithoutCancel(delivery),",
+			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
+		{"migration_receive_context_detached", updateMigrationAttemptFile, "exchange.receiveUpdateMigrationAnswer(answerCtx)", "exchange.receiveUpdateMigrationAnswer(context.WithoutCancel(answerCtx))",
+			[]string{"lease_wait_update_context:" + updateMigrationAttemptSite}},
+		{"migration_sql_bound_detached", updateMigrationAttemptFile, "read, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)", "read, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cell.cfg.Timeout)",
+			[]string{"lease_wait_update_context:" + updateMigrationReadSite}},
+		{"migration_link_receive_context_detached", "update_process_linux.go", "return l.line.ReceiveMigrationAnswer(ctx)", "return l.line.ReceiveMigrationAnswer(context.WithoutCancel(ctx))",
+			[]string{"lease_wait_update_context:" + updateMigrationReceiveSite}},
 		{"launch_work_detached", "update_process_linux.go",
 			"launchCtx, cancel := context.WithTimeout(ctx, s.cell.cfg.Timeout)",
 			"launchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.cell.cfg.Timeout)",

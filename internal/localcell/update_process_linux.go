@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/witwave-ai/witself/internal/id"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 	"golang.org/x/sys/unix"
@@ -23,6 +24,7 @@ import (
 
 const (
 	updateProcessHelperArgument            = "--localcell-update-exec"
+	updateMigratorPermitRole               = probe.MigratorRole
 	updateProcessMaxBytes                  = 64 << 10
 	updateProcessLogName                   = "postgres.log"
 	updateProcessLogLimit                  = 1 << 20
@@ -355,6 +357,55 @@ func (p updateLaunchedProcess) sendUpdateMigrationGrant(ctx context.Context, lin
 	return line.SendMigrationGrant(ctx, grant, order, func(dev, ino uint64) bool {
 		return p.verifyUpdateProofPeer(grant.Binding, dev, ino)
 	})
+}
+
+type updateMigrationLine struct{ line *probe.UpdateLink }
+
+func (l updateMigrationLine) receiveUpdateMigrationAnswer(ctx context.Context) (update.MigrationAnswer, error) {
+	return l.line.ReceiveMigrationAnswer(ctx)
+}
+
+func (l updateMigrationLine) closeUpdateMigrationLine() {
+	_ = l.line.Close()
+}
+
+type updateMigrationExchange struct {
+	updateMigrationLine
+	grant             probe.Grant
+	order             update.MigrationOrder
+	proof             updateProcessProof
+	argv, environment []string
+}
+
+func buildUpdateMigrationOrder(intent updatePermitIntent, root, account, password string, inc updatePGIncarnation, directory *os.File,
+	migration update.MigrationRange, deadline, hold time.Time) (updateMigrationExchange, error) {
+	var dir unix.Stat_t
+	if directory == nil || unix.Fstat(int(directory.Fd()), &dir) != nil {
+		return updateMigrationExchange{}, errUpdateMigration
+	}
+	challenge, err := id.New("challenge")
+	if err != nil {
+		return updateMigrationExchange{}, errUpdateMigration
+	}
+	role, _ := updatePGRoleName(updatePGMigrator)
+	candidate := probe.Candidate{Identity: intent.Scope.Candidate, Database: localDatabaseName, Role: role,
+		DefaultAccount: account, Marker: probe.Marker(updateSQLMarker(intent.Scope))}
+	grant := probe.Grant{Binding: intent.updateProofBinding(candidate, challenge), Expires: deadline.UTC()}
+	connection := probe.ProgramConnection{Directory: filepath.Join(root, intent.Endpoint), Device: uint64(dir.Dev), Inode: dir.Ino,
+		Socket: updatePGSocketName, Password: []byte(password), PostmasterPID: inc.PID, PostmasterCreation: inc.Birth, PostmasterStart: inc.Started}
+	args, environment, order, err := probe.BuildMigrationOrder(grant, hold, connection, migration, []string{"LC_ALL=C", "LANG=C"})
+	if err != nil {
+		return updateMigrationExchange{}, errUpdateMigration
+	}
+	argv, err := buildUpdateProcessArgv(filepath.Join(root, intent.Program), args)
+	if err != nil {
+		return updateMigrationExchange{}, errUpdateMigration
+	}
+	line, child, err := probe.NewLink()
+	if err != nil {
+		return updateMigrationExchange{}, errUpdateMigration
+	}
+	return updateMigrationExchange{updateMigrationLine{line}, grant, order, updateProcessProof{child, candidate, challenge}, argv, environment}, nil
 }
 
 // This checks the order, the live launch handle and the inherited endpoint after exec.

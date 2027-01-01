@@ -682,6 +682,15 @@ type updatePGNativeFixture struct {
 
 func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...update.Schemas) updatePGNativeFixture {
 	t.Helper()
+	return newUpdatePGNativeFixtureWithPlan(t, roles, func(p *updatePlan) {
+		if len(schemas) != 0 {
+			p.SchemaFrom, p.SchemaTo = schemas[0], schemas[0]
+		}
+	})
+}
+
+func newUpdatePGNativeFixtureWithPlan(t *testing.T, roles []updatePGRole, plan func(*updatePlan)) updatePGNativeFixture {
+	t.Helper()
 	bin := updateColdNativeBin(t, os.Getenv("WITSELF_LOCALCELL_PGBIN"), "initdb", "postgres", "pg_controldata")
 	if os.Geteuid() == 0 {
 		t.Skip("the native PostgreSQL lifecycle requires an ordinary user")
@@ -723,11 +732,7 @@ func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...upd
 		t.Fatal("could not measure the PostgreSQL fixture version")
 	}
 	prep.plan.SourcePostgreSQL, prep.plan.TargetPostgreSQL = fields[2], fields[2]
-	if len(schemas) != 0 {
-		prep.plan.SchemaFrom, prep.plan.SchemaTo = schemas[0], schemas[0]
-	}
-	bindUpdatePlanFixture(t, &prep.updatePreparation, prep.plan, prep.journal)
-	updateHoldCheck(t, store.publishUpdatePreparation(t.Context(), prep))
+	plan(&prep.plan)
 	scope := updatePermitScope{store.scope.InstallationID, prep.OperationID, prep.Initial.Counter, prep.Data}
 	op := cell.path("journal", "updates", scope.Operation)
 	copyDir := filepath.Join(op, "copy", "pg")
@@ -756,6 +761,9 @@ func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...upd
 	if err != nil || control.State != "shut down" || control.SystemIdentifier == "" || inventory.walSegmentBytes == 0 {
 		t.Fatal("fixture source has no clean measured PostgreSQL control state")
 	}
+	prep.SourceSystem = control.SystemIdentifier
+	bindUpdatePlanFixture(t, &prep.updatePreparation, prep.plan, prep.journal)
+	updateHoldCheck(t, store.publishUpdatePreparation(ctx, prep))
 	updateHoldCheck(t, os.Mkdir(filepath.Dir(copyDir), 0o700))
 	updateHoldCheck(t, filepath.WalkDir(source, func(name string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -818,8 +826,28 @@ func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...upd
 		t.Cleanup(func() {
 			cleanupCtx, stop := context.WithTimeout(context.Background(), 25*time.Second)
 			defer stop()
+			defer func() { updateHoldCheck(t, process.Handle.Close()) }()
+			cleanupStore := store
+			if !updateProcessHolds(cleanupCtx, cleanupStore) {
+				updateHoldCheck(t, host.Close())
+				updateHoldCheck(t, store.hold.Close())
+				hold, err := cell.HoldUpdate(cleanupCtx)
+				updateHoldCheck(t, err)
+				defer func() { updateHoldCheck(t, hold.Close()) }()
+				nextHost, err := lockfile.AcquireExisting(cleanupCtx, root, updateHoldHostFile)
+				updateHoldCheck(t, err)
+				defer func() { updateHoldCheck(t, nextHost.Close()) }()
+				cleanupStore, err = newUpdateStore(cleanupCtx, cell, hold)
+				updateHoldCheck(t, err)
+				cleanupStore.installation = store.installation
+				cleanupStore, err = cleanupStore.underUpdateColdSource(updateColdSource{cell: cell, hold: hold,
+					installationID: installation, hostSession: updateColdTestHost(func(ctx context.Context, root string) error {
+						return nextHost.RevalidateAt(ctx, root, updateHoldHostFile)
+					})})
+				updateHoldCheck(t, err)
+			}
 			for {
-				if result := store.proveUpdateExit(cleanupCtx, scope, updateExitAbort, nil, nil); result.allGone != nil {
+				if result := cleanupStore.proveUpdateExit(cleanupCtx, scope, updateExitAbort, nil, nil); result.allGone != nil {
 					break
 				}
 				select {
@@ -830,7 +858,6 @@ func newUpdatePGNativeFixture(t *testing.T, roles []updatePGRole, schemas ...upd
 				}
 				break
 			}
-			updateHoldCheck(t, process.Handle.Close())
 		})
 	}
 	first, firstID, err := store.startUpdatePostgres(ctx, start)

@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 	"golang.org/x/sys/unix"
 )
@@ -405,6 +406,203 @@ func (f updateProcessFixture) proof(file *os.File) *updateProcessProof {
 		Identity: f.intent.Scope.Candidate, Database: "copy", Role: "proof_reader", DefaultAccount: "account",
 		Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ",
 	}}
+}
+
+const updateProcessMigratorPassword = "copied-migrator-fixture-password"
+
+func updateProcessMigrationSocket(t *testing.T, f updateProcessFixture) (*os.File, updatePGIncarnation) {
+	t.Helper()
+	directory, err := openUpdatePGDir(unix.AT_FDCWD, f.store.cell.path(f.intent.Endpoint))
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, directory.Close()) })
+	listenUpdateHealthTestSocket(t, updatePGSocketPath(directory))
+	node, ok := updatePGSocket(directory)
+	if !ok {
+		t.Fatal("migration fixture has no private socket node")
+	}
+	// The restricted executor in this fixture never dials. Give it a measured
+	// identity distinct from the launcher's PID and birth so substitutions show.
+	return directory, updatePGIncarnation{PID: 570, Birth: "measured-postmaster:2291", Started: 1730123456001234, Socket: node}
+}
+
+func TestUpdateProcessBuildMigrationOrder(t *testing.T) {
+	f := newUpdateProcessFixture(t)
+	f.intent.Role = probe.MigratorRole
+	directory, inc := updateProcessMigrationSocket(t, f)
+	deadline := time.Now().UTC().Add(updateProcessTestLimit)
+	hold := deadline.Add(time.Minute)
+	from := update.Schemas{Core: 51, Sync: 2}
+	to := update.Schemas{Core: 52, Sync: 7}
+	approval := strings.Repeat("a", 64)
+	var previousChallenge string
+	for _, row := range []struct {
+		name      string
+		migration update.MigrationRange
+	}{
+		{"approved_range", update.MigrationRange{From: from, To: to, Approval: approval}},
+		{"approved_equal", update.MigrationRange{From: to, To: to, Approval: approval}},
+		{"no_op", update.MigrationRange{From: to, To: to, Approval: "none"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root := f.store.cell.cfg.Root
+			const account = "fixture-default-account"
+			exchange, err := buildUpdateMigrationOrder(f.intent, root, account, updateProcessMigratorPassword, inc, directory, row.migration, deadline, hold)
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { _ = exchange.line.Close(); _ = exchange.proof.file.Close() })
+			if !slices.Equal(exchange.argv, []string{f.program(), "--localcell-update-probe"}) {
+				t.Fatal("migration launcher did not receive the selected absolute program and restricted argument")
+			}
+			if len(exchange.environment) != 3 || !slices.Equal(exchange.environment[:2], []string{"LC_ALL=C", "LANG=C"}) {
+				t.Fatal("migration environment contains an entry outside its private order and locale")
+			}
+			encoded, ok := strings.CutPrefix(exchange.environment[2], "WITSELF_LOCALCELL_UPDATE_ORDER=")
+			var order struct {
+				Version    int                     `json:"version"`
+				Binding    probe.Binding           `json:"binding"`
+				Deadline   time.Time               `json:"deadline"`
+				Hold       time.Time               `json:"hold_deadline"`
+				Connection probe.ProgramConnection `json:"connection"`
+				Migration  update.MigrationRange   `json:"migration"`
+			}
+			if !ok || json.Unmarshal([]byte(encoded), &order) != nil {
+				t.Fatal("launcher did not get exactly one decodable migration order")
+			}
+			if order.Version != 1 || !order.Deadline.Equal(deadline) || !order.Hold.Equal(hold) || !exchange.grant.Expires.Equal(deadline) {
+				t.Fatal("the grant and program did not receive the shared migration deadline and later hold")
+			}
+			candidate := probe.Candidate{Identity: f.intent.Scope.Candidate, Database: "witself", Role: "witself_sync_migrator",
+				DefaultAccount: account, Marker: probe.Marker(updateSQLMarker(f.intent.Scope))}
+			if order.Binding.Candidate != candidate || exchange.proof.candidate != candidate {
+				t.Fatal("order and launcher disagree with the authorized candidate, account, role, database or marker")
+			}
+			challenge := order.Binding.Challenge
+			if challenge == "" || challenge == previousChallenge || exchange.proof.challenge != challenge {
+				t.Fatal("order does not share one fresh challenge with the launcher")
+			}
+			previousChallenge = challenge
+			image := sha256.Sum256([]byte(f.intent.Program + "\x00" + f.intent.ProgramDigest))
+			want := probe.Binding{Installation: f.intent.Scope.Installation, Operation: f.intent.Scope.Operation,
+				Generation: uint64(f.intent.Scope.Generation), Attempt: f.intent.Attempt, Challenge: challenge, Candidate: candidate,
+				Process: probe.Process{Role: "migrator", Image: hex.EncodeToString(image[:]), Instance: f.intent.Attempt}}
+			if order.Binding != want || exchange.grant.Binding != want {
+				t.Fatal("grant or order changed the authorized process image or attempt scope")
+			}
+			var dir unix.Stat_t
+			updateHoldCheck(t, unix.Stat(f.store.cell.path(f.intent.Endpoint), &dir))
+			conn := order.Connection
+			if conn.Directory != f.store.cell.path(f.intent.Endpoint) || conn.Device != uint64(dir.Dev) || conn.Inode != dir.Ino || conn.Socket != ".s.PGSQL.5432" {
+				t.Fatal("order confused the pinned directory and the socket node identities")
+			}
+			if conn.PostmasterPID != inc.PID || conn.PostmasterCreation != inc.Birth || conn.PostmasterStart != inc.Started {
+				t.Fatal("order changed the measured postmaster identity")
+			}
+			if !bytes.Equal(conn.Password, []byte(updateProcessMigratorPassword)) {
+				t.Fatal("order changed the supplied migrator credential")
+			}
+			if order.Migration != row.migration || exchange.order.MigrationRange != row.migration {
+				t.Fatal("order changed the approved migration coordinates or approval")
+			}
+			order.Connection.Password = nil
+			committed, err := json.Marshal(order)
+			updateHoldCheck(t, err)
+			if exchange.order.Binding != sha256.Sum256(committed) || exchange.order.Account != account ||
+				exchange.order.Marker != string(candidate.Marker) || exchange.order.PostmasterStart != inc.Started {
+				t.Fatal("returned migration commitment disagrees with the launch order")
+			}
+		})
+	}
+}
+
+func TestUpdateProcessBuiltMigrationExchange(t *testing.T) {
+	for _, row := range []string{"answer_after_delivery", "mismatched_expiry", "answer_timeout"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateProcessFixture(t)
+			f.intent.Role = probe.MigratorRole
+			directory, inc := updateProcessMigrationSocket(t, f)
+			ctx, cancel := context.WithTimeout(t.Context(), updateProcessTestLimit)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			version := update.Schemas{Core: 51, Sync: 2}
+			migration := update.MigrationRange{From: version, To: version, Approval: "none"}
+			exchange, err := buildUpdateMigrationOrder(f.intent, f.store.cell.cfg.Root, "fixture-default-account", updateProcessMigratorPassword,
+				inc, directory, migration, deadline, deadline.Add(time.Minute))
+			updateHoldCheck(t, err)
+			t.Cleanup(func() { _ = exchange.line.Close(); _ = exchange.proof.file.Close() })
+			argv := append([]string{exchange.argv[0], "-test.run=^TestUpdateMigrationGrantChild$", "--"}, exchange.argv[1:]...)
+			environment := append(slices.Clone(exchange.environment), updateProcessTestMark+"="+f.marker())
+			launched, err := launchUpdateProcess(ctx, f.store, f.intent, argv, environment, &exchange.proof, nil)
+			stopUpdateProcess(t, launched)
+			updateHoldCheck(t, err)
+			readMigrateEndMarker(t, f.marker()+".ready")
+			if exchange.proof.file.Fd() != ^uintptr(0) {
+				t.Fatal("launcher retained the transferred child endpoint")
+			}
+
+			grant := exchange.grant
+			if row == "mismatched_expiry" {
+				grant.Expires = grant.Expires.Add(-time.Second)
+				if !time.Now().Before(grant.Expires) {
+					t.Fatal("fixture's mismatched grant was already expired")
+				}
+			}
+			delivery, cancelDelivery := context.WithTimeout(ctx, 250*time.Millisecond)
+			defer cancelDelivery()
+			updateHoldCheck(t, launched.sendUpdateMigrationGrant(delivery, exchange.line, grant, exchange.order))
+			if wire := readMigrateEndMarker(t, f.marker()+".wire"); !bytes.Equal(wire, exchange.order.Binding[:]) {
+				t.Fatal("child did not receive the original order commitment")
+			}
+			if row == "mismatched_expiry" {
+				writeMigrateEndMarker(t, f.marker()+".release", nil)
+				_, err := exchange.receiveUpdateMigrationAnswer(ctx)
+				assertMigrateEndNoExecutor(t, f.marker())
+				if err == nil || err.Error() != "proof_link_closed" {
+					t.Fatal("expiry mismatch did not end the original exchange with EOF")
+				}
+				checkMigrateEndWaitResult(t, launched, 1, 0)
+				return
+			}
+			if entered := readMigrateEndMarker(t, f.marker()+".executor"); !bytes.Equal(entered, exchange.order.Binding[:]) {
+				t.Fatal("executor was entered for a different commitment")
+			}
+			if row == "answer_timeout" {
+				wait, cancelWait := context.WithTimeout(ctx, 40*time.Millisecond)
+				defer cancelWait()
+				limit, _ := wait.Deadline()
+				_, err := exchange.receiveUpdateMigrationAnswer(wait)
+				if err == nil || err.Error() != "proof_link_limit" || time.Now().Before(limit) {
+					t.Fatal("withheld answer did not end at the caller's earlier answer deadline")
+				}
+				return
+			}
+			<-delivery.Done()
+			if ctx.Err() != nil {
+				t.Fatal("fixture did not leave time for an answer after delivery ended")
+			}
+			writeMigrateEndMarker(t, f.marker()+".release", nil)
+			answer, err := exchange.receiveUpdateMigrationAnswer(ctx)
+			updateHoldCheck(t, err)
+			if answer.Binding != exchange.order.Binding || answer.MigrationRange != migration || answer.PostmasterStart != inc.Started ||
+				answer.BackendPID != 23 || answer.Account != update.MigrationAccountFingerprint("fixture-default-account") {
+				t.Fatal("coordinator did not return the answer for the original order")
+			}
+			checkMigrateEndWaitResult(t, launched, 0, 0)
+			permitDir := filepath.Dir(f.permissionPath())
+			for _, name := range []string{"intent.json", "bound.json", "permission.json"} {
+				raw, err := os.ReadFile(filepath.Join(permitDir, name))
+				updateHoldCheck(t, err)
+				if bytes.Contains(raw, []byte(updateProcessMigratorPassword)) {
+					t.Fatal("migration credential escaped the private launch inputs")
+				}
+			}
+			log, err := os.ReadFile(f.store.cell.path("journal", "updates", f.intent.Scope.Operation, updateProcessLogName))
+			if !errors.Is(err, os.ErrNotExist) {
+				updateHoldCheck(t, err)
+			}
+			if bytes.Contains(log, []byte(updateProcessMigratorPassword)) {
+				t.Fatal("migration credential escaped to the operation log")
+			}
+		})
+	}
 }
 
 func TestUpdateProcessLinkCandidate(t *testing.T) {

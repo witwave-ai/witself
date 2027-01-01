@@ -102,6 +102,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		{"drill_reserve_linux.go", "", "updateReserveXFSAdmitted"}:         true,
 		{"drill_reserve_linux.go", "", "updateReserveVolumeKind"}:          true,
 		{"drill_reserve_linux.go", "", "updateReserveVolumeUnit"}:          true,
+		{"update_hold_linux.go", "UpdateHold", "takeUpdateMigrationTurn"}:  true,
 		{"drill_reserve_linux.go", "", "updateReserveVolume"}:              true,
 		{"drill_reserve_linux.go", "", "updateReserveExtent"}:              true,
 		{"drill_reserve_linux.go", "", "updateReserveAllocation"}:          true,
@@ -197,7 +198,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			"update_admit_cold_linux.go", "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go",
-			"update_recovery_source_linux.go", "update_context_linux.go", updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
+			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
 			return false
@@ -1833,6 +1834,31 @@ func TestUpdateMigrationEndFoundationContract(t *testing.T) {
 	}
 }
 
+func TestUpdateMigrationAttemptFoundationContract(t *testing.T) {
+	all := admissionReadSources(t)
+	for _, row := range []struct{ name, expression, helper string }{
+		{"shipped_attempt_selector", "s.runUpdateMigrationAttempt(ctx, input)", "runUpdateMigrationAttempt"},
+		{"shipped_saved_admission", "_ = s.checkHeldUpdateProgress", "checkHeldUpdateProgress"},
+		{"shipped_saved_answer", "_ = line.receiveUpdateMigrationAnswer", "receiveUpdateMigrationAnswer"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			const shipped = "shipped.go"
+			sources := map[string]string{
+				"update_fence.go":          all["update_fence.go"],
+				"update_process_linux.go":  all["update_process_linux.go"],
+				updateMigrationAttemptFile: all[updateMigrationAttemptFile],
+				shipped:                    "package localcell\nfunc shipped() { " + row.expression + " }\n",
+			}
+			want := []string{shipped + ": shipped references update helper " + row.helper, shipped + ": shipped selects update helper " + row.helper}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+					t.Fatalf("line ending %q reported %v, want %v", ending, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateFoundationGuardLandingProof(t *testing.T) {
 	const store = `package localcell
 type updateStore struct{}
@@ -2840,6 +2866,7 @@ var updateAttemptObservationEffects = slices.Concat(updateProgressWriteEffects, 
 	"updateAllGone", "restrictedGone",
 	"beginUpdatePermit", "writeUpdatePermit", "reapUpdatePermit", "launchUpdateProcess",
 	"sendUpdateProofGrant", "SendGrant", "sendUpdateMigrationGrant", "SendMigrationGrant", "waitUpdateNaturalExit",
+	"runUpdateMigrationAttempt", "buildUpdateMigrationOrder", "receiveUpdateMigrationAnswer", "takeUpdateMigrationTurn",
 	"observeUpdateMigrationExit", "migrationGone", "connectUpdatePG", "dialUpdatePG", "withUpdatePGSession",
 	"readUpdateFinalSQL", "observeUpdateSQL", "useUpdateSQL", "publishUpdateSQL",
 })

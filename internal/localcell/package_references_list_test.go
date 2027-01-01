@@ -76,7 +76,8 @@ syscall.Exec syscall.Syscall syscall.Syscall6 syscall.Syscall9 syscall.Syscall12
 golang.org/x/sys/unix.Syscall golang.org/x/sys/unix.Syscall6 golang.org/x/sys/unix.RawSyscall golang.org/x/sys/unix.RawSyscall6 golang.org/x/sys/unix.SyscallNoError golang.org/x/sys/unix.RawSyscallNoError
 golang.org/x/sys/unix.PidfdOpen golang.org/x/sys/unix.PidfdSendSignal golang.org/x/sys/unix.GetsockoptUcred
 golang.org/x/sys/unix.Kill syscall.Kill golang.org/x/sys/unix.Ppoll
-(*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).VerifyEndpoint (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendMigrationGrant
+(*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).VerifyEndpoint (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendMigrationGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).ReceiveMigrationAnswer
+github.com/witwave-ai/witself/internal/localcell/update/probe.NewLink github.com/witwave-ai/witself/internal/localcell/update/probe.BuildMigrationOrder
 github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink github.com/witwave-ai/witself/internal/localcell/update/probe.Grant (updateLaunchedProcess).verifyUpdateProofPeer
 net.Dial net.DialTimeout net.DialUnix (*net.Dialer).Dial (*net.Dialer).DialContext net.Listen net.ListenUnix net.ListenUnixgram net.ListenPacket (*net.ListenConfig).Listen
 net/http.ListenAndServeTLS net/http.ServeTLS (*net/http.Server).ListenAndServeTLS (*net/http.Server).ServeTLS
@@ -181,6 +182,8 @@ updatePermitNextNumber (updateStore).readUpdateFinalSQL updateSQLPrincipals
 (updateStore).checkUpdatePGDeparture (updatePGDeparture).recheckUpdatePGDeparture
 (updatePGDeparture).readUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld
 (updateLaunchedProcess).sendUpdateMigrationGrant (updateLaunchedProcess).waitUpdateNaturalExit (updateStore).observeUpdateMigrationExit
+(updateStore).runUpdateMigrationAttempt (updateStore).checkHeldUpdateProgress (*UpdateHold).takeUpdateMigrationTurn buildUpdateMigrationOrder (updateMigrationLine).receiveUpdateMigrationAnswer (updateMigrationLine).closeUpdateMigrationLine
+(updateStore).checkUpdateMigrationStart
 compareUpdateMigrationExitLaunches updateMigrationExitExpectations validUpdateExitProofMode updateMigrationExitObservation updateProcessCompletion updateExitMigration updateExitObserve
 updateTxnScan updateTxnSelect updateProcessHolds validUpdatePermitAttempt updatePGPermitRole isUpdatePGPermitRole
 (*Cell).processSurvey (*processSurvey).updateNamespace (*processSurvey).runUpdatePass (*processSurvey).look (*processSurvey).isUpdatePostgres
@@ -1175,12 +1178,22 @@ update_helper_entry_other.go
 	import context
 update_health_linux.go
 	import bytes context github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os path/filepath time
+	buildUpdateHealth github.com/witwave-ai/witself/internal/localcell/update/probe.NewLink
 	updateHealthRole github.com/witwave-ai/witself/internal/localcell/update/probe.Grant github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink
+update_migrate_linux.go
+	import context errors github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update math os path/filepath reflect slices time
+	(updateStore).checkHeldUpdateProgress (*Cell).observeUpdateProgress (updateStore).readUpdateEventStart (updateStore).updateEventHeld x2 (updateStore).withUpdateOperation updateTxnScan
+	(updateStore).checkUpdateMigrationStart updatePGClientConfig updateProcessHolds
+	(updateStore).runUpdateMigrationAttempt (*UpdateHold).takeUpdateMigrationTurn (updateMigrationLine).closeUpdateMigrationLine (updateMigrationLine).receiveUpdateMigrationAnswer (updateLaunchedProcess).sendUpdateMigrationGrant (updateStore).checkHeldUpdateProgress (updateStore).checkUpdateMigrationStart (updateStore).readUpdateAttempts (updateStore).updateEventHeld x2 (updateStore).updatePrivatePGOrigin buildUpdateMigrationOrder openUpdatePGDir updateOperation updatePGPermitRole updateProcessHolds x3
 update_private_pg_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update maps os reflect slices strconv strings
 	(updateStore).updatePrivatePGOrigin (*Cell).processSurvey (*processSurvey).isUpdatePostgres (*processSurvey).look (updateStore).checkUpdateAttemptPreparation x2 (updateStore).withUpdateOperation compareUpdateExitExpectations isUpdatePGPermitRole x2 os.ReadFile readUpdatePermits updateAttemptExpectations updateOperation updatePGPermitRole updateProcessHolds x2 updateTxnScan
 update_process_linux.go
-	import context crypto/sha256 encoding/hex encoding/json github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os os/exec path/filepath runtime strconv strings syscall time unicode/utf8
+	import context crypto/sha256 encoding/hex encoding/json github.com/witwave-ai/witself/internal/id github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/probe golang.org/x/sys/unix io os os/exec path/filepath runtime strconv strings syscall time unicode/utf8
+	(updateMigrationLine).receiveUpdateMigrationAnswer (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).ReceiveMigrationAnswer
+	updateMigrationLine github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink
+	updateMigrationExchange github.com/witwave-ai/witself/internal/localcell/update/probe.Grant
+	buildUpdateMigrationOrder github.com/witwave-ai/witself/internal/localcell/update/probe.Grant github.com/witwave-ai/witself/internal/localcell/update/probe.BuildMigrationOrder github.com/witwave-ai/witself/internal/localcell/update/probe.NewLink
 	(updateLaunchedProcess).sendUpdateMigrationGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendMigrationGrant (updateLaunchedProcess).verifyUpdateProofPeer github.com/witwave-ai/witself/internal/localcell/update/probe.Grant github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink
 	(updateLaunchedProcess).checkUpdateProofEndpoint (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).VerifyEndpoint (updateLaunchedProcess).verifyUpdateProofPeer github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink
 	(updateLaunchedProcess).sendUpdateProofGrant (*github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink).SendGrant (updateLaunchedProcess).verifyUpdateProofPeer github.com/witwave-ai/witself/internal/localcell/update/probe.Grant github.com/witwave-ai/witself/internal/localcell/update/probe.UpdateLink

@@ -581,6 +581,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const trustProjection = "internal/localcell/trust/update_project_linux.go"
 	const trustSelection = "internal/localcell/trust/update_selection_linux.go"
 	const fault = "internal/localcell/trust/update_fault_linux.go"
+	const migrateAttempt = "internal/localcell/update_migrate_linux.go"
 	entries := map[string][]string{
 		"ConsentToDiscard":      {discard},
 		"AdmitDiscard":          {discard, fault},
@@ -588,8 +589,8 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"OperationForDiscard":   {discard},
 		"matchesDiscard":        {discard},
 		"FinalUpdateResult":     {result},
-		"MeasureMigration":      {migration},
-		"MigrationProgress":     {migration},
+		"MeasureMigration":      {migration, migrateAttempt},
+		"MigrationProgress":     {migration, migrateAttempt},
 		"ClassifyStageClaim":    {claim, claimStore, sweep, stage},
 		"StageClaim":            {claim, claimStore, progress, sweep, stage},
 		"StageTicket":           {claim, claimStore, progress, sweep},
@@ -605,8 +606,10 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_reference.go", "internal/localcell/update_transaction.go", fault},
 		"TargetDiscardRevision": {projection, trustProjection},
 
+		"MigrationFirstAttemptDeparted": {migration},
+
 		"ProgressEvidence":       {progressEvidence, progress},
-		"ProgressEvidenceKind":   {progressEvidence, progress},
+		"ProgressEvidenceKind":   {progressEvidence, progress, migrateAttempt},
 		"DecodeProgressEvidence": {progressEvidence, progress},
 		"CommitProgress":         {progressEvidence, progressEvent},
 		"LandedProgress":         {progressEvidence, progressEvent},

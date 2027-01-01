@@ -62,6 +62,8 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_pgdepart_linux.go:misplacedPGPublication:(*UpdateHold).PublicationUnproved"}},
 	{"update_pg_departure_shipped_selector", [][4]string{{"process_linux.go", "append", "", "\nvar shippedPGSelection = updateTxnSelect\n"}},
 		[]string{"ref:process_linux.go:shippedPGSelection:updateTxnSelect"}},
+	{"update_migration_attempt_saved_method", [][4]string{{"update_exit_linux.go", "append", "", "\nvar savedMigrationAttempt = (updateStore).runUpdateMigrationAttempt\n"}},
+		[]string{"ref:update_exit_linux.go:savedMigrationAttempt:" + updateMigrationAttemptOwner}},
 	{"command_entry_method_expression", [][4]string{{"process_linux.go", "append", "", "\nvar commandProbe = (*Cell).WithCommandUpdate\n"}},
 		[]string{"ref:process_linux.go:commandProbe:(*Cell).WithCommandUpdate"}},
 	{"starting_entry_method_expression", [][4]string{{"process_linux.go", "append", "", "\nvar startUpdateProbe = (*Cell).WithStartingUpdate\n"}},
@@ -159,7 +161,8 @@ var packageReferencesRows = []struct {
 	{"update_process_pidfd_info_omitted", [][4]string{{"update_process_linux.go", "replace", `info, err := os.ReadFile("/proc/self/fdinfo/" + strconv.FormatUint(uint64(fd), 10))`, "var info []byte\n\t\tvar err error"}},
 		[]string{"ref:update_process_linux.go:(updateLaunchedProcess).verifyUpdateProofPeer:os.ReadFile"}},
 	{"update_process_endpoint_alias", [][4]string{{"update_process_linux.go", "append", "", "\nvar endpointOutsideVerifier = (*probe.UpdateLink).VerifyEndpoint\n"}},
-		[]string{"ref:update_process_linux.go:endpointOutsideVerifier:(*" + updateProbeImport + ".UpdateLink).VerifyEndpoint"}},
+		[]string{"ref:update_process_linux.go:endpointOutsideVerifier:(*" + updateProbeImport + ".UpdateLink).VerifyEndpoint",
+			"ref:update_process_linux.go:endpointOutsideVerifier:" + updateProbeImport + ".UpdateLink"}},
 	{"update_process_log_outside_launch", [][4]string{{"update_process_linux.go", "append", "", "\nvar logOutsideLaunch = openUpdateProcessLog\n"}},
 		[]string{"ref:update_process_linux.go:logOutsideLaunch:openUpdateProcessLog"}},
 	{"update_process_helper_outside_dispatch", [][4]string{{"update_process_linux.go", "append", "", "\nvar runOutsideDispatch = runUpdateProcessHelper\n"}},
@@ -588,6 +591,9 @@ func updateNextMarkReference(path, owner, name string) bool {
 }
 
 func updateNextPrivatePGReference(path, owner, name string) bool {
+	if path == updateMigrationAttemptPath && owner == updateMigrationAttemptOwner {
+		return name == "NextExact"
+	}
 	if path != "internal/localcell/"+updatePrivatePGOriginFile || owner != updatePrivatePGOriginOwner {
 		return false
 	}
@@ -634,6 +640,9 @@ func TestUpdatePrivatePGNextReferenceFixtures(t *testing.T) {
 		{file, updatePrivatePGOriginOwner, "NextPending", false},
 		{file, updatePrivatePGOriginOwner, "NextFacts", false},
 		{file, "(*updateStore).updatePrivatePGOrigin", "NextProof", false},
+		{updateMigrationAttemptPath, updateMigrationAttemptOwner, "NextExact", true},
+		{updateMigrationAttemptPath, updateMigrationAttemptOwner, "NextAbsent", false},
+		{updateMigrationAttemptPath, "(updateStore).checkHeldUpdateProgress", "NextExact", false},
 		{file, "(updateStore).otherOrigin", "NextExact", false},
 		{"internal/localcell/update_permit.go", updatePrivatePGOriginOwner, "NextProof", false},
 	} {
@@ -1059,12 +1068,14 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "MeasureMigration":
 						referenced = path != migrationEvidence || !isFunction || function.Recv != nil || id != function.Name
 					case "BuildMigrationOrder":
-						referenced = path != updateProbeMigrate || !isFunction || id != function.Name
+						referenced = (path != updateProbeMigrate || !isFunction || id != function.Name) &&
+							(path != updateProbeLauncher || owner != updateMigrationBuilder)
 					case "SendMigrationGrant":
 						referenced = (path != updateProbeLink || !isFunction || id != function.Name) &&
 							(path != updateProbeLauncher || owner != updateMigrationSender)
 					case "ReceiveMigrationAnswer":
-						referenced = path != updateProbeLink || !isFunction || id != function.Name
+						referenced = (path != updateProbeLink || !isFunction || id != function.Name) &&
+							(path != updateProbeLauncher || owner != updateMigrationReceiver)
 					case "ServerProgramOrderReader":
 						referenced = (path != updateProbeOrder || !isFunction || id != function.Name) &&
 							(path != updateProbeServerEntry || owner != "readServerProgramOrder")
@@ -1142,6 +1153,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != log || owner != "(*updateStore).openUpdateLog") &&
 							(path != updateCommandFile || owner != "(*updateCommandScope).checkCommandScope") &&
 							(path != pgDeparture || owner != "(updatePGDeparture).updatePGDepartureHeld")
+					case "migrationTurnTaken":
+						referenced = path != pair || owner != "UpdateHold" && owner != "(*UpdateHold).takeUpdateMigrationTurn"
 					case "UpdateOperationPair":
 						referenced = (path != session || !slices.Contains([]string{"UpdateOperationPair", "missingUpdateOperationPair", "revalidateUpdateOperationPair", "WithUpdateSession", "updateSession"}, owner)) &&
 							(path != host || owner != "WithUpdateHost" && owner != "withUpdateHost")
@@ -1949,6 +1962,14 @@ const (
 	updateProbeEndpoint     = "(updateLaunchedProcess).checkUpdateProofEndpoint"
 	updateProbeHealth       = "internal/localcell/update_health_linux.go"
 	updateMigrationSender   = "(updateLaunchedProcess).sendUpdateMigrationGrant"
+	updateMigrationBuilder  = "buildUpdateMigrationOrder"
+	updateMigrationReceiver = "(updateMigrationLine).receiveUpdateMigrationAnswer"
+)
+
+const (
+	updateMigrationAttemptFile  = "update_migrate_linux.go"
+	updateMigrationAttemptPath  = "internal/localcell/" + updateMigrationAttemptFile
+	updateMigrationAttemptOwner = "(updateStore).runUpdateMigrationAttempt"
 )
 
 func checkUpdateProbeBoundary(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
@@ -2227,7 +2248,22 @@ func checkUpdateSwitchHandleReferences(report func(string, ...any), fset *token.
 }
 
 func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token.FileSet, path, owner string, declaration ast.Node) {
+	direct := map[*ast.SelectorExpr]bool{}
+	calls := map[string]int{}
+	once := func(expression *ast.SelectorExpr) {
+		name := expression.Sel.Name
+		calls[name]++
+		if calls[name] > 1 {
+			report("%s: private migration exchange calls %s more than once", fset.PositionFor(expression.Pos(), false), name)
+		}
+	}
 	ast.Inspect(declaration, func(node ast.Node) bool {
+		if call, ok := node.(*ast.CallExpr); ok {
+			if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
+				direct[selector] = true
+			}
+			return true
+		}
 		expression, ok := node.(*ast.SelectorExpr)
 		if !ok {
 			return true
@@ -2250,6 +2286,15 @@ func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token
 			}
 			return true
 		}
+		if member == "ReceiveMigrationAnswer" {
+			if path != updateProbeLauncher || owner != updateMigrationReceiver ||
+				admissionNodeText(expression.X) != "l.line" || !direct[expression] {
+				report("%s: private migration answer received outside its launch exchange", fset.PositionFor(expression.Pos(), false))
+			} else {
+				once(expression)
+			}
+			return true
+		}
 		if !named || id.Name != "probe" {
 			return true
 		}
@@ -2267,6 +2312,18 @@ func checkUpdateProbeLauncherReferences(report func(string, ...any), fset *token
 				allowed = member == "UpdateLink" || member == "Grant"
 			case updateProbeEndpoint:
 				allowed = member == "UpdateLink" || member == "Binding"
+			case updateMigrationBuilder:
+				allowed = member == "ProgramConnection" || member == "Grant" || member == "Candidate" || member == "Marker"
+				if (member == "NewLink" || member == "BuildMigrationOrder") && direct[expression] {
+					allowed = true
+					once(expression)
+				}
+			case "updateMigrationExchange":
+				allowed = member == "Grant"
+			case "updateMigrationLine":
+				allowed = member == "UpdateLink"
+			case "updateMigratorPermitRole":
+				allowed = member == "MigratorRole"
 			}
 		case updateProbeHealth:
 			switch owner {
@@ -2444,6 +2501,18 @@ func TestUpdateHoldProbeReferenceFixtures(t *testing.T) {
 		{"health_grant", updateProbeHealth, "func buildUpdateHealth(line otherLink) { _ = line.SendGrant }\n", "private proof grant sent outside its launch verifier"},
 		{"health_alias", updateProbeHealth, "import private \"" + updateProbeImport + "\"\n", "private update probe import outside its restricted entry"},
 		{"launcher_migration_grant", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateMigrationGrant(line *probe.UpdateLink, grant probe.Grant) { _ = line.SendMigrationGrant(ctx, grant, order, verify) }\n", ""},
+		{"launcher_migration_role", updateProbeLauncher, "const updateMigratorPermitRole = probe.MigratorRole\n", ""},
+		{"launcher_migration_wrong_role_owner", updateProbeLauncher, "const otherPermitRole = probe.MigratorRole\n", "private proof member MigratorRole outside its launch verifier"},
+		{"launcher_migration_builder", updateProbeLauncher, "func buildUpdateMigrationOrder() { probe.NewLink(); probe.BuildMigrationOrder(grant, hold, conn, migration, nil) }\n", ""},
+		{"launcher_migration_extra_builder", updateProbeLauncher, "func buildUpdateMigrationOrder() { probe.BuildMigrationOrder(grant, hold, conn, migration, nil); probe.BuildMigrationOrder(grant, hold, conn, migration, nil) }\n", "private migration exchange calls BuildMigrationOrder more than once"},
+		{"launcher_migration_extra_link", updateProbeLauncher, "func buildUpdateMigrationOrder() { probe.NewLink(); probe.NewLink() }\n", "private migration exchange calls NewLink more than once"},
+		{"launcher_migration_builder_value", updateProbeLauncher, "func buildUpdateMigrationOrder() { _ = probe.BuildMigrationOrder }\n", "private proof member BuildMigrationOrder outside its launch verifier"},
+		{"launcher_migration_link_other_owner", updateProbeLauncher, "func buildElsewhere() { probe.NewLink() }\n", "private proof member NewLink outside its launch verifier"},
+		{"launcher_migration_receiver", updateProbeLauncher, "func (l updateMigrationLine) receiveUpdateMigrationAnswer() { l.line.ReceiveMigrationAnswer(ctx) }\n", ""},
+		{"launcher_migration_extra_receiver", updateProbeLauncher, "func (l updateMigrationLine) receiveUpdateMigrationAnswer() { l.line.ReceiveMigrationAnswer(ctx); l.line.ReceiveMigrationAnswer(ctx) }\n", "private migration exchange calls ReceiveMigrationAnswer more than once"},
+		{"launcher_migration_receiver_value", updateProbeLauncher, "func (l updateMigrationLine) receiveUpdateMigrationAnswer() { _ = l.line.ReceiveMigrationAnswer }\n", "private migration answer received outside its launch exchange"},
+		{"launcher_migration_other_answer_owner", updateProbeLauncher, "func (l updateMigrationLine) receiveElsewhere() { l.line.ReceiveMigrationAnswer(ctx) }\n", "private migration answer received outside its launch exchange"},
+		{"launcher_migration_other_answer_receiver", updateProbeLauncher, "func (l updateMigrationLine) receiveUpdateMigrationAnswer() { other.ReceiveMigrationAnswer(ctx) }\n", "private migration answer received outside its launch exchange"},
 		{"launcher_migration_other_owner", updateProbeLauncher, "func sendElsewhere(line otherLink) { _ = line.SendMigrationGrant(ctx, grant, order, verify) }\n", "private proof grant sent outside its launch verifier"},
 		{"launcher_migration_other_receiver", updateProbeLauncher, "func (updateLaunchedProcess) sendUpdateMigrationGrant() { _ = other.SendMigrationGrant(ctx, grant, order, verify) }\n", "private proof grant sent outside its launch verifier"},
 		{"launcher_migration_link_type_elsewhere", updateProbeLauncher, "func sendElsewhere(line *probe.UpdateLink) {}\n", "private proof member UpdateLink outside its launch verifier"},

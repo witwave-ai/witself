@@ -34,6 +34,17 @@ type UpdateHold struct {
 	commandReserved bool
 
 	privatePGPermission string
+	migrationTurnTaken  bool
+}
+
+func (h *UpdateHold) takeUpdateMigrationTurn() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.migrationTurnTaken || h.unproved || h.failure != nil || h.lock == nil {
+		return false
+	}
+	h.migrationTurnTaken = true
+	return true
 }
 
 // HoldUpdate makes one attempt to take the complete, existing operation lock
