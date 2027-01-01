@@ -177,3 +177,48 @@ func TestDecodeProgressEvidenceOwnsBytes(t *testing.T) {
 		})
 	}
 }
+
+func TestCommitProgress(t *testing.T) {
+	binding, receipt := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	t.Run("canonical", func(t *testing.T) {
+		const revision = ^uint64(0)
+		want := fmt.Sprintf(`{"version":1,"journal_revision":18446744073709551615,"binding":%q,"receipt":%q}`, binding, receipt)
+		kind, body, err := CommitProgress(revision, binding, receipt)
+		if err != nil || kind != "commit-verified" || string(body) != want {
+			t.Fatal("builder did not return the canonical commit progress")
+		}
+	})
+	for _, row := range []struct {
+		name             string
+		revision         uint64
+		binding, receipt string
+	}{
+		{"revision", 0, binding, receipt},
+		{"binding", 1, strings.ToUpper(binding), receipt},
+		{"receipt", 1, binding, receipt[:63]},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			kind, body, err := CommitProgress(row.revision, row.binding, row.receipt)
+			if err == nil || kind != "" || body != nil {
+				t.Fatal("builder returned progress with an invalid commit member")
+			}
+		})
+	}
+}
+
+func TestLandedProgress(t *testing.T) {
+	ticket := strings.Repeat("c", 64)
+	t.Run("canonical", func(t *testing.T) {
+		want := fmt.Sprintf(`{"version":1,"ticket":%q}`, ticket)
+		kind, body, err := LandedProgress(ticket)
+		if err != nil || kind != "data-landed" || string(body) != want {
+			t.Fatal("builder did not return the canonical landing progress")
+		}
+	})
+	t.Run("ticket", func(t *testing.T) {
+		kind, body, err := LandedProgress(strings.ToUpper(ticket))
+		if err == nil || kind != "" || body != nil {
+			t.Fatal("builder returned progress with an invalid landing ticket")
+		}
+	})
+}

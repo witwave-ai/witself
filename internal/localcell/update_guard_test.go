@@ -146,7 +146,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		helpers[name] = true
 	}
 	helpers["BindingCommitment"] = true
-	for _, name := range []string{"ProgressEvidence", "ProgressEvidenceKind", "DecodeProgressEvidence"} {
+	for _, name := range []string{"ProgressEvidence", "ProgressEvidenceKind", "DecodeProgressEvidence", "CommitProgress", "LandedProgress"} {
 		helpers[name] = true
 	}
 	for _, name := range []string{"HostMember", "EntryIdentity", "EntryText", "CustodyIdentifier", "ValidHealth"} {
@@ -185,7 +185,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
-			"update_sql_history_linux.go", "update_attempts_linux.go", updatePrivatePGOriginFile,
+			"update_sql_history_linux.go", "update_attempts_linux.go", updatePrivatePGOriginFile, "update_event_linux.go",
 			"update_recovery_source_linux.go", "update_context_linux.go", updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
@@ -380,6 +380,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			violations = append(violations, updatePrivatePGOriginViolations(name, declaration, nextRefs)...)
 			violations = append(violations, updateExitProofViolations(name, declaration)...)
 			violations = append(violations, updateLandingProofViolations(name, declaration)...)
+			violations = append(violations, updateLandingReceiptViolations(name, declaration)...)
 			violations = append(violations, updateRemovalFoundationViolations(name, declaration)...)
 			switch declaration := declaration.(type) {
 			case *ast.FuncDecl:
@@ -893,6 +894,15 @@ func updateLandingProofViolations(name string, declaration ast.Decl) []string {
 			if name == store && owner == proof {
 				allowed = node.Name
 			}
+			if name == "update_event_linux.go" && owner == "updateLandingPublicationReceipt" {
+				if record, ok := node.Type.(*ast.StructType); ok {
+					for _, field := range record.Fields.List {
+						if pointer, ok := field.Type.(*ast.StarExpr); ok && len(field.Names) == 1 && field.Names[0].Name == "proof" {
+							allowed = pointer.X
+						}
+					}
+				}
+			}
 		case *ast.FuncDecl:
 			if name == "update_manifest_linux.go" && (owner == "(updateStore).withUpdateLandingNames" || owner == "(updateStore).publishUpdateManifest") ||
 				name == "update_reference.go" && owner == "(updateStore).publishUpdateReference" {
@@ -906,6 +916,40 @@ func updateLandingProofViolations(name string, declaration ast.Decl) []string {
 		ast.Inspect(node, func(child ast.Node) bool {
 			if id, ok := child.(*ast.Ident); ok && id.Name == proof && id != allowed {
 				violations = append(violations, name+": "+owner+" can author an update landing proof")
+			}
+			return true
+		})
+	})
+	return violations
+}
+
+// The continuation borrows a receipt. Its product author is a later slice.
+func updateLandingReceiptViolations(name string, declaration ast.Decl) []string {
+	const file, receipt = "update_event_linux.go", "updateLandingPublicationReceipt"
+	var violations []string
+	referencesDeclarations(declaration, func(owner string, node ast.Node) {
+		var allowed ast.Node
+		if name == file {
+			switch node := node.(type) {
+			case *ast.TypeSpec:
+				if owner == receipt {
+					allowed = node.Name
+				}
+			case *ast.FuncDecl:
+				if owner == "(updateStore).continueUpdateProgress" || owner == "(updateStore).readUpdateEventLanding" {
+					for _, field := range node.Type.Params.List {
+						if pointer, ok := field.Type.(*ast.StarExpr); ok && len(field.Names) == 1 {
+							if id, ok := pointer.X.(*ast.Ident); ok && id.Name == receipt {
+								allowed = id
+							}
+						}
+					}
+				}
+			}
+		}
+		ast.Inspect(node, func(child ast.Node) bool {
+			if id, ok := child.(*ast.Ident); ok && id.Name == receipt && id != allowed {
+				violations = append(violations, name+": "+owner+" can author an update landing publication receipt")
 			}
 			return true
 		})
@@ -1578,7 +1622,7 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_context_linux.go"} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go", "update_context_linux.go", "update_event_linux.go"} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -1592,6 +1636,39 @@ func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
 				violations := updateFoundationViolations(sources)
 				if len(violations) != 1 || violations[0] != "shipped.go: shipped references update helper retainedUpdateFixture" {
 					t.Fatalf("want only the shipped call refused, got %v", violations)
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateContinuationFoundationGuard(t *testing.T) {
+	const event = "update_event_linux.go"
+	for _, row := range []struct{ name, file, change, want string }{
+		{"shipped_reference", "commands.go", "func shipped(s updateStore) { _ = s.continueUpdateProgress }", "commands.go: shipped selects update helper continueUpdateProgress"},
+		{"receipt_maker", event, "func makeReceipt() { _ = &updateLandingPublicationReceipt{} }", event + ": makeReceipt can author an update landing publication receipt"},
+		{"receipt_forge_in_consumer", event, "func (updateStore) readUpdateEventLanding(r *updateLandingPublicationReceipt) { _ = new(updateLandingPublicationReceipt) }", event + ": (updateStore).readUpdateEventLanding can author an update landing publication receipt"},
+		{"landing_proof_forged_in_receipt", event, "func makeProof() { _ = &updateLandingProof{} }", event + ": makeProof can author an update landing proof"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			const base = "package localcell\n"
+			for _, ending := range []string{"\n", "\r\n"} {
+				sources := map[string]string{
+					"update_fence.go": base + "func maintenanceFixture() {}\n",
+					"update_store.go": base + "type updateStore struct{}\ntype updateLandingProof struct{}\n",
+					event:             base + "type updateLandingPublicationReceipt struct { proof *updateLandingProof }\nfunc (updateStore) continueUpdateProgress(r *updateLandingPublicationReceipt) {}\n",
+				}
+				if sources[row.file] == "" {
+					sources[row.file] = base
+				}
+				sources[row.file] += row.change + "\n"
+				got := updateFoundationViolations(referencesEnding(sources, ending))
+				want := []string{row.want}
+				if row.name == "shipped_reference" {
+					want = []string{strings.Replace(row.want, " selects ", " references ", 1), row.want}
+				}
+				if !slices.Equal(got, want) {
+					t.Fatalf("line ending %q reported %v, want %v", ending, got, want)
 				}
 			}
 		})
@@ -1787,7 +1864,7 @@ func TestUpdateLandTreeFoundationGuard(t *testing.T) {
 }
 
 var updateProgressWriteEffects = []string{
-	"appendUpdateProgress", "ensureUpdateStoreRecord", "settleUpdateStoreRecord", "writeUpdateStoreRecord", "writeUpdateDerived",
+	"continueUpdateProgress", "appendUpdateProgress", "ensureUpdateStoreRecord", "settleUpdateStoreRecord", "writeUpdateStoreRecord", "writeUpdateDerived",
 	"reapUpdatePreparations", "publishUpdatePreparation", "publishUpdatePrivateRecord", "publishUpdateMaintenance", "advanceUpdateTerminal", "removePrivateFile",
 	"settleUpdateLog", "settleUpdateProgress", "closeUpdateLog", "changeUpdateLog", "appendUpdateJournalEntry",
 	"writeUpdateJournalBytes", "openRegularWriter", "writeAtomicBytes", "writeAtomicBytesOnce", "writeAtomicRecord",
@@ -1805,7 +1882,7 @@ var updateProgressWriteEffects = []string{
 func updateProgressObservationReferences(t *testing.T, sources map[string]string, root string) (map[string]bool, []string) {
 	t.Helper()
 	bodies := map[string][]ast.Node{}
-	for _, name := range []string{"update_progress.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go"} {
+	for _, name := range []string{"update_progress.go", "update_event_linux.go", "update_claim.go", "update_log.go", "update_store.go", "update_record.go", "update_transaction.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_owner.go", "update_plan.go", "update_evidence.go", "update_fence.go", "update_selector.go", "update_barrier.go", "update_port_linux.go"} {
 		if _, ok := sources[name]; !ok {
 			continue
 		}

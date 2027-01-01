@@ -224,6 +224,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateColdObservation).proveUpdateBarrier", "(updateColdObservation).syncUpdateColdWith", "(updateColdSource).admitUpdateSource", "(*Cell).readUpdateBarrierBoot",
 	"(updateColdWitness).readUpdateAdmissionPG", "(updateStore).readUpdateAdmissionService", "readUpdateAdmissionDescriptor",
 	"(*Cell).observeUpdateProgress", "(*Cell).observeUpdateProgressPrefix", "(*Cell).settleUpdateProgress", "(updateStore).appendUpdateProgress", "readUpdateProgressRecord", "(*Cell).updateProgressFenceAllows", "readUpdateTerminal",
+	"(updateStore).continueUpdateProgress", "(updateStore).readUpdateEventStart", "(updateStore).readUpdateEventSelection", "(updateStore).readUpdateEventLanding", "(updateStore).updateEventHeld",
 	"readUpdateStageNames", "(updateStore).readUpdateStageClaims", "(updateStore).readUpdateStageMembers", "(updateStore).readUpdateStageTickets", "(updateStore).readUpdateStageTemporary", "(updateStore).ensureUpdateStageDir",
 	"(*Cell).readUpdateEvidence", "(*Cell).observeUpdateEvidence", "(*Cell).collectUpdateEvidence", "(*Cell).joinUpdateEvidence",
 	"(*Cell).readUpdateEvidenceScope", "(*Cell).readUpdateIdleEvidence",
@@ -371,6 +372,13 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_progress.go:(updateStore).appendUpdateProgress":       "changeUpdateLog checkUpdateStore checkUpdateStore ensureUpdateStoreRecord ensureUpdateStoreRecord observeUpdateProgress observeUpdateProgress readUpdateLog settleUpdateLog updateProgressFenceAllows",
 	"update_progress.go:(*Cell).updateProgressFenceAllows":        "readUpdateStoreBytes",
 	"update_progress.go:readUpdateProgressRecord":                 "readUpdateStoreBytes",
+
+	"update_event_linux.go:(updateStore).continueUpdateProgress":   "appendUpdateProgress observeUpdateProgress readUpdateEventLanding readUpdateEventSelection readUpdateEventStart readUpdateEventStart settleUpdateProgress updateEventHeld updateEventHeld updateEventHeld updateProgressFenceAllows withUpdateOperation",
+	"update_event_linux.go:(updateStore).readUpdateEventStart":     "readUpdateLog readUpdatePreparationSet updateEventHeld updateProgressFenceAllows",
+	"update_event_linux.go:(updateStore).readUpdateEventSelection": "joinUpdateEvidence readUpdateStoreBytes",
+	"update_event_linux.go:(updateStore).readUpdateEventLanding":   "readUpdateLandingNames readUpdateStoreBytes readUpdateStoreBytes withUpdateLandingNames",
+	"update_event_linux.go:(updateStore).updateEventHeld":          "checkUpdateStore",
+
 	"update_claim.go:readUpdateStageNames":                        "readUpdateHistoryNames",
 	"update_claim.go:(updateStore).readUpdateStageClaims":         "checkReadUpdateStore checkReadUpdateStore readUpdateStageMembers readUpdateStageNames",
 	"update_claim.go:(updateStore).readUpdateStageMembers":        "readUpdateProgressRecord readUpdateStageNames readUpdateStageTemporary readUpdateStageTickets",
@@ -750,6 +758,8 @@ const updatePrivatePGOriginSite = updatePrivatePGOriginFile + ":" + updatePrivat
 
 // List the immediate destination of every OPERATION read in source order.
 var leaseWaitUpdateContextReaders = map[string]string{
+	"update_event_linux.go:(updateStore).continueUpdateProgress": "ctx = updateOperation(ctx)",
+
 	"update_claim.go:(updateStore).writeUpdateStageClaim":            "ctx = updateOperation(ctx)",
 	"update_claim.go:(updateStore).writeUpdateStageTicket":           "ctx = updateOperation(ctx)",
 	"update_claim.go:(updateStore).advanceUpdateStageTicket":         "ctx = updateOperation(ctx); ctx = updateOperation(ctx)",
@@ -981,6 +991,14 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		defer func() { s.hold.failUpdatePublication(err) }()
 		log, err = s.cell.settleUpdateLog(ctx,`,
 		`final, err := s.cell.observeUpdateProgress(ctx, log, subject)`,
+	},
+	"update_event_linux.go:(updateStore).continueUpdateProgress": {
+		`if err := ctx.Err(); err != nil { return err }
+		ctx = updateOperation(ctx)`,
+		`reader.revision(ctx)`,
+	},
+	"update_event_linux.go:(updateStore).readUpdateEventLanding": {
+		`return l.check(ctx)`,
 	},
 	"update_reap.go:(updateStore).removeUpdateCounterPending": {
 		`!sameUpdateLogFile(view.pendingFile, named) || !s.checkUpdateStore(ctx) || ctx.Err() != nil { return false }
@@ -2407,6 +2425,10 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			[]string{"lease_wait_update_context:update_log.go:(*Cell).changeUpdateLog"}},
 		{"reserve_admission_between_files", "update_reserve_linux.go", "if err := ctx.Err(); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t\tr.allocateReserveFile",
 			"r.allocateReserveFile", []string{"lease_wait_update_context:update_reserve_linux.go:(updateStore).createUpdateReserve"}},
+		{"update_continuation_revision_detached", "update_event_linux.go", "reader.revision(ctx)", "reader.revision(context.Background())",
+			[]string{"lease_wait_update_context:update_event_linux.go:(updateStore).continueUpdateProgress"}},
+		{"update_continuation_landing_check_detached", "update_event_linux.go", "return l.check(ctx)", "return l.check(context.Background())",
+			[]string{"lease_wait_update_context:update_event_linux.go:(updateStore).readUpdateEventLanding"}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			source := sources[row.file]
@@ -2447,6 +2469,57 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		}
 	})
 	sources = ended(sources, "\n")
+	t.Run("update_continuation", func(t *testing.T) {
+		const name = "update_event_linux.go"
+		source := sources[name]
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, name, source, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			referencesDeclarations(decl, func(owner string, node ast.Node) {
+				site := name + ":" + owner
+				wantCalls := strings.Fields(leaseWaitServiceCalls[site])
+				if len(wantCalls) == 0 {
+					return
+				}
+				var calls []string
+				counts := map[string]int{}
+				for child := range ast.Preorder(node) {
+					call, ok := child.(*ast.CallExpr)
+					if !ok || len(call.Args) == 0 {
+						continue
+					}
+					callee := referencesIdentifier(call.Fun)
+					if callee == nil || !slices.Contains(wantCalls, callee.Name) {
+						continue
+					}
+					arg := call.Args[0]
+					if types.ExprString(arg) != "ctx" {
+						t.Fatalf("%s must carry the operation context into %s", site, callee.Name)
+					}
+					calls = append(calls, callee.Name)
+					counts[callee.Name]++
+					t.Run(owner+"/"+callee.Name+"/"+strconv.Itoa(counts[callee.Name]), func(t *testing.T) {
+						mutated := maps.Clone(sources)
+						start, end := fset.Position(arg.Pos()).Offset, fset.Position(arg.End()).Offset
+						mutated[name] = source[:start] + "context.Background()" + source[end:]
+						leaseWaitPair(mutated, ended, func(failures []string) {
+							want := []string{"lease_wait_live:" + site, "lease_wait_placeholder:" + site}
+							if !slices.Equal(failures, want) {
+								t.Fatalf("detached context reported %v, want %v", failures, want)
+							}
+						})
+					})
+				}
+				slices.Sort(calls)
+				if !slices.Equal(calls, wantCalls) {
+					t.Fatalf("%s calls %v, want %v", site, calls, wantCalls)
+				}
+			})
+		}
+	})
 	const reader, writer = "os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)", "os.OpenFile(path, flags|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, mode)"
 	const tree = "\treturn waitOutLease(ctx, label, func(string) (fs.FileInfo, error) { return privateBeneathLstat(t.recovery, t.name(name), t.want) },\n" +
 		"\t\tfunc() (*os.File, error) { return privateBeneathOpen(t.recovery, t.name(name), t.want, label) })"

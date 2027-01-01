@@ -84,6 +84,18 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_progress.go:(*Cell).observeUpdateProgressPrefix:validateUpdateProgressProof"}},
 	{"update_progress_shared_decoder_bypass", [][4]string{{"update_progress.go", "replace", "update.DecodeProgressEvidence(number, proof.Kind, proof.Body)", "(updateProgressEvidence{}).ProgressEvidence, true"}},
 		[]string{"ref:update_progress.go:validateUpdateProgressProof:github.com/witwave-ai/witself/internal/localcell/update.DecodeProgressEvidence"}},
+	{"update_continuation_shipped_reference", [][4]string{{"process_linux.go", "append", "", "\nvar ordinaryContinuation = (updateStore).continueUpdateProgress\n"}},
+		[]string{"ref:process_linux.go:ordinaryContinuation:(updateStore).continueUpdateProgress"}},
+	{"update_continuation_second_writer", [][4]string{{"update_event_linux.go", "append", "", "\nfunc (s updateStore) secondContinuation(ctx context.Context) error {\n\treturn s.appendUpdateProgress(ctx, updateTxnEvent{}, \"\", \"\", nil, updateFenceAcknowledgment{})\n}\n"}},
+		[]string{"ref:update_event_linux.go:(updateStore).secondContinuation:(updateStore).appendUpdateProgress"}},
+	{"update_continuation_direct_proof_write", [][4]string{{"update_event_linux.go", "append", "", "\nfunc (s updateStore) writeProgressProof(ctx context.Context, path string, proof []byte) error {\n\treturn s.writeUpdateStoreRecord(ctx, path, nil, proof)\n}\n"}},
+		[]string{"ref:update_event_linux.go:(updateStore).writeProgressProof:(updateStore).writeUpdateStoreRecord"}},
+	{"update_continuation_commit_builder_escape", [][4]string{{"update_selector.go", "append", "", "\nvar ordinaryCommitBody = update.CommitProgress\n"}},
+		[]string{"ref:update_selector.go:ordinaryCommitBody:github.com/witwave-ai/witself/internal/localcell/update.CommitProgress"}},
+	{"update_continuation_landing_builder_escape", [][4]string{{"update_selector.go", "append", "", "\nvar ordinaryLandingBody = update.LandedProgress\n"}},
+		[]string{"ref:update_selector.go:ordinaryLandingBody:github.com/witwave-ai/witself/internal/localcell/update.LandedProgress"}},
+	{"update_continuation_ticket_reader_escape", [][4]string{{"update_event_linux.go", "append", "", "\nvar ordinaryTicketReader = update.ReadMoveTicket\n"}},
+		[]string{"ref:update_event_linux.go:ordinaryTicketReader:github.com/witwave-ai/witself/internal/localcell/update.ReadMoveTicket"}},
 	{"update_custody_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryCustody() { _ = update.CustodyIdentifier }\n"}},
 		[]string{"ref:update_selector.go:ordinaryCustody:github.com/witwave-ai/witself/internal/localcell/update.CustodyIdentifier"}},
 	{"update_set_ordinary_reference", [][4]string{{"update_record.go", "append", "", "\nfunc ordinarySet() { _ = update.ValidSet }\n"}},
@@ -741,6 +753,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const switchProof = "internal/localcell/update/switch_proof.go"
 	const migrationEvidence = "internal/localcell/update/migration.go"
 	const progressEvidence = "internal/localcell/update/progress_evidence.go"
+	const progressEvent = "internal/localcell/update_event_linux.go"
 	const reserve = "internal/localcell/update_reserve_linux.go"
 	const identifier = "internal/localcell/update/identifier.go"
 	const discard = "internal/localcell/update/discard.go"
@@ -860,10 +873,16 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != startGuard || owner != "(*Cell).RemovalBegun")
 					case "ReadMoveTicket":
 						referenced = (path != land || owner != "ReadMoveTicket" || !isFunction || id != function.Name) &&
+							(path != progressEvent || owner != "(updateStore).readUpdateEventLanding") &&
 							(path != store || owner != "(updateStore).updateLandingScope") &&
 							(path != markReader || owner != "(*Cell).readUpdateMark") &&
 							(path != recoverySource || owner != "(*updateDisposalSession).observeUpdateRecoveryTicket") &&
 							(path != "internal/localcell/update_ticket_linux.go" || owner != "(updateStore).prepareUpdateMoveTicketAt")
+					case "CommitProgress", "LandedProgress":
+						declaration := path == progressEvidence && owner == id.Name && isFunction && function.Recv == nil && id == function.Name
+						consumer := path == progressEvent && (id.Name == "CommitProgress" && owner == "(updateStore).continueUpdateProgress" ||
+							id.Name == "LandedProgress" && owner == "(updateStore).readUpdateEventLanding")
+						referenced = !declaration && !consumer
 					case "AdmitServiceRegistration":
 						declaration := path == startGuard && owner == "(*Cell).AdmitServiceRegistration" && isFunction && id == function.Name
 						referenced = !declaration && id != registrationAdmission
@@ -1056,6 +1075,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							"(*updateSession).checkPublicationEffect", "(*updateSession).use", "(*updateSession).observe"}, owner)) &&
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != host || owner != "withUpdateHost") &&
+							(path != progressEvent || owner != "(updateStore).updateEventHeld") &&
 							(path != updateCommandFile || owner != "(*updateCommandScope).checkCommandScope")
 					case "UpdateOperationPair":
 						referenced = (path != session || !slices.Contains([]string{"UpdateOperationPair", "missingUpdateOperationPair", "revalidateUpdateOperationPair", "WithUpdateSession", "updateSession"}, owner)) &&
@@ -2581,11 +2601,15 @@ func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 		if path == "internal/localcell/update_evidence.go" && owner == "(*Cell).joinUpdateEvidence" {
 			fields, fieldName = declaration.Type.Params.List, "preparedHold"
 		}
+		if path == "internal/localcell/update_event_linux.go" && (owner == "(updateStore).continueUpdateProgress" || owner == "(updateStore).readUpdateEventSelection") {
+			fields, fieldName = declaration.Type.Params.List, "preparedHold"
+		}
 	case *ast.TypeSpec:
 		if structure, ok := declaration.Type.(*ast.StructType); ok && (path == "internal/localcell/update_store.go" && (owner == "updateStore" || owner == "updateLandingProof") ||
 			path == "internal/localcell/update_log.go" && owner == "updateLogClosure" ||
 			path == "internal/localcell/update_terminal.go" && owner == "updateTerminalRemoval" ||
-			path == "internal/localcell/update_exit_linux.go" && owner == "updateAllGone") {
+			path == "internal/localcell/update_exit_linux.go" && owner == "updateAllGone" ||
+			path == "internal/localcell/update_event_linux.go" && owner == "updateLandingPublicationReceipt") {
 			fields = structure.Fields.List
 		}
 	}

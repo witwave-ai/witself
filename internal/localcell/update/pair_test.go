@@ -523,7 +523,7 @@ func TestPairImports(t *testing.T) {
 		"switch_proof.go": nil,
 		"migration.go":    {"encoding/json", "slices"},
 
-		"progress_evidence.go": {"bytes", "encoding/json"},
+		"progress_evidence.go": {"bytes", "encoding/json", "errors"},
 	}
 	files, err := os.ReadDir(".")
 	if err != nil {
@@ -565,6 +565,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const claimStore = "internal/localcell/update_claim.go"
 	const progress = "internal/localcell/update_progress.go"
 	const progressEvidence = "internal/localcell/update/progress_evidence.go"
+	const progressEvent = "internal/localcell/update_event_linux.go"
 	const sweep = "internal/localcell/trust/update_sweep_linux.go"
 	const stage = "internal/localcell/trust/update_stage_linux.go"
 	const session = "internal/localcell/trust/update_session_linux.go"
@@ -607,6 +608,8 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"ProgressEvidence":       {progressEvidence, progress},
 		"ProgressEvidenceKind":   {progressEvidence, progress},
 		"DecodeProgressEvidence": {progressEvidence, progress},
+		"CommitProgress":         {progressEvidence, progressEvent},
+		"LandedProgress":         {progressEvidence, progressEvent},
 	}
 	for _, name := range strings.Fields(`
 		MoveTicket DataMove ManifestTuple ReadMoveTicket DecideLanding
@@ -620,7 +623,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	for _, name := range strings.Fields("MoveTicket DataMove ManifestTuple ReadMoveTicket DecideLanding LandMoveFirst") {
 		entries[name] = append(entries[name], ticket)
 	}
-	entries["ReadMoveTicket"] = append(entries["ReadMoveTicket"], "internal/localcell/update_mark.go")
+	entries["ReadMoveTicket"] = append(entries["ReadMoveTicket"], "internal/localcell/update_mark.go", progressEvent)
 	for _, name := range []string{"ReadMoveTicket", "DecideLanding", "LandMoveFirst", "LandSyncFirst", "LandSyncSecond"} {
 		entries[name] = append(entries[name], recoverySource)
 	}

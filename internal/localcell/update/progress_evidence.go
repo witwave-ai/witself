@@ -3,7 +3,10 @@ package update
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 )
+
+var errProgressEvidence = errors.New("update progress evidence invalid")
 
 // ProgressEvidence holds the decoded claims of one progress proof. An
 // acknowledgment is designated here and checked by its owner in localcell.
@@ -120,6 +123,30 @@ func DecodeProgressEvidence(number int, kind string, body []byte) (ProgressEvide
 		return ProgressEvidence{}, false
 	}
 	return ProgressEvidence{}, body == nil
+}
+
+// CommitProgress returns the canonical proof body for a verified commit.
+func CommitProgress(revision uint64, binding, receipt string) (kind string, body []byte, err error) {
+	return encodeProgressEvidence(17, commitProgressEvidence{
+		Version: 1, JournalRevision: revision, Binding: binding, Receipt: receipt,
+	})
+}
+
+// LandedProgress returns the canonical proof body for a finished landing.
+func LandedProgress(ticket string) (kind string, body []byte, err error) {
+	return encodeProgressEvidence(18, landingProgressEvidence{Version: 1, Ticket: ticket})
+}
+
+func encodeProgressEvidence(number int, evidence any) (string, []byte, error) {
+	kind := ProgressEvidenceKind(number)
+	body, err := json.Marshal(evidence)
+	if err != nil {
+		return "", nil, errProgressEvidence
+	}
+	if _, ok := DecodeProgressEvidence(number, kind, body); !ok {
+		return "", nil, errProgressEvidence
+	}
+	return kind, body, nil
 }
 
 func decodeProgressEvidenceBody(raw []byte, evidence any) bool {
