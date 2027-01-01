@@ -415,7 +415,8 @@ func (s *updateSession) inspectStage(work context.Context, object string, m upda
 			obs.Digest, nodes = there.Digest, remainder
 		}
 	}
-	obs.Retained = !temporary && retained(leaf)
+	obs.Retained = !temporary && (parent == "payload" || obs.Kind != update.StageAbsent || obs.TicketKind != update.StageAbsent) &&
+		retained(leaf)
 	return act(obs, old, slot, nodes)
 }
 

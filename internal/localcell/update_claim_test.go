@@ -1334,3 +1334,63 @@ func TestUpdateStageClaimPublicationAtCapacity(t *testing.T) {
 	updateHoldCheck(t, s.writeUpdateStageClaim(t.Context(), current))
 	updateHoldCheck(t, s.writeUpdateStageClaim(t.Context(), current))
 }
+
+// This store test checks the capacity arithmetic and the real consume operation.
+// The sweep and staging tests cover the retention decision that permits consumption.
+func TestUpdateStageClaimCapacityAcrossFinishedUpdates(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		updates int
+		consume bool
+	}{
+		{"consume_previous_builder", 130, true},
+		{"keep_previous_builder", 129, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			s := stageClaimTestNew(t)
+			current := stageClaimTestPrepare(t, &s, update.StageBuilder)
+			ctx := t.Context()
+			var previous update.StageClaim
+			introduced := make([]update.StageClaim, 0, row.updates)
+			for i := range row.updates {
+				if row.consume && i > 0 {
+					updateHoldCheck(t, s.consumeUpdateStageClaim(ctx, previous, stageClaimTestAbsence(previous.Object(), ""), false))
+				}
+				builder := current
+				builder.Operation = fmt.Sprintf("update_aaaaaaaaaaaaaa%c%c", 'a'+i/26, 'a'+i%26)
+				builder.Generation = fmt.Sprintf("stable-%d-%s", i+2, builder.Document[:16])
+				final := builder
+				final.Location = update.StageIntroduced
+				for _, claim := range []update.StageClaim{builder, final} {
+					path := stageClaimTestFile(s, claim)
+					updateHoldCheck(t, os.MkdirAll(filepath.Dir(path), 0o700))
+					stageClaimTestWriteJSON(t, path, claim)
+				}
+				previous = builder
+				introduced = append(introduced, final)
+				if !row.consume && i+1 == 128 {
+					members, err := s.readUpdateStageClaims(ctx)
+					if err != nil || len(members) != 256 {
+						t.Fatalf("read after 128 finished updates without consumption returned %d members, error %v", len(members), err)
+					}
+				}
+			}
+			members, err := s.readUpdateStageClaims(ctx)
+			if !row.consume {
+				if err != errUpdateStageClaim {
+					t.Fatalf("read after 129 finished updates without consumption returned %v, want a capacity refusal", err)
+				}
+				return
+			}
+			if err != nil || len(members) != 131 {
+				t.Fatalf("read after 130 finished updates with consumption returned %d members, error %v", len(members), err)
+			}
+			for i, want := range append(introduced, previous) {
+				member := members[want.Object()]
+				if member.Invalid || !slices.Equal(member.Claims, []update.StageClaim{want}) {
+					t.Fatalf("read after 130 finished updates did not preserve expected claim %d", i+1)
+				}
+			}
+		})
+	}
+}

@@ -829,6 +829,24 @@ func TestUpdateStageSweepsAfterAbort(t *testing.T) {
 			}
 		})
 	})
+	t.Run("finished_update_claims", func(t *testing.T) {
+		testStageFollowup(t, func(t *testing.T, f *stageFollowupFixture) {
+			journal, err := loadHandoff(f.input.root)
+			requireInstallationPublishFixture(t, err)
+			for name := range journal.Generations {
+				g, err := LoadGeneration(f.input.root, name)
+				requireInstallationPublishFixture(t, err)
+				f.wantClaimSweep(f.claim(t, sweepOrigin, g, update.StageBuilder), false)
+				final := f.claim(t, sweepOrigin, g, update.StageIntroduced)
+				t.Cleanup(func() {
+					want := update.StageMember{Claims: []update.StageClaim{final}}
+					if !reflect.DeepEqual(f.records[final.Object()], want) {
+						t.Error("later staging changed the finished update's final claim")
+					}
+				})
+			}
+		})
+	})
 	for _, row := range []struct {
 		name         string
 		location     update.StageLocation
@@ -1133,6 +1151,17 @@ func TestUpdateStageReusesAfterSweep(t *testing.T) {
 			f.reuseAfterSweep(t)
 		})
 	}
+	t.Run("finished_update_builder_claim", func(t *testing.T) {
+		f := stageFollowupFixture{stageCutFixture: newStageCutFixture(t), want: make(map[string][]update.StageStep)}
+		journal, err := loadHandoff(f.input.root)
+		requireInstallationPublishFixture(t, err)
+		for name := range journal.Generations {
+			g, err := LoadGeneration(f.input.root, name)
+			requireInstallationPublishFixture(t, err)
+			f.wantClaimSweep(f.claim(t, sweepOrigin, g, update.StageBuilder), false)
+		}
+		f.reuseAfterSweep(t)
+	})
 }
 
 func (f stageFollowupFixture) reuseAfterSweep(t *testing.T) {

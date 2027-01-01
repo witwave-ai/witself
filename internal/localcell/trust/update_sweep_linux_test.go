@@ -212,33 +212,109 @@ func TestUpdateSweepDigest(t *testing.T) {
 func TestUpdateSweepRetention(t *testing.T) {
 	for _, source := range []string{"journal", "entry", "binding", "unreadable binding", "descriptor"} {
 		t.Run(source, func(t *testing.T) {
-			root := installedRoot(t)
-			g := Generation{}
-			if source == "journal" {
-				root, g, _ = payloadFixture(t)
-			}
-			f := newSweepFixture(t, root, g, update.StageBuilder)
-			gen := f.member.Claims[0].Generation
-			switch source {
-			case "entry":
-				requireInstallationPublishFixture(t, os.Symlink("payload/"+gen+"/service_host/bin/program", filepath.Join(root, installationEntryName)))
-			case "binding", "unreadable binding":
-				raw, _ := servicebinding.Encode(servicebinding.Record{Generation: gen, ActivationRevision: 1, Revision: 1})
-				if source == "unreadable binding" {
-					raw = []byte("broken")
-				}
-				requireInstallationPublishFixture(t, os.MkdirAll(filepath.Join(root, "service"), 0700))
-				requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, "service", servicebinding.FileName), raw, 0600))
-			case "descriptor":
-				requireInstallationPublishFixture(t, os.MkdirAll(filepath.Join(root, "service"), 0700))
-				raw := []byte(`{"payload":{"generation":"` + gen + `"}}`)
-				requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, "service", "descriptor.json"), raw, 0600))
-			}
+			f := newRetainedSweepFixture(t, source)
 			if obs := f.sweep(t, f.pair, update.StageUnexplained, update.StageRefuse); !obs.Retained || !sweepExists(t, f.old) {
 				t.Fatal("a retained generation was not protected")
 			}
 		})
 	}
+}
+
+func newRetainedSweepFixture(t *testing.T, source string) sweepFixture {
+	t.Helper()
+	if source == "journal" {
+		root, g, _ := payloadFixture(t)
+		return newSweepFixture(t, root, g, update.StageBuilder)
+	}
+	root := installedRoot(t)
+	f := newSweepFixture(t, root, Generation{}, update.StageBuilder)
+	gen := f.member.Claims[0].Generation
+	switch source {
+	case "entry":
+		requireInstallationPublishFixture(t, os.Symlink("payload/"+gen+"/service_host/bin/program", filepath.Join(root, installationEntryName)))
+	case "binding", "unreadable binding":
+		raw, _ := servicebinding.Encode(servicebinding.Record{Generation: gen, ActivationRevision: 1, Revision: 1})
+		if source == "unreadable binding" {
+			raw = []byte("broken")
+		}
+		requireInstallationPublishFixture(t, os.MkdirAll(filepath.Join(root, "service"), 0700))
+		requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, "service", servicebinding.FileName), raw, 0600))
+	case "descriptor":
+		requireInstallationPublishFixture(t, os.MkdirAll(filepath.Join(root, "service"), 0700))
+		raw := []byte(`{"payload":{"generation":"` + gen + `"}}`)
+		requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, "service", "descriptor.json"), raw, 0600))
+	default:
+		t.Fatalf("unknown retention source %q", source)
+	}
+	return f
+}
+
+func TestUpdateSweepEmptyRetainedBuilder(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		source string
+		ticket bool
+	}{
+		{"claim_only/journal", "journal", false},
+		{"claim_only/entry", "entry", false},
+		{"claim_only/binding", "binding", false},
+		{"claim_only/unreadable_binding", "unreadable binding", false},
+		{"claim_only/descriptor", "descriptor", false},
+		{"ticket/journal", "journal", true},
+		{"ticket/descriptor", "descriptor", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newRetainedSweepFixture(t, row.source)
+			requireInstallationPublishFixture(t, os.Chmod(f.old, 0700))
+			requireInstallationPublishFixture(t, os.RemoveAll(f.old))
+			form, ticket := update.StageOutside, ""
+			if row.ticket {
+				form, ticket = update.StageWA, f.member.Ticket.ID
+			} else {
+				f.member = update.StageMember{Claims: f.member.Claims}
+			}
+			obs := f.sweep(t, f.pair, form, update.StageSync)
+			if obs.Retained || !obs.StageAbsence(f.object, ticket) {
+				t.Fatal("empty builder claim remained retained or lacked an absence receipt")
+			}
+		})
+	}
+}
+
+func TestUpdateSweepRetainedStagePlaces(t *testing.T) {
+	t.Run("builder_present", func(t *testing.T) {
+		f := newRetainedSweepFixture(t, "journal")
+		f.member = update.StageMember{Claims: f.member.Claims}
+		before := installationSnapshot(t, f.old)
+		obs := f.sweep(t, f.pair, update.StageOutside, update.StageKeep)
+		if !obs.Retained || obs.Kind != update.StageWhole || obs.TicketKind != update.StageAbsent || sweepExists(t, f.slot) {
+			t.Fatal("the retained builder left its original place")
+		}
+		requireUnchangedInstallation(t, f.old, before)
+	})
+	t.Run("ticket_place_present", func(t *testing.T) {
+		f := newRetainedSweepFixture(t, "journal")
+		requireInstallationPublishFixture(t, os.Chmod(f.old, 0700))
+		requireInstallationPublishFixture(t, os.Mkdir(filepath.Dir(f.slot), 0700))
+		requireInstallationPublishFixture(t, os.Rename(f.old, f.slot))
+		before := installationSnapshot(t, f.slot)
+		obs := f.sweep(t, f.pair, update.StageUnexplained, update.StageRefuse)
+		if !obs.Retained || obs.Kind != update.StageAbsent || obs.TicketKind != update.StageWhole || sweepExists(t, f.old) {
+			t.Fatal("the retained tree left its ticket's place")
+		}
+		requireUnchangedInstallation(t, f.slot, before)
+	})
+	t.Run("final_place_absent", func(t *testing.T) {
+		root, g, _ := payloadFixture(t)
+		f := newSweepFixture(t, root, g, update.StageIntroduced)
+		f.member = update.StageMember{Claims: f.member.Claims}
+		requireInstallationPublishFixture(t, os.Chmod(f.old, 0700))
+		requireInstallationPublishFixture(t, os.RemoveAll(f.old))
+		obs := f.sweep(t, f.pair, update.StageOutside, update.StageKeep)
+		if !obs.Retained || obs.Kind != update.StageAbsent || obs.TicketKind != update.StageAbsent {
+			t.Fatal("the claim for the missing final generation was not retained")
+		}
+	})
 }
 
 func TestUpdateSweepForeign(t *testing.T) {
