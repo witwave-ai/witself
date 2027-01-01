@@ -203,7 +203,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			"update_admit_cold_linux.go", updateAdmissionSourceFile, "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go", "update_target_linux.go", "update_forward_pg_linux.go",
-			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile, "update_versions_linux.go":
+			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", "update_abort_linux.go", updateStartingHoldFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile, "update_versions_linux.go":
 			return true
 		default:
 			return false
@@ -2048,6 +2048,7 @@ func (updateStore) landUpdateData() *updateLandingProof { return &updateLandingP
 
 func TestUpdateFoundationGuardDisposal(t *testing.T) {
 	for _, row := range []struct{ path, receiver, name string }{
+		{"update_abort_linux.go", "updateStore", "decideUpdateAbort"},
 		{"update_store.go", "updateStore", "recordUpdateAbort"},
 		{"update_dispose_linux.go", "updateStore", "withUpdateDisposal"},
 		{"update_dispose_linux.go", "*updateDisposalSession", "publishUpdateDisposal"},
@@ -2862,6 +2863,7 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 	}{
 		{"decision", "./update", storeForbidden, [][]string{{"nextAbort", "NextRecordAbort", "NextSettleRemainder"}, {"nextSettlement", "nextAbort", "NextDisposeReserve"}}},
 		{"store", ".", storeForbidden, [][]string{
+			{"decideUpdateAbort", "settleUpdateProgress", "recordUpdateAbort"},
 			{"recordUpdateAbort", "writeUpdateDisposalRecord", "saveUpdatePrivateRecord"},
 			{"readUpdateDisposal", "syncDisposalRecord", "readUpdateDisposalRecords"},
 			{"publishUpdateDisposal", "writeUpdateDisposalRecord", "walkUpdateDisposal"},
@@ -2888,6 +2890,33 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 			}
 		})
 	}
+	t.Run("abort_step_with_staging", func(t *testing.T) {
+		const file, root, effect = "update_abort_linux.go", "decideUpdateAbort", "settleUpdateStageOpener"
+		source := strings.ReplaceAll(admissionReadSources(t)[file], "\r\n", "\n")
+		var parses sourceParses
+		defer parses.close()
+		parsed, err := parses.parse(file, source, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, declaration := range parsed.Decls {
+			fn, ok := declaration.(*ast.FuncDecl)
+			if !ok || updateReceiverName(fn) != "updateStore" || fn.Name.Name != root {
+				continue
+			}
+			at := sourceFileSet.Position(fn.Body.Lbrace).Offset + 1
+			mutant := source[:at] + "\n\t_ = s.settleUpdateStageOpener(ctx, \"\")\n" + source[at:]
+			for _, ending := range []string{"\n", "\r\n"} {
+				index := indexUpdateAbortSources(updateAbortTypedSources(t, ".", referencesEnding(map[string]string{file: mutant}, ending)))
+				_, effects := index.reachable(root, storeForbidden)
+				if !slices.Equal(effects, []string{effect}) {
+					t.Fatalf("%s with line ending %q reached %v, want only %s", root, ending, effects, effect)
+				}
+			}
+			return
+		}
+		t.Fatalf("cannot find %s in %s", root, file)
+	})
 }
 
 func TestUpdateAbortStagePublicationEffects(t *testing.T) {

@@ -226,6 +226,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateStore).settleUpdateCustody", "(*updateCopySession).settleUpdateCopyCustody",
 	"(updateStore).withUpdateTargetPostgres",
 	"(*Cell).verifyUpdateTicketCold",
+	"(updateStore).decideUpdateAbort", "(updateStore).settleUpdateAbortFacts",
 	"(updateStore).recordUpdateAbort", "(updateStore).readUpdateDisposalProgress", "(updateStore).readUpdateDisposalRecords", "(updateStore).writeUpdateDisposalRecord", "(updateStore).syncUpdateDisposalRecord", "(updateStore).saveUpdatePrivateRecord", "readUpdateDisposalRecord",
 	"(updateStore).checkUpdateSQLRecord", "(updateStore).readUpdateSQL", "(updateStore).publishUpdateSQL", "(updateStore).useUpdateSQL",
 	"(updateStore).readUpdateFinalSQL",
@@ -581,6 +582,9 @@ var leaseWaitServiceCalls = map[string]string{
 
 	leaseWaitForwardPGEntry:    "checkUpdatePGDeparture readUpdateAttempts readUpdateLog readUpdateSQL readUpdateTicketProgress withUpdateOperation",
 	leaseWaitForwardPGRecovery: "readUpdateFinalSQL readUpdateForwardPassword recoverUpdatePostgres withUpdateForwardPG",
+
+	"update_abort_linux.go:(updateStore).decideUpdateAbort":      "readUpdateDisposalRecords recordUpdateAbort settleUpdateAbortFacts withUpdateOperation",
+	"update_abort_linux.go:(updateStore).settleUpdateAbortFacts": "readUpdateLog readUpdatePreparationSet settleUpdateProgress updateColdFenceMatches",
 
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicket":           "prepareUpdateMoveTicketAt updateProcessHolds updateProcessHolds withUpdateOperation",
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicketAt":         "checkExistingUpdateMoveTicket digestUpdateLandTree digestUpdateLandTree proveUpdateTicket readUpdateLandOldControl readUpdateStoreBytes saveUpdatePrivateRecord updateProcessHolds updateProgressFenceAllows",
@@ -3569,8 +3573,8 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		}
 	})
 	sources = ended(sources, "\n")
-	t.Run("update_continuation", func(t *testing.T) {
-		const name = "update_event_linux.go"
+	checkDetached := func(t *testing.T, name string) {
+		t.Helper()
 		source := sources[name]
 		var row sourceParses
 		defer row.close()
@@ -3621,7 +3625,9 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 				}
 			})
 		}
-	})
+	}
+	t.Run("update_continuation", func(t *testing.T) { checkDetached(t, "update_event_linux.go") })
+	t.Run("update_abort", func(t *testing.T) { checkDetached(t, "update_abort_linux.go") })
 	const reader, writer = "os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)", "os.OpenFile(path, flags|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, mode)"
 	const tree = "\treturn waitOutLease(ctx, label, func(string) (fs.FileInfo, error) { return privateBeneathLstat(t.recovery, t.name(name), t.want) },\n" +
 		"\t\tfunc() (*os.File, error) { return privateBeneathOpen(t.recovery, t.name(name), t.want, label) })"

@@ -158,6 +158,7 @@ newUpdateStore (updateStore).checkUpdateStore (updateStore).checkReadUpdateStore
 (updateStore).updatePreparationRecordBytes (updateStore).estimateUpdatePreparationRecordBytes (updatePlan).updatePlanBytes updatePlanOperationDigest updateCopyEstimateOperation updateBudgetFenceTime measureUpdateRecordBudget
 updateDisposalRecordBytes updateMaintenanceBytes updateTerminalLine github.com/witwave-ai/witself/internal/localcell/servicebinding.Encode
 (updateStore).recordUpdateAbort (updateStore).readUpdateDisposalProgress (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord (updateStore).syncUpdateDisposalRecord (updateStore).saveUpdatePrivateRecord readUpdateDisposalRecord
+(updateStore).decideUpdateAbort (updateStore).settleUpdateAbortFacts updateAbortFor updateEvidenceObserver
 (updateStore).withUpdateDisposal (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalAbsent (*updateDisposalSession).syncDisposalRecord
 (*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).settleUpdateDisposal
 (*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalSourceInPlace walkUpdateDisposal statUpdateDisposal
@@ -895,6 +896,11 @@ stop_windows.go
 types.go
 	import context errors github.com/witwave-ai/witself/internal/runtimeconfig net/http net/url os path/filepath runtime strings sync time
 	CanonicalRoot path/filepath.EvalSymlinks
+update_abort_linux.go
+	import context errors os path/filepath reflect
+	(updateStore).decideUpdateAbort (updateStore).readUpdateDisposalRecords (updateStore).recordUpdateAbort (updateStore).settleUpdateAbortFacts (updateStore).withUpdateOperation
+	(updateStore).settleUpdateAbortFacts (*Cell).readUpdateLog (*Cell).settleUpdateProgress (updateStore).readUpdatePreparationSet updateAbortFor updateTxnScan
+	updateAbortFor updateEvidenceObserver updateTxnSelect
 update_admit_cold_linux.go
 	import context encoding/json encoding/json/v2 errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix os path/filepath strings
 	(*updateCommandScope).admitCommandCold (*updateCommandScope).withCommandRead (updateColdObservation).syncUpdateCold (updateColdSource).observeUpdateCold (updateColdWitness).readUpdateAdmissionPG (updateStore).readUpdateAdmissionService updateAdmissionIdentities
@@ -1047,7 +1053,7 @@ update_event_linux.go
 update_evidence.go
 	import context crypto/rand github.com/witwave-ai/witself/internal/localcell/lockfile github.com/witwave-ai/witself/internal/localcell/update reflect
 	(*Cell).collectUpdateEvidence (*Cell).joinUpdateEvidence (*Cell).loadUpdateStableOwner (*Cell).readUpdateEvidenceScope (*Cell).readUpdateIdleEvidence (*Cell).readUpdateLog (*Cell).readUpdateStableOwner (*UpdateHold).RevalidatePair x2 (updateStore).readUpdatePreparationSet x2 privateDir readUpdateStoreBytes updateOperation x2
-	(*Cell).joinUpdateEvidence (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (*UpdateHold).RevalidatePair x3 (updateStore).currentUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment updateOperation x3
+	(*Cell).joinUpdateEvidence (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (*UpdateHold).RevalidatePair x3 (updateStore).currentUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment updateEvidenceObserver updateOperation x3
 	(*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence (*Cell).observeUpdateProgress
 	(*Cell).readUpdateEvidenceScope readUpdateStoreFileLimited
 	(*Cell).readUpdateIdleEvidence (*Cell).readUpdateEvidenceScope (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog x2 (*UpdateHold).RevalidatePair x2 (updateStore).readUpdateReapInventory newUpdateStore updateOperation x2
@@ -1154,7 +1160,7 @@ update_pgdepart_linux.go
 	(updateStore).departUpdatePostgres (updatePGDeparture).checkUpdatePGDepartureFinal x9 (updatePGDeparture).finishUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureAttempts x3 (updateStore).checkUpdatePGDeparture (updateStore).hardAbortUpdatePostgres (updateStore).proveUpdateRestrictedExit (updateStore).stopUpdatePostgres x2 updateExitFinalCheck updateOperation
 	(updatePGDeparture).checkUpdatePGDepartureFinal (updatePGDeparture).readUpdatePGDepartureFinal (updatePGDeparture).recheckUpdatePGDeparture (updatePGDeparture).updatePGDepartureHeld (updateStore).checkUpdateSQLShutdown (updateStore).updatePrivatePGOrigin
 	(updatePGDeparture).finishUpdatePGDeparture (updatePGDeparture).checkUpdatePGDepartureFinal x5 (updatePGDeparture).readUpdatePGDepartureFinal (updatePGDeparture).recheckUpdatePGDeparture (updatePGDeparture).updatePGDepartureHeld x2 readUpdatePermits
-	(updatePGDeparture).readUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateDisposalRecords compareUpdateExitExpectations readUpdatePermits statUpdateDisposal x4 updateAttemptExpectations updateTxnScan updateTxnSelect
+	(updatePGDeparture).readUpdatePGDeparture (updatePGDeparture).readUpdatePGDepartureProgress (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateDisposalRecords compareUpdateExitExpectations readUpdatePermits statUpdateDisposal x4 updateAbortFor updateAttemptExpectations updateTxnScan updateTxnSelect
 	(updatePGDeparture).readUpdatePGDepartureAttempts (updatePGDeparture).recheckUpdatePGDeparture (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateAttempts compareUpdateExitExpectations
 	(updatePGDeparture).readUpdatePGDepartureFinal (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdateFinalSQL
 	(updatePGDeparture).readUpdatePGDepartureProgress (*Cell).observeUpdateProgress (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (updatePGDeparture).updatePGDepartureHeld (updateStore).readUpdatePreparationSet readUpdateStoreBytes statUpdateDisposal updateMaintenanceBytes
@@ -1325,7 +1331,7 @@ update_store.go
 	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory updateOperation
 	(updateStore).readUpdateDisposalProgress (*Cell).observeUpdateProgressPrefix (*Cell).readUpdateLog (updateStore).checkUpdateStore (updateStore).readUpdatePreparationSet
 	(updateStore).readUpdateDisposalRecords (updateStore).readUpdateDisposalProgress readUpdateDisposalRecord updateDisposalRecordBytes
-	(updateStore).recordUpdateAbort (updateStore).readUpdateDisposalProgress (updateStore).withUpdateOperation (updateStore).writeUpdateDisposalRecord updateTxnSelect
+	(updateStore).recordUpdateAbort (updateStore).readUpdateDisposalProgress (updateStore).withUpdateOperation (updateStore).writeUpdateDisposalRecord updateAbortFor
 	(updateStore).writeUpdateDisposalRecord (updateStore).saveUpdatePrivateRecord updateDisposalRecordBytes
 	(updateStore).syncUpdateDisposalRecord (updateStore).saveUpdatePrivateRecord updateDisposalRecordBytes
 	(updateStore).saveUpdatePrivateRecord golang.org/x/sys/unix.Unlinkat openUpdateCapacityEntry publishUpdatePrivateRecord readUpdateStoreFile x3 updateProcessHolds x3

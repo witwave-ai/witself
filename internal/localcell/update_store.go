@@ -357,10 +357,8 @@ const (
 type updateAbortReason string
 
 const (
-	updateAbortFailedStep      updateAbortReason = "failed step"
-	updateAbortLostCandidate   updateAbortReason = "lost candidate"
-	updateAbortDiscardConsent  updateAbortReason = "consent to discard"
-	updateAbortPersonRequested updateAbortReason = "asked by a person"
+	updateAbortFailedStep     updateAbortReason = "failed step"
+	updateAbortDiscardConsent updateAbortReason = "consent to discard"
 )
 
 type updateAbortDecision struct {
@@ -410,7 +408,7 @@ func (a updateAbortDecision) matchesUpdateAbort(prep updatePreparation, plan upd
 		return false
 	}
 	switch a.Reason {
-	case updateAbortFailedStep, updateAbortLostCandidate, updateAbortDiscardConsent, updateAbortPersonRequested:
+	case updateAbortFailedStep, updateAbortDiscardConsent:
 	default:
 		return false
 	}
@@ -566,9 +564,11 @@ func (s updateStore) recordUpdateAbort(ctx context.Context, key updateTxnKey, ab
 		check := func() bool {
 			plan, progress, err := s.readUpdateDisposalProgress(ctx, parent, prep, true)
 			selection, selectErr := read()
-			return err == nil && selectErr == nil &&
-				abort.matchesUpdateAbort(prep, plan, progress.head.revision) && selection.journal.revision == abort.Revision &&
-				updateTxnSelect(plan.updatePlanIntent(prep), progress, selection, updateTxnFresh{}) == updateTxnSourceSelected
+			if err != nil || selectErr != nil {
+				return false
+			}
+			decision, ok := updateAbortFor(plan, prep, progress, selection)
+			return ok && decision == abort
 		}
 		return s.writeUpdateDisposalRecord(ctx, parent, updateAbortName, abort, check)
 	})

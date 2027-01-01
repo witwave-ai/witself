@@ -147,11 +147,8 @@ func (d updatePGDeparture) readUpdatePGDeparture(ctx context.Context, parent *os
 	view.journal, view.abort, view.source = selection.journal, abort, updateDisposalID(source)
 	switch selected {
 	case updateTxnSourceSelected:
-		want := updateAbortFailedStep
-		if selection.journal.rows.target.state == updateTxnRowFaulted {
-			want = updateAbortDiscardConsent
-		}
-		if abort == (updateAbortDecision{}) || abort.Revision != selection.journal.revision || abort.Reason != want {
+		want, ok := updateAbortFor(in.plan, prep, scanned, selection)
+		if !ok || abort != want {
 			return updatePGDepartureView{}, errUpdateRecoverySelection
 		}
 		view.reason = updateExitAbort

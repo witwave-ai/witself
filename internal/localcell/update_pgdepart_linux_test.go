@@ -380,7 +380,7 @@ func TestUpdatePGDirectionAbortSettlement(t *testing.T) {
 					return errUpdateStoreRecord
 				case "record_changed_during_sync":
 					changed := a
-					changed.Reason = updateAbortLostCandidate
+					changed.Reason = updateAbortDiscardConsent
 					f.writeAbort(t, updateAbortName, changed)
 				case "selection_changed_during_sync":
 					f.selection.bridge = nil
@@ -429,10 +429,11 @@ func TestUpdatePGDirectionExactAbort(t *testing.T) {
 		name    string
 		meaning update.HandoffMeaning
 		reason  updateAbortReason
+		other   updateAbortReason
 		delta   int64
 	}{
-		{"staged", update.HandoffOwnStaged, updateAbortFailedStep, 2},
-		{"faulted", update.HandoffFaulted, updateAbortDiscardConsent, -2},
+		{"staged", update.HandoffOwnStaged, updateAbortFailedStep, updateAbortDiscardConsent, 2},
+		{"faulted", update.HandoffFaulted, updateAbortDiscardConsent, updateAbortFailedStep, -2},
 	} {
 		t.Run(image.name, func(t *testing.T) {
 			for _, name := range []string{"revision", "reason", "operation", "source", "generation", "count", "valid"} {
@@ -443,7 +444,7 @@ func TestUpdatePGDirectionExactAbort(t *testing.T) {
 					case "revision":
 						a.Revision = uint64(int64(a.Revision) + image.delta)
 					case "reason":
-						a.Reason = updateAbortPersonRequested
+						a.Reason = image.other
 					case "operation":
 						a.Operation = "different-update"
 					case "source":
@@ -1268,7 +1269,7 @@ func TestUpdatePGDepartureAbortEscalation(t *testing.T) {
 				if reads == 4 {
 					switch row {
 					case "reason_before_private":
-						f.writeAbort(t, updateAbortName, f.abort(updateAbortLostCandidate))
+						f.writeAbort(t, updateAbortName, f.abort(updateAbortDiscardConsent))
 					case "fence_before_private":
 						fence := f.preparation.Fence
 						fence.Since = fence.Since.Add(time.Second)
@@ -1292,7 +1293,7 @@ func TestUpdatePGDepartureAbortEscalation(t *testing.T) {
 				if reads == 5 {
 					switch row {
 					case "reason_after_fast":
-						f.writeAbort(t, updateAbortName, f.abort(updateAbortLostCandidate))
+						f.writeAbort(t, updateAbortName, f.abort(updateAbortDiscardConsent))
 					case "unproved_after_fast":
 						f.store.hold.MarkPublicationUnproved()
 					}

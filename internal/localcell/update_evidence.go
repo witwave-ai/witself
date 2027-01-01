@@ -226,12 +226,8 @@ func (c *Cell) joinUpdateEvidence(ctx context.Context, store updateStore, prepar
 			cache.event = seen.progress.entries[2*updateStateIndex(record.State)+1]
 		}
 	}
-	observer := updateTxnObserver(updateTxnFresh{})
 	admitted.bridge.continuous = selection.Continuous && hold != nil && preparedHold == hold && model.owner.updatePrepWitness() == prep.Witness
-	if admitted.bridge.continuous {
-		_, settlement, _ := updateTxnRebuildPrevious(model.expected.handoff, admitted.journal)
-		observer = updateTxnContinuous{previous: admitted.bridge.previous, settlement: settlement}
-	}
+	observer := updateEvidenceObserver(model.expected.handoff, admitted)
 	if ctx.Err() != nil {
 		return updateEvidence{reason: updateEvidenceChanged}
 	}
@@ -245,6 +241,14 @@ func (c *Cell) joinUpdateEvidence(ctx context.Context, store updateStore, prepar
 		input.exclusion = updateTxnExclusion{updateTxnPresent, subject, owner.boot, owner.process, owner.pid, seen.progress.head, revision, input.exclusionProof}
 	}
 	return updateEvidence{input, observer, updateEvidenceComplete}
+}
+
+func updateEvidenceObserver(plan updateTxnHandoffPlan, admitted updateTxnSelection) updateTxnObserver {
+	if admitted.bridge != nil && admitted.bridge.continuous {
+		_, settlement, _ := updateTxnRebuildPrevious(plan, admitted.journal)
+		return updateTxnContinuous{previous: admitted.bridge.previous, settlement: settlement}
+	}
+	return updateTxnFresh{}
 }
 
 func (c *Cell) sameUpdateEvidenceLog(first, last updateLog) bool {

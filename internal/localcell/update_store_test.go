@@ -1409,29 +1409,51 @@ func updateDisposalRecordsFixture(t *testing.T) (updateProgressFixture, updateTx
 }
 
 func TestUpdateDisposalAbortAdmission(t *testing.T) {
-	for _, reason := range []updateAbortReason{updateAbortFailedStep, updateAbortLostCandidate, updateAbortDiscardConsent, updateAbortPersonRequested} {
-		t.Run(string(reason), func(t *testing.T) {
-			f, key, abort, _, read := updateDisposalRecordsFixture(t)
-			abort.Reason = reason
-			updateHoldCheck(t, f.recordUpdateAbort(t.Context(), key, abort, read))
-			updateHoldCheck(t, f.recordUpdateAbort(t.Context(), key, abort, read))
-			old := abort
-			abort.Reason = updateAbortFailedStep
-			if reason == abort.Reason {
-				abort.Reason = updateAbortLostCandidate
+	t.Run("failed step", func(t *testing.T) {
+		f, key, abort, _, read := updateDisposalRecordsFixture(t)
+		wrong := abort
+		wrong.Reason = updateAbortDiscardConsent
+		if f.recordUpdateAbort(t.Context(), key, wrong, read) != errUpdateStoreRecord {
+			t.Fatal("consent to discard was accepted for the old image")
+		}
+		updateHoldCheck(t, f.recordUpdateAbort(t.Context(), key, abort, read))
+		updateHoldCheck(t, f.recordUpdateAbort(t.Context(), key, abort, read))
+		updateHoldCheck(t, f.withUpdateOperation(t.Context(), key, func(parent *os.File, prep updatePreparation) error {
+			got, _, _, err := f.readUpdateDisposalRecords(t.Context(), parent, prep)
+			updateHoldCheck(t, err)
+			if got != abort {
+				t.Fatal("durable decision changed")
 			}
-			if f.recordUpdateAbort(t.Context(), key, abort, read) != errUpdateStoreRecord {
-				t.Fatal("different decision did not refuse")
-			}
-			updateHoldCheck(t, f.withUpdateOperation(t.Context(), key, func(parent *os.File, prep updatePreparation) error {
-				got, _, _, err := f.readUpdateDisposalRecords(t.Context(), parent, prep)
-				if err != nil || got != old {
-					t.Fatal("durable decision changed")
-				}
-				return err
-			}))
-		})
-	}
+			return nil
+		}))
+	})
+	t.Run("different standing record", func(t *testing.T) {
+		f, key, abort, _, read := updateDisposalRecordsFixture(t)
+		old := abort
+		old.Reason = updateAbortDiscardConsent
+		updateHoldCheck(t, f.withUpdateOperation(t.Context(), key, func(parent *os.File, _ updatePreparation) error {
+			return f.writeUpdateDisposalRecord(t.Context(), parent, updateAbortName, old, func() bool { return true })
+		}))
+		effects := 0
+		prior := afterUpdateDisposalRecordEffect
+		afterUpdateDisposalRecordEffect = func(string, string) error {
+			effects++
+			return nil
+		}
+		t.Cleanup(func() { afterUpdateDisposalRecordEffect = prior })
+		if f.recordUpdateAbort(t.Context(), key, abort, read) != errUpdateStoreRecord {
+			t.Fatal("different standing record did not refuse")
+		}
+		raw, err := os.ReadFile(filepath.Join(f.dir, updateAbortName))
+		updateHoldCheck(t, err)
+		if !bytes.Equal(raw, updateDisposalRecordBytes(old)) {
+			t.Fatal("a different standing record changed")
+		}
+		if effects != 0 {
+			t.Fatal("a different standing record reached a publication effect")
+		}
+		updateHoldCheck(t, f.hold.RevalidatePair(t.Context(), f.scope.Root))
+	})
 	for _, row := range []struct {
 		name   string
 		change func(*updateAbortDecision, *updateTxnSelection)
@@ -1528,7 +1550,7 @@ func TestUpdateDisposalRecordMembers(t *testing.T) {
 		t.Run("abort.json/other valid reason", func(t *testing.T) {
 			path := filepath.Join(f.dir, updateAbortName)
 			raw := updateDisposalRecordBytes(abort)
-			body := bytes.Replace(raw, []byte(updateAbortFailedStep), []byte(updateAbortLostCandidate), 1)
+			body := bytes.Replace(raw, []byte(updateAbortFailedStep), []byte(updateAbortDiscardConsent), 1)
 			updateHoldCheck(t, os.WriteFile(path, body, 0o600))
 			t.Cleanup(func() { updateHoldCheck(t, os.WriteFile(path, raw, 0o600)) })
 			if _, _, _, err := f.readUpdateDisposalRecords(t.Context(), parent, prep); err != errUpdateStoreRecord {
