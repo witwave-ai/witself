@@ -46,9 +46,17 @@ func TestUpdateCopyNativePostgres(t *testing.T) {
 	stopSource()
 
 	// Backdate access times, so an unguarded read is visible on relatime filesystems.
-	updateHoldCheck(t, walkUpdateColdPG(ctx, c.cfg.Root, syscall.Fstat, func(f *os.File, stat *syscall.Stat_t) error {
-		return os.Chtimes(c.path(filepath.FromSlash(f.Name())), time.Unix(2, 0), time.Unix(stat.Mtim.Sec, stat.Mtim.Nsec))
-	}, nil))
+	// The product walk refuses a member whose change time moves while it is open.
+	updateHoldCheck(t, filepath.WalkDir(pg, func(name string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := os.Lstat(name)
+		if err != nil {
+			return err
+		}
+		return os.Chtimes(name, time.Unix(2, 0), info.ModTime())
+	}))
 	before := snapshotUpdateCopyNative(ctx, t, c)
 
 	f := newUpdateCopyTestFixture(t, c, 96<<20)
