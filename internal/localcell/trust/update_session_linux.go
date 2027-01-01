@@ -173,19 +173,28 @@ func (s *updateSession) checkOrdinaryStaged(expected UpdateObservation, g Genera
 	}
 	row := observed.Journal.Generations[g.Name]
 	anchor := row.StagingAnchor
-	if !reflect.DeepEqual(expected, observed) || anchor.Document != g.ManifestDigest ||
-		!HandoffAnchorAdmitted(anchor, g.Trust) || row != (HandoffRecord{State: "staged", StagingAnchor: anchor}) {
+	if !reflect.DeepEqual(expected, observed) || !stagedUpdateRow(row, anchor, g) {
 		return Generation{}, ReasonHandoffTransition
 	}
 	loaded, err := LoadGeneration(observed.Root, g.Name)
 	if err != nil {
 		return Generation{}, activationFailure(err)
 	}
-	if loaded.ManifestDigest != g.ManifestDigest || loaded.InventoryDigest != g.InventoryDigest || loaded.OS != g.OS || loaded.Arch != g.Arch ||
-		!HandoffAnchorAdmitted(anchor, loaded.Trust) {
+	if !sameStagedUpdateGeneration(loaded, g, anchor) {
 		return Generation{}, ReasonPayloadIdentity
 	}
 	return loaded, activationFailure(RecheckGeneration(observed.Root, loaded))
+}
+
+func stagedUpdateRow(row HandoffRecord, anchor HandoffAnchor, g Generation) bool {
+	return row == (HandoffRecord{State: "staged", StagingAnchor: anchor}) &&
+		anchor.Document == g.ManifestDigest && HandoffAnchorAdmitted(anchor, g.Trust)
+}
+
+func sameStagedUpdateGeneration(loaded, g Generation, anchor HandoffAnchor) bool {
+	return loaded.ManifestDigest == g.ManifestDigest && loaded.InventoryDigest == g.InventoryDigest &&
+		loaded.InventoryBytes == g.InventoryBytes && loaded.OS == g.OS && loaded.Arch == g.Arch &&
+		HandoffAnchorAdmitted(anchor, loaded.Trust)
 }
 
 func (s *updateSession) publishUpdateRecord(record UpdatePublicationRecord, previous, next []byte, probe managedPublicationProbe) UpdatePublicationEvidence {

@@ -61,7 +61,7 @@ func newStageCutFixtureAtSequence(t *testing.T, sequence uint64) *stageCutFixtur
 	f := &stageCutFixture{input: input, setDir: writeUpdateInput(t, input), next: next, marker: marker, pair: pair, records: map[string]update.StageMember{}}
 	f.request = UpdateStageRequest{
 		Operation: sweepOrigin, Maintenance: 2, Set: input.set, Components: input.components,
-		Archives: archives, Budget: DefaultPayloadBudget,
+		Archives: archives, Budget: DefaultPayloadBudget, CheckRoom: t.Context().Err,
 		ReadMembers: func() (map[string]update.StageMember, error) { return maps.Clone(f.records), nil },
 		WriteClaim: func(claim update.StageClaim) error {
 			if _, exists := f.records[claim.Object()]; exists || !claim.Valid() {
@@ -444,6 +444,146 @@ func TestUpdateStageCapacityBeforeClaim(t *testing.T) {
 	if current.Releases[f.next.Channel].Sequence >= f.next.Sequence {
 		t.Fatal("capacity refusal published the target trust record")
 	}
+}
+
+func TestUpdateStageChecksRoomAfterSweep(t *testing.T) {
+	for _, target := range []string{"new", "prestaged"} {
+		for _, row := range []string{"missing", "refusal", "changed-observation", "canceled-work"} {
+			t.Run(target+"/"+row, func(t *testing.T) {
+				testUpdateStageRoom(t, target == "prestaged", row)
+			})
+		}
+	}
+}
+
+func testUpdateStageRoom(t *testing.T, prestaged bool, row string) {
+	t.Helper()
+	f := stageFollowupFixture{stageCutFixture: newStageCutFixture(t)}
+	older := f.claim(t, sweepOrigin, f.next, update.StageBuilder)
+	f.tree(t, older.Object(), 0700, false)
+	leftover := f.object(t, older.Object())
+	pending := f.object(t, ".handoff.json.pending")
+	if prestaged {
+		f.useStagedTarget(t)
+	}
+	f.request.Operation, f.request.Maintenance = sweepIssuer, 3
+
+	work, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var calls int
+	var reread bool
+	pair := updatePairTestAdapter{f.pair, func(ctx context.Context, root string) error {
+		if calls > 0 && stageStackContains("issueSwitchObservation") {
+			reread = true
+		}
+		return f.pair.RevalidatePair(ctx, root)
+	}}
+	err := WithUpdateSession(t.Context(), f.marker, pair, f.marker.ID(), func(s UpdateSession, state TrustState) error {
+		private := state.(*updateSession)
+		var buildEffects int
+		private.stageProbe = func(string) error {
+			buildEffects++
+			return nil
+		}
+		bundle, err := s.ReadUpdateInput(f.setDir, updateInputRoots(t), f.input.clock, f.next.Tag, f.next.OS, f.next.Arch)
+		if err != nil {
+			return err
+		}
+		before := stagePublishObservation(t, s)
+		capacity, err := readGenerationCapacity(before.Root, f.next, f.request.Budget, before.Journal)
+		if err != nil || !capacity.Fits || capacity.Staged != prestaged {
+			t.Fatal("room fixture does not have ample generation capacity")
+		}
+		managedTestWrite(t, pending, "abandoned handoff publication")
+		request := f.request
+		request.Verifier = bundle.Verifier
+		var snapshot map[string]installationEntry
+		var restore func()
+		defer func() {
+			if restore != nil {
+				restore()
+			}
+		}()
+		wantCalls, wantReread := 1, row == "changed-observation"
+		wantErr := error(ReasonStateInvalid)
+		request.CheckRoom = func() error {
+			workErr := work.Err()
+			calls++
+			if workErr != nil {
+				return workErr
+			}
+			if sweepExists(t, leftover) || sweepExists(t, pending) || len(f.records) != 0 {
+				t.Fatal("room reading preceded completed sweep")
+			}
+			if private.stagePublication != nil || f.pair.PublicationAttempted() {
+				t.Fatal("room reading followed a staging publication")
+			}
+			snapshot = installationSnapshot(t, f.input.root)
+			if err := s.HostSession.RevalidateHostSession(work, f.input.root); err != nil {
+				t.Fatalf("room reading could not revalidate the session (%v)", err)
+			}
+			if row == "changed-observation" {
+				restore = changeUpdateHostName(t, filepath.Join(f.input.root, "trust", "trust-state.json"), true)
+				return nil
+			}
+			return unix.ENOSPC
+		}
+		switch row {
+		case "missing":
+			wantCalls = 0
+			snapshot = installationSnapshot(t, f.input.root)
+			request.CheckRoom = nil
+			request.ReadMembers = func() (map[string]update.StageMember, error) {
+				t.Fatal("missing room reading reached the sweep")
+				return nil, nil
+			}
+		case "refusal":
+			wantErr = unix.ENOSPC
+		case "canceled-work":
+			wantErr = context.Canceled
+			request.ReadMembers = func() (map[string]update.StageMember, error) {
+				if !sweepExists(t, leftover) && !sweepExists(t, pending) && len(f.records) == 0 {
+					snapshot = installationSnapshot(t, f.input.root)
+					cancel()
+				}
+				return f.request.ReadMembers()
+			}
+		}
+		g, stageErr := s.StageUpdate(request)
+		if calls != wantCalls {
+			t.Fatalf("room reading called %d times, want %d", calls, wantCalls)
+		}
+		if stageErr != wantErr {
+			t.Fatalf("staging returned %v, want room boundary result %v", stageErr, wantErr)
+		}
+		if !reflect.DeepEqual(g, Generation{}) {
+			t.Fatal("room boundary returned a usable generation after refusal")
+		}
+		if reread != wantReread {
+			t.Fatalf("post-room observation read = %v, want %v", reread, wantReread)
+		}
+		if restore != nil {
+			restore()
+			restore = nil
+		}
+		if buildEffects != 0 || private.stagePublication != nil || f.pair.PublicationAttempted() {
+			t.Fatal("room refusal reached a staging effect after the sweep")
+		}
+		if row == "missing" {
+			if len(f.steps) != 0 || !sweepExists(t, leftover) || !sweepExists(t, pending) {
+				t.Fatal("missing room reading changed an actionable leftover")
+			}
+		} else if sweepExists(t, leftover) || sweepExists(t, pending) || len(f.records) != 0 ||
+			!reflect.DeepEqual(f.steps, []update.StageStep{update.StageIssue, update.StageSettle, update.StageConsume, update.StageSettle, update.StageRetire}) {
+			t.Fatal("room reading did not separate settled sweep claims from new staging claims")
+		}
+		requireUnchangedInstallation(t, f.input.root, snapshot)
+		if err := s.HostSession.RevalidateHostSession(t.Context(), f.input.root); err != nil {
+			t.Fatalf("room boundary poisoned the session (%v)", err)
+		}
+		return nil
+	})
+	managedTestOK(t, err)
 }
 
 func TestUpdateStageRechecksAfterSeal(t *testing.T) {
@@ -1140,7 +1280,7 @@ func TestUpdateStageNativeMoveBeforeSeal(t *testing.T) {
 		dir, err := os.Open(moved)
 		requireInstallationPublishFixture(t, err)
 		t.Cleanup(func() { requireInstallationPublishFixture(t, dir.Close()) })
-		_, err = verifyUpdateStageTree(dir, g, 0700)
+		_, err = verifyUpdateStageTree(t.Context(), dir, g, 0700)
 		requireInstallationPublishFixture(t, err)
 	})
 	testStageFollowup(t, func(t *testing.T, f *stageFollowupFixture) {

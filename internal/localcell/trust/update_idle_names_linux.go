@@ -5,16 +5,19 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
+	"golang.org/x/sys/unix"
 )
 
 type idleNames struct {
-	active   string
-	revision uint64
-	text     string
-	entry    installationEntryFound
-	binding  idleServiceBinding
+	active         string
+	inventoryBytes uint64
+	revision       uint64
+	text           string
+	entry          installationEntryFound
+	binding        idleServiceBinding
 }
 
 type idleServiceBinding struct {
@@ -53,6 +56,7 @@ func (s *updateSession) readIdleNames(expected HandoffJournal) (names idleNames,
 	if err != nil {
 		return names, err
 	}
+	names.inventoryBytes = generation.InventoryBytes
 	names.text = installationEntryText(names.active, generation.Host)
 	if !installationEntryShape(names.text) {
 		return names, ReasonEntryInvalid
@@ -117,6 +121,42 @@ func readIdleServiceBinding(root, active string, revision uint64) (binding idleS
 	}
 	binding.next = next
 	return binding, nil
+}
+
+func (binding idleServiceBinding) stageRevisions() (basis, movements uint64) {
+	switch {
+	case binding.next != nil && binding.next.Revision == 1:
+		return 0, 2
+	case binding.next != nil:
+		return binding.record.Revision, 2
+	case binding.kind == serviceBindingRecord:
+		return binding.record.Revision, 1
+	default:
+		return 0, 0
+	}
+}
+
+// stageDescriptor checks current references before the census projects the restored names.
+func (s *updateSession) stageDescriptor(names idleNames) (string, error) {
+	descriptor, err := readServiceDescriptor(s.writer.root)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	var entry string
+	if names.entry.kind == installationEntryValid {
+		entry = strings.SplitN(names.entry.text, "/", 3)[1]
+	}
+	for _, name := range []string{entry, names.binding.record.Generation, descriptor.Payload.Generation} {
+		if !validGenerationName(name) || name == names.active {
+			continue
+		}
+		dir, _, err := openStageName(s.writer.dir, "payload/"+name, unix.O_PATH|unix.O_DIRECTORY)
+		if err != nil {
+			return "", stageObjectError(s.writer.root, name, ReasonGenerationInvalid)
+		}
+		_ = dir.Close()
+	}
+	return descriptor.Payload.Generation, nil
 }
 
 func expectIdleServiceBinding(root string, want idleServiceBinding) error {

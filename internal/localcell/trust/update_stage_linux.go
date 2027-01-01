@@ -2,8 +2,11 @@ package trust
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path"
@@ -11,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"golang.org/x/sys/unix"
@@ -18,7 +22,7 @@ import (
 
 // UpdateStageRequest supplies accepted material and the operation's claim store.
 // Archives remain caller-owned. Record writers must settle and reread the exact
-// record before returning success.
+// record before returning success. CheckRoom asks WORK before checking space.
 type UpdateStageRequest struct {
 	Operation   string
 	Maintenance uint64
@@ -27,6 +31,7 @@ type UpdateStageRequest struct {
 	Verifier    *Verifier
 	Archives    map[string]*os.File
 	Budget      uint64
+	CheckRoom   func() error
 	ReadMembers func() (map[string]update.StageMember, error)
 	WriteClaim  func(update.StageClaim) error
 	StageRecord func(string, update.StageMember, update.StageObservation, update.StageStep) (update.StageMember, error)
@@ -39,11 +44,155 @@ type updateStagePublication struct {
 	seal       updateObservationSeal
 }
 
+func (s *updateSession) checkStageInput(verifier *Verifier, set VerifiedSet, components []Component) (Generation, error) {
+	if verifier == nil || verifier != s.input.verifier ||
+		!bytes.Equal(set.Document, s.input.set.Document) || !bytes.Equal(set.Envelope, s.input.set.Envelope) {
+		return Generation{}, ReasonNotInstalled
+	}
+	return checkStage(&s.input.checker, &MemoryState{state: s.input.state}, set, components, s.writer.root)
+}
+
+type updateStageMeasurementRequest struct {
+	Operation  string
+	Set        VerifiedSet
+	Components []Component
+	Verifier   *Verifier
+	Host       HandoffHostMember
+	Anchor     HandoffAnchor
+	Budget     uint64
+	Members    map[string]update.StageMember
+	MembersErr error
+}
+
+type updateStageMeasurement struct {
+	PayloadCapacity
+	BindingBasis, BindingMovements uint64
+	NewInventoryBytes              uint64
+}
+
+func (s *updateSession) measureUpdateStage(work context.Context, expected UpdateObservation, r updateStageMeasurementRequest) (out updateStageMeasurement, err error) {
+	err = s.use(func() error {
+		compare := func() error {
+			actual, err := s.issueSwitchObservation()
+			if err != nil {
+				s.failed = err
+				return err
+			}
+			if !sameUpdateSelectionObservation(expected, actual) {
+				return ReasonStateInvalid
+			}
+			return nil
+		}
+		if err := work.Err(); err != nil {
+			return err
+		}
+		if err := compare(); err != nil {
+			return err
+		}
+		out, err = s.measureStageCensus(work, expected.Journal, r)
+		if endErr := compare(); endErr != nil {
+			return endErr
+		}
+		if workErr := work.Err(); workErr != nil {
+			return workErr
+		}
+		return err
+	})
+	if err != nil {
+		return updateStageMeasurement{}, err
+	}
+	return out, nil
+}
+
+func (s *updateSession) measureStageCensus(work context.Context, journal HandoffJournal, r updateStageMeasurementRequest) (out updateStageMeasurement, err error) {
+	if err := work.Err(); err != nil {
+		return out, err
+	}
+	if r.MembersErr != nil || r.Members == nil || r.Operation != "" && !stageOperation(r.Operation) {
+		return out, ReasonStateInvalid
+	}
+	g, err := s.checkStageInput(r.Verifier, r.Set, r.Components)
+	if err != nil {
+		return out, err
+	}
+	if host, err := HandoffSignedHost(g); err != nil || host != r.Host {
+		return out, ReasonPayloadIdentity
+	}
+	names, err := s.readIdleNames(journal)
+	if err != nil {
+		return out, err
+	}
+	descriptor, err := s.stageDescriptor(names)
+	if err != nil {
+		return out, err
+	}
+	retained := func(name string) bool {
+		_, row := journal.Generations[name]
+		return row || name == descriptor
+	}
+	row, staged := journal.Generations[g.Name]
+	verify := g.Name
+	if !staged {
+		verify = ""
+	} else if !stagedUpdateRow(row, r.Anchor, g) {
+		return out, stageObjectError(s.writer.root, g.Name, ReasonHandoffTransition)
+	}
+	observed, object, err := s.stageCensus(work, nil, r.Members, retained, verify)
+	if err != nil {
+		return out, stageObjectError(s.writer.root, object, err)
+	}
+	if _, _, err := examineStageCensus(work, s.writer.root, r.Operation, staged, r.Members, observed, nil); err != nil {
+		return out, err
+	}
+	for _, name := range slices.Sorted(maps.Keys(observed)) {
+		if err := work.Err(); err != nil {
+			return out, err
+		}
+		obs := observed[name]
+		if !validGenerationName(name) || !obs.Retained || obs.Kind == update.StageAbsent {
+			continue
+		}
+		inventory := names.inventoryBytes
+		if name != names.active {
+			loaded, err := LoadGeneration(s.writer.root, name)
+			if err != nil {
+				return out, stageObjectError(s.writer.root, name, err)
+			}
+			if staged && name == g.Name {
+				if !sameStagedUpdateGeneration(loaded, g, r.Anchor) {
+					return out, stageObjectError(s.writer.root, name, ReasonPayloadIdentity)
+				}
+				out.Staged = true
+			}
+			inventory = loaded.InventoryBytes
+		}
+		out.Generations++
+		out.InventoryBytes += inventory // The census and each authenticated inventory are bounded.
+	}
+	if observed[names.active].Kind <= update.StageAbsent {
+		return out, stageObjectError(s.writer.root, names.active, ReasonGenerationInvalid)
+	}
+	if staged && !out.Staged {
+		return out, stageObjectError(s.writer.root, g.Name, ReasonPayloadIdentity)
+	}
+	out.BindingBasis, out.BindingMovements = names.binding.stageRevisions()
+	target := observed[g.Name]
+	occupied := target.Retained && target.Kind > update.StageAbsent
+	if !occupied {
+		out.NewInventoryBytes = g.InventoryBytes
+	}
+	if out.InventoryBytes <= r.Budget {
+		out.Fits = out.Staged && out.Generations <= MaxPayloadGenerations ||
+			!occupied && out.Generations < MaxPayloadGenerations && g.InventoryBytes <= r.Budget-out.InventoryBytes
+	}
+	return out, nil
+}
+
 func (s *updateSession) stageUpdate(r UpdateStageRequest) (Generation, error) {
 	var g Generation
 	var before UpdateObservation
 	err := s.use(func() (err error) {
-		if s.stageStarted || r.ReadMembers == nil || r.WriteClaim == nil || r.StageRecord == nil {
+		if s.stageStarted || r.CheckRoom == nil || r.ReadMembers == nil || r.WriteClaim == nil || r.StageRecord == nil {
 			return ReasonStateInvalid
 		}
 		s.stageStarted = true
@@ -51,11 +200,7 @@ func (s *updateSession) stageUpdate(r UpdateStageRequest) (Generation, error) {
 		if err != nil {
 			return err
 		}
-		if r.Verifier == nil || r.Verifier != s.input.verifier ||
-			!bytes.Equal(r.Set.Document, s.input.set.Document) || !bytes.Equal(r.Set.Envelope, s.input.set.Envelope) {
-			return ReasonNotInstalled
-		}
-		g, err = checkStage(&s.input.checker, &MemoryState{state: s.input.state}, r.Set, r.Components, s.writer.root)
+		g, err = s.checkStageInput(r.Verifier, r.Set, r.Components)
 		return err
 	})
 	if err != nil {
@@ -68,6 +213,9 @@ func (s *updateSession) stageUpdate(r UpdateStageRequest) (Generation, error) {
 	}
 	_, staged := before.Journal.Generations[g.Name]
 	if err := s.sweepUpdateStage(r, staged); err != nil {
+		return Generation{}, err
+	}
+	if err := r.CheckRoom(); err != nil {
 		return Generation{}, err
 	}
 	err = s.use(func() error {
@@ -283,6 +431,57 @@ func checkStageClaim(read func() (map[string]update.StageMember, error), claim u
 	return nil
 }
 
+// stageObjectError only reports an installation-relative location.
+func stageObjectError(root, object string, err error) error {
+	name, private := strings.CutPrefix(object, root+"/")
+	if !private {
+		if dir, leaf, valid := stageObjectName(object); valid {
+			name = path.Join(dir, leaf)
+		} else if !strings.Contains(object, "/") && ValidPath(object) {
+			name = "payload/" + object
+		} else if operation, leaf, _ := strings.Cut(object, "/"); stageOperation(operation) {
+			name = "journal/updates/" + operation + "/build/" + leaf
+		} else if strings.HasPrefix(object, "journal/updates/") || strings.HasPrefix(object, "trust/") {
+			name = object
+		}
+	}
+	if !ValidPath(name) {
+		name = "journal/updates"
+	}
+	return fmt.Errorf("%w: %q", err, name)
+}
+
+func examineStageCensus(work context.Context, root, operation string, staged bool, members map[string]update.StageMember, observed map[string]update.StageObservation, syncedPending map[string]bool) (name string, step update.StageStep, err error) {
+	for _, key := range slices.Sorted(maps.Keys(members)) {
+		if err := work.Err(); err != nil {
+			return "", update.StageRefuse, err
+		}
+		if _, ok := observed[key]; !ok {
+			return "", update.StageRefuse, stageObjectError(root, key, ReasonStateInvalid)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(observed)) {
+		if err := work.Err(); err != nil {
+			return "", update.StageRefuse, err
+		}
+		m, o := members[key], observed[key]
+		if o.Kind == update.StageAbsent {
+			o.OriginalSynced = syncedPending[key]
+		}
+		m.Temporary = m.Temporary || o.PayloadTemporary
+		_, action := update.ClassifyStageClaim(m, o, false)
+		if o.Kind == update.StagePartial && validGenerationName(key) || action == update.StageRefuse || operation != "" && !staged && slices.ContainsFunc(m.Claims, func(c update.StageClaim) bool {
+			return c.Operation == operation
+		}) {
+			return "", update.StageRefuse, stageObjectError(root, cmp.Or(o.Object, key), ReasonStateInvalid)
+		}
+		if name == "" && action != update.StageKeep {
+			name, step = key, action
+		}
+	}
+	return name, step, nil
+}
+
 func (s *updateSession) sweepUpdateStage(r UpdateStageRequest, staged bool) error {
 	syncedPending := map[string]bool{".handoff.json.pending": false, "trust/.trust-state.json.pending": false}
 	for range 4096 {
@@ -294,28 +493,9 @@ func (s *updateSession) sweepUpdateStage(r UpdateStageRequest, staged bool) erro
 		if err != nil {
 			return err
 		}
-		for name := range members {
-			if _, ok := observed[name]; !ok {
-				return ReasonStateInvalid
-			}
-		}
-		var name string
-		var step update.StageStep
-		for _, key := range slices.Sorted(maps.Keys(observed)) {
-			m, o := members[key], observed[key]
-			if o.Kind == update.StageAbsent {
-				o.OriginalSynced = syncedPending[key]
-			}
-			m.Temporary = m.Temporary || o.PayloadTemporary
-			_, action := update.ClassifyStageClaim(m, o, false)
-			if o.Kind == update.StagePartial && validGenerationName(key) || action == update.StageRefuse || !staged && slices.ContainsFunc(m.Claims, func(c update.StageClaim) bool {
-				return c.Operation == r.Operation
-			}) {
-				return ReasonStateInvalid
-			}
-			if name == "" && action != update.StageKeep {
-				name, step = key, action
-			}
+		name, step, err := examineStageCensus(s.ctx, s.writer.root, r.Operation, staged, members, observed, syncedPending)
+		if err != nil {
+			return ReasonStateInvalid
 		}
 		if name == "" {
 			return nil
@@ -414,7 +594,7 @@ func (s *updateSession) buildUpdateStage(build string, g Generation, archives ma
 	if err := s.stageMutation("sync operation directory", func() error { return s.stageSync(op) }); err != nil {
 		return err
 	}
-	_, err = verifyUpdateStageTree(dir, g, 0700)
+	_, err = verifyUpdateStageTree(s.ctx, dir, g, 0700)
 	return err
 }
 
@@ -494,7 +674,7 @@ func (s *updateSession) writeStageMetadata(dir *os.File, g Generation) (result e
 	return s.stageMutation("sync metadata", file.Sync)
 }
 
-func verifyUpdateStageTree(dir *os.File, g Generation, mode uint32) (Generation, error) {
+func verifyUpdateStageTree(ctx context.Context, dir *os.File, g Generation, mode uint32) (Generation, error) {
 	var st unix.Stat_t
 	if unix.Fstat(int(dir.Fd()), &st) != nil || st.Mode != unix.S_IFDIR|mode {
 		return Generation{}, ReasonGenerationInvalid
@@ -508,11 +688,11 @@ func verifyUpdateStageTree(dir *os.File, g Generation, mode uint32) (Generation,
 	if !bytes.Equal(want, got) {
 		return Generation{}, ReasonGenerationInvalid
 	}
-	_, nodes, err := stageTree(dir, stageNode{name: g.Name, stat: st}, "")
+	_, nodes, err := stageTree(ctx, dir, stageNode{name: g.Name, stat: st}, "")
 	if err != nil {
 		return Generation{}, ReasonGenerationInvalid
 	}
-	complete, err := checkStageInventory(dir, nodes, g)
+	complete, err := checkStageInventory(ctx, dir, nodes, g)
 	if err != nil || !complete {
 		return Generation{}, ReasonGenerationInvalid
 	}
@@ -535,7 +715,7 @@ func (s *updateSession) introduceUpdateStage(build string, g Generation) (Genera
 		return Generation{}, ReasonStateIO
 	}
 	defer func() { _ = dir.Close() }()
-	if _, err := verifyUpdateStageTree(dir, g, 0700); err != nil {
+	if _, err := verifyUpdateStageTree(s.ctx, dir, g, 0700); err != nil {
 		return Generation{}, err
 	}
 	node := stageNode{name: g.Name, stat: st}
@@ -576,7 +756,7 @@ func (s *updateSession) introduceUpdateStage(build string, g Generation) (Genera
 	if st.Dev != finalStat.Dev || st.Ino != finalStat.Ino {
 		return Generation{}, ReasonGenerationInvalid
 	}
-	sealed, err := verifyUpdateStageTree(final, g, 0500)
+	sealed, err := verifyUpdateStageTree(s.ctx, final, g, 0500)
 	if err != nil {
 		return Generation{}, err
 	}

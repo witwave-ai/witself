@@ -126,6 +126,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["PublishStage"] = true
 	helpers["FaultBound"] = true
 	helpers["faultBound"] = true
+	helpers["MeasureUpdateStage"] = true
+	helpers["measureUpdateStage"] = true
 	helpers["NewSwitchProof"] = true
 	helpers["SwitchMoment"] = true
 	helpers["SwitchIntent"] = true
@@ -1234,6 +1236,8 @@ func TestUpdateStageFoundationEntriesStayUnwired(t *testing.T) {
 		{"bound_fault_call", `func shipped(session any) { session.FaultBound(nil, nil, "", nil, nil, nil) }`, "FaultBound"},
 		{"bound_fault_value", `func shipped(session any) { _ = session.FaultBound }`, "FaultBound"},
 		{"private_bound_fault_value", `func shipped(session any) { _ = session.faultBound }`, "faultBound"},
+		{"stage_measurement_call", `func shipped(session any) { session.MeasureUpdateStage() }`, "MeasureUpdateStage"},
+		{"stage_measurement_private_call", `func shipped(session any) { session.measureUpdateStage() }`, "measureUpdateStage"},
 		{"temporary_sweep_call", `func shipped(s updateStore) { s.sweepUpdateStageTemporary() }`, "sweepUpdateStageTemporary"},
 		{"temporary_sweep_value", `func shipped(s updateStore) { _ = s.sweepUpdateStageTemporary }`, "sweepUpdateStageTemporary"},
 	} {
@@ -1945,6 +1949,7 @@ var updateAbortStagingEntries = []string{
 	"ObserveStages", "observeStages", "stageCensus", "stageFolderNames", "openStageName", "openStageParent", "stageNames",
 	"inspectStage", "openStageSite", "stageTree", "observeStageObject", "stageMetadata", "checkStageInventory",
 	"Sweep", "sweepStage", "sweepUpdateStage", "StageUpdate", "stageUpdate", "GenerationCapacity", "generationCapacity",
+	"MeasureUpdateStage", "measureUpdateStage",
 	"PublishStage", "publishStage", "publishHandoff", "FaultBound", "faultBound",
 	"ReadMembers", "WriteClaim", "StageRecord", "advanceStageTrust", "buildUpdateStage", "introduceUpdateStage",
 	"stageEffect", "stageSync", "syncStageAbsence", "openStageIssuer", "moveStage", "deleteStage", "removeStageNode",
@@ -2137,10 +2142,11 @@ func TestUpdateAbortStagePublicationEffects(t *testing.T) {
 	const fixture = `package localcell
 type updateStore struct{}
 func (updateStore) sweepUpdateStageTemporary() {}
-type UpdateSession struct { PublishStage, FaultBound func() }
+type UpdateSession struct { PublishStage, FaultBound, MeasureUpdateStage func() }
 func (*UpdateSession) publishStage() {}
 func (*UpdateSession) publishHandoff() {}
 func (*UpdateSession) faultBound() {}
+func (*UpdateSession) measureUpdateStage() {}
 `
 	for _, row := range []struct{ effect, expression string }{
 		{"sweepUpdateStageTemporary", "updateStore.sweepUpdateStageTemporary"},
@@ -2149,6 +2155,8 @@ func (*UpdateSession) faultBound() {}
 		{"publishHandoff", "(*UpdateSession).publishHandoff"},
 		{"FaultBound", "(UpdateSession{}).FaultBound"},
 		{"faultBound", "(*UpdateSession).faultBound"},
+		{"MeasureUpdateStage", "(UpdateSession{}).MeasureUpdateStage"},
+		{"measureUpdateStage", "(*UpdateSession).measureUpdateStage"},
 	} {
 		t.Run(row.effect, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {

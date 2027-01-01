@@ -85,7 +85,7 @@ func newAuthorStageAndSwitchFixture(t *testing.T) (*stageCutFixture, updateSwitc
 	stage := &stageCutFixture{input: input, setDir: writeUpdateInput(t, input), next: target, marker: marker, pair: pair, records: map[string]update.StageMember{}}
 	stage.request = UpdateStageRequest{
 		Operation: sweepOrigin, Maintenance: 2, Set: input.set, Components: input.components,
-		Archives: archives, Budget: DefaultPayloadBudget,
+		Archives: archives, Budget: DefaultPayloadBudget, CheckRoom: t.Context().Err,
 		ReadMembers: func() (map[string]update.StageMember, error) { return maps.Clone(stage.records), nil },
 		WriteClaim: func(claim update.StageClaim) error {
 			if _, exists := stage.records[claim.Object()]; exists || !claim.Valid() {

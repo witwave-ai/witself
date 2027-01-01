@@ -2,11 +2,13 @@ package trust
 
 import (
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -124,7 +126,7 @@ type stageNode struct {
 
 // The ticket uses the original name and normalizes the root mode. The mover
 // must make the root writable for a cross-parent rename to update '..'.
-func stageTree(root *os.File, object stageNode, originalName string) (string, []stageNode, error) {
+func stageTree(work context.Context, root *os.File, object stageNode, originalName string) (string, []stageNode, error) {
 	hash := sha256.New()
 	mode := object.stat.Mode
 	if root != nil {
@@ -142,11 +144,17 @@ func stageTree(root *os.File, object stageNode, originalName string) (string, []
 	var bytes uint64
 	var walk func(*os.File, string, int) error
 	walk = func(dir *os.File, prefix string, depth int) error {
+		if err := work.Err(); err != nil {
+			return err
+		}
 		names, err := stageNames(dir, stageEntryLimit-len(nodes))
 		if err != nil {
 			return err
 		}
 		for _, name := range names {
+			if err := work.Err(); err != nil {
+				return err
+			}
 			relative := path.Join(prefix, name)
 			if !ValidPath(name) || !ValidPath(relative) || depth == stageDepthLimit || len(nodes) == stageEntryLimit {
 				return ReasonGenerationInvalid
@@ -224,7 +232,7 @@ func (s *updateSession) stageRetained(j HandoffJournal, generation string) bool 
 		serviceBindingReferences(s.writer.root, generation) != nil || descriptorReferences(s.writer.root, generation) != nil
 }
 
-func observeStageObject(site stageSite, originalName string, temporary, builder bool, document string) (update.StageObservation, []stageNode, error) {
+func observeStageObject(work context.Context, site stageSite, originalName string, temporary, builder, fullCheck bool, document string) (update.StageObservation, []stageNode, error) {
 	obs := update.StageObservation{Kind: update.StageAbsent, PayloadTemporary: temporary}
 	file, st, err := site.object()
 	if errors.Is(err, unix.ENOENT) {
@@ -240,7 +248,7 @@ func observeStageObject(site stageSite, originalName string, temporary, builder 
 			return obs, nil, ReasonGenerationInvalid
 		}
 		obs.Kind = update.StageWhole
-		digest, nodes, err := stageTree(nil, node, "")
+		digest, nodes, err := stageTree(work, nil, node, "")
 		obs.Digest = digest
 		return obs, nodes, err
 	}
@@ -255,7 +263,7 @@ func observeStageObject(site stageSite, originalName string, temporary, builder 
 	if !stageStatMatches(check, st) {
 		return obs, nil, ReasonStateIO
 	}
-	digest, nodes, err := stageTree(dir, node, originalName)
+	digest, nodes, err := stageTree(work, dir, node, originalName)
 	obs.Kind, obs.Digest = update.StagePartial, digest
 	if err != nil || originalName != "" {
 		return obs, nodes, err
@@ -274,10 +282,10 @@ func observeStageObject(site stageSite, originalName string, temporary, builder 
 		return obs, nil, ReasonGenerationInvalid
 	}
 	verify := dir
-	if st.Mode == unix.S_IFDIR|0500 && document == "" {
+	if st.Mode == unix.S_IFDIR|0500 && document == "" && !fullCheck {
 		verify = nil // Retained trees without staging claims need only census shape.
 	}
-	complete, err := checkStageInventory(verify, nodes, g)
+	complete, err := checkStageInventory(work, verify, nodes, g)
 	if complete {
 		obs.Kind = update.StageWhole
 		if !builder && st.Mode == unix.S_IFDIR|0700 {
@@ -289,7 +297,7 @@ func observeStageObject(site stageSite, originalName string, temporary, builder 
 
 // checkStageInventory compares the measured tree to the authenticated metadata.
 // A nil directory requests structural evidence only for an existing sealed tree.
-func checkStageInventory(dir *os.File, nodes []stageNode, g Generation) (bool, error) {
+func checkStageInventory(work context.Context, dir *os.File, nodes []stageNode, g Generation) (bool, error) {
 	expected := map[string]InventoryEntry{"generation.json": {}}
 	for _, component := range g.Components {
 		for _, file := range component.Component.Inventory {
@@ -305,6 +313,9 @@ func checkStageInventory(dir *os.File, nodes []stageNode, g Generation) (bool, e
 	}
 	complete := true
 	for _, node := range nodes[1:] {
+		if err := work.Err(); err != nil {
+			return false, err
+		}
 		name := strings.TrimPrefix(node.name, nodes[0].name+"/")
 		file, known := expected[name]
 		if !known {
@@ -336,7 +347,7 @@ func checkStageInventory(dir *os.File, nodes []stageNode, g Generation) (bool, e
 			return false, err
 		}
 		hash := sha256.New()
-		n, readErr := io.Copy(hash, io.LimitReader(f, int64(file.Size)+1))
+		n, readErr := io.Copy(hash, contextReader{work, io.LimitReader(f, int64(file.Size)+1)})
 		var after unix.Stat_t
 		statErr := unix.Fstat(int(f.Fd()), &after)
 		closeErr := f.Close()
@@ -348,7 +359,7 @@ func checkStageInventory(dir *os.File, nodes []stageNode, g Generation) (bool, e
 	return complete && len(expected) == 0, nil
 }
 
-func (s *updateSession) inspectStage(object string, m update.StageMember, j HandoffJournal, act func(update.StageObservation, stageSite, stageSite, []stageNode) error) error {
+func (s *updateSession) inspectStage(work context.Context, object string, m update.StageMember, retained func(string) bool, fullCheck bool, act func(update.StageObservation, stageSite, stageSite, []stageNode) error) error {
 	parent, leaf, valid := stageObjectName(object)
 	if !valid || m.Invalid || m.Ticket != nil && (!m.Ticket.Valid() || m.Ticket.Claims[0].Object() != object ||
 		m.Ticket.Claims[0].Installation != s.writer.id || !stageOperation(m.Ticket.Operation)) ||
@@ -370,7 +381,7 @@ func (s *updateSession) inspectStage(object string, m update.StageMember, j Hand
 		var err error
 		*site, err = s.openStageSite(directory, name)
 		if err == nil {
-			obs, nodes, err = observeStageObject(*site, originalName, pending, parent != "payload", document)
+			obs, nodes, err = observeStageObject(work, *site, originalName, pending, parent != "payload", fullCheck, document)
 		}
 		if stageForeign(err) {
 			return update.StageObservation{Kind: update.StageForeign}, nil, nil
@@ -404,7 +415,7 @@ func (s *updateSession) inspectStage(object string, m update.StageMember, j Hand
 			obs.Digest, nodes = there.Digest, remainder
 		}
 	}
-	obs.Retained = !temporary && s.stageRetained(j, leaf)
+	obs.Retained = !temporary && retained(leaf)
 	return act(obs, old, slot, nodes)
 }
 
@@ -564,7 +575,7 @@ func (s *updateSession) moveStage(old, slot stageSite, issuer, digest string, no
 		if unix.Fstat(int(dir.Fd()), &root.stat) != nil || root.stat.Mode != unix.S_IFDIR|0700 {
 			return ReasonStateIO
 		}
-		current, _, err := stageTree(dir, *root, "")
+		current, _, err := stageTree(s.ctx, dir, *root, "")
 		if err != nil || current != digest || s.ctx.Err() != nil {
 			return ReasonStateIO
 		}
@@ -608,7 +619,7 @@ func (s *updateSession) deleteStage(old, slot stageSite, issuer string, m update
 		}
 		return ReasonStateIO
 	}
-	there, nodes, err := observeStageObject(slot, old.leaf, false, true, "")
+	there, nodes, err := observeStageObject(s.ctx, slot, old.leaf, false, true, false, "")
 	if err != nil || there.Kind == update.StageAbsent || nodes[0].stat.Dev != root.Dev ||
 		nodes[0].stat.Ino != root.Ino || there.Digest != obs.Digest {
 		return ReasonStateIO
@@ -679,9 +690,9 @@ func (s *updateSession) stageFolderNames(folder string, limit int) ([]string, er
 	return stageNames(dir, limit)
 }
 
-func (s *updateSession) stageCensus(operations []string, members map[string]update.StageMember, j HandoffJournal) (map[string]update.StageObservation, error) {
+func (s *updateSession) stageCensus(work context.Context, operations []string, members map[string]update.StageMember, retained func(string) bool, verify string) (map[string]update.StageObservation, string, error) {
 	if len(operations) > 256 {
-		return nil, ReasonStateInvalid
+		return nil, "", ReasonStateInvalid
 	}
 	// The fixed names let a later sweep sync each folder after a cut erased
 	// the only visible temporary.
@@ -691,9 +702,12 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 		// The bound on open claims does not include finished operation folders.
 		names, err := s.stageFolderNames("journal/updates", 65_536)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		for _, name := range names {
+			if err := work.Err(); err != nil {
+				return nil, "", err
+			}
 			if stageOperation(name) {
 				ops[name] = true
 			}
@@ -701,23 +715,27 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 	}
 	for _, op := range operations {
 		if !stageOperation(op) {
-			return nil, ReasonStateInvalid
+			return nil, "", ReasonStateInvalid
 		}
 		ops[op] = true
 	}
 	count := 0
-	for object, member := range members {
+	for _, object := range slices.Sorted(maps.Keys(members)) {
+		if err := work.Err(); err != nil {
+			return nil, "", err
+		}
+		member := members[object]
 		if _, _, valid := stageObjectName(object); !valid {
 			continue
 		}
 		count++
 		if count > 256 {
-			return nil, ReasonStateInvalid
+			return nil, "", ReasonStateInvalid
 		}
 		keys[object] = true
 		if t := member.Ticket; t != nil && t.Valid() && stageOperation(t.Operation) {
 			if _, collision := slots[t.SweepPlace()]; collision {
-				return nil, ReasonStateInvalid
+				return nil, "journal/updates/" + t.SweepPlace(), ReasonStateInvalid
 			}
 			slots[t.SweepPlace()] = object
 			if _, named := ops[t.Operation]; !named {
@@ -728,7 +746,7 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 	found := map[string]update.StageObservation{}
 	names, err := s.stageFolderNames("payload", 256)
 	if err != nil {
-		return nil, err
+		return nil, s.writer.root + "/payload", err
 	}
 	for _, name := range names {
 		if name != ".handoff.lock" && name != "handoff.json" {
@@ -737,7 +755,7 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 	}
 	names, err = s.stageFolderNames("trust", 256)
 	if err != nil {
-		return nil, err
+		return nil, s.writer.root + "/trust", err
 	}
 	for _, name := range names {
 		if stageTrustTemporary(name) {
@@ -745,18 +763,18 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 		}
 	}
 	if len(keys) > 768 {
-		return nil, ReasonStateInvalid
+		return nil, "", ReasonStateInvalid
 	}
-	for op, build := range ops {
-		if s.ctx.Err() != nil {
-			return nil, ReasonStateIO
+	for _, op := range slices.Sorted(maps.Keys(ops)) {
+		if err := work.Err(); err != nil {
+			return nil, "", err
 		}
-		if build {
+		if ops[op] {
 			names, err := s.stageFolderNames("journal/updates/"+op+"/build", 256)
 			if stageForeign(err) {
-				found[op+"/build"] = update.StageObservation{Kind: update.StageForeign}
+				found[op+"/build"] = update.StageObservation{Kind: update.StageForeign, Object: "journal/updates/" + op + "/build"}
 			} else if err != nil {
-				return nil, ReasonStateIO
+				return nil, "journal/updates/" + op + "/build", ReasonStateIO
 			}
 			for _, name := range names {
 				keys[op+"/"+name] = true
@@ -764,32 +782,32 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 		}
 		names, err := s.stageFolderNames("journal/updates/"+op+"/sweep", 256)
 		if stageForeign(err) {
-			found[op+"/sweep"] = update.StageObservation{Kind: update.StageForeign}
+			found[op+"/sweep"] = update.StageObservation{Kind: update.StageForeign, Object: "journal/updates/" + op + "/sweep"}
 		} else if err != nil {
-			return nil, ReasonStateIO
+			return nil, "journal/updates/" + op + "/sweep", ReasonStateIO
 		}
 		for _, name := range names {
 			slot := op + "/sweep/" + name
 			if _, known := slots[slot]; !known {
-				found[slot] = update.StageObservation{Kind: update.StageForeign}
+				found[slot] = update.StageObservation{Kind: update.StageForeign, Object: "journal/updates/" + slot}
 			}
 		}
 		if len(keys)+len(found) > 768 {
-			return nil, ReasonStateInvalid
+			return nil, "", ReasonStateInvalid
 		}
 	}
-	for object := range keys {
-		if s.ctx.Err() != nil {
-			return nil, ReasonStateIO
+	for _, object := range slices.Sorted(maps.Keys(keys)) {
+		if err := work.Err(); err != nil {
+			return nil, "", err
 		}
-		err := s.inspectStage(object, members[object], j, func(obs update.StageObservation, _, _ stageSite, _ []stageNode) error {
+		err := s.inspectStage(work, object, members[object], retained, object == verify, func(obs update.StageObservation, _, _ stageSite, _ []stageNode) error {
 			found[object] = obs
 			return nil
 		})
 		if stageForeign(err) {
 			found[object] = update.StageObservation{Kind: update.StageForeign}
 		} else if err != nil {
-			return nil, ReasonStateIO
+			return nil, object, ReasonStateIO
 		}
 	}
 	for object, member := range members {
@@ -808,7 +826,7 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 			}
 		}
 	}
-	return found, nil
+	return found, "", nil
 }
 
 func (s *updateSession) observeStages(operations []string, members map[string]update.StageMember) (out map[string]update.StageObservation, result error) {
@@ -820,7 +838,7 @@ func (s *updateSession) observeStages(operations []string, members map[string]up
 		if err != nil {
 			return err
 		}
-		out, err = s.stageCensus(operations, members, journal)
+		out, _, err = s.stageCensus(s.ctx, operations, members, func(name string) bool { return s.stageRetained(journal, name) }, "")
 		if err != nil {
 			return err
 		}
@@ -852,7 +870,8 @@ func (s *updateSession) sweepStage(object string, read func() (update.StageMembe
 		if err != nil {
 			return err
 		}
-		err = s.inspectStage(object, m, journal, func(obs update.StageObservation, old, slot stageSite, nodes []stageNode) error {
+		retained := func(name string) bool { return s.stageRetained(journal, name) }
+		err = s.inspectStage(s.ctx, object, m, retained, false, func(obs update.StageObservation, old, slot stageSite, nodes []stageNode) error {
 			m.Temporary = m.Temporary || obs.PayloadTemporary
 			observation = obs
 			form, step = update.ClassifyStageClaim(m, obs, abort)
@@ -876,7 +895,7 @@ func (s *updateSession) sweepStage(object string, read func() (update.StageMembe
 			if err := s.checkPublicationEffect(); err != nil {
 				return err
 			}
-			err := s.inspectStage(object, m, journal, func(after update.StageObservation, _, _ stageSite, _ []stageNode) error {
+			err := s.inspectStage(s.ctx, object, m, retained, false, func(after update.StageObservation, _, _ stageSite, _ []stageNode) error {
 				if after.Kind != update.StageAbsent || after.TicketKind != update.StageAbsent {
 					return ReasonStateIO
 				}
