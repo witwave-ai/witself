@@ -142,6 +142,142 @@ func TestUpdateMoveTicketClosedProgress(t *testing.T) {
 	}
 }
 
+func TestUpdateMoveTicketExistingProgress(t *testing.T) {
+	t.Run("complete_16", func(t *testing.T) {
+		f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+		f.progress(t, 16)
+		p := f.progressFixture(t)
+		journal := updateLogContents(t, p.cell.path(repairLog))
+		f.progress(t, 17)
+		prior := f.ready(t)
+		updateHoldCheck(t, os.Remove(p.path("event", 17)))
+		updateHoldCheck(t, os.Remove(p.path("proof", 17)))
+		repairSeed(t, p.cell, journal)
+		f.freshForTicket(t)
+		seen, err := p.observe(t)
+		updateHoldCheck(t, err)
+		if seen.progress.head.revision != 16 || !updateTicketWitnessMatches(seen, prior.Witness) {
+			t.Fatal("fixture did not retain matching progress through 16")
+		}
+		assertUpdateExistingTicketRefusal(t, f, errUpdateTicketUnreadable, f.prepare)
+	})
+	t.Run("proposed_18", func(t *testing.T) {
+		f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+		f.progress(t, 17)
+		prior := f.ready(t)
+		p := f.progressFixture(t)
+		event := p.events[17]
+		line := progressTestLine(event)
+		proof := progressTestProof(event)
+		_, proof.Body = updateTicketProgressBody(18, update.Digest([]byte("another ticket")))
+		p.seedProof(t, event, line, true, proof)
+		seen, err := p.observe(t)
+		updateHoldCheck(t, err)
+		if seen.progress.head.revision != 17 || seen.proposed.link != event.link || seen.evidence[17].Landing != nil {
+			t.Fatal("fixture did not expose a proposal for 18 after complete 17")
+		}
+		f.freshForTicket(t)
+		before := updateHoldTree(t, f.store.cell)
+		if ticket, err := f.prepare(t); err != nil || ticket != prior {
+			t.Fatalf("an uncompleted proposal for 18 displaced the existing ticket: %v", err)
+		}
+		updateHoldUnchanged(t, f.store.cell, before)
+	})
+	for _, field := range []string{"final_attempt", "final_digest"} {
+		t.Run("complete_18/"+field, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			prior := f.ready(t)
+			updateHoldCheck(t, f.land(t, prior, updateLandHooks{}))
+			f.progress(t, 18)
+			f.freshForTicket(t)
+			if ticket, err := f.prepare(t); err != nil || ticket != prior {
+				t.Fatalf("complete 18 did not admit the exact original ticket: %v", err)
+			}
+			writeUpdateAlteredFinalTicket(t, f, prior, field)
+			assertUpdateExistingTicketRefusal(t, f, errUpdateTicketUnreadable, f.prepare)
+		})
+	}
+}
+
+func TestUpdateMoveTicketExistingWitness(t *testing.T) {
+	for _, cut := range []string{"unmoved", "source-sync", "second-root-sync"} {
+		t.Run(cut, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			prior := f.ready(t)
+			if cut != "unmoved" {
+				hit := false
+				err := f.land(t, prior, updateLandHooks{apply: func(site string, work func() error) error {
+					if site == cut {
+						hit = true
+						return errors.New("interrupted move parent sync")
+					}
+					return work()
+				}})
+				if !hit || err != errUpdateLandSync {
+					t.Fatalf("fixture did not cut after the intended move: %v", err)
+				}
+			}
+			f.freshForTicket(t)
+			altered := prior
+			altered.Witness = update.Digest([]byte("a different witness"))
+			writeUpdateExistingTicket(t, f, altered)
+			assertUpdateExistingTicketRefusal(t, f, errUpdateTicketUnreadable, f.prepare)
+		})
+	}
+}
+
+func TestUpdateMoveTicketExistingScope(t *testing.T) {
+	for _, field := range []string{"final_attempt", "final_digest"} {
+		t.Run(field, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			prior := f.ready(t)
+			check := f.store.updateLandingScope(prior, true)
+			updateHoldCheck(t, check(t.Context()))
+			writeUpdateAlteredFinalTicket(t, f, prior, field)
+			assertUpdateExistingTicketRefusal(t, f, errUpdateLandScope, func(t *testing.T) (update.MoveTicket, error) {
+				return update.MoveTicket{}, check(t.Context())
+			})
+		})
+	}
+}
+
+func writeUpdateAlteredFinalTicket(t *testing.T, f *updateTicketFixture, ticket update.MoveTicket, field string) {
+	t.Helper()
+	if field == "final_attempt" {
+		ticket.Final.Attempt = "attempt_bbbbbbbbbbbbbbbb"
+	} else {
+		ticket.Final.Digest = update.Digest([]byte("a different final"))
+	}
+	writeUpdateExistingTicket(t, f, ticket)
+}
+
+func writeUpdateExistingTicket(t *testing.T, f *updateTicketFixture, ticket update.MoveTicket) {
+	t.Helper()
+	raw, err := ticket.Canonical()
+	updateHoldCheck(t, err)
+	updateHoldCheck(t, os.WriteFile(f.ticketPath(), raw, 0o600))
+}
+
+func assertUpdateExistingTicketRefusal(t *testing.T, f *updateTicketFixture, want error, check func(*testing.T) (update.MoveTicket, error)) {
+	t.Helper()
+	before := updateHoldTree(t, f.store.cell)
+	info, err := os.Lstat(f.ticketPath())
+	updateHoldCheck(t, err)
+	ticket, err := check(t)
+	if err != want || ticket != (update.MoveTicket{}) {
+		t.Fatalf("existing ticket check returned %v, want %v with zero ticket", err, want)
+	}
+	after, err := os.Lstat(f.ticketPath())
+	updateHoldCheck(t, err)
+	if !os.SameFile(info, after) {
+		t.Fatal("refusal replaced the existing ticket")
+	}
+	updateHoldUnchanged(t, f.store.cell, before)
+}
+
 func TestUpdateMoveTicketPreparationAgreement(t *testing.T) {
 	for _, row := range []string{"preparation_set", "settled_preparation"} {
 		t.Run(row, func(t *testing.T) {

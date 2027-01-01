@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -85,6 +86,13 @@ func (f *updateTicketFixture) fresh(t *testing.T) {
 	f.updateCopyTestFixture.fresh(t)
 	f.bind(t)
 	f.depart(t)
+}
+
+func (f *updateTicketFixture) freshForTicket(t *testing.T) {
+	t.Helper()
+	f.updateCopyTestFixture.fresh(t)
+	f.bind(t)
+	f.gone = nil
 }
 
 func (f *updateTicketFixture) permit(t *testing.T, start update.SQLStart, number int) {
@@ -454,7 +462,7 @@ func writeUpdateTicketEvidence(t *testing.T, path string, evidence update.SQLEvi
 }
 
 func TestUpdateMoveTicketLatestAttempt(t *testing.T) {
-	for _, row := range []string{"after_postmaster", "equal_ticks", "reversed_ticks", "different_earlier_boots"} {
+	for _, row := range []string{"after_postmaster", "equal_ticks", "reversed_ticks", "different_earlier_boots", "earlier_final_also_valid"} {
 		t.Run(row, func(t *testing.T) {
 			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 			f.progress(t, 17)
@@ -492,10 +500,25 @@ func TestUpdateMoveTicketLatestAttempt(t *testing.T) {
 			_, err = f.store.writeUpdatePermit(t.Context(), intent, updatePermitBinding{updateProgressDigest(updatePermitTestJSON(t, intent)), 60, boot + ":22"})
 			updateHoldCheck(t, err)
 			f.depart(t)
-			f.refuseProof(t, errUpdateTicketEvidence)
+			if row != "earlier_final_also_valid" {
+				f.refuseProof(t, errUpdateTicketEvidence)
+			}
 			updateHoldCheck(t, f.store.publishUpdateSQL(t.Context(), f.key, late, func() bool { return true }))
-			updateHoldCheck(t, os.WriteFile(filepath.Join(filepath.Dir(f.copyDir), "sql-final-"+earlier.Start.Attempt+".json"), []byte("{}"), 0o600))
-			f.ready(t)
+			if row != "earlier_final_also_valid" {
+				updateHoldCheck(t, os.WriteFile(filepath.Join(filepath.Dir(f.copyDir), "sql-final-"+earlier.Start.Attempt+".json"), []byte("{}"), 0o600))
+			}
+			gotTicket, err := f.prepare(t)
+			if err != nil {
+				t.Fatalf("last permitted final did not produce a ticket: %v", err)
+			}
+			if gotTicket.Final.Attempt != late.Start.Attempt {
+				t.Fatal("ticket did not identify the last permitted PostgreSQL attempt")
+			}
+			raw, err := os.ReadFile(filepath.Join(filepath.Dir(f.copyDir), "sql-final-"+late.Start.Attempt+".json"))
+			updateHoldCheck(t, err)
+			if gotTicket.Final.Digest != update.Digest(raw) {
+				t.Fatal("ticket did not digest the final from the last permitted PostgreSQL attempt")
+			}
 		})
 	}
 }
@@ -522,6 +545,24 @@ func TestUpdateMoveTicketLanding(t *testing.T) {
 			LastVerifiedSchemaVersion: f.plan.SchemaTo.Core,
 		},
 	}
+	witness, err := os.ReadFile(filepath.Join(f.copyDir, checkpointWitnessName))
+	updateHoldCheck(t, err)
+	final, err := os.ReadFile(f.finalPath())
+	updateHoldCheck(t, err)
+	evidence, err := update.ReadSQLEvidence(final)
+	updateHoldCheck(t, err)
+	want.Witness = update.Digest(witness)
+	want.Final.Attempt = evidence.Start.Attempt
+	want.Final.Digest = update.Digest(final)
+	if ticket.Witness != want.Witness {
+		t.Fatal("ticket did not digest the published copy witness")
+	}
+	if ticket.Final.Attempt != want.Final.Attempt {
+		t.Fatal("ticket did not identify the published final attempt")
+	}
+	if ticket.Final.Digest != want.Final.Digest {
+		t.Fatal("ticket did not digest the published final record")
+	}
 	if ticket != want {
 		t.Fatal("ticket did not bind the measured manifest and both prepared data identities and trees")
 	}
@@ -539,7 +580,7 @@ func TestUpdateMoveTicketLanding(t *testing.T) {
 			t.Fatal("repeated preparation replaced the existing ticket")
 		}
 	}
-	f.fresh(t)
+	f.freshForTicket(t)
 	assertTicket("unmoved")
 	for _, cut := range []string{"source-sync", "second-root-sync"} {
 		hit := false
@@ -556,7 +597,7 @@ func TestUpdateMoveTicketLanding(t *testing.T) {
 		if !hit || !errors.Is(err, errUpdateLandSync) {
 			t.Fatalf("landing did not stop at %s: %v", cut, err)
 		}
-		f.fresh(t)
+		f.freshForTicket(t)
 		assertTicket(cut)
 	}
 	updateHoldCheck(t, f.land(t, ticket, updateLandHooks{}))
@@ -578,6 +619,44 @@ func (f *updateTicketFixture) land(t *testing.T, ticket update.MoveTicket, hooks
 		return digestUpdateLandTree(t.Context(), dir)
 	}, hooks)
 	return err
+}
+
+func (f *updateTicketFixture) retained() string {
+	return filepath.Join(filepath.Dir(f.copyDir), "source", "pg")
+}
+
+func (f *updateTicketFixture) landFirst(t *testing.T, ticket update.MoveTicket) {
+	t.Helper()
+	hit := false
+	err := f.land(t, ticket, updateLandHooks{apply: func(site string, work func() error) error {
+		if site == "source-sync" {
+			hit = true
+			return errors.New("cut after the first move")
+		}
+		return work()
+	}})
+	if !hit || err != errUpdateLandSync {
+		t.Fatalf("fixture did not cut after the first move: %v", err)
+	}
+}
+
+func (f *updateTicketFixture) checkLandedTrees(t *testing.T, candidate, old string) {
+	t.Helper()
+	if updateLandTreeDigest(t, f.source()) != candidate || updateLandTreeDigest(t, f.retained()) != old {
+		t.Fatal("landing changed the installed candidate or the retained old database")
+	}
+	updateReapAbsent(t, f.candidate())
+}
+
+func checkUpdateTicketFile(t *testing.T, path string, raw []byte, info os.FileInfo) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	updateHoldCheck(t, err)
+	current, err := os.Lstat(path)
+	updateHoldCheck(t, err)
+	if !bytes.Equal(raw, got) || !os.SameFile(info, current) {
+		t.Fatal("ticket bytes or file identity changed")
+	}
 }
 
 func TestUpdateMoveTicketRechecksUnmovedTrees(t *testing.T) {
@@ -607,35 +686,137 @@ func TestUpdateMoveTicketRechecksUnmovedTrees(t *testing.T) {
 }
 
 func TestUpdateMoveTicketRechecksMovedCandidate(t *testing.T) {
-	for _, moves := range []string{"first", "both"} {
-		t.Run(moves, func(t *testing.T) {
+	for _, moves := range []string{"unmoved", "first", "both"} {
+		for _, reader := range []string{"repeat", "land"} {
+			t.Run(moves+"/"+reader, func(t *testing.T) {
+				f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+				f.progress(t, 17)
+				ticket := f.ready(t)
+				old, candidate, absent := f.source(), f.candidate(), f.retained()
+				switch moves {
+				case "first":
+					f.landFirst(t, ticket)
+					old, absent = f.retained(), f.source()
+				case "both":
+					updateHoldCheck(t, f.land(t, ticket, updateLandHooks{}))
+					old, candidate, absent = f.retained(), f.source(), f.candidate()
+				}
+				f.freshForTicket(t)
+				_ = (updateLandingDamage{member: "base/100"}).apply(t, candidate)
+				oldBefore, candidateBefore := updateLandTreeDigest(t, old), updateLandTreeDigest(t, candidate)
+				raw, err := os.ReadFile(f.ticketPath())
+				updateHoldCheck(t, err)
+				info, err := os.Lstat(f.ticketPath())
+				updateHoldCheck(t, err)
+				if reader == "repeat" {
+					if got, err := f.prepare(t); err != errUpdateTicketCandidate || got != (update.MoveTicket{}) {
+						t.Fatalf("ticket readback accepted a candidate with one changed relation byte: %v", err)
+					}
+				} else {
+					proof, err := f.store.landUpdateData(t.Context(), ticket, func(dir *os.File) (string, error) {
+						return digestUpdateLandTree(t.Context(), dir)
+					}, updateLandHooks{before: func(string) {
+						t.Fatal("landing attempted an effect with a changed candidate")
+					}})
+					if err != update.ErrLandingArrangement || proof != nil {
+						t.Fatalf("landing accepted a candidate with one changed relation byte: %v", err)
+					}
+				}
+				if updateLandTreeDigest(t, old) != oldBefore || updateLandTreeDigest(t, candidate) != candidateBefore {
+					t.Fatal("candidate refusal changed either database tree")
+				}
+				updateReapAbsent(t, absent)
+				checkUpdateTicketFile(t, f.ticketPath(), raw, info)
+			})
+		}
+	}
+}
+
+func TestUpdateMoveTicketEvidenceAfterPublication(t *testing.T) {
+	for _, row := range []string{
+		"no_opens", "missing_inventory", "short_inventory", "foreign_inventory",
+		"missing_final", "missing_target", "missing_witness", "all_missing",
+	} {
+		t.Run(row, func(t *testing.T) {
 			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 			f.progress(t, 17)
-			ticket := f.ready(t)
-			candidate := f.source()
-			if moves == "first" {
-				err := f.land(t, ticket, updateLandHooks{apply: func(site string, work func() error) error {
-					if site == "source-sync" {
-						return errors.New("cut after moving the old data")
-					}
-					return work()
-				}})
-				if err != errUpdateLandSync {
-					t.Fatalf("could not cut between the moves: %v", err)
+			want := f.ready(t)
+			old := updateLandTreeDigest(t, f.source())
+			inventory := filepath.Join(f.copyDir, checkpointInventoryName)
+			witness := filepath.Join(f.copyDir, checkpointWitnessName)
+			switch row {
+			case "missing_inventory":
+				updateHoldCheck(t, os.Remove(inventory))
+			case "short_inventory":
+				updateHoldCheck(t, os.Truncate(inventory, 13))
+			case "foreign_inventory":
+				foreign := completeUpdateWitnessFixture(t)
+				if foreign.key.operation == f.key.operation {
+					t.Fatal("fixture did not prepare a different copy")
 				}
-				f.fresh(t)
-				candidate = f.candidate()
-			} else {
-				updateHoldCheck(t, f.land(t, ticket, updateLandHooks{}))
+				raw, err := os.ReadFile(filepath.Join(foreign.copyDir, checkpointInventoryName))
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(inventory, raw, 0o600))
+			case "missing_final":
+				updateHoldCheck(t, os.Remove(f.finalPath()))
+			case "missing_target":
+				updateHoldCheck(t, os.Remove(f.targetPath()))
+			case "missing_witness":
+				updateHoldCheck(t, os.Remove(witness))
+			case "all_missing":
+				for _, path := range [...]string{inventory, witness, f.targetPath(), f.finalPath()} {
+					updateHoldCheck(t, os.Remove(path))
+				}
 			}
-			if f.ready(t) != ticket {
-				t.Fatal("untouched candidate prevented reading the immutable ticket")
+			var checkOpens func()
+			if row == "no_opens" {
+				checkOpens = watchUpdateTicketEvidenceOpens(t, []string{inventory, witness, f.targetPath(), f.finalPath()})
 			}
-			updateHoldCheck(t, os.WriteFile(filepath.Join(candidate, "base", "100"), []byte("damaged"), 0o600))
-			if ticket, err := f.prepare(t); err != errUpdateTicketCandidate || ticket != (update.MoveTicket{}) {
-				t.Fatalf("moved ticket readback accepted a changed candidate: %v", err)
+			f.freshForTicket(t)
+			if ticket, err := f.prepare(t); err != nil || ticket != want {
+				t.Fatalf("fresh holder could not repeat the ticket: %v", err)
+			}
+			updateHoldCheck(t, f.land(t, want, updateLandHooks{}))
+			f.checkLandedTrees(t, want.NewInventory, old)
+			if checkOpens != nil {
+				checkOpens()
 			}
 		})
+	}
+}
+
+func watchUpdateTicketEvidenceOpens(t *testing.T, paths []string) func() {
+	t.Helper()
+	fd, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+	updateHoldCheck(t, err)
+	t.Cleanup(func() { updateHoldCheck(t, unix.Close(fd)) })
+	names := make(map[uint32]string)
+	for _, path := range paths {
+		watch, err := unix.InotifyAddWatch(fd, path, unix.IN_OPEN|unix.IN_CLOSE_NOWRITE)
+		updateHoldCheck(t, err)
+		names[uint32(watch)] = filepath.Base(path)
+	}
+	return func() {
+		counts := make(map[uint32]int)
+		var events [1024]byte
+		for {
+			n, err := unix.Read(fd, events[:])
+			if errors.Is(err, unix.EAGAIN) {
+				break
+			}
+			updateHoldCheck(t, err)
+			for at := 0; at+unix.SizeofInotifyEvent <= n; {
+				if binary.NativeEndian.Uint32(events[at+4:])&unix.IN_OPEN != 0 {
+					counts[binary.NativeEndian.Uint32(events[at:])]++
+				}
+				at += unix.SizeofInotifyEvent + int(binary.NativeEndian.Uint32(events[at+12:]))
+			}
+		}
+		for watch, name := range names {
+			if opens := counts[watch]; opens != 0 {
+				t.Errorf("ticket repetition or landing opened %s %d times", name, opens)
+			}
+		}
 	}
 }
 
@@ -645,6 +826,11 @@ func TestUpdateMoveTicketRepeatSyncs(t *testing.T) {
 			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 			f.progress(t, 17)
 			want := f.ready(t)
+			before := updateTicketDatabases(t, f)
+			raw, err := os.ReadFile(f.ticketPath())
+			updateHoldCheck(t, err)
+			info, err := os.Lstat(f.ticketPath())
+			updateHoldCheck(t, err)
 			var seen []string
 			restore := afterUpdateTicketTestEffect(t, func(effect string) error {
 				seen = append(seen, effect)
@@ -654,17 +840,22 @@ func TestUpdateMoveTicketRepeatSyncs(t *testing.T) {
 				return nil
 			})
 			ticket, err := f.prepare(t)
-			if err == nil || ticket != (update.MoveTicket{}) || len(seen) == 0 || seen[len(seen)-1] != site || seen[0] != "record-sync" {
+			if err != errUpdateTicketUnreadable || ticket != (update.MoveTicket{}) || len(seen) == 0 || seen[len(seen)-1] != site || seen[0] != "record-sync" {
 				t.Fatalf("unmoved ticket readback did not sync the file before its directory: %v, %v", seen, err)
 			}
 			restore()
-			if _, err := f.prepare(t); !errors.Is(err, errUpdateTicketHeld) {
+			if ticket, err := f.prepare(t); err != errUpdateTicketHeld || ticket != (update.MoveTicket{}) {
 				t.Fatalf("same hold accepted failed ticket readback: %v", err)
 			}
-			f.fresh(t)
+			if !reflect.DeepEqual(before, updateTicketDatabases(t, f)) {
+				t.Fatal("failed readback settlement changed either database tree")
+			}
+			checkUpdateTicketFile(t, f.ticketPath(), raw, info)
+			f.freshForTicket(t)
 			if f.ready(t) != want {
 				t.Fatal("next hold did not recover the immutable ticket")
 			}
+			checkUpdateTicketFile(t, f.ticketPath(), raw, info)
 		})
 	}
 }
@@ -683,14 +874,16 @@ func TestUpdateMoveTicketForeignRecord(t *testing.T) {
 				updateHoldCheck(t, err)
 			}
 			updateHoldCheck(t, os.WriteFile(f.ticketPath(), data, 0o600))
-			if ticket, err := f.prepare(t); !errors.Is(err, errUpdateTicketUnreadable) || ticket != (update.MoveTicket{}) {
+			before := updateTicketDatabases(t, f)
+			info, err := os.Lstat(f.ticketPath())
+			updateHoldCheck(t, err)
+			if ticket, err := f.prepare(t); err != errUpdateTicketUnreadable || ticket != (update.MoveTicket{}) {
 				t.Fatalf("occupied ticket name was accepted: %v", err)
 			}
-			got, err := os.ReadFile(f.ticketPath())
-			updateHoldCheck(t, err)
-			if !bytes.Equal(got, data) {
-				t.Fatal("foreign ticket was replaced")
+			if !reflect.DeepEqual(before, updateTicketDatabases(t, f)) {
+				t.Fatal("foreign ticket refusal changed either database tree")
 			}
+			checkUpdateTicketFile(t, f.ticketPath(), data, info)
 		})
 	}
 }
@@ -741,6 +934,7 @@ func TestUpdateMoveTicketPublicationCuts(t *testing.T) {
 			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 			f.progress(t, 17)
 			updateHoldCheck(t, os.WriteFile(filepath.Join(f.candidate(), "base", "100"), []byte("worked"), 0o600))
+			before := updateTicketDatabases(t, f)
 			hit := false
 			restore := afterUpdateTicketTestEffect(t, func(effect string) error {
 				if effect == site {
@@ -750,18 +944,43 @@ func TestUpdateMoveTicketPublicationCuts(t *testing.T) {
 				return nil
 			})
 			ticket, err := f.prepare(t)
-			if !hit || err == nil || ticket != (update.MoveTicket{}) {
+			if !hit || err != errUpdateTicketUnreadable || ticket != (update.MoveTicket{}) {
 				t.Fatalf("interrupted %s appeared successful: %v", site, err)
 			}
+			visible := site == "record-rename" || site == "directory-sync"
+			var raw []byte
+			var info os.FileInfo
+			if visible {
+				raw, err = os.ReadFile(f.ticketPath())
+				updateHoldCheck(t, err)
+				info, err = os.Lstat(f.ticketPath())
+				updateHoldCheck(t, err)
+			}
 			restore()
-			if ticket, err := f.prepare(t); !errors.Is(err, errUpdateTicketHeld) || ticket != (update.MoveTicket{}) {
+			if ticket, err := f.prepare(t); err != errUpdateTicketHeld || ticket != (update.MoveTicket{}) {
 				t.Fatalf("same hold could proceed after %s: %v", site, err)
 			}
-			if site != "record-rename" && site != "directory-sync" {
-				f.missing(t)
+			if !reflect.DeepEqual(before, updateTicketDatabases(t, f)) {
+				t.Fatalf("interrupted %s changed either database tree", site)
 			}
-			f.fresh(t)
+			if !visible {
+				f.missing(t)
+				f.fresh(t)
+				f.ready(t)
+				return
+			}
+			checkUpdateTicketFile(t, f.ticketPath(), raw, info)
+			f.freshForTicket(t)
+			var settled []string
+			afterUpdateTicketTestEffect(t, func(site string) error {
+				settled = append(settled, site)
+				return nil
+			})
 			f.ready(t)
+			if strings.Join(settled, ",") != "record-sync,directory-sync" {
+				t.Fatalf("fresh holder did not settle the visible ticket in order: %v", settled)
+			}
+			checkUpdateTicketFile(t, f.ticketPath(), raw, info)
 		})
 	}
 }
@@ -868,6 +1087,7 @@ func TestUpdateMoveTicketRetainedSource(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
 			f.progress(t, 16)
+			originalOld := updateLandTreeDigest(t, f.source())
 			row.edit(t, filepath.Join(f.source(), row.member))
 			if ticket, err := f.prepare(t); err == nil || ticket != (update.MoveTicket{}) {
 				t.Fatal("before commitment the source damage acquired a ticket")
@@ -889,6 +1109,89 @@ func TestUpdateMoveTicketRetainedSource(t *testing.T) {
 			if f.ready(t) != ticket {
 				t.Fatal("damaged source ticket readback changed its immutable report")
 			}
+			old := originalOld
+			if row.name != "unreadable_table" {
+				old = updateLandTreeDigest(t, f.source())
+			}
+			info, err := os.Stat(f.source())
+			updateHoldCheck(t, err)
+			proof, err := f.store.landUpdateData(t.Context(), ticket, func(dir *os.File) (string, error) {
+				return digestUpdateLandTree(t.Context(), dir)
+			}, updateLandHooks{})
+			if err != nil || proof == nil || !proof.oldDiffers {
+				t.Fatalf("old relation damage did not land with an old difference report: %v", err)
+			}
+			if !os.SameFile(info, proof.source) {
+				t.Fatal("landing did not retain the original old database directory")
+			}
+			if row.name == "unreadable_table" {
+				path := filepath.Join(f.retained(), row.member)
+				info, err := os.Stat(path)
+				updateHoldCheck(t, err)
+				if info.Mode().Perm() != 0 {
+					t.Fatal("landing changed the unreadable relation's permissions")
+				}
+				updateHoldCheck(t, os.Chmod(path, 0o600))
+			}
+			f.checkLandedTrees(t, candidateBefore, old)
+		})
+	}
+}
+
+func TestUpdateMoveTicketReportsEarlierOldDifference(t *testing.T) {
+	for _, row := range []string{"changed_twice", "restored_at_source_sync"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			ticket := f.ready(t)
+			if ticket.OldState != update.MoveSourceExact {
+				t.Fatal("fixture did not begin with an exact old ticket")
+			}
+			relation := filepath.Join("base", "100")
+			path := filepath.Join(f.source(), relation)
+			original, err := os.ReadFile(path)
+			updateHoldCheck(t, err)
+			info, err := os.Stat(path)
+			updateHoldCheck(t, err)
+			oldInfo, err := os.Stat(f.source())
+			updateHoldCheck(t, err)
+			first := []byte("first old relation change")
+			updateHoldCheck(t, os.WriteFile(path, first, 0o600))
+			updateHoldCheck(t, os.Chmod(path, 0o640))
+			final := []byte("second old relation change")
+			if row == "restored_at_source_sync" {
+				final = original
+			}
+			var seen []string
+			proof, err := f.store.landUpdateData(t.Context(), ticket, func(dir *os.File) (string, error) {
+				digest, err := digestUpdateLandTree(t.Context(), dir)
+				current, statErr := dir.Stat()
+				updateHoldCheck(t, statErr)
+				if os.SameFile(oldInfo, current) {
+					seen = append(seen, digest)
+				}
+				return digest, err
+			}, updateLandHooks{apply: func(site string, work func() error) error {
+				if err := work(); err != nil || site != "source-sync" {
+					return err
+				}
+				retained := filepath.Join(f.retained(), relation)
+				updateReapFileUnchanged(t, retained, first)
+				updateHoldCheck(t, os.WriteFile(retained, final, 0o600))
+				return os.Chmod(retained, info.Mode().Perm())
+			}})
+			updateHoldCheck(t, err)
+			if len(seen) != 3 || seen[0] == ticket.OldInventory {
+				t.Fatal("landing did not observe the old difference before the first move")
+			}
+			if row == "restored_at_source_sync" && (seen[1] != ticket.OldInventory || seen[2] != ticket.OldInventory) {
+				t.Fatal("the two later landing observations did not see the exact restored database")
+			}
+			if proof == nil || !proof.oldDiffers {
+				t.Fatal("landing lost the old difference observed before the first move")
+			}
+			updateReapFileUnchanged(t, filepath.Join(f.retained(), relation), final)
+			f.checkLandedTrees(t, ticket.NewInventory, seen[2])
 		})
 	}
 }
@@ -933,6 +1236,77 @@ func TestUpdateMoveTicketFreshProofAfterCut(t *testing.T) {
 	restore()
 	f.fresh(t)
 	f.ready(t)
+}
+
+func TestUpdateMoveTicketPendingPrefix(t *testing.T) {
+	for _, row := range []string{"fresh_proof", "foreign_prefix"} {
+		t.Run(row, func(t *testing.T) {
+			f := newUpdateTicketFixture(t, nil, updateCopyTestWorking, 160010)
+			f.progress(t, 17)
+			hit := false
+			restore := afterUpdateTicketTestEffect(t, func(site string) error {
+				if site == "record-write" {
+					hit = true
+					return errors.New("cut before publishing pending ticket")
+				}
+				return nil
+			})
+			if got, err := f.prepare(t); !hit || err != errUpdateTicketUnreadable || got != (update.MoveTicket{}) {
+				t.Fatalf("fixture did not stop with just the pending ticket: %v", err)
+			}
+			restore()
+			f.missing(t)
+			pending := filepath.Join(filepath.Dir(f.ticketPath()), ".pending-move.json")
+			complete, err := os.ReadFile(pending)
+			updateHoldCheck(t, err)
+			if _, err := update.ReadMoveTicket(complete); err != nil {
+				t.Fatal("pending ticket fixture did not have a complete canonical image")
+			}
+			prefix := bytes.Clone(complete[:len(complete)/2])
+			if row == "foreign_prefix" {
+				prefix[0] = '['
+			}
+			updateHoldCheck(t, os.WriteFile(pending, prefix, 0o600))
+			info, err := os.Lstat(pending)
+			updateHoldCheck(t, err)
+			f.fresh(t)
+			removed := false
+			afterUpdateTicketTestEffect(t, func(site string) error {
+				if site == "pending-remove" {
+					removed = true
+				}
+				return nil
+			})
+			if row == "foreign_prefix" {
+				before := updateTicketDatabases(t, f)
+				got, err := f.prepare(t)
+				if removed {
+					t.Fatal("publication removed the same-length foreign pending prefix")
+				}
+				assertUpdateTicketDataRefusal(t, f, before, got, err, errUpdateTicketUnreadable)
+				checkUpdateTicketFile(t, pending, prefix, info)
+				return
+			}
+			witness := filepath.Join(f.copyDir, checkpointWitnessName)
+			raw, err := os.ReadFile(witness)
+			updateHoldCheck(t, err)
+			updateHoldCheck(t, os.WriteFile(witness, []byte("unproved witness"), 0o600))
+			before := updateTicketDatabases(t, f)
+			got, err := f.prepare(t)
+			if removed {
+				t.Fatal("publication removed the pending prefix before fresh witness proof")
+			}
+			assertUpdateTicketDataRefusal(t, f, before, got, err, errUpdateTicketUnreadable)
+			checkUpdateTicketFile(t, pending, prefix, info)
+			updateHoldCheck(t, os.WriteFile(witness, raw, 0o600))
+			f.ready(t)
+			if !removed {
+				t.Fatal("publication did not clear the proved pending prefix")
+			}
+			updateReapAbsent(t, pending)
+			updateReapFileUnchanged(t, f.ticketPath(), complete)
+		})
+	}
 }
 
 func TestUpdateMoveTicketHoldLostBeforeWrite(t *testing.T) {
@@ -986,6 +1360,13 @@ func TestUpdateMoveTicketHoldLostAfterWrite(t *testing.T) {
 
 // The owner invokes this row on a native PostgreSQL 16 host.
 func TestUpdateMoveTicketNativePostgres(t *testing.T) {
+	for _, row := range []string{"exact", "differs", "source_restarted"} {
+		t.Run(row, func(t *testing.T) { testUpdateMoveTicketNativePostgres(t, row) })
+	}
+}
+
+func testUpdateMoveTicketNativePostgres(t *testing.T, row string) {
+	t.Helper()
 	binaries := updateColdNativeBin(t, os.Getenv("WITSELF_LOCALCELL_PGBIN"), "postgres", "pg_controldata", "initdb", "pg_ctl", "psql")
 	c, m := unitCell(t)
 	c.cfg.Binaries.PostgresDir = binaries
@@ -1030,9 +1411,39 @@ func TestUpdateMoveTicketNativePostgres(t *testing.T) {
 	f.progress(t, 17)
 	versions := updateTicketVersions
 	versions[0] = "postgres (PostgreSQL) 16." + strconv.Itoa(version%10000)
+	if row == "source_restarted" {
+		startUpdateCopyNative(ctx, t, c, source, socket, "ticket-restarted-source")()
+		before := updateTicketDatabases(t, f)
+		_, seen, err := f.store.readUpdateTicketProgress(ctx, f.preparation)
+		updateHoldCheck(t, err)
+		old, err := openUpdateLandDir(nil, source)
+		updateHoldCheck(t, err)
+		copyDir, err := openUpdateLandDir(nil, f.copyDir)
+		updateHoldCheck(t, err)
+		candidate, err := openUpdateLandDir(copyDir, "pg")
+		updateHoldCheck(t, err)
+		defer closeUpdateLandDirs([]*os.File{old, copyDir, candidate})
+		var partial update.MoveTicket
+		if system, err := f.store.proveUpdateTicketData(ctx, f.preparation, f.key, seen, old, candidate, copyDir, &partial); system != "" || err != errUpdateLandOldControlDiffers {
+			t.Fatalf("started and stopped old PostgreSQL did not fail its first control check: %v", err)
+		}
+		ticket, err := f.store.prepareUpdateMoveTicket(ctx, f.key, f.gone, versions)
+		assertUpdateTicketDataRefusal(t, f, before, ticket, err, errUpdateLandOldControlDiffers)
+		return
+	}
+	want := update.MoveSourceExact
+	if row == "differs" {
+		updateHoldCheck(t, os.WriteFile(filepath.Join(source, "retained_source_marker"), []byte("kept with old PostgreSQL"), 0o600))
+		want = update.MoveSourceDiffers
+	}
+	old := updateLandTreeDigest(t, source)
 	ticket, err := f.store.prepareUpdateMoveTicket(ctx, f.key, f.gone, versions)
 	updateHoldCheck(t, err)
+	if ticket.OldState != want || want == update.MoveSourceExact && ticket.OldInventory != old || want == update.MoveSourceDiffers && ticket.OldInventory != "" {
+		t.Fatal("native move ticket did not describe the old PostgreSQL state")
+	}
 	updateHoldCheck(t, f.land(t, ticket, updateLandHooks{}))
+	f.checkLandedTrees(t, ticket.NewInventory, old)
 	stopLanded := startUpdateCopyNative(ctx, t, c, source, socket, "ticket-landed")
 	got = updateCopyNativeSQL(ctx, t, c, socket, m.Ports.Postgres, "SELECT v::text || '|' || current_setting('data_directory') FROM move_ticket_proof;")
 	if got != "42|"+source {

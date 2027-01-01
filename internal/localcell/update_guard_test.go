@@ -2168,9 +2168,11 @@ func TestUpdateWitnessFoundationGuard(t *testing.T) {
 
 func TestUpdateTicketEvidenceFoundationGuard(t *testing.T) {
 	for _, row := range []struct{ name, receiver, reference string }{
+		{"checkExistingUpdateMoveTicket", "(updateStore) ", "s.checkExistingUpdateMoveTicket"},
 		{"readUpdateTicketProgress", "(updateStore) ", "s.readUpdateTicketProgress"},
 		{"checkUpdateTicketProgress", "", "checkUpdateTicketProgress"},
 		{"updateTicketSQLTargetMatches", "", "updateTicketSQLTargetMatches"},
+		{"updateTicketWitnessMatches", "", "updateTicketWitnessMatches"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			sources := map[string]string{

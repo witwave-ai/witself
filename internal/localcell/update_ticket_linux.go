@@ -68,8 +68,12 @@ func (s updateStore) prepareUpdateMoveTicketAt(ctx context.Context, parent *os.F
 		prior, err := update.ReadMoveTicket(raw)
 		ticket.OldInventory, ticket.NewInventory, ticket.Target = prior.OldInventory, prior.NewInventory, prior.Target
 		ticket.OldControl, ticket.OldState = prior.OldControl, prior.OldState
+		ticket.Witness, ticket.Final = prior.Witness, prior.Final
 		if err != nil || prior != ticket {
 			return update.MoveTicket{}, errUpdateTicketUnreadable
+		}
+		if err := s.checkExistingUpdateMoveTicket(ctx, prep, ticket, raw); err != nil {
+			return update.MoveTicket{}, err
 		}
 	} else if !errors.Is(readErr, os.ErrNotExist) {
 		return update.MoveTicket{}, errUpdateTicketUnreadable
@@ -189,7 +193,24 @@ func (s updateStore) proveUpdateTicket(ctx context.Context, parent *os.File, pre
 		evidence.Reading.System != system || evidence.Reading.Schemas != plan.SchemaTo || evidence.Reading.Marker != updateSQLMarker(scope) {
 		return 0, errUpdateTicketUnreadable
 	}
+	raw, err := evidence.Bytes()
+	if err != nil {
+		return 0, errUpdateTicketUnreadable
+	}
+	ticket.Final.Attempt = evidence.Start.Attempt
+	ticket.Final.Digest = update.Digest(raw)
 	return evidence.Reading.Schemas.Core, nil
+}
+
+func (s updateStore) checkExistingUpdateMoveTicket(ctx context.Context, prep updatePreparation, ticket update.MoveTicket, raw []byte) error {
+	_, seen, err := s.readUpdateTicketProgress(ctx, prep)
+	if err != nil || seen.progress.head.revision < 17 || !updateTicketWitnessMatches(seen, ticket.Witness) {
+		return errUpdateTicketUnreadable
+	}
+	if seen.progress.head.revision == 18 && (seen.evidence[17].Landing == nil || seen.evidence[17].Landing.Ticket != update.Digest(raw)) {
+		return errUpdateTicketUnreadable
+	}
+	return nil
 }
 
 func (s updateStore) readUpdateTicketProgress(ctx context.Context, prep updatePreparation) (updatePlan, updateProgressObservation, error) {
@@ -214,6 +235,10 @@ func (s updateStore) readUpdateTicketProgress(ctx context.Context, prep updatePr
 func checkUpdateTicketProgress(subject updateTxnSubject, prep updatePreparation, seen updateProgressObservation) bool {
 	_, ok := updateTxnScan(subject, seen.progress)
 	return ok && seen.preparation != nil && reflect.DeepEqual(*seen.preparation, prep)
+}
+
+func updateTicketWitnessMatches(seen updateProgressObservation, digest string) bool {
+	return seen.evidence != nil && seen.evidence[9].Copy != nil && seen.evidence[9].Copy.Witness == digest
 }
 
 func updateTicketSQLTargetMatches(seen updateProgressObservation, digest string) bool {
@@ -245,9 +270,10 @@ func (s updateStore) proveUpdateTicketData(ctx context.Context, prep updatePrepa
 	}
 	copy(c.witness.initial.pg.controlDigest[:], controlDigest)
 	state, witness, err := c.readCopyWitness(raw, total)
-	if err != nil || state != updateTxnPresent || seen.evidence == nil || seen.evidence[9].Copy == nil || seen.evidence[9].Copy.Witness != witness {
+	if err != nil || state != updateTxnPresent || !updateTicketWitnessMatches(seen, witness) {
 		return "", errUpdateTicketUnreadable
 	}
+	ticket.Witness = witness
 	ticket.OldControl = oldControl
 	control, err := readUpdateLandOldControl(ctx, source, ticket.OldControl)
 	if err != nil {

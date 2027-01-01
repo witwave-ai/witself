@@ -1085,6 +1085,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						case "ValidAttemptIdentifier":
 							referenced = !binding && !evidence && (path != permit || owner != "validUpdatePermitAttempt") &&
 								(path != store || owner != "(updateStore).useUpdateSQL") &&
+								(path != land || owner != "(MoveTicket).Valid") &&
 								(path != progressEvidence || owner != "progressEvidenceV1")
 						case "ValidProcessNumber":
 							referenced = !evidence && (path != updateLiveProbeFile || owner != "(*liveJudgement).AcceptAnswer") &&

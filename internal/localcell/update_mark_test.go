@@ -74,8 +74,11 @@ func (f markFixture) moveTicket(change func(*update.MoveTicket)) {
 		OldMove: update.DataMove{From: "pg", To: "source/pg"}, NewMove: update.DataMove{From: "copy/pg", To: "pg"},
 		OldData: "old_data", NewData: "new_data", OldInventory: strings.Repeat("a", 64),
 		OldControl: strings.Repeat("c", 64), OldState: update.MoveSourceExact, NewInventory: strings.Repeat("b", 64),
-		Target: update.ManifestTuple{PostgreSQLVersion: "16.10", ServerVersion: "1.2.3", WorkerVersion: "1.2.3"},
+		Witness: strings.Repeat("d", 64),
+		Target:  update.ManifestTuple{PostgreSQLVersion: "16.10", ServerVersion: "1.2.3", WorkerVersion: "1.2.3"},
 	}
+	ticket.Final.Attempt = "attempt_abcdefghijklmnop"
+	ticket.Final.Digest = strings.Repeat("e", 64)
 	if change != nil {
 		change(&ticket)
 	}

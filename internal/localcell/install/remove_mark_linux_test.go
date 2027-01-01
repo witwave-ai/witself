@@ -226,8 +226,11 @@ func TestRemoveDuringUpdateMove(t *testing.T) {
 					OldMove: update.DataMove{From: "pg", To: "source/pg"}, NewMove: update.DataMove{From: "copy/pg", To: "pg"},
 					OldData: "old", NewData: "new", OldInventory: strings.Repeat("a", 64), NewInventory: strings.Repeat("b", 64),
 					OldControl: strings.Repeat("c", 64), OldState: update.MoveSourceExact,
-					Target: update.ManifestTuple{PostgreSQLVersion: "16.1", ServerVersion: "1.2.3", WorkerVersion: "1.2.3"},
+					Witness: strings.Repeat("d", 64),
+					Target:  update.ManifestTuple{PostgreSQLVersion: "16.1", ServerVersion: "1.2.3", WorkerVersion: "1.2.3"},
 				}
+				ticket.Final.Attempt = "attempt_abcdefghijklmnop"
+				ticket.Final.Digest = strings.Repeat("e", 64)
 				raw, err := ticket.Canonical()
 				removeMust(t, err)
 				const op = "journal/updates/update-1/"

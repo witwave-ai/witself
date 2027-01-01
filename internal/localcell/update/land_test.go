@@ -2,40 +2,93 @@ package update
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 )
 
 func moveTicketFixture() MoveTicket {
-	return MoveTicket{
+	ticket := MoveTicket{
 		Version: 1, InstallationID: "lc_1", OperationID: "update_1", Generation: 5, Root: "/local/cell",
 		OldMove: DataMove{From: "pg", To: "source/pg"}, NewMove: DataMove{From: "copy/pg", To: "pg"},
 		Lineage: "lineage_1", OldData: "data_a", NewData: "data_b", OldInventory: strings.Repeat("a", 64),
 		OldState: MoveSourceExact, OldControl: strings.Repeat("c", 64),
-		NewInventory: strings.Repeat("b", 64), Target: ManifestTuple{"postgres (PostgreSQL) 16.10", "witself-server 1.2.3", "witself-worker 1.2.3", 24},
+		NewInventory: strings.Repeat("b", 64), Witness: strings.Repeat("d", 64),
+		Target: ManifestTuple{"postgres (PostgreSQL) 16.10", "witself-server 1.2.3", "witself-worker 1.2.3", 24},
 	}
+	ticket.Final.Attempt = "attempt_abcdefghijklmnop"
+	ticket.Final.Digest = strings.Repeat("e", 64)
+	return ticket
 }
 
 func TestMoveTicketCanonical(t *testing.T) {
-	ticket := moveTicketFixture()
-	want := `{"Version":1,"Generation":5,"InstallationID":"lc_1","OperationID":"update_1","Root":"/local/cell","Lineage":"lineage_1",` +
+	const prefix = `{"Version":1,"Generation":5,"InstallationID":"lc_1","OperationID":"update_1","Root":"/local/cell","Lineage":"lineage_1",` +
 		`"OldMove":{"From":"pg","To":"source/pg"},"NewMove":{"From":"copy/pg","To":"pg"},` +
-		`"OldData":"data_a","NewData":"data_b","OldControl":"` + ticket.OldControl + `","OldState":"exact","OldInventory":"` + ticket.OldInventory +
-		`","NewInventory":"` + ticket.NewInventory + `","Target":{"postgresql_version":"postgres (PostgreSQL) 16.10",` +
+		`"OldData":"data_a","NewData":"data_b","OldControl":"`
+	suffix := `,"NewInventory":"` + strings.Repeat("b", 64) + `","Witness":"` + strings.Repeat("d", 64) +
+		`","Final":{"Attempt":"attempt_abcdefghijklmnop","Digest":"` + strings.Repeat("e", 64) +
+		`"},"Target":{"postgresql_version":"postgres (PostgreSQL) 16.10",` +
 		`"server_version":"witself-server 1.2.3","worker_version":"witself-worker 1.2.3","last_verified_schema_version":24}}`
-	raw, err := ticket.Canonical()
-	if err != nil || string(raw) != want {
-		t.Fatalf("canonical image differs: %v", err)
+	for _, row := range []struct {
+		state, inventory, image string
+	}{
+		{MoveSourceExact, strings.Repeat("a", 64), `,"OldState":"exact","OldInventory":"` + strings.Repeat("a", 64) + `"`},
+		{MoveSourceDiffers, "", `,"OldState":"differs"`},
+	} {
+		t.Run(row.state, func(t *testing.T) {
+			ticket := moveTicketFixture()
+			ticket.OldState, ticket.OldInventory = row.state, row.inventory
+			want := prefix + strings.Repeat("c", 64) + `"` + row.image + suffix
+			raw, err := ticket.Canonical()
+			if err != nil || string(raw) != want {
+				t.Fatalf("canonical image differs: %v", err)
+			}
+			got, err := ReadMoveTicket(raw)
+			raw[0] = '!'
+			if err != nil || got != ticket {
+				t.Fatalf("decoded ticket differs: %v", err)
+			}
+			again, err := got.Canonical()
+			if err != nil || string(again) != want {
+				t.Fatalf("canonical image changed after altering returned bytes: %v", err)
+			}
+		})
 	}
-	got, err := ReadMoveTicket(raw)
-	raw[0] = '!'
-	if err != nil || got != ticket {
-		t.Fatalf("decoded ticket differs: %v", err)
-	}
-	again, err := got.Canonical()
-	if err != nil || string(again) != want {
-		t.Fatalf("canonical image changed after altering returned bytes: %v", err)
+}
+
+func TestMoveTicketEvidenceFormat(t *testing.T) {
+	for _, row := range []struct {
+		name, invalid string
+		member        func(*MoveTicket) *string
+	}{
+		{"witness", strings.Repeat("D", 64), func(m *MoveTicket) *string { return &m.Witness }},
+		{"final_attempt", "attempt_abcdefghijklmn01", func(m *MoveTicket) *string { return &m.Final.Attempt }},
+		{"final_digest", strings.Repeat("g", 64), func(m *MoveTicket) *string { return &m.Final.Digest }},
+	} {
+		for _, form := range []struct{ name, value string }{{"empty", ""}, {"invalid", row.invalid}} {
+			t.Run(row.name+"/"+form.name, func(t *testing.T) {
+				ticket := moveTicketFixture()
+				member := row.member(&ticket)
+				if form.name == "invalid" && len(*member) != len(form.value) {
+					t.Fatal("invalid fixture has the wrong length")
+				}
+				*member = form.value
+				if ticket.Valid() {
+					t.Error("Valid accepted a malformed evidence member")
+				}
+				if raw, err := ticket.Canonical(); err != ErrMoveTicket || raw != nil {
+					t.Errorf("Canonical accepted a malformed evidence member: %v", err)
+				}
+				image, err := json.Marshal(ticket)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, err := ReadMoveTicket(image); err != ErrMoveTicket || got != (MoveTicket{}) {
+					t.Errorf("ReadMoveTicket accepted a malformed evidence member: %v", err)
+				}
+			})
+		}
 	}
 }
 
@@ -104,14 +157,6 @@ func TestReadMoveTicketOldState(t *testing.T) {
 			}
 		})
 	}
-	ticket.OldState, ticket.OldInventory = MoveSourceDiffers, ""
-	raw, err := ticket.Canonical()
-	if err != nil || bytes.Contains(raw, []byte(`"OldInventory"`)) {
-		t.Fatal("differs did not encode as a ticket without an old digest")
-	}
-	if got, err := ReadMoveTicket(raw); err != nil || got != ticket {
-		t.Fatal("reader refused the canonical differs ticket")
-	}
 }
 
 func TestReadMoveTicketRequiresCanonicalImage(t *testing.T) {
@@ -140,6 +185,47 @@ func TestReadMoveTicketRequiresCanonicalImage(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got, err := ReadMoveTicket(tt.image); err != ErrMoveTicket || got != (MoveTicket{}) {
 				t.Fatalf("noncanonical ticket decoded: %v", err)
+			}
+		})
+	}
+}
+
+func TestReadMoveTicketEvidenceImage(t *testing.T) {
+	ticket := moveTicketFixture()
+	raw, err := ticket.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempt := `"Attempt":"` + ticket.Final.Attempt + `"`
+	digest := `"Digest":"` + ticket.Final.Digest + `"`
+	for _, row := range []struct {
+		name, from, to string
+		decodes        bool
+	}{
+		{"missing_witness", `,"Witness":"` + ticket.Witness + `"`, "", false},
+		{"missing_final", `,"Final":{` + attempt + "," + digest + `}`, "", false},
+		{"missing_attempt", attempt + ",", "", false},
+		{"missing_digest", "," + digest, "", false},
+		{"repeated_attempt", attempt, attempt + "," + attempt, true},
+		{"repeated_digest", digest, digest + "," + digest, true},
+		{"unknown_final_member", attempt, attempt + `,"Other":""`, true},
+		{"wrong_case_attempt", `"Attempt":`, `"attempt":`, true},
+		{"wrong_case_digest", `"Digest":`, `"digest":`, true},
+		{"reordered_final_members", attempt + "," + digest, digest + "," + attempt, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if bytes.Count(raw, []byte(row.from)) != 1 {
+				t.Fatal("evidence member anchor does not match once")
+			}
+			image := bytes.Replace(raw, []byte(row.from), []byte(row.to), 1)
+			if row.decodes {
+				var decoded MoveTicket
+				if err := json.Unmarshal(image, &decoded); err != nil || decoded != ticket || !decoded.Valid() {
+					t.Fatalf("noncanonical image did not decode to the original valid ticket: %v", err)
+				}
+			}
+			if got, err := ReadMoveTicket(image); err != ErrMoveTicket || got != (MoveTicket{}) {
+				t.Errorf("ReadMoveTicket accepted a noncanonical evidence image: %v", err)
 			}
 		})
 	}

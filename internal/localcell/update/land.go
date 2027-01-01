@@ -33,7 +33,12 @@ type MoveTicket struct {
 	OldData, NewData, OldControl, OldState     string
 	OldInventory                               string `json:",omitempty"`
 	NewInventory                               string
-	Target                                     ManifestTuple
+	Witness                                    string
+	Final                                      struct {
+		Attempt string
+		Digest  string
+	}
+	Target ManifestTuple
 }
 
 // Valid checks the ticket's format and requires distinguishable databases.
@@ -44,7 +49,8 @@ func (t MoveTicket) Valid() bool {
 		t.OldData == t.NewData || !ValidDigest(t.OldControl) ||
 		t.OldState == MoveSourceExact && (!ValidDigest(t.OldInventory) || t.OldInventory == t.NewInventory) ||
 		t.OldState != MoveSourceExact && (t.OldState != MoveSourceDiffers || t.OldInventory != "") ||
-		!ValidDigest(t.NewInventory) || t.Target.LastVerifiedSchemaVersion < 0 {
+		!ValidDigest(t.NewInventory) || !ValidDigest(t.Witness) ||
+		!ValidAttemptIdentifier(t.Final.Attempt) || !ValidDigest(t.Final.Digest) || t.Target.LastVerifiedSchemaVersion < 0 {
 		return false
 	}
 	for _, id := range [...]string{t.InstallationID, t.OperationID, t.Lineage, t.OldData, t.NewData} {

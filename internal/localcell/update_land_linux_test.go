@@ -302,11 +302,14 @@ func (f *updateLandFixture) setUpDisk(t *testing.T, root, operation string) {
 		OldControl:   oldControl,
 		OldInventory: updateLandFixtureDigest([]byte(updateLandOldPayload)),
 		NewInventory: updateLandFixtureDigest([]byte(updateLandNewPayload)),
+		Witness:      updateLandFixtureDigest([]byte("landing witness")),
 		Target: update.ManifestTuple{
 			PostgreSQLVersion: "postgres test", ServerVersion: "server test", WorkerVersion: "worker test",
 			LastVerifiedSchemaVersion: 1,
 		},
 	}
+	f.ticket.Final.Attempt = "attempt_abcdefghijklmnop"
+	f.ticket.Final.Digest = updateLandFixtureDigest([]byte("landing final record"))
 }
 
 func (f *updateLandFixture) land(ctx context.Context, t *testing.T, inventory updateLandInventory, hooks updateLandHooks) error {
