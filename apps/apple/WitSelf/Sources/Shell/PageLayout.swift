@@ -1,17 +1,12 @@
 import SwiftUI
 
-/// The measures of the Usage screen for the room the tab bar leaves it.
+/// The measures of a screen of cards, such as Usage and Account, for the
+/// room the tab bar leaves it.
 ///
 /// As on the Now screen, a room wider than it is tall and at least 590
-/// points wide gets two columns: the activity card on the left, the plan and
-/// the tools on the right. Any other gets the concept's one column, which
-/// scrolls where the screen is short.
-struct UsageLayout: Equatable {
-    /// The height of the one column at unit 1.
-    private static let columnHeight: CGFloat = 728
-    /// The height of the two columns under their header at unit 1.
-    private static let wideHeight: CGFloat = 392
-
+/// points wide gets two columns under one header. Any other gets the
+/// concept's one column, which scrolls where the screen is short.
+struct PageLayout: Equatable {
     /// Two columns rather than one.
     let isWide: Bool
     /// Scale of the cards: their type, paddings and radii.
@@ -34,7 +29,10 @@ struct UsageLayout: Equatable {
     ///   - size: the window inside its safe area, which keeps the tab
     ///     bar's room clear.
     ///   - safeAreaTop: the height of the safe area above it.
-    init(size: CGSize, safeAreaTop: CGFloat) {
+    ///   - columnHeight: the height of the screen's one column at unit 1.
+    ///   - wideHeight: the height of its two columns under their header at
+    ///     unit 1.
+    init(size: CGSize, safeAreaTop: CGFloat, columnHeight: CGFloat, wideHeight: CGFloat) {
         let width = size.width
         let height = size.height
         isWide = ScreenMetrics.isWide(size)
@@ -48,14 +46,14 @@ struct UsageLayout: Equatable {
             topPadding = startsAtTop ? 12 : 16
             bottomPadding = startsAtTop ? 8 : 16
             // As large as a column's width and the window's height allow.
-            let heightUnit = (height - topPadding - bottomPadding) / Self.wideHeight
+            let heightUnit = (height - topPadding - bottomPadding) / wideHeight
             unit = min(max(min(columnWidth / 350, heightUnit), 0.85), 1.5)
             showsGrid = true
         } else {
             if width >= ScreenMetrics.phoneWidth {
                 topPadding = 16
                 bottomPadding = 16
-                unit = ScreenMetrics.roomyUnit(size: size, padding: 16, columnHeight: Self.columnHeight)
+                unit = ScreenMetrics.roomyUnit(size: size, padding: 16, columnHeight: columnHeight)
                 startsAtTop = false
                 showsGrid = true
             } else {

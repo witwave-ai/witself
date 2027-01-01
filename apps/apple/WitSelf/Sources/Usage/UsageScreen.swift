@@ -23,7 +23,12 @@ struct UsageScreen: View {
 
     var body: some View {
         GeometryReader { window in
-            let layout = UsageLayout(size: window.size, safeAreaTop: window.safeAreaInsets.top)
+            let layout = PageLayout(
+                size: window.size,
+                safeAreaTop: window.safeAreaInsets.top,
+                columnHeight: 699,
+                wideHeight: 392
+            )
             ZStack(alignment: .top) {
                 StageBackground(showsGrid: layout.showsGrid)
                 // An overlay, so that the glow, which is wider than a phone,
@@ -62,12 +67,12 @@ struct UsageScreen: View {
 
     // MARK: Arrangements
 
-    /// One column, as drawn in the concept, with the version under it.
-    private func column(_ layout: UsageLayout) -> some View {
+    /// One column, as drawn in the concept.
+    private func column(_ layout: PageLayout) -> some View {
         let unit = layout.unit
         return VStack(spacing: 0) {
             HStack(spacing: 8 * unit) {
-                UsageTitle(unit: unit)
+                ScreenTitle(title: "Usage", identifier: "usage.title", unit: unit)
                 Spacer(minLength: 0)
                 agentMenu(unit)
             }
@@ -83,8 +88,6 @@ struct UsageScreen: View {
                 .padding(.top, 5 * unit)
             toolCard(unit)
                 .padding(.top, 10 * unit)
-            versionLabel(unit)
-                .padding(.top, 16 * unit)
         }
         .frame(width: layout.contentWidth)
         .padding(.top, layout.topPadding)
@@ -93,11 +96,11 @@ struct UsageScreen: View {
 
     /// Two columns under one header: the activity on the left, the plan and
     /// the tools on the right.
-    private func columns(_ layout: UsageLayout) -> some View {
+    private func columns(_ layout: PageLayout) -> some View {
         let unit = layout.unit
         return VStack(spacing: 0) {
             HStack(spacing: 14 * unit) {
-                UsageTitle(unit: unit)
+                ScreenTitle(title: "Usage", identifier: "usage.title", unit: unit)
                 Spacer(minLength: 0)
                 periodControl(unit)
                     .frame(width: min(320 * unit, layout.contentWidth * 0.42))
@@ -119,8 +122,6 @@ struct UsageScreen: View {
                         .padding(.top, 5 * unit)
                     toolCard(unit)
                         .padding(.top, 10 * unit)
-                    versionLabel(unit)
-                        .padding(.top, 14 * unit)
                 }
                 .frame(width: layout.columnWidth)
             }
@@ -175,7 +176,7 @@ struct UsageScreen: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func activityCard(_ layout: UsageLayout) -> some View {
+    private func activityCard(_ layout: PageLayout) -> some View {
         let agent = model.selected
         return ActivityCard(
             usage: model.usage(for: agent, in: period),
@@ -192,11 +193,6 @@ struct UsageScreen: View {
 
     private func toolCard(_ unit: CGFloat) -> some View {
         ToolShareCard(shares: model.selected.toolShares(in: period), unit: unit)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func versionLabel(_ unit: CGFloat) -> some View {
-        VersionLabel(unit: unit)
             .fixedSize(horizontal: false, vertical: true)
     }
 }
