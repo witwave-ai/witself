@@ -102,6 +102,8 @@ func newUpdateLandingStepFixture(t *testing.T, options updateLandingStepOptions)
 		Attempt: "attempt_aaaaaaaaaaaaaaaa", Birth: updateExitOldBoot + ":12", PID: 51, Started: 1700000001000000,
 	}, 52, 160010)
 	f.depart(t)
+	// A ticket needs settled custody: the copied credentials are gone.
+	updateHoldCheck(t, os.RemoveAll(filepath.Join(f.copyDir, "run")))
 	if options.saveHead16 {
 		f.progress(t, 16)
 		f.head16, err = os.ReadFile(f.store.cell.path(repairLog))
