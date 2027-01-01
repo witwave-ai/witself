@@ -1,10 +1,6 @@
 /// One of the built-in sample agents. Every name, tool and sentence here is
 /// invented: no account is connected in this build.
 struct SampleAgent: Identifiable, Hashable, Sendable {
-    enum Portrait: Sendable {
-        case owl, moon, fish, bird
-    }
-
     /// A short note the agent wrote when it reached a milestone, a decision
     /// or a lesson.
     struct Note: Hashable, Sendable {
@@ -39,7 +35,8 @@ struct SampleAgent: Identifiable, Hashable, Sendable {
 
     let id: String
     let name: String
-    let portrait: Portrait
+    /// The versions of its avatar, the oldest first. The last is today's.
+    let avatar: [AvatarVersion]
     /// The AI tool the agent runs in.
     let tool: String
     /// Whether the agent is working right now.
@@ -90,7 +87,7 @@ extension SampleAgent {
     static let atlas = SampleAgent(
         id: "atlas",
         name: "Atlas",
-        portrait: .owl,
+        avatar: SampleAvatars.atlas,
         tool: "Claude Code",
         isLive: true,
         turns: 14,
@@ -118,7 +115,7 @@ extension SampleAgent {
     static let juno = SampleAgent(
         id: "juno",
         name: "Juno",
-        portrait: .moon,
+        avatar: SampleAvatars.juno,
         tool: "Codex",
         isLive: true,
         turns: 6,
@@ -146,7 +143,7 @@ extension SampleAgent {
     static let pike = SampleAgent(
         id: "pike",
         name: "Pike",
-        portrait: .fish,
+        avatar: SampleAvatars.pike,
         tool: "Grok Build",
         isLive: false,
         turns: 31,
@@ -177,7 +174,7 @@ extension SampleAgent {
     static let wren = SampleAgent(
         id: "wren",
         name: "Wren",
-        portrait: .bird,
+        avatar: SampleAvatars.wren,
         tool: "Claude Code",
         isLive: false,
         turns: 9,

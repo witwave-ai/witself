@@ -27,7 +27,7 @@ struct AgentSwitcher: View {
 
     private func badge(_ agent: SampleAgent, isSelected: Bool) -> some View {
         VStack(spacing: 6 * unit) {
-            AgentPortrait(portrait: agent.portrait)
+            AgentPortrait(agent: agent)
                 .frame(width: 40 * unit, height: 40 * unit)
                 .background {
                     // The selected agent: a mint ring a hair off the picture, and a glow.

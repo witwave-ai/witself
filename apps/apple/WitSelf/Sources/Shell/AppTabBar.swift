@@ -3,6 +3,7 @@ import SwiftUI
 /// The floating bar that switches between the screens: a pill along the
 /// bottom, or a rail on the leading side (see `ShellLayout`).
 struct AppTabBar: View {
+    let tabs: [AppTab]
     @Binding var selection: AppTab
     let layout: ShellLayout
     /// Whether the change of screen is animated.
@@ -14,7 +15,7 @@ struct AppTabBar: View {
             ? AnyLayout(HStackLayout(spacing: 4 * scale))
             : AnyLayout(VStackLayout(spacing: 4 * scale))
         stack {
-            ForEach(AppTab.allCases) { tab in
+            ForEach(Array(tabs.enumerated()), id: \.element) { place, tab in
                 Button {
                     withAnimation(animates ? .easeInOut(duration: 0.2) : nil) {
                         selection = tab
@@ -23,7 +24,7 @@ struct AppTabBar: View {
                     item(tab, scale: scale)
                 }
                 .buttonStyle(.plain)
-                .keyboardShortcut(KeyEquivalent(Character("\(tab.rawValue + 1)")), modifiers: .command)
+                .keyboardShortcut(KeyEquivalent(Character("\(place + 1)")), modifiers: .command)
                 .accessibilityLabel(tab.title)
                 .accessibilityAddTraits(tab == selection ? .isSelected : [])
                 .accessibilityIdentifier("tab.\(tab.key)")
@@ -56,7 +57,7 @@ struct AppTabBar: View {
                 .lineLimit(1)
         }
         .foregroundStyle(isSelected ? Theme.mint : Theme.tabIdle)
-        .frame(width: (layout.placement == .bottom ? 76 : 50) * scale, height: 50 * scale)
+        .frame(width: layout.itemWidth(among: tabs.count), height: 50 * scale)
         .background(
             Theme.mint.opacity(isSelected ? 0.12 : 0),
             // On the rail an item is a square: with a smaller radius its

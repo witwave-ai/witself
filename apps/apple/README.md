@@ -1,6 +1,6 @@
 # WitSelf for iPhone and iPad
 
-One SwiftUI target supports iOS and iPadOS 18 or later. The app has three
+One SwiftUI target supports iOS and iPadOS 18 or later. The app has four
 screens under a floating tab bar:
 
 - **Now**: one agent at a time, its last 24 hours as a dial of seven rings
@@ -10,6 +10,14 @@ screens under a floating tab bar:
   how much of it is used, a row of bars for each of the seven kinds, the AI
   tools the entries came from. Each kind is on its own scale, and the kinds
   are never added together.
+- **Avatar**: the same agent's portrait as it is today and as it was. The
+  ring around it is the avatar's life so far, one arc for each version, as
+  long as the agent wore it. A finger on the ring goes back to that day, and
+  the play button runs the life as a film in which only what changed draws
+  itself. Below are the agent's own words about the version, what changed,
+  the tool that drew it, and every version side by side. It is read-only.
+  `AppTab.hasAvatar` is the one switch that takes this screen out of the
+  app; the UI tests that look for it go out with it.
 - **Account**: where the data on screen lives, which in this build is the
   device itself, and the four agents with their tool and state; a tap on one
   opens it on the Now screen. Below them are the app's version and build
@@ -23,35 +31,37 @@ Local Cell dependencies. The look is dark only.
 ## Run locally
 
 1. Open `WitSelf.xcodeproj` in Xcode and choose the shared **WitSelf** scheme.
-2. Select an iPhone or iPad simulator with an installed iOS runtime and press
-   **⌘R**. Check every screen in portrait and landscape. The tab bar is a
-   pill along the bottom, or a rail on the leading side of a window that is
-   wider than it is tall and under 560 points high, such as a phone held
-   sideways. A screen has two columns when the room the tab bar leaves it is
-   wider than it is tall and at least 590 points wide, otherwise one column,
-   which on an iPad held upright is scaled up to fill the height. The
-   smallest phone held sideways has 597. A screen fits itself to the height
-   it is given: on the Now screen the dial takes the room the other parts
-   leave, and on the Usage screen the rows of the activity card give a
-   little; the Account screen has room to spare. It scrolls only where its
-   parts do not fit at their smallest: on a short screen or at a large text
-   size. Check a larger text size too, for example with `xcrun simctl ui
-   booted content_size extra-large`.
+2. Select an iPhone or iPad simulator with an installed iOS runtime and
+   press **⌘R**. Check every screen in portrait and landscape. The tab bar
+   is a pill along the bottom, or a rail on the leading side of a window
+   that is wider than it is tall and under 560 points high, such as a phone
+   held sideways. A screen has two columns when the room the tab bar leaves
+   it is wider than it is tall and at least 590 points wide, otherwise one
+   column, which on an iPad held upright is scaled up to fill the height.
+   The smallest phone held sideways has 597. A screen fits itself to the
+   height it is given: on the Now screen the dial takes the room the other
+   parts leave, as the portrait does on the Avatar screen, and on the Usage
+   screen the rows of the activity card give a little; the Account screen
+   has room to spare. It scrolls only where its parts do not fit at their
+   smallest: on a short screen or at a large text size. Check a larger text
+   size too, for example with `xcrun simctl ui booted content_size
+   extra-large`.
 3. Press **⌘U** on each simulator. The shared scheme runs `WitSelfUITests`.
    `testLaunchAndLayout()` checks foreground launch and, in portrait and
-   landscape, that the Now title, the three tabs, the titles of the other two
-   screens and the version are visible and inside the window. The release
-   checks require that test by name; keep the class and the method name. The
-   other tests check that every screen fits an upright screen whole and does
-   not scroll there, choose another agent on each screen, read the Account
-   screen's rows and find its links without following them, check that
-   VoiceOver gets the dial as one element with its seven counts, wait for a
-   sample entry to arrive, compare the Usage totals of each period with fixed
-   numbers, on a Wednesday and, for a quiet Sunday as yesterday, on a Monday,
-   open the app on the Usage tab by launch arguments, and start it with hours
-   beyond the clock's 24, with numbers no clock has and with dates the
-   calendar lacks. Every test starts the app at the standard text size,
-   whatever the simulator is set to.
+   landscape, that the Now title, the four tabs, the titles of the other
+   three screens and the version are visible and inside the window. The
+   release checks require that test by name; keep the class and the method
+   name. The other tests check that every screen fits an upright screen
+   whole and does not scroll there, choose another agent on each screen,
+   take the avatar back in time and play its film, start the app without the
+   Avatar screen, read the Account screen's rows and find its links without
+   following them, check that VoiceOver gets the dial as one element with
+   its seven counts, wait for a sample entry to arrive, compare the Usage
+   totals of each period with fixed numbers, on a Wednesday and, for a quiet
+   Sunday as yesterday, on a Monday, open the app on the Usage tab by launch
+   arguments, and start it with hours beyond the clock's 24, with numbers no
+   clock has and with dates the calendar lacks. Every test starts the app at
+   the standard text size, whatever the simulator is set to.
 4. For a physical device, choose the development team under **Signing &
    Capabilities**. Keep the registered bundle ID `ai.witwave.witself`.
    The project leaves the team unset.
@@ -127,6 +137,11 @@ than a minute away, it shows a fresh sample day, as a new launch at that
 moment would; after a shorter absence it only brings the clock up to date.
 Reduce Motion stops the pulse and the flashes; the counts still change.
 
+The sample avatars are drawn in the style Witself gives its agents, on its
+canvas of 512 by 512 and in its palette and layers: `SampleAvatars.swift`
+holds the shapes of every version. An agent's avatar of today is its picture
+on every screen. The versions' days are counted back from the current one.
+
 The Usage screen's 24 hours are the dial's. Its longer periods count local
 days: today is the dial's hours since midnight and yesterday holds the rest
 of them, so the two screens never disagree. The days before that, and the
@@ -143,20 +158,26 @@ These launch arguments hold the screens steady for tests and screenshots:
 - `-WSDemoDate 2026-12-30` pins the day.
 - `-WSDemoStill 1` stops the sample entries, the counting seconds and the
   pulse.
-- `-WSDemoTab usage` opens on that tab: `now`, `usage` or
+- `-WSDemoTab usage` opens on that tab: `now`, `usage`, `avatar` or
   `account`.
+- `-WSDemoAgent juno` opens on that agent: `atlas`, `juno`, `pike` or
+  `wren`.
 - `-WSDemoPeriod 31` opens the Usage screen on that period: `24`, `7` or
   `31`.
+- `-WSDemoFilm 0.4` holds the Avatar screen's film at that share of its
+  length, from 0 to 1.
+- `-WSDemoAvatar 0` leaves the Avatar screen out.
 
 ## Source layout
 
 New Swift files go under `WitSelf/Sources/`. The project registers that folder
 once as a file-system-synchronized group, so a file added there joins the app
 target without a project edit: `Theme` (colours, type, the card surface),
-`Model` (the seven kinds, the periods, a calendar day, the app's version),
-`Sample` (agents, their days and usage, the plan, launch arguments), `Shell`
-(the tab bar and the measures the screens share), `Components` (pieces any
-screen can use) and one folder per screen: `Now`, `Usage` and `Account`.
+`Model` (the seven kinds, the periods, a calendar day, an avatar and its
+film, the app's version), `Sample` (agents, their days, usage and avatars,
+the plan, launch arguments), `Shell` (the tab bar and the measures the
+screens share), `Components` (pieces any screen can use) and one folder per
+screen: `Now`, `Usage`, `Avatar` and `Account`.
 
 ## Releases
 

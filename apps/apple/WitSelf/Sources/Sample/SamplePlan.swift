@@ -19,16 +19,10 @@ struct SamplePlan: Equatable, Sendable {
         renewalDay: 14
     )
 
-    private static let months = [
-        "January", "February", "March", "April", "May", "June",
-        "July", "August", "September", "October", "November", "December",
-    ]
-
     /// The month and day of the next renewal after `today`, as in
     /// "January 14". The month is cut to three letters with `short`.
     func renewal(after today: CalendarDay, short: Bool) -> String {
         let month = today.day < renewalDay ? today.month : today.month % 12 + 1
-        let name = Self.months[month - 1]
-        return "\(short ? String(name.prefix(3)) : name) \(renewalDay)"
+        return "\(CalendarDay.name(ofMonth: month, short: short)) \(renewalDay)"
     }
 }

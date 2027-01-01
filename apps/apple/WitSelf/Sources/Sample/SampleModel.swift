@@ -65,7 +65,7 @@ final class SampleModel {
         self.agents = agents
         self.plan = plan
         self.options = options
-        self.selectedID = agents[0].id
+        self.selectedID = agents.first { $0.id == options.agentID }?.id ?? agents[0].id
         self.hour = options.pinnedHour ?? Self.localHour(at: now)
         self.today = options.pinnedDay ?? CalendarDay(now)
         self.lastLook = now
@@ -74,6 +74,11 @@ final class SampleModel {
 
     var selected: SampleAgent {
         agents.first { $0.id == selectedID } ?? agents[0]
+    }
+
+    /// The screens the app has, in the order of their tabs.
+    var tabs: [AppTab] {
+        AppTab.allCases.filter { $0 != .avatar || options.hasAvatar }
     }
 
     var liveCount: Int {
