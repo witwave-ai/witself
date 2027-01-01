@@ -316,6 +316,16 @@ var packageReferencesRows = []struct {
 		[]string{"ref:process_linux.go:disposalRecordProbe:(updateStore).writeUpdateDisposalRecord"}},
 	{"update_disposal_effect_alias", [][4]string{{"process_linux.go", "append", "", "\nvar disposalEffectProbe = (*updateDisposalSession).settleUpdateDisposal\n"}},
 		[]string{"ref:process_linux.go:disposalEffectProbe:(*updateDisposalSession).settleUpdateDisposal"}},
+	{"update_disposal_departure_alias", [][4]string{{"process_linux.go", "append", "", "\nvar disposalDepartureProbe = (*updateDisposalSession).checkDisposalDeparture\n"}},
+		[]string{"ref:process_linux.go:disposalDepartureProbe:(*updateDisposalSession).checkDisposalDeparture"}},
+	{"update_disposal_remainder_alias", [][4]string{{"process_linux.go", "append", "", "\nvar disposalRemainderProbe = (*updateDisposalSession).settleUpdateRemainder\n"}},
+		[]string{"ref:process_linux.go:disposalRemainderProbe:(*updateDisposalSession).settleUpdateRemainder"}},
+	{"update_disposal_remainder_profile_alias", [][4]string{{"process_linux.go", "append", "", "\nvar remainderProfileProbe = updateRemainderProfileMember\n"}},
+		[]string{"ref:process_linux.go:remainderProfileProbe:updateRemainderProfileMember"}},
+	{"update_disposal_remainder_socket_alias", [][4]string{{"process_linux.go", "append", "", "\nvar remainderSocketProbe = readUpdateRemainderSocket\n"}},
+		[]string{"ref:process_linux.go:remainderSocketProbe:readUpdateRemainderSocket"}},
+	{"update_disposal_remainder_socket_entry_alias", [][4]string{{"process_linux.go", "append", "", "\nvar remainderSocketEntryProbe = readUpdateRemainderSocketEntry\n"}},
+		[]string{"ref:process_linux.go:remainderSocketEntryProbe:readUpdateRemainderSocketEntry"}},
 	{"update_stage_ticket_place_alias", [][4]string{{"update_selector.go", "append", "", "\nvar stageTicketPlaceProbe = update.StageTicket.SweepPlace\n"}},
 		[]string{"ref:update_selector.go:stageTicketPlaceProbe:(github.com/witwave-ai/witself/internal/localcell/update.StageTicket).SweepPlace"}},
 	{"file_removed", [][4]string{{"doc.go", "-", "", ""}}, []string{"file:doc.go"}},
@@ -615,7 +625,13 @@ func updateNextReferences(path string, file *ast.File, names map[string]bool) ma
 	return refs
 }
 
+const updateRemainderPath = "internal/localcell/update_remainder_linux.go"
+const updateRemainderOwner = "(*updateDisposalSession).settleUpdateRemainder"
+
 func updateNextDisposalReference(path, owner, name string) bool {
+	if path == updateRemainderPath {
+		return owner == updateRemainderOwner && (name == "NextExact" || name == "NextDisposalRemainder")
+	}
 	if path != "internal/localcell/update_dispose_linux.go" {
 		return false
 	}
@@ -796,6 +812,11 @@ func TestUpdateDisposalNextReferenceFixtures(t *testing.T) {
 		{file, read, "NextRemoveCandidate", false},
 		{file, "(*Cell).Start", "NextDisposalComplete", false},
 		{"internal/localcell/trust/update_session_linux.go", read, "NextDisposalComplete", false},
+		{updateRemainderPath, updateRemainderOwner, "NextExact", true},
+		{updateRemainderPath, updateRemainderOwner, "NextDisposalRemainder", true},
+		{updateRemainderPath, updateRemainderOwner, "NextDisposalComplete", false},
+		{updateRemainderPath, settle, "NextDisposalRemainder", false},
+		{file, updateRemainderOwner, "NextDisposalRemainder", false},
 	} {
 		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
 			if got := updateNextDisposalReference(row.path, row.owner, row.name); got != row.allowed {

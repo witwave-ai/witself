@@ -117,11 +117,19 @@ func (d *updateDisposalSession) readUpdateDisposal() (update.NextProof, update.N
 	}
 }
 
+func (d *updateDisposalSession) checkDisposalDeparture(gone *updateAllGone) error {
+	p := d.prep
+	if !d.disposalHeld() || gone == nil || gone.hold != d.store.hold || gone.reason != updateExitAbort ||
+		gone.scope != (updatePermitScope{d.store.scope.InstallationID, p.OperationID, p.Fence.Generation, p.Data}) {
+		return errUpdateDisposalBoundary
+	}
+	return nil
+}
+
 func (d *updateDisposalSession) publishUpdateDisposal(gone *updateAllGone) error {
 	p, s := d.prep, d.store
-	if !d.disposalHeld() || gone == nil || gone.hold != s.hold || gone.reason != updateExitAbort ||
-		gone.scope != (updatePermitScope{s.scope.InstallationID, p.OperationID, p.Fence.Generation, p.Data}) {
-		return errUpdateDisposalBoundary
+	if err := d.checkDisposalDeparture(gone); err != nil {
+		return err
 	}
 	abort, _, _, err := s.readUpdateDisposalRecords(d.ctx, d.parent, p)
 	if err != nil || abort.Operation == "" {

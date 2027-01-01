@@ -41,6 +41,8 @@ const leaseWaitForwardPGEntry = leaseWaitForwardPGFile + ":(updateStore).withUpd
 const leaseWaitForwardPGRecovery = leaseWaitForwardPGFile + ":(updateStore).recoverUpdateForwardPG"
 const leaseWaitForwardPGReader = "session := updateCopySession{ctx: ctx, store: s, key: key, prep: prep, parent: parent}"
 const leaseWaitForwardPGScope = leaseWaitForwardPGFile + ":readUpdateForwardPassword:reader"
+const leaseWaitRemainderFile = "update_remainder_linux.go"
+const leaseWaitRemainderSite = leaseWaitRemainderFile + ":(*updateDisposalSession).settleUpdateRemainder"
 
 func TestLeaseWaitUpdateCapacity(t *testing.T) {
 	source := strings.ReplaceAll(admissionReadSources(t)["update_capacity.go"], "\r\n", "\n")
@@ -627,6 +629,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_cold_linux.go:(updateColdSource).observeUpdateCold":              "observeUpdateColdWithPrior",
 	"update_cold_linux.go:(updateColdSource).observeUpdateColdWithPrior":     "checkUpdateColdHolds observeUpdateColdData updateColdFenceMatches",
 	"update_cold_linux.go:(updateColdSource).observeUpdateDisposalSource":    "observeUpdateColdWithPrior",
+	leaseWaitRemainderSite: "reapUpdatePGStopEntries",
 
 	"update_port_linux.go:(*Cell).WithCommandUpdate":                             "admitUpdateCold withUpdateStore",
 	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":                       "withUpdateStore",
@@ -2196,7 +2199,8 @@ func leaseWaitTyped(index int, sources map[string]string, row *sourceParses) (ca
 						"update_dispose_linux.go:(*updateDisposalSession).publishUpdateDisposal/readUpdatePreparationSet",
 						"update_dispose_linux.go:(*updateDisposalSession).publishUpdateDisposal/writeUpdateDisposalRecord",
 						"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal/readUpdateDisposalRecords",
-						"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal/writeUpdateDisposalRecord":
+						"update_dispose_linux.go:(*updateDisposalSession).settleUpdateDisposal/writeUpdateDisposalRecord",
+						leaseWaitRemainderSite + "/reapUpdatePGStopEntries":
 						own = leaseWaitDisposalContext(info, holder, call)
 					case "update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource/observeUpdateStoppedProcesses",
 						"update_recovery_source_linux.go:(*updateDisposalSession).observeUpdateRecoverySource/readMaintenanceFence",
@@ -3857,6 +3861,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_disposal_context_detached", "update_dispose_linux.go", "updateDisposalSession{ctx: ctx,", "updateDisposalSession{ctx: context.Background(),", "lease_wait_carry"},
 		{"update_disposal_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).proveDisposalSource"},
 		{"update_disposal_ticket_source_detached", "update_dispose_linux.go", "observeUpdateDisposalSource(d.ctx, &d.prep.Fence, updateColdPG{control: source.control})", "observeUpdateDisposalSource(context.Background(), &d.prep.Fence, updateColdPG{control: source.control})", "lease_wait_live:update_dispose_linux.go:(*updateDisposalSession).recheckDisposalSource"},
+		{"update_remainder_socket_detached", leaseWaitRemainderFile, "reapUpdatePGStopEntries(d.ctx,", "reapUpdatePGStopEntries(nil,", "lease_wait_live:" + leaseWaitRemainderSite},
 		{"update_recovery_command_detached", recoveryFile, "s.withCommandRead(ctx,", "s.withCommandRead(context.Background(),", recoveryEntry},
 		{"update_recovery_operation_detached", recoveryFile, "withUpdateOperation(ctx, op.intent.key", "withUpdateOperation(context.Background(), op.intent.key", recoveryEntry},
 		{"update_recovery_session_detached", recoveryFile, "updateDisposalSession{ctx: ctx,", "updateDisposalSession{ctx: context.Background(),", recoveryScope + "readUpdateRecoverySource:held"},
@@ -4111,7 +4116,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
 					strings.HasPrefix(row.name, "update_temporary_") || strings.HasPrefix(row.name, "update_recovery_") ||
 					strings.HasPrefix(row.name, "update_attempt_") || strings.HasPrefix(row.name, "update_ticket_") ||
-					strings.HasPrefix(row.name, "update_forward_pg_") ||
+					strings.HasPrefix(row.name, "update_forward_pg_") || row.name == "update_remainder_socket_detached" ||
 					strings.HasPrefix(row.name, "update_migration_") || row.name == "update_process_observe_detached" ||
 					strings.HasPrefix(row.name, "update_land_step_") || strings.HasPrefix(row.name, "update_target_") ||
 					row.name == "update_sql_history_read_detached" || strings.HasPrefix(row.name, "budget_") && row.name != "budget_private_tree_detached" {

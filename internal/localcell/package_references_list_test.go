@@ -164,7 +164,8 @@ updateDisposalRecordBytes updateMaintenanceBytes updateTerminalLine github.com/w
 (updateStore).recordUpdateAbort (updateStore).readUpdateDisposalProgress (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord (updateStore).syncUpdateDisposalRecord (updateStore).saveUpdatePrivateRecord readUpdateDisposalRecord
 (updateStore).decideUpdateAbort (updateStore).settleUpdateAbortFacts updateAbortFor updateEvidenceObserver
 (updateStore).withUpdateDisposal (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalAbsent (*updateDisposalSession).syncDisposalRecord
-(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).settleUpdateDisposal
+(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).settleUpdateRemainder
+readUpdateRemainderSocket readUpdateRemainderSocketEntry updateRemainderProfileMember
 (*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalSourceInPlace walkUpdateDisposal statUpdateDisposal
 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource
 (*updateDisposalSession).observeUpdateRecoverySource (*updateDisposalSession).observeUpdateRecoveryBeforeCommit
@@ -1033,18 +1034,19 @@ update_forward_pg_linux.go
 	(updateStore).readUpdateForwardPassword (*updateCopySession).readCopyMember (*updateCopySession).readUpdateTicketInventory
 update_dispose_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os reflect
+	(*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).disposalHeld
 	(*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld statUpdateDisposal
 	(*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalHeld x2
 	(*updateDisposalSession).disposalHeld updateProcessHolds
 	(*updateDisposalSession).proveDisposalSource (*updateCopySession).compareCopyTree (*updateCopySession).readCopyInventory (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalSourceInPlace (updateColdSource).observeUpdateDisposalSource statUpdateDisposal
-	(*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).disposalHeld x4 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).readUpdatePreparationSet (updateStore).writeUpdateDisposalRecord statUpdateDisposal x4 walkUpdateDisposal x2
+	(*updateDisposalSession).publishUpdateDisposal (*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).readUpdatePreparationSet (updateStore).writeUpdateDisposalRecord statUpdateDisposal x4 walkUpdateDisposal x2
 	(*updateDisposalSession).readUpdateDisposal (*updateDisposalSession).disposalAbsent (*updateDisposalSession).disposalHeld (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).syncUpdateDisposalRecord statUpdateDisposal x2 updateDisposalRecordBytes
 	(*updateDisposalSession).recheckDisposalSource (updateColdSource).observeUpdateDisposalSource
-	(*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).disposalAbsent x2 (*updateDisposalSession).disposalEffect x6 (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).disposalSourceInPlace x2 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord golang.org/x/sys/unix.Unlinkat x2 statUpdateDisposal x2 updateDisposalRecordBytes walkUpdateDisposal x2
+	(*updateDisposalSession).settleUpdateDisposal (*updateDisposalSession).disposalAbsent x2 (*updateDisposalSession).disposalEffect x6 (*updateDisposalSession).disposalHeld x3 (*updateDisposalSession).disposalSourceInPlace x2 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).recheckDisposalSource (*updateDisposalSession).syncDisposalRecord (updateStore).readUpdateDisposalRecords (updateStore).writeUpdateDisposalRecord golang.org/x/sys/unix.Unlinkat x2 statUpdateDisposal x2 updateDisposalRecordBytes updateRemainderProfileMember walkUpdateDisposal x2
 	(*updateDisposalSession).syncDisposalRecord (*updateDisposalSession).disposalHeld (updateStore).syncUpdateDisposalRecord
 	(updateStore).withUpdateDisposal (updateStore).withUpdateOperation
 	statUpdateDisposal golang.org/x/sys/unix.Openat2
-	walkUpdateDisposal (*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalSourceInPlace golang.org/x/sys/unix.Unlinkat openUpdateCapacityEntry statUpdateDisposal
+	walkUpdateDisposal (*updateDisposalSession).disposalEffect (*updateDisposalSession).disposalSourceInPlace golang.org/x/sys/unix.Unlinkat openUpdateCapacityEntry statUpdateDisposal updateRemainderProfileMember
 	walkUpdateDisposalChildren (*updateDisposalSession).disposalEffect statUpdateDisposal x2 walkUpdateDisposal
 update_exit_linux.go
 	import cmp context errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix path/filepath slices strconv strings time
@@ -1302,6 +1304,12 @@ update_record.go
 	validUpdateSetIdentity github.com/witwave-ai/witself/internal/localcell/update.ValidSet
 	writeUpdateJournalBytes (*os.File).Write
 	writeUpdateJournalLine writeUpdateJournalBytes
+update_remainder_linux.go
+	import bytes errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath
+	(*updateDisposalSession).settleUpdateRemainder (*updateDisposalSession).checkDisposalDeparture (*updateDisposalSession).disposalEffect x8 (*updateDisposalSession).disposalHeld (*updateDisposalSession).disposalSourceInPlace x2 (*updateDisposalSession).proveDisposalSource (*updateDisposalSession).readUpdateDisposal golang.org/x/sys/unix.Unlinkat x3 openUpdatePGDir x2 readUpdateRemainderSocket statUpdateDisposal x2 updateRemainderProfileMember x3 walkUpdateDisposal
+	readUpdateRemainderSocket readUpdateRemainderSocketEntry x2
+	readUpdateRemainderSocketEntry openUpdateCapacityEntry statUpdateDisposal updatePGStopEntry
+	updateRemainderProfileMember statUpdateDisposal
 update_reserve_linux.go
 	import bytes cmp context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath reflect slices strconv
 	(*updateReserveSession).allocateReserveFile (*updateReserveSession).reserveFileBytes golang.org/x/sys/unix.Openat os.NewFile

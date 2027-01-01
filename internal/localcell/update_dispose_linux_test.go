@@ -130,11 +130,8 @@ func (f disposalFixture) runToTerminal(t *testing.T, remainder bool) {
 				if !remainder {
 					t.Fatal("unexpected private remainder")
 				}
-				return nil
+				updateHoldCheck(t, d.settleUpdateRemainder(f.gone(t)))
 			case update.NextPublishAbortTerminal:
-				if remainder {
-					t.Fatal("private remainder did not block abort settlement")
-				}
 				return nil
 			default:
 				t.Fatalf("unexpected recovery step %d: %s", step, reason)
@@ -174,6 +171,13 @@ func TestUpdateDisposalWalkToTerminal(t *testing.T) {
 			f.runToTerminal(t, shape == "remainder")
 			if _, err := os.Lstat(f.copyDir); !errors.Is(err, os.ErrNotExist) {
 				t.Fatal("copy basename survived disposal")
+			}
+			if shape == "remainder" {
+				for _, name := range []string{updatePGConfigDir, updateProcessLogName} {
+					if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+						t.Fatal("private remainder survived disposal")
+					}
+				}
 			}
 			for _, name := range []string{keep, filepath.Join(root, updateDisposalName), f.store.cell.path("pg", "PG_VERSION")} {
 				_, err := os.Lstat(name)
