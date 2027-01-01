@@ -705,9 +705,10 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const stagePort = "internal/localcell/update_stage_port_linux.go"
 	const stageRecords = "internal/localcell/update/run/stage_records.go"
 	const stageRun = "internal/localcell/update/run/stage_run_linux.go"
+	const normalize = "internal/localcell/update/run/normalize.go"
 	entries := map[string][]string{
-		"ConsentToDiscard":      {discard},
-		"AdmitDiscard":          {discard, fault},
+		"ConsentToDiscard":      {discard, normalize},
+		"AdmitDiscard":          {discard, fault, normalize},
 		"ReadDiscard":           {discard},
 		"OperationForDiscard":   {discard},
 		"matchesDiscard":        {discard},

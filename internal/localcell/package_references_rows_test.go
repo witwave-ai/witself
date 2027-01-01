@@ -653,6 +653,8 @@ func updateNextOpeningReference(path, owner, name string) bool {
 			"NextForeign", "NextTornOpener", "NextOpen", "NextNoOperation", "NextFenceUnsynced", "NextFenceExact", "NextUnlinked"}, name)
 	case path == "internal/localcell/"+updatePrefixFile && owner == "(*updateCommandScope).settleCommandOpening":
 		return slices.Contains([]string{"NextFenceAbsent", "NextPending", "NextFacts", "NextUpdateStep", "NextSyncPrefix", "NextReplayFence", "NextSyncFence"}, name)
+	case path == updateNormalizeFile && owner == "checkDiscard":
+		return slices.Contains([]string{"NextAbsent", "NextFenceAbsent", "NextNoOperation", "NextOpen"}, name)
 	default:
 		return false
 	}
@@ -733,6 +735,13 @@ func TestUpdateOpeningNextReferenceFixtures(t *testing.T) {
 		{file, settle, "NextTrimSuffix", false},
 		{file, "(*updateCommandScope).normalizeCommandOpening", "NextSyncFence", false},
 		{updateCommandFile, settle, "NextUpdateStep", false},
+		{updateNormalizeFile, "checkDiscard", "NextAbsent", true},
+		{updateNormalizeFile, "checkDiscard", "NextFenceAbsent", true},
+		{updateNormalizeFile, "checkDiscard", "NextNoOperation", true},
+		{updateNormalizeFile, "checkDiscard", "NextOpen", true},
+		{updateNormalizeFile, "checkDiscard", "NextUpdateStep", false},
+		{updateNormalizeFile, "normalize", "NextOpen", false},
+		{updateStageRunFile, "checkDiscard", "NextOpen", false},
 	} {
 		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
 			if got := updateNextOpeningReference(row.path, row.owner, row.name); got != row.allowed {
@@ -2916,6 +2925,8 @@ const (
 	updateCommandPort       = "github.com/witwave-ai/witself/internal/localcell/update/port"
 	updateRunPath           = "internal/localcell/update/run/"
 	updateRunPackage        = "github.com/witwave-ai/witself/internal/localcell/update/run"
+	updateNormalizeFile     = updateRunPath + "normalize.go"
+	updateNormalizeTest     = updateRunPath + "normalize_test.go"
 	updateStageRecordsFile  = updateRunPath + "stage_records.go"
 	updateStageRecordsTest  = updateRunPath + "stage_records_test.go"
 	updateStageRunFile      = updateRunPath + "stage_run_linux.go"
@@ -2969,6 +2980,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 	allowedImport := path == updateCommandFile || path == updateCommandTest || path == updateStartingFile || path == updateStartingTest ||
 		path == updateAdmissionFile || path == updateAdmissionTest ||
 		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" || path == updateOpeningFile || path == updateOpeningTest ||
+		path == updateNormalizeFile || path == updateNormalizeTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile
 	allowedRunImport := path == updateCommandTest || path == updateStagePortTest
@@ -3091,6 +3103,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"opening_import", updateOpeningFile, "import \"" + updateCommandPort + "\"", ""},
 		{"opening_test_import", updateOpeningTest, "import \"" + updateCommandPort + "\"", ""},
 		{"opening_renamed_import", updateOpeningFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"normalize_port_import", updateNormalizeFile, "import \"" + updateCommandPort + "\"", ""},
+		{"normalize_test_port_import", updateNormalizeTest, "import \"" + updateCommandPort + "\"", ""},
+		{"normalize_renamed_port_import", updateNormalizeFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"stage_record_import", updateStageRecordsFile, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_record_test_import", updateStageRecordsTest, "import \"" + updateCommandPort + "\"", ""},
 		{"stage_run_port_import", updateStageRunFile, "import \"" + updateCommandPort + "\"", ""},
