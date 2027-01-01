@@ -381,11 +381,11 @@ func TestAdmissionRoomMeasurementError(t *testing.T) {
 		name, object string
 		err          error
 	}{
-		{"named_object", "payload/foreign \"name\"", fmt.Errorf("%w: %q", trust.ReasonStateInvalid, "payload/foreign \"name\"")},
+		{"leftover", "payload/foreign \"name\"", trust.UpdateStageLeftover{Object: "payload/foreign \"name\""}},
+		{"wrapped_leftover", "payload/foreign", fmt.Errorf("measurement: %w", trust.UpdateStageLeftover{Object: "payload/foreign"})},
 		{"no_object", "", errAdmissionRead},
 		{"reason_alone", "", trust.ReasonHandoffTransition},
-		{"name_outside_the_installation", "", fmt.Errorf("%w: %q", trust.ReasonStateInvalid, "/private/claim.json")},
-		{"unquoted_detail", "", fmt.Errorf("%w: payload", trust.ReasonStateInvalid)},
+		{"own_entry_only_named_in_the_text", "", fmt.Errorf("%w: %q", trust.ReasonStateIO, "payload/stable-2-0011223344556677")},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			f := newRoomFixture(t)

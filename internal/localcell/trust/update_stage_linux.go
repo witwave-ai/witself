@@ -525,8 +525,28 @@ func checkStageClaim(read func() (map[string]update.StageMember, error), claim u
 	return nil
 }
 
+// UpdateStageLeftover names one entry that nothing recorded by this installation
+// explains. Any other refusal of the census may also name a location in its
+// text, but the entry there can be the installation's own.
+type UpdateStageLeftover struct{ Object string }
+
+func (e UpdateStageLeftover) Error() string {
+	return fmt.Sprintf("%v: %q", ReasonStateInvalid, e.Object)
+}
+
+// Unwrap returns the reason that every refusal of the census has.
+func (UpdateStageLeftover) Unwrap() error { return ReasonStateInvalid }
+
 // stageObjectError only reports an installation-relative location.
 func stageObjectError(root, object string, err error) error {
+	name, valid := stageObjectPath(root, object)
+	if !valid {
+		name = "journal/updates"
+	}
+	return fmt.Errorf("%w: %q", err, name)
+}
+
+func stageObjectPath(root, object string) (string, bool) {
 	name, private := strings.CutPrefix(object, root+"/")
 	if !private {
 		if dir, leaf, valid := stageObjectName(object); valid {
@@ -539,10 +559,7 @@ func stageObjectError(root, object string, err error) error {
 			name = object
 		}
 	}
-	if !ValidPath(name) {
-		name = "journal/updates"
-	}
-	return fmt.Errorf("%w: %q", err, name)
+	return name, ValidPath(name)
 }
 
 func examineStageCensus(work context.Context, root, operation string, staged bool, members map[string]update.StageMember, observed map[string]update.StageObservation, syncedPending map[string]bool) (name string, step update.StageStep, err error) {
@@ -567,7 +584,12 @@ func examineStageCensus(work context.Context, root, operation string, staged boo
 		if o.Kind == update.StagePartial && validGenerationName(key) || action == update.StageRefuse || operation != "" && !staged && slices.ContainsFunc(m.Claims, func(c update.StageClaim) bool {
 			return c.Operation == operation
 		}) {
-			return "", update.StageRefuse, stageObjectError(root, cmp.Or(o.Object, key), ReasonStateInvalid)
+			object := cmp.Or(o.Object, key)
+			_, recorded := members[key]
+			if leftover, valid := stageObjectPath(root, object); valid && !recorded && !o.Retained && !o.PayloadTemporary && o.Kind > update.StageAbsent {
+				return "", update.StageRefuse, UpdateStageLeftover{leftover}
+			}
+			return "", update.StageRefuse, stageObjectError(root, object, ReasonStateInvalid)
 		}
 		if name == "" && action != update.StageKeep {
 			name, step = key, action

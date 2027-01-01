@@ -875,27 +875,52 @@ func TestUpdateStageBudgetSharedExamination(t *testing.T) {
 		synced map[string]bool
 		step   update.StageStep
 		refuse bool
+		// leftover is the entry that the refusal gives to the person.
+		leftover string
 	}{
-		{"missing_supplied_member", "stable-2-0011223344556677", update.StageMember{}, nil, nil, 0, true},
+		{"missing_supplied_member", "stable-2-0011223344556677", update.StageMember{}, nil, nil, 0, true, ""},
 		{"normalizes_present_temporary", pending, update.StageMember{}, map[string]update.StageObservation{
 			pending: {Kind: update.StageWhole, Object: pending, PayloadTemporary: true},
-		}, nil, update.StageDelete, false},
+		}, nil, update.StageDelete, false, ""},
 		{"raw_absent_is_not_synced", pending, update.StageMember{}, map[string]update.StageObservation{
 			pending: {Kind: update.StageAbsent, Object: pending, PayloadTemporary: true, OriginalSynced: true},
-		}, nil, update.StageSync, false},
+		}, nil, update.StageSync, false, ""},
 		{"accepts_proved_absence", pending, update.StageMember{}, map[string]update.StageObservation{
 			pending: {Kind: update.StageAbsent, Object: pending, PayloadTemporary: true},
-		}, map[string]bool{pending: true}, update.StageKeep, false},
+		}, map[string]bool{pending: true}, update.StageKeep, false, ""},
 		{"partial_final_even_when_retained", "stable-2-0011223344556677", update.StageMember{}, map[string]update.StageObservation{
 			"stable-2-0011223344556677": {Kind: update.StagePartial, Retained: true},
-		}, nil, 0, true},
+		}, nil, 0, true, ""},
+		{"foreign_entry", "stable-2-0011223344556677", update.StageMember{}, map[string]update.StageObservation{
+			"stable-2-0011223344556677": {Kind: update.StageAbsent, Object: "stable-2-0011223344556677"},
+			"someone-else":              {Kind: update.StageForeign},
+		}, nil, 0, true, "payload/someone-else"},
+		{"foreign_sweep_place", "stable-2-0011223344556677", update.StageMember{}, map[string]update.StageObservation{
+			"stable-2-0011223344556677":               {Kind: update.StageAbsent, Object: "stable-2-0011223344556677"},
+			"update_aaaaaaaaaaaaaaaa/sweep/something": {Kind: update.StageForeign, Object: "journal/updates/update_aaaaaaaaaaaaaaaa/sweep/something"},
+		}, nil, 0, true, "journal/updates/update_aaaaaaaaaaaaaaaa/sweep/something"},
+		{"own_recorded_entry", "stable-2-0011223344556677", update.StageMember{Invalid: true}, map[string]update.StageObservation{
+			"stable-2-0011223344556677": {Kind: update.StageWhole},
+		}, nil, 0, true, ""},
+		{"own_partial_temporary", "stable-2-0011223344556677", update.StageMember{}, map[string]update.StageObservation{
+			"stable-2-0011223344556677": {Kind: update.StageAbsent, Object: "stable-2-0011223344556677"},
+			pending:                     {Kind: update.StageForeign, Object: pending, PayloadTemporary: true},
+		}, nil, 0, true, ""},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			key, step, err := examineStageCensus(t.Context(), t.TempDir(), "", false,
 				map[string]update.StageMember{row.key: row.member}, row.seen, row.synced)
 			if row.refuse {
-				if err == nil || !strings.Contains(err.Error(), row.key) {
+				name := row.leftover
+				if name == "" && !strings.HasPrefix(row.name, "own_partial") {
+					name = row.key
+				}
+				if !errors.Is(err, ReasonStateInvalid) || !strings.Contains(err.Error(), name) {
 					t.Fatal("shared examination did not identify the unexplained object")
+				}
+				var leftover UpdateStageLeftover
+				if errors.As(err, &leftover); leftover.Object != row.leftover {
+					t.Fatalf("the refusal gives the person %q, want %q", leftover.Object, row.leftover)
 				}
 				return
 			}

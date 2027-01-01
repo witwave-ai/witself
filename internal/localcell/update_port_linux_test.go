@@ -536,12 +536,11 @@ func TestCommandUpdateRoomWithLeftovers(t *testing.T) {
 							Host: host, Anchor: *selection.TargetAnchor, Budget: trust.DefaultPayloadBudget, Members: claims, Binding: update.Digest(nil),
 						})
 						if err != nil {
-							_, name, _ := strings.Cut(err.Error(), ": ")
-							object, bad := strconv.Unquote(name)
-							if bad != nil {
+							var leftover trust.UpdateStageLeftover
+							if !errors.As(err, &leftover) {
 								return port.StageRoom{}, err
 							}
-							return port.StageRoom{Object: object}, nil
+							return port.StageRoom{Object: leftover.Object}, nil
 						}
 						if m.Generations != 3 || m.Staged {
 							t.Errorf("the measurement counts %d generations, staged %t, want the 3 with a row", m.Generations, m.Staged)

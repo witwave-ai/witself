@@ -3,8 +3,6 @@ package run
 import (
 	"context"
 	"errors"
-	"strconv"
-	"strings"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
@@ -73,8 +71,9 @@ func admissionRoom(local port.Local, budget uint64,
 				Binding: update.Digest(nil), // The images need a commitment of full width.
 			})
 			if err != nil {
-				if object := measuredObject(err); object != "" {
-					return port.StageRoom{Object: object}, nil
+				var leftover trust.UpdateStageLeftover
+				if errors.As(err, &leftover) {
+					return port.StageRoom{Object: leftover.Object}, nil
 				}
 				return port.StageRoom{}, err
 			}
@@ -86,21 +85,6 @@ func admissionRoom(local port.Local, budget uint64,
 			}, nil
 		})
 	}
-}
-
-// measuredObject returns the quoted name that the measurement puts behind its
-// reason. The name is relative to the installation.
-func measuredObject(err error) string {
-	reason := errors.Unwrap(err)
-	if reason == nil {
-		return ""
-	}
-	quoted, _ := strings.CutPrefix(err.Error(), reason.Error()+": ")
-	name, bad := strconv.Unquote(quoted)
-	if bad != nil || !trust.ValidPath(name) {
-		return ""
-	}
-	return name
 }
 
 // prepareUpdate publishes the preparation and opens the update log. Once Open
