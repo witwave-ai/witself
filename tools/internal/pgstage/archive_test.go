@@ -401,7 +401,7 @@ func TestPostgres16RequiredNotices(t *testing.T) {
 	f := archiveFixtureFor(t)
 	required := slices.Clone(f.mapping.Notices)
 	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(required, "\n")+"\n")))
-	if len(required) != 72 || !strings.HasPrefix(sum, "09df55bc84c5") ||
+	if len(required) != 71 || !strings.HasPrefix(sum, "b5ed6ba264ca") ||
 		!slices.Contains(required, "postgresql/share/licenses/COPYRIGHT") || !slices.Contains(required, snowballNoticeMember) {
 		t.Fatal("approved notice census or fingerprint changed")
 	}

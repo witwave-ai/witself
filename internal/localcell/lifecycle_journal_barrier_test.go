@@ -150,7 +150,7 @@ func managedBarrierInstallOptions(t *testing.T, c *Cell) InstallOptions {
 	}
 	t.Setenv("PGSERVICE", "first-owner")
 	t.Setenv("PGSERVICEFILE", profile)
-	port := firstOwnerBarrierWire(t)
+	port := firstOwnerBarrierWire(t, c)
 	var calls int
 	c.installerPrincipals = recordingPrincipalOperations(&calls)
 	var restorePort func()
@@ -175,7 +175,7 @@ func managedBarrierInstallOptions(t *testing.T, c *Cell) InstallOptions {
 	}
 }
 
-func firstOwnerBarrierWire(t *testing.T) int {
+func firstOwnerBarrierWire(t *testing.T, c *Cell) int {
 	t.Helper()
 	var config net.ListenConfig
 	listener, err := config.Listen(t.Context(), "tcp4", "127.0.0.1:0")
@@ -189,7 +189,7 @@ func firstOwnerBarrierWire(t *testing.T) int {
 			defer func() { _ = conn.Close() }()
 			err = conn.SetDeadline(time.Now().Add(10 * time.Second))
 			if err == nil {
-				err = serveFirstOwnerBarrier(conn)
+				err = serveFirstOwnerBarrier(conn, c)
 			}
 		}
 		done <- err
@@ -203,7 +203,7 @@ func firstOwnerBarrierWire(t *testing.T) int {
 	return listener.Addr().(*net.TCPAddr).Port
 }
 
-func serveFirstOwnerBarrier(conn net.Conn) error {
+func serveFirstOwnerBarrier(conn net.Conn, c *Cell) error {
 	wire := pgproto3.NewBackend(conn, conn)
 	message, err := wire.ReceiveStartupMessage()
 	if err != nil {
@@ -213,7 +213,13 @@ func serveFirstOwnerBarrier(conn net.Conn) error {
 	if !ok || startup.Parameters["user"] != "localcell" || startup.Parameters["database"] != localDatabaseName {
 		return errors.New("unexpected first-owner startup")
 	}
-	wire.Send(&pgproto3.AuthenticationOk{})
+	password, err := c.password(context.Background())
+	if err != nil {
+		return err
+	}
+	if err := serveSCRAM(wire, password); err != nil {
+		return err
+	}
 	wire.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
 	wire.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})
 	status := byte('I')

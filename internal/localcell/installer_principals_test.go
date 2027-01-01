@@ -720,6 +720,7 @@ func (w *installerCatalogWire) sendCatalogRow(backend *pgproto3.Backend, query s
 type installerMaintenanceWire struct {
 	healthAccount         string
 	healthReads           int
+	healthPassword        string // Set: the logins are those of a cell, by SCRAM.
 	mu                    sync.Mutex
 	sessions              map[net.Conn]string
 	current               map[net.Conn]string
@@ -792,8 +793,13 @@ func (w *installerMaintenanceWire) serve(conn net.Conn) {
 	w.mu.Lock()
 	w.sessions[conn] = startup.Parameters["user"]
 	w.current[conn] = startup.Parameters["user"]
+	password := w.healthPassword
 	w.mu.Unlock()
-	backend.Send(&pgproto3.AuthenticationOk{})
+	if password == "" {
+		backend.Send(&pgproto3.AuthenticationOk{})
+	} else if serveSCRAM(backend, password) != nil {
+		return
+	}
 	backend.Send(&pgproto3.ParameterStatus{Name: "server_version", Value: "16.0"})
 	backend.Send(&pgproto3.ParameterStatus{Name: "client_encoding", Value: "UTF8"})
 	backend.Send(&pgproto3.ParameterStatus{Name: "standard_conforming_strings", Value: "on"})

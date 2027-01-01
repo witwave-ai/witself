@@ -24,8 +24,13 @@ const localDatabaseName = "witself"
 
 // localDatabaseQuery turns TLS off for the loopback connections of a cell. The
 // empty certificate name matters: the driver reads ~/.postgresql/root.crt even
-// without TLS and refuses the connection when that file cannot be read.
-const localDatabaseQuery = "sslmode=disable&sslrootcert="
+// without TLS and refuses the connection when that file cannot be read. Whoever
+// listens on the port of a cell may not be its PostgreSQL: with SCRAM alone the
+// driver never sends a password, and the other side has to prove that it knows it.
+const localDatabaseQuery = "sslmode=disable&sslrootcert=&require_auth=" + localDatabaseAuth
+
+// localDatabaseAuth is the one login method, for the child programs as well.
+const localDatabaseAuth = "scram-sha-256"
 
 func localDatabaseURL(port int, database, role, password string, migrator bool) string {
 	dsn := url.URL{Scheme: "postgres", Host: addr(port), Path: "/" + database,

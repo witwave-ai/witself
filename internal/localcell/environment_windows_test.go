@@ -141,7 +141,7 @@ func TestWindowsPostgresToolsReceiveExactEnvironmentNames(t *testing.T) {
 			}
 			want := []string{"COMSPEC", "HOME", "LANG", "LC_ALL", "PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR", "USERPROFILE"}
 			if database {
-				want = append(want, "PGCONNECT_TIMEOUT", "PGPASSWORD")
+				want = append(want, "PGCONNECT_TIMEOUT", "PGPASSWORD", "PGREQUIREAUTH")
 			}
 			slices.Sort(want)
 			if !slices.Equal(strings.Fields(output), want) || strings.Contains(output, "=") {

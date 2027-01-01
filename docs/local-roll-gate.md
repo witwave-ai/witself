@@ -33,6 +33,15 @@ finished first. The memory proofs, the lints, `govulncheck` and
 either still running. A failure of either side fails `check`. `make check-local`
 reaches `check` without a job limit, so it takes this path too.
 
+Within the root race suite, the tests of `internal/localcell` run in
+`LOCALCELL_TEST_PARTS` processes side by side (4 by default, CI's number; 1 turns
+the split off). `scripts/ci-localcell-tests.sh` lists the tests of each part
+before the store databases are allocated, and no test starts unless the parts
+together hold every test of the package exactly once. Each part has the whole
+time limit and takes up to about 1.5 GB of memory. A red part is named in the
+log, `localcell part 2 of 4: FAIL (exit 1) 612.3s`, with its output behind the
+lines of all parts.
+
 `make check` keeps the serial order, `check-infra` last, on a system that is not
 Linux, without `python3` on the path, with GNU make older than 4, with
 `CHECK_INFRA_SERIAL=1` (on the command line or in the environment; any

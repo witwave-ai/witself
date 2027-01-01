@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prints one part of the top-level tests of the package internal/localcell as
-# one anchored -run pattern, ^(TestA|TestB)$, for the test step of the matrix
-# job go-rest-localcell in ci.yml and release.yml.
+# one anchored -run pattern, ^(TestA|TestB)$, for the test step of the matrix job
+# go-rest-localcell in ci.yml and release.yml and for the race line of make check.
 #
 #   bash scripts/ci-localcell-tests.sh PART OF    with 1 <= PART <= OF
 #

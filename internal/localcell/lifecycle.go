@@ -891,7 +891,9 @@ func (c *Cell) Status(ctx context.Context) (Status, error) {
 	client := localHTTPClient()
 	defer client.CloseIdleConnections()
 	m := inspection.Manifest
-	if m.PrincipalLayoutVersion != 0 && !inspection.Locked && inspection.Interrupted == nil {
+	// While PostgreSQL is not running, another program may listen on its port.
+	postgres := inspection.Processes["postgres"]
+	if m.PrincipalLayoutVersion != 0 && !inspection.Locked && inspection.Interrupted == nil && postgres.Alive && postgres.Matches {
 		if err := c.verifyMaintenanceTopology(ctx, m); err == nil {
 			result.PrincipalTopology = "verified"
 		}

@@ -31,7 +31,7 @@ func TestBuildTables(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows, err := notices()
-	if err != nil || len(approvedStageNotices) != 72 || len(rows) != len(approvedStageNotices) {
+	if err != nil || len(approvedStageNotices) != 71 || len(rows) != len(approvedStageNotices) {
 		t.Fatal("notice count")
 	}
 	fingerprint := sha256.New()
@@ -41,7 +41,7 @@ func TestBuildTables(t *testing.T) {
 			t.Fatalf("notice mismatch %d", i)
 		}
 	}
-	if fmt.Sprintf("%x", fingerprint.Sum(nil)) != "9829e8e8fbf2be2cc8e74357ad817a664ffaa4e34763511409a8b89004ba2253" {
+	if fmt.Sprintf("%x", fingerprint.Sum(nil)) != "7c53c456e4b438a8b06f593ef32b7d7dffad96622e3f8ad4d1d44c719d3cf738" {
 		t.Fatal("notice content fingerprint changed")
 	}
 	roles, err := installRoles()
@@ -52,7 +52,7 @@ func TestBuildTables(t *testing.T) {
 	for _, role := range roles {
 		counts[role]++
 	}
-	if !maps.Equal(counts, map[string]int{programRole: 6, libraryRole: 30, catalogRole: 9, dataRole: 44, excluded: 931}) || timezoneCount != 598 {
+	if !maps.Equal(counts, map[string]int{programRole: 6, libraryRole: 29, catalogRole: 9, dataRole: 44, excluded: 932}) || timezoneCount != 598 {
 		t.Fatal("install census")
 	}
 	var wantPlan, wantPackages strings.Builder

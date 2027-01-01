@@ -50,6 +50,22 @@ func admissionRecordStart(c *Cell, trace *[]string, probe func(string)) {
 	}
 }
 
+// admissionFreshPorts gives the cell ports of its own. A start probes its ports
+// for real. Two processes of these tests that run at the same time would meet
+// on the ports that every unit cell has, and the one that finds a port taken
+// records a move that the strict journal checks refuse.
+func admissionFreshPorts(t *testing.T, c *Cell, m *Manifest) {
+	t.Helper()
+	ports, err := c.allocateAvailablePorts(m.Ports, "")
+	if err != nil {
+		t.Fatal("cannot allocate the admission fixture ports")
+	}
+	m.Ports = ports
+	if writeAtomic(c.path("manifest.json"), m, nil) != nil {
+		t.Fatal("cannot save the admission fixture ports")
+	}
+}
+
 func newAdmissionFixture(t *testing.T, name string) admissionFixture {
 	t.Helper()
 	var c *Cell
@@ -61,6 +77,9 @@ func newAdmissionFixture(t *testing.T, name string) admissionFixture {
 		c, m = selectedJournalFixture(t)
 	default:
 		c, m = unitCell(t)
+	}
+	if name == "StartLegacy" || name == "StartSelected" {
+		admissionFreshPorts(t, c, m)
 	}
 	trace := []string{}
 	f := admissionFixture{cell: c, trace: &trace}
