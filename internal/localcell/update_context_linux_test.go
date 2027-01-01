@@ -589,7 +589,7 @@ func updateCancellationPrivateReadiness(work context.Context, t *testing.T, inte
 	f := newDisposalFixture(t, nil)
 	f.seedCopy(t)
 	intent := updatePermitFixtureIntent()
-	intent.Scope, intent.Role, intent.Program, intent.Endpoint = f.scope, updatePGPermitRole(false), "candidate", "private-endpoint"
+	intent.Scope, intent.Role, intent.Number, intent.Program, intent.Endpoint = f.scope, updatePGPermitRole(false), 1, "candidate", "private-endpoint"
 	boot, err := serviceBootID()
 	updateHoldCheck(t, err)
 	intent.Boot = boot
@@ -1249,6 +1249,7 @@ func TestUpdateRecordCancellationReapOneRemoval(t *testing.T) {
 	for _, cut := range []string{"pending", "member", "directory"} {
 		t.Run(cut, func(t *testing.T) {
 			s := newUpdateStoreFixture(t)
+			seedUpdateReapIdleJournal(t, s)
 			_, dir, _ := updateReapPublishedFixture(t, &s)
 			parent := filepath.Dir(dir)
 			path, syncPath := dir, parent
@@ -1389,7 +1390,7 @@ func TestUpdateRecordCancellationPermitIntent(t *testing.T) {
 			updateHoldCheck(t, s.publishUpdatePreparation(t.Context(), prep))
 			intent := updatePermitIntent{
 				Scope: updatePermitScope{s.scope.InstallationID, prep.OperationID, prep.Initial.Counter, prep.Data},
-				Role:  updatePGPermitRole(false), Program: "private/postgres", ProgramDigest: strings.Repeat("a", 64),
+				Role:  updatePGPermitRole(false), Number: 1, Program: "private/postgres", ProgramDigest: strings.Repeat("a", 64),
 				Endpoint: "private/socket", Boot: prep.Barrier.BootID, Namespace: "pid:[4026531836]", Attempt: "attempt_aaaaaaaaaaaaaaaa",
 				ParentPID: 46, ParentIdentity: prep.Barrier.BootID + ":10",
 			}
