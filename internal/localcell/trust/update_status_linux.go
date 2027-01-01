@@ -16,9 +16,11 @@ func ObserveUpdateStatus(ctx context.Context, root, expectedID string) (UpdateOb
 }
 
 func observeUpdateStatus(ctx context.Context, root, expectedID string, lstat installationLook) (seen UpdateObservation, err error) {
+	var unread string
 	for range 8 {
+		unread = ""
 		err = viewUpdateStatus(root, expectedID, lstat, func(view *installationView, check func(context.Context) error) (err error) {
-			seen, err = readUpdateTrust(ctx, view, check)
+			seen, err = readUpdateTrust(ctx, view, check, &unread)
 			return err
 		})
 		if ctx.Err() != nil || err != ReasonStateIO && err != ReasonInstallationInvalid {
@@ -34,6 +36,8 @@ func observeUpdateStatus(ctx context.Context, root, expectedID string, lstat ins
 			})
 			return entry, binding, err
 		}
+	} else {
+		seen.UnreadRecord = unread
 	}
 	return seen, err
 }

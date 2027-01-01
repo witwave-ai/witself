@@ -112,7 +112,7 @@ func (cmd pairsCommand) check(args []string) (lines, word string) {
 type pairSide struct {
 	update.Set
 	commit, postgres string
-	core             int
+	core             uint64
 }
 
 // readPairSide also returns the issue time. An unreadable document gives no commit.
@@ -132,7 +132,7 @@ func newPairSide(raw []byte, doc trust.ComponentSet) pairSide {
 	for _, platform := range doc.Platforms {
 		for _, c := range platform.Components {
 			if platform.OS == "linux" && platform.Arch == "amd64" && c.Role == "postgresql" {
-				side.core, side.postgres = int(c.Schema.Target), c.Version
+				side.core, side.postgres = c.Schema.Target, c.Version
 			}
 		}
 	}
@@ -168,7 +168,7 @@ func (cmd pairsCommand) row(o pairsOptions, pair update.Pair, target pairSide) (
 	// a test holds the layouts, and the private copy measures sync.
 	seen := update.Observed{
 		Source: source.Set, Target: target.Set, Platform: update.Platform{OS: "linux", Arch: "amd64"},
-		InstalledSchemas: update.Schemas{Core: source.core}, SourcePostgreSQL: source.postgres, TargetPostgreSQL: target.postgres,
+		InstalledSchemas: update.Schemas{Core: int(source.core)}, SourcePostgreSQL: source.postgres, TargetPostgreSQL: target.postgres,
 		LayoutVersion: pair.LayoutVersion, PrincipalLayoutVersion: pair.PrincipalLayoutVersion, RunningRelease: o.tag[1:],
 	}
 	for _, schemas := range pair.EligibleSourceSchemas {
@@ -190,7 +190,11 @@ func (cmd pairsCommand) row(o pairsOptions, pair update.Pair, target pairSide) (
 		return "", "migration"
 	}
 	line = fmt.Sprintln("pair", source.Tag, source.commit, source.ManifestDigest, cmp.Or(pair.MigrationDigest, "none"))
-	return line, checkPairReceipt(filepath.Join(dir, "receipt.json"), o.commit, source.ManifestDigest, want)
+	word = checkPairReceipt(filepath.Join(dir, "receipt.json"), o.commit, source.ManifestDigest, want)
+	if word == "" && o.document+o.signed != "" && uint64(pair.TargetSchemas.Core) != target.core {
+		return "", "target_schema"
+	}
+	return line, word
 }
 
 func checkPairReceipt(path, commit, source, target string) string {

@@ -3,6 +3,8 @@ package run
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -25,17 +27,19 @@ type statusTestCell struct {
 	confirmed bool
 }
 
-func (c *statusTestCell) reading(ctx context.Context, judge func(context.Context, port.Switch) (update.HandoffSelection, bool),
+func (c *statusTestCell) reading(ctx context.Context, judge func(context.Context, port.Switch) (update.HandoffSelection, *string),
 	revision func(context.Context) (uint64, bool)) (update.StatusReading, error) {
 	seen := update.StatusReading{Closed: c.closed, Installation: statusTestInstallation, Operation: update.DiscardOperation(c.at.Subject),
 		Source: c.at.Source, Target: c.at.Target, Member: c.at.Member}
+	var unread *string
 	for range max(c.looks, 1) {
-		c.selection, c.read = judge(ctx, c.at)
+		c.selection, unread = judge(ctx, c.at)
 		c.revision, c.confirmed = revision(ctx)
 	}
+	c.read = unread == nil
 	switch {
 	case !c.read:
-		seen.Record = "payload/handoff.json"
+		seen.Record = *unread
 	case c.selection.Meaning == update.HandoffActivating:
 		seen.Phase = update.StatusHeld
 	case c.selection.Meaning == update.HandoffCommitted:
@@ -112,22 +116,51 @@ func TestReadStatusUnreadTrust(t *testing.T) {
 	at, observed, _ := discardJournalFixture(t, "activating", false, 16)
 	observed.Root = t.TempDir() // It holds no records of a generation.
 	for _, row := range []struct {
-		name      string
-		observe   func(context.Context) (trust.UpdateObservation, error)
-		confirmed bool
+		name, record string
+		observe      func(context.Context) (trust.UpdateObservation, error)
+		confirmed    bool
 	}{
 		// The value beside an error is no observation.
-		{"observation", func(context.Context) (trust.UpdateObservation, error) { return observed, errors.New("trust records") }, false},
-		{"source", statusTestObserve(observed), true},
+		{"observation", "", func(context.Context) (trust.UpdateObservation, error) { return observed, errors.New("trust records") }, false},
+		{"source", "payload/" + discardTestSource + "/generation.json", statusTestObserve(observed), true},
+		{"invalid_source_path", "", statusTestObserve(observed), true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			cell := statusTestCell{at: at}
+			if row.name == "invalid_source_path" {
+				cell.at.Source = "../outside"
+			}
 			got, err := ReadStatus(t.Context(), statusTestInstallation, false, cell.reading, row.observe)
-			if err != nil || got.Token != update.ResultUnfinished || got.Reason != update.ReasonRecordsNotReadable || got.Reading.Record != "payload/handoff.json" {
-				t.Errorf("words = %q, %q with record %q, error %v", got.Token, got.Reason, got.Reading.Record, err)
+			if err != nil || got.Token != update.ResultUnfinished || got.Reason != update.ReasonRecordsNotReadable || got.Reading.Record != row.record {
+				t.Errorf("words = %q, %q with record %q, error %v, want unread record %q", got.Token, got.Reason, got.Reading.Record, err, row.record)
 			}
 			if cell.read || cell.selection != (update.HandoffSelection{}) || cell.confirmed != row.confirmed {
 				t.Errorf("selection read %t, revision confirmed %t, want %t", cell.read, cell.confirmed, row.confirmed)
+			}
+		})
+	}
+}
+
+func TestReadStatusDamagedObservationRecord(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("an installation marker requires a nonroot user")
+	}
+	at, _, _ := discardJournalFixture(t, "activating", false, 16)
+	for _, record := range []string{"payload/handoff.json", "trust/trust-state.json", "channel/receipt.json"} {
+		t.Run(filepath.Base(record), func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), "cell")
+			if err := trust.CreateInstallation(t.Context(), root, statusTestInstallation); err != nil {
+				t.Fatal("create installation fixture:", err)
+			}
+			if err := os.WriteFile(filepath.Join(root, record), []byte("damaged"), 0o600); err != nil {
+				t.Fatal("damage observation record:", err)
+			}
+			cell := statusTestCell{at: at}
+			got, err := ReadStatus(t.Context(), statusTestInstallation, false, cell.reading, func(ctx context.Context) (trust.UpdateObservation, error) {
+				return trust.ObserveUpdateStatus(ctx, root, statusTestInstallation)
+			})
+			if err != nil || got.Token != update.ResultUnfinished || got.Reason != update.ReasonRecordsNotReadable || got.Reading.Record != record {
+				t.Errorf("words = %q, %q with record %q, error %v, want unread record %q", got.Token, got.Reason, got.Reading.Record, err, record)
 			}
 		})
 	}
@@ -190,7 +223,7 @@ func TestReadStatusNames(t *testing.T) {
 		// An observation by hand carries no reader of names.
 		_, observed, _ := discardJournalFixture(t, "activated", false, 18)
 		seen := update.StatusReading{Phase: update.StatusCommitted, Closed: true}
-		got, err := ReadStatus(t.Context(), statusTestInstallation, false, func(context.Context, func(context.Context, port.Switch) (update.HandoffSelection, bool),
+		got, err := ReadStatus(t.Context(), statusTestInstallation, false, func(context.Context, func(context.Context, port.Switch) (update.HandoffSelection, *string),
 			func(context.Context) (uint64, bool)) (update.StatusReading, error) {
 			return seen, nil
 		}, statusTestObserve(observed))
@@ -237,7 +270,7 @@ func TestReadStatusWithoutAnswer(t *testing.T) {
 	t.Run("unnamed_installation", func(t *testing.T) {
 		// A record that gave no answer can stand before the one that names it.
 		seen := update.StatusReading{Record: "manifest.json"}
-		got, err := readStatus(t.Context(), statusTestInstallation, false, func(context.Context, func(context.Context, port.Switch) (update.HandoffSelection, bool),
+		got, err := readStatus(t.Context(), statusTestInstallation, false, func(context.Context, func(context.Context, port.Switch) (update.HandoffSelection, *string),
 			func(context.Context) (uint64, bool)) (update.StatusReading, error) {
 			return seen, nil
 		}, statusTestObserve(observed), source, trust.UpdateObservation.ObserveNames)

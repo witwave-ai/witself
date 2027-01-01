@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"path/filepath"
 
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
@@ -16,7 +17,7 @@ type Status struct {
 }
 
 // statusCell is (*localcell.Cell).ReadUpdateStatus, a value because that package's tests import this one.
-type statusCell = func(context.Context, func(context.Context, port.Switch) (update.HandoffSelection, bool), func(context.Context) (uint64, bool)) (update.StatusReading, error)
+type statusCell = func(context.Context, func(context.Context, port.Switch) (update.HandoffSelection, *string), func(context.Context) (uint64, bool)) (update.StatusReading, error)
 
 // ReadStatus joins the cell's reading with the trust records and chooses the
 // words. Its only error is an ended context.
@@ -36,15 +37,22 @@ func readStatus(ctx context.Context, installation string, busy bool, cell status
 	source func(root, source string) (trust.HandoffHostMember, error),
 	names func(observed trust.UpdateObservation, source, target string, member update.HostMember) (update.NextVersion, update.NextVersion, error)) (Status, error) {
 	var kept trust.UpdateObservation // Of the last question: the cell can look twice.
-	seen, err := cell(ctx, func(ctx context.Context, at port.Switch) (update.HandoffSelection, bool) {
-		var err error
-		if kept, err = observe(ctx); err == nil {
-			if member, err := source(kept.Root, at.Source); err == nil {
-				compared, _ := discardHandoff(at, kept.Journal, kept, member)
-				return compared.Projection(), true // A refused comparison is the zero selection.
-			}
+	seen, err := cell(ctx, func(ctx context.Context, at port.Switch) (update.HandoffSelection, *string) {
+		observed, err := observe(ctx)
+		kept = observed
+		if err != nil {
+			return update.HandoffSelection{}, &observed.UnreadRecord
 		}
-		return update.HandoffSelection{}, false
+		member, err := source(kept.Root, at.Source)
+		if err != nil {
+			record := ""
+			if trust.ValidPath(at.Source) && filepath.Base(at.Source) == at.Source {
+				record = "payload/" + at.Source + "/generation.json"
+			}
+			return update.HandoffSelection{}, &record
+		}
+		compared, _ := discardHandoff(at, kept.Journal, kept, member)
+		return compared.Projection(), nil // A refused comparison is the zero selection.
 	}, func(ctx context.Context) (uint64, bool) {
 		observed, err := observe(ctx)
 		return observed.Journal.Revision, err == nil

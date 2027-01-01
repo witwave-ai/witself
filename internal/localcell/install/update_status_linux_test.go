@@ -33,8 +33,7 @@ func updateStatusBusy() UpdateStatusResult {
 	return got
 }
 
-// The fixture has no protected records of an update, so an open line is all that
-// it can show.
+// The fixture has no protected update records beyond the operation log.
 func TestUpdateStatus(t *testing.T) {
 	for _, row := range []struct {
 		name         string
@@ -57,14 +56,24 @@ func TestUpdateStatus(t *testing.T) {
 			removeOpenOperation(t, root, "update")
 			removeMust(t, os.Remove(filepath.Join(root, "pg", "PG_VERSION")))
 		}, removeID, false, UpdateStatusResult{}},
-		// The word comes from the argument, never from a try for the lock.
 		{"held_busy", func(t *testing.T, root string) {
 			removeOpenOperation(t, root, "update")
 			removeHeld(t, root, ".owner.lock")
 		}, removeID, true, updateStatusBusy()},
-		{"held_not_busy", func(t *testing.T, root string) {
+		{"open_lock_taken", func(t *testing.T, root string) {
 			removeOpenOperation(t, root, "update")
-			removeHeld(t, root, ".owner.lock")
+			removeHeld(t, filepath.Join(root, "run"), "operation.lock")
+		}, removeID, false, updateStatusBusy()},
+		{"closed_lock_taken", func(t *testing.T, root string) {
+			removeWrite(t, root, "journal/operations.jsonl", []byte(`{"operation":"update","step":"operation","state":"started","at":"2026-12-01T00:00:00Z","update_id":"update-1"}
+{"operation":"update","step":"operation","state":"done","at":"2026-12-01T00:00:00Z"}
+`))
+			removeHeld(t, filepath.Join(root, "run"), "operation.lock")
+		}, removeID, false, updateStatusUnread(updateStatusFolder)},
+		{"lock_taken_inspection_failed", func(t *testing.T, root string) {
+			removeOpenOperation(t, root, "update")
+			removeWrite(t, root, "run/postgres.json", []byte("{"))
+			removeHeld(t, filepath.Join(root, "run"), "operation.lock")
 		}, removeID, false, updateStatusUnread(updateStatusFolder)},
 	} {
 		t.Run(row.name, func(t *testing.T) {

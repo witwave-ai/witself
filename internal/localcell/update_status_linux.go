@@ -13,8 +13,9 @@ import (
 
 // ReadUpdateStatus says which update stands in the cell and how far its records
 // came. It changes nothing and syncs nothing. judge says what the handoff journal
-// shows for this update, and false if the trust records could not be read; a zero
-// selection with true means no image of it. revision reads the journal once more.
+// shows for this update. A nonnil record means the reading failed, with an empty
+// name when the file is unknown. A zero selection with nil means no image of the
+// update. revision reads the journal once more.
 //
 // It takes no lock, opens no lock file and does not ask whether one is held. It
 // needs none: it never says what may be done, only what it has seen. The ordinary
@@ -24,7 +25,7 @@ import (
 // that begins behind the ordinary status can be seen in its last complete state. That
 // is harmless: every command that follows an advice reads for itself under its holds.
 func (c *Cell) ReadUpdateStatus(ctx context.Context,
-	judge func(context.Context, port.Switch) (update.HandoffSelection, bool),
+	judge func(context.Context, port.Switch) (update.HandoffSelection, *string),
 	revision func(context.Context) (uint64, bool)) (update.StatusReading, error) {
 	var seen update.StatusReading
 	// A line that a running host adds makes the first look fail. The second stands.
@@ -40,7 +41,7 @@ func (c *Cell) ReadUpdateStatus(ctx context.Context,
 	return seen, nil
 }
 
-func (c *Cell) readUpdateStatusOnce(ctx context.Context, judge func(context.Context, port.Switch) (update.HandoffSelection, bool),
+func (c *Cell) readUpdateStatusOnce(ctx context.Context, judge func(context.Context, port.Switch) (update.HandoffSelection, *string),
 	revision func(context.Context) (uint64, bool)) update.StatusReading {
 	log, err := c.readUpdateLog(ctx)
 	seen := update.StatusReading{Operation: update.DiscardOperation{ID: log.updateID}}
@@ -93,7 +94,7 @@ func (c *Cell) readUpdateStatusOnce(ctx context.Context, judge func(context.Cont
 // readUpdateStatusRecords fills what the preparation says and returns the phase
 // with the name of a record that gave no answer.
 func (c *Cell) readUpdateStatusRecords(ctx context.Context, log updateLog, fence *maintenanceFence, seen *update.StatusReading,
-	judge func(context.Context, port.Switch) (update.HandoffSelection, bool), revision func(context.Context) (uint64, bool)) (update.StatusPhase, string) {
+	judge func(context.Context, port.Switch) (update.HandoffSelection, *string), revision func(context.Context) (uint64, bool)) (update.StatusPhase, string) {
 	scope, err := c.readUpdateEvidenceScope(ctx)
 	if err != nil {
 		return update.StatusUnread, ".witself-installation.json"
@@ -112,12 +113,12 @@ func (c *Cell) readUpdateStatusRecords(ctx context.Context, log updateLog, fence
 	subject := updateTxnSubject{plan.IntentID, updateTxnKey{scope.InstallationID, prep.OperationID, prep.Initial.Counter}, prep.updateTxnOwner()}
 	var shown port.Switch
 	var selection update.HandoffSelection
-	var read bool
+	var unread *string
 	ask := func(ctx context.Context, _ int, input updatePreparationInput, progress updateProgressObservation) update.HandoffSelection {
 		scan, _ := updateTxnScanPrefix(subject, progress.progress) // The observation already passed this scan.
 		shown = commandSwitch(port.Subject(seen.Operation), input, scan)
 		shown.Later = updateSwitchLater(dir)
-		if selection, read = judge(ctx, shown); !read {
+		if selection, unread = judge(ctx, shown); unread != nil {
 			selection = update.HandoffSelection{}
 		}
 		return selection
@@ -146,8 +147,8 @@ func (c *Cell) readUpdateStatusRecords(ctx context.Context, log updateLog, fence
 			return update.StatusUnread, "journal/operations.jsonl"
 		}
 		ask(ctx, prep.Initial.Counter, input, progress)
-		if !read {
-			return update.StatusUnread, "payload/handoff.json"
+		if unread != nil {
+			return update.StatusUnread, *unread
 		}
 		if now, confirmed := revision(ctx); !confirmed || selection != (update.HandoffSelection{}) && selection.Revision != now {
 			return update.StatusMoving, ""
@@ -171,8 +172,8 @@ func (c *Cell) readUpdateStatusRecords(ctx context.Context, log updateLog, fence
 	case updateEvidenceReference: // The counter or the reference; the reason does not say which.
 		return update.StatusUnread, "journal/updates"
 	case updateEvidenceReferenceImage, updateEvidenceSelection:
-		if reason == updateEvidenceSelection && !read {
-			return update.StatusUnread, "payload/handoff.json"
+		if reason == updateEvidenceSelection && unread != nil {
+			return update.StatusUnread, *unread
 		}
 		return update.StatusUnclear, ""
 	default:

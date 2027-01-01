@@ -26,13 +26,14 @@ type updateStatusFixture struct {
 	removal  updateTerminalRemoval
 	progress updateProgressObservation // The last one that the fixture itself could read.
 
-	meaning        update.HandoffMeaning
-	unread, absent bool           // The trust records, and the image in them.
-	during         func(call int) // Another process at work while judge runs.
-	revise         func(call int, now uint64) (uint64, bool)
-	calls, asked   int
-	shown          port.Switch
-	now            uint64
+	meaning      update.HandoffMeaning
+	unread       *string        // The name of the unreadable record, possibly empty.
+	absent       bool           // No image in the trust records.
+	during       func(call int) // Another process at work while judge runs.
+	revise       func(call int, now uint64) (uint64, bool)
+	calls, asked int
+	shown        port.Switch
+	now          uint64
 
 	before map[string]updateHoldTreeEntry
 	quiet  func()
@@ -143,7 +144,7 @@ func (f *updateStatusFixture) work(action func()) {
 	f.before, f.quiet = updateHoldTree(f.t, f.cell), updateReferenceReadEffects(f.t)
 }
 
-func (f *updateStatusFixture) judge(_ context.Context, shown port.Switch) (update.HandoffSelection, bool) {
+func (f *updateStatusFixture) judge(_ context.Context, shown port.Switch) (update.HandoffSelection, *string) {
 	f.calls++
 	f.shown = shown
 	if seen, err := f.observe(f.t); err == nil {
@@ -157,8 +158,8 @@ func (f *updateStatusFixture) judge(_ context.Context, shown port.Switch) (updat
 	if f.absent {
 		selection = update.HandoffSelection{}
 	}
-	// An answer beside false is not to be used, so it stays a whole one.
-	return selection, !f.unread
+	// An answer beside a failed read is not to be used, so it stays a whole one.
+	return selection, f.unread
 }
 
 func (f *updateStatusFixture) revision(context.Context) (uint64, bool) {
@@ -293,9 +294,9 @@ func TestReadUpdateStatusWithoutUpdate(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			cell := row.prepare(t)
 			before, quiet := updateHoldTree(t, cell), updateReferenceReadEffects(t)
-			seen, err := cell.ReadUpdateStatus(t.Context(), func(context.Context, port.Switch) (update.HandoffSelection, bool) {
+			seen, err := cell.ReadUpdateStatus(t.Context(), func(context.Context, port.Switch) (update.HandoffSelection, *string) {
 				t.Error("judge was asked without an update")
-				return update.HandoffSelection{}, true
+				return update.HandoffSelection{}, nil
 			}, func(context.Context) (uint64, bool) {
 				t.Error("the journal was read without an update")
 				return 0, true
@@ -536,9 +537,11 @@ func TestReadUpdateStatusCutRows(t *testing.T) {
 		{"51", "closed_aborted_beside_committed", 16, committed, closed(abort), answer(update.StatusUnclear, true)},
 		{"51", "open_without_image", 3, old, func(f fixture) { f.absent = true }, answer(update.StatusUnclear, false)},
 		{"51", "closed_without_image", 3, old, then(closed(abort), func(f fixture) { f.absent = true }), answer(update.StatusUnclear, true)},
-		{"51", "open_trust_unread", 3, old, func(f fixture) { f.unread = true }, updateStatusWant{record: "payload/handoff.json", known: "all", calls: 2}},
-		{"51", "closed_trust_unread", 3, old, then(closed(abort), func(f fixture) { f.unread = true }),
-			updateStatusWant{record: "payload/handoff.json", known: "all", calls: 2, closed: true}},
+		{"51", "open_trust_unread", 3, old, func(f fixture) { f.unread = new("trust/trust-state.json") },
+			updateStatusWant{record: "trust/trust-state.json", known: "all", calls: 2}},
+		{"51", "closed_trust_unread", 3, old, then(closed(abort), func(f fixture) { f.unread = new("payload/stable-1-bbbbbbbbbbbbbbbb/generation.json") }),
+			updateStatusWant{record: "payload/stable-1-bbbbbbbbbbbbbbbb/generation.json", known: "all", calls: 2, closed: true}},
+		{"51", "unknown_record_unread", 3, old, func(f fixture) { f.unread = new("") }, updateStatusWant{known: "all", calls: 2}},
 
 		// Ordinary work behind a closed update leaves it the last one.
 		{"38, 46", "ordinary_work_done", 3, old, then(closed(abort), appendLog(start+journalUpdateTestLine("start", "operation", "done", ""))), answer(update.StatusStopped, true)},
@@ -623,7 +626,7 @@ func TestReadUpdateStatusMovement(t *testing.T) {
 			}, moving},
 			// The name of a record belongs to the look that did not stand.
 			{"line_beside_unread", func(f *updateStatusFixture) {
-				f.unread = true
+				f.unread = new("")
 				f.during = func(call int) { way.next(f, call) }
 			}, moving},
 			{"revision_once", func(f *updateStatusFixture) {
@@ -792,7 +795,7 @@ func TestReadUpdateStatusEndedContext(t *testing.T) {
 			if row == "before" {
 				cancel()
 			}
-			seen, err := f.cell.ReadUpdateStatus(ctx, func(ctx context.Context, shown port.Switch) (update.HandoffSelection, bool) {
+			seen, err := f.cell.ReadUpdateStatus(ctx, func(ctx context.Context, shown port.Switch) (update.HandoffSelection, *string) {
 				cancel()
 				return f.judge(ctx, shown)
 			}, f.revision)

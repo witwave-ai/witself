@@ -169,6 +169,9 @@ func TestPairs(t *testing.T) {
 		f.cmd.now = func() time.Time { return time.Date(2026, month, day, 0, 0, 0, 0, time.UTC) }
 	}
 	folder := func(f *fixture, name string) { commandFileCheck(t, os.MkdirAll(filepath.Join(f.evidence, name), 0700)) }
+	otherTargetCore := func(f *fixture) {
+		f.newSet.Platforms[0].Components[4].Schema = trust.Schema{Target: 101, AcceptedMin: 100, AcceptedMax: 101}
+	}
 	for _, row := range []struct {
 		name, mode string
 		document   func(*fixture) // before the documents are signed
@@ -202,6 +205,13 @@ func TestPairs(t *testing.T) {
 		}, word: "pair source_postgresql"},
 		{name: "target_postgresql_candidate", change: func(f *fixture) { f.rows[0].TargetMinMinor = 17 }},
 		{name: "target_postgresql_document", mode: "--document", document: func(f *fixture) { setPairsPostgres(&f.newSet, "16.15") }, word: "pair target_postgresql"},
+		{name: "target_schema_candidate", document: otherTargetCore},
+		{name: "target_schema_document", mode: "--document", document: otherTargetCore, word: "target_schema"},
+		{name: "target_schema_signed", mode: "--signed", document: otherTargetCore, word: "target_schema"},
+		{name: "target_schema_admission_precedence", mode: "--signed", document: otherTargetCore,
+			change: func(f *fixture) { f.rows[0].TargetMinMinor++ }, word: "pair target_postgresql"},
+		{name: "target_schema_receipt_precedence", mode: "--document", document: otherTargetCore,
+			change: func(f *fixture) { f.receipt["target"] = "candidate" }, word: "receipt target"},
 		{name: "target_other_tag", change: func(f *fixture) { f.tag = "v1.2.5" }, word: "pair target_set"},
 		{name: "target_document_tag", mode: "--document", document: func(f *fixture) { f.newSet.ReleaseTag = "v1.2.5" }, word: "pair target_set"},
 		{name: "migration", change: func(f *fixture) {

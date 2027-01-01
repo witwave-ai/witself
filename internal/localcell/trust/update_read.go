@@ -32,6 +32,7 @@ type UpdateObservation struct {
 	Channel        ChannelReceipt
 	Activated      string
 	Activating     string
+	UnreadRecord   string // Set only by the passive status observation on an attributed error.
 	handoffRecord  updateObservedRecord
 	trustRecord    updateObservedRecord
 	observeNames   func(string, string, update.HostMember) (update.NextVersion, update.NextVersion, error)
@@ -111,7 +112,11 @@ type updateObservedRecord struct {
 // installation and read-only validation for its holds. Root and marker identity
 // and the full journal let a caller join entry and service-binding observations
 // under the same uninterrupted holds. Fresh decodes own all nested storage.
-func readUpdateTrust(ctx context.Context, view *installationView, revalidate func(context.Context) error) (UpdateObservation, error) {
+func readUpdateTrust(ctx context.Context, view *installationView, revalidate func(context.Context) error, unread ...*string) (UpdateObservation, error) {
+	var record string
+	if len(unread) != 0 {
+		defer func() { *unread[0] = record }()
+	}
 	if err := revalidate(ctx); err != nil {
 		return UpdateObservation{}, err
 	}
@@ -123,6 +128,7 @@ func readUpdateTrust(ctx context.Context, view *installationView, revalidate fun
 	if err != nil {
 		return UpdateObservation{}, err
 	}
+	record = "payload/handoff.json"
 	journalBytes, journalID, err := readObservedUpdateRecord(filepath.Join(view.root, "payload"), "handoff.json")
 	if err != nil {
 		return UpdateObservation{}, err
@@ -131,6 +137,7 @@ func readUpdateTrust(ctx context.Context, view *installationView, revalidate fun
 	if err != nil {
 		return UpdateObservation{}, err
 	}
+	record = "trust/trust-state.json"
 	stateBytes, stateID, err := readObservedUpdateRecord(filepath.Join(view.root, "trust"), "trust-state.json")
 	if err != nil {
 		return UpdateObservation{}, err
@@ -139,13 +146,16 @@ func readUpdateTrust(ctx context.Context, view *installationView, revalidate fun
 	if err != nil {
 		return UpdateObservation{}, err
 	}
+	record = "" // A mismatch has no single record to name.
 	if err := admitInstalledRows(journal, state); err != nil {
 		return UpdateObservation{}, err
 	}
+	record = "channel/receipt.json"
 	channel, err := ReadChannelReceipt(view.root)
 	if err != nil {
 		return UpdateObservation{}, err
 	}
+	record = ""
 	if err := checkChannelReceiptOwnership(view.root, channel); err != nil {
 		return UpdateObservation{}, err
 	}

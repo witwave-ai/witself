@@ -6,14 +6,14 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/lockfile"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/run"
 )
 
 // UpdateStatus says what the records show of the last update, after Status has returned.
-// It takes no lock of any kind and never asks whether one is held: the one short try for the
-// operation lock is Status's own, and busy is its answer. That try neither waits nor creates, and
-// a starting host repeats its own each 100 ms. Beside a taken lock an open update is busy. A closed
-// one is still named, because nobody can take its end back. A running host alone makes no status busy.
+// For an open update beside a lock that was free before, it tries the operation lock once
+// without waiting or creating it. Beside a taken lock an open update is busy. A closed
+// one is still named, and a running host alone makes no status busy.
 func UpdateStatus(ctx context.Context, root, installation string, busy bool) UpdateStatusResult {
 	root, err := lockfile.InstallationPhysicalPath(root)
 	if err != nil {
@@ -32,6 +32,14 @@ func UpdateStatus(ctx context.Context, root, installation string, busy bool) Upd
 		return trust.ObserveUpdateStatus(ctx, root, id)
 	})
 	if err != nil || got.Token == "" {
+		return UpdateStatusResult{}
+	}
+	if !busy && !got.Reading.Closed {
+		if inspection, err := cell.Inspect(ctx); err == nil && inspection.Locked {
+			got.Token, got.Reason = update.JudgeUpdateStatus(got.Reading, "", "", true)
+		}
+	}
+	if ctx.Err() != nil {
 		return UpdateStatusResult{}
 	}
 	return UpdateStatusResult{UpdateResult{Token: got.Token, Reason: got.Reason, InstallationID: id, Operation: got.Reading.Operation.ID,

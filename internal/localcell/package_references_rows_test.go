@@ -1899,6 +1899,9 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "readUpdateTrust":
 						referenced = (path != switchStep || owner != "(*updateSession).issueSwitchObservation") && (path != host || owner != "withUpdateHost") &&
 							(path != updateSweepFile || owner != "(*updateSession).generationCapacity") && (path != updateStatusTrustFile || owner != updateStatusObserve)
+					case "UnreadRecord":
+						referenced = (path != reader || owner != "UpdateObservation") &&
+							(path != updateStatusTrustFile || owner != updateStatusObserve) && (path != updateStatusRunFile || owner != "readStatus")
 					case "revalidateUpdateJournal":
 						referenced = (path != session || owner != "(*updateSession).revalidate") &&
 							(path != host || owner != "withUpdateHost") && (path != projection || owner != "(*updateSession).projectionCheck")
