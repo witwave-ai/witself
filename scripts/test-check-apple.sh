@@ -135,6 +135,13 @@ run_case() {
   fi
 }
 said() { grep -q -F -x -- "$1" "$out" || { cat "$out" "$err" >&2; fail "$case_name: stdout lacks: $1"; }; }
+# passed_on DESTINATION: the line for one simulator. The seconds the run took are not compared:
+# a loaded machine takes longer.
+passed_on() {
+  awk -v want="check-apple: 11 UI tests passed on: $1 (" '
+    index($0, want) == 1 && substr($0, length(want) + 1) ~ /^[0-9]+ s\)$/ { found = 1 }
+    END { exit !found }' "$out" || { cat "$out" "$err" >&2; fail "$case_name: stdout lacks: check-apple: 11 UI tests passed on: $1 (N s)"; }
+}
 refused() { grep -q -F -x -- "check-apple: FAIL $1" "$err" || { cat "$out" "$err" >&2; fail "$case_name: stderr lacks the refusal: $1"; }; }
 not_passed() { ! grep -q '^check-apple: PASS' "$out" "$err" || { cat "$out" "$err" >&2; fail "$case_name: a failed run printed its PASS line"; }; }
 xcode_calls() { [ "$(wc -l < "$calls" | tr -d ' ')" = "$1" ] || { cat "$calls" >&2; fail "$case_name: Xcode was called $(wc -l < "$calls" | tr -d ' ') times, expected $1"; }; }
@@ -167,8 +174,8 @@ done
 
 # With Xcode: the build and the UI tests run once for the iPhone and once for the iPad.
 run_case 'with Xcode' 0 DEVELOPER_DIR="$fake_xcode" WITSELF_TEST_REQUIRE_XCODE=1
-said "check-apple: 11 UI tests passed on: $iphone (0 s)"
-said "check-apple: 11 UI tests passed on: $ipad (0 s)"
+passed_on "$iphone"
+passed_on "$ipad"
 said 'check-apple: PASS with Xcode'
 ! grep -q 'NOT RUN' "$out" "$err" || fail 'with Xcode: a NOT RUN line was printed'
 xcode_calls 2

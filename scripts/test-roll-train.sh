@@ -1649,8 +1649,9 @@ for scenario in postmerge_cancelled_lane postmerge_cancelled_below postmerge_can
   if [ "$scenario" = postmerge_cancelled_no_script ]; then
     mv "$FIXTURE_ROOT/scripts/nearest-application-run.sh" "$TEST_ROOT/nearest-application-run.sh.away"
   fi
+  # Room for two whole polls on a loaded machine: each one asks the stand-in as well.
   expect_failure "$VERSION" --no-schema-change --workdir "$TEST_ROOT/work" \
-    --ci-timeout "$((4 * ci_poll_interval))" --poll-interval "$ci_poll_interval"
+    --ci-timeout "$((8 * ci_poll_interval))" --poll-interval "$ci_poll_interval"
   if [ "$scenario" = postmerge_cancelled_no_script ]; then
     mv "$TEST_ROOT/nearest-application-run.sh.away" "$FIXTURE_ROOT/scripts/nearest-application-run.sh"
   fi

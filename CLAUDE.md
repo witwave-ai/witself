@@ -63,7 +63,11 @@ and release procedure. See [the rollout gate guide](docs/local-roll-gate.md).
 A lane's run is green without the product's own checks having run. A release
 tag therefore also needs the nearest earlier run on main that ran them:
 `scripts/release-tag.sh` requires it through
-`scripts/nearest-application-run.sh` and refuses when it cannot be read.
+`scripts/nearest-application-run.sh` and refuses when it cannot be read. For
+the same reason a merge is proven by its own commit's run. A later commit's
+green run counts only where that script finds the product's checks at the merge
+commit or above it; `scripts/release-merge-pr.sh` and `scripts/roll-train.sh`
+hold to that.
 
 Shared dependencies, hosting, screenshot tools, workflows, check code, and this
 policy always require the full path. Changes to this policy or any gate
