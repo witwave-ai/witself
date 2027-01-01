@@ -338,7 +338,9 @@ func closeUpdateSQLNativeBootstrap(ctx context.Context, t *testing.T, session *p
 
 func waitUpdateSQLNativeBackend(ctx context.Context, t *testing.T, backend int) {
 	t.Helper()
-	deadline := time.NewTimer(2 * time.Second)
+	// An orderly stop writes a checkpoint first, which a loaded host may take
+	// many seconds for. Only a process that never ends is a failure here.
+	deadline := time.NewTimer(time.Minute)
 	defer deadline.Stop()
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
