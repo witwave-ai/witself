@@ -458,6 +458,32 @@ func TestPairReasonTokens(t *testing.T) {
 	}
 }
 
+func TestNextUpdateRemovalMark(t *testing.T) {
+	facts := nextCommitInput()
+	facts.Events, facts.Programs, facts.Candidate = 18, NextDeparted, NextClean
+	facts.SQL, facts.Settings, facts.Ticket = NextExact, NextExact, NextExact
+	facts.Layout, facts.LayoutDurable = NextFirstMove, NextPending
+	for _, row := range []struct {
+		name   string
+		mark   NextProof
+		step   NextStep
+		reason NextReason
+	}{
+		{"begun", NextExact, NextNotOurs, nextMark},
+		{"first_move", NextAbsent, NextSyncSource, nextLayout},
+		{"other", NextOther, NextHold, nextMark},
+		{"unread", 0, NextUnfinished, nextMark},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			observed := facts
+			observed.Mark = row.mark
+			if step, reason := NextUpdateStep(observed); step != row.step || reason != row.reason {
+				t.Fatalf("step = %d (%s), want %d (%s)", step, reason, row.step, row.reason)
+			}
+		})
+	}
+}
+
 func TestValidProcessNumber(t *testing.T) {
 	for _, row := range []struct {
 		name string
@@ -584,6 +610,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	for _, name := range []string{"MoveTicket", "DataMove", "ManifestTuple", "ReadMoveTicket"} {
 		entries[name] = append(entries[name], ticket)
 	}
+	entries["ReadMoveTicket"] = append(entries["ReadMoveTicket"], "internal/localcell/update_mark.go")
 	repo := os.DirFS("../../..")
 	fset := token.NewFileSet()
 	err := fs.WalkDir(repo, ".", func(path string, entry fs.DirEntry, err error) error {

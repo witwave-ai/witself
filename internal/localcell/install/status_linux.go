@@ -109,11 +109,11 @@ func statusState(s localcell.Status) string {
 	return "partial"
 }
 
-// statusMark says unfinished for a stopped cell without pg/PG_VERSION. A removal
-// deletes that file before any other data, so from then on start and register
-// refuse as well. Only a proven absence counts.
+// statusMark says unfinished for a stopped or interrupted cell without
+// pg/PG_VERSION. A removal deletes that file before any other data, so from
+// then on start and register refuse as well. Only a proven absence counts.
 func statusMark(root, state string) string {
-	if state != "stopped" {
+	if state != "stopped" && state != "interrupted" {
 		return state
 	}
 	if _, err := os.Lstat(filepath.Join(root, "pg", "PG_VERSION")); errors.Is(err, os.ErrNotExist) {

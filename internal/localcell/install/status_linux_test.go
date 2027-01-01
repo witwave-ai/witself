@@ -388,12 +388,13 @@ func prepareStatusPredecessor(t *testing.T, root string) {
 	activateNext()
 }
 
-// A removal deletes pg/PG_VERSION before any other data. A stopped cell without
-// that file is unfinished, whatever its service record says.
+// A removal deletes pg/PG_VERSION before any other data. A stopped or
+// interrupted cell without that file is unfinished, whatever its service record says.
 func TestStatusMark(t *testing.T) {
 	for _, tc := range []struct{ name, state string }{
 		{"whole", "stopped"}, {"marked", "unfinished"}, {"faulted", "unfinished"},
-		{"running", "running"}, {"partial", "partial"}, {"interrupted", "interrupted"}, {"busy", "busy"},
+		{"running", "running"}, {"partial", "partial"}, {"busy", "busy"},
+		{"interrupted", "interrupted"}, {"interrupted_marked", "unfinished"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, _ := removeFixture(t)
@@ -415,6 +416,9 @@ func TestStatusMark(t *testing.T) {
 			case "partial":
 				removeProcess(t, r.Root, "server", os.Getpid(), "wrong")
 			case "interrupted":
+				removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
+				fallthrough
+			case "interrupted_marked":
 				removeOpenOperation(t, r.Root, "start")
 			case "busy":
 				removeHeld(t, r.Root, ".owner.lock")

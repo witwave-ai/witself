@@ -65,11 +65,12 @@ func repair(ctx context.Context, root string, beforeEntrySession func()) RepairR
 	var republished trust.RepublishResult
 	var refused error
 	var noDescriptor bool
+	tried := republish
 	if republish {
-		republished, refused = republishRepairEntry(ctx, cell, root, id, beforeEntrySession)
+		republished, tried, cause, refused = republishRepairEntry(ctx, cell, root, id, beforeEntrySession)
 		noDescriptor = republished.Written && repairEntryUndescribed(root)
 	}
-	entry, ended := repairEntryOutcome(republish, cause, republished, refused, ctx.Err() != nil)
+	entry, ended := repairEntryOutcome(tried, cause, republished, refused, ctx.Err() != nil)
 	entry.NoDescriptor = noDescriptor
 	result := RepairResult{Reason: ended, MayHaveChanged: true, Entry: entry, EndedAtEntry: true}
 	if ended == "" {
@@ -101,22 +102,22 @@ func repair(ctx context.Context, root string, beforeEntrySession func()) RepairR
 	return result
 }
 
-func republishRepairEntry(ctx context.Context, cell *localcell.Cell, root, id string, beforeSession func()) (trust.RepublishResult, error) {
+func republishRepairEntry(ctx context.Context, cell *localcell.Cell, root, id string, beforeSession func()) (result trust.RepublishResult, tried bool, cause RepairEntryCause, err error) {
 	var none trust.RepublishResult
 	record, err := trust.HoldInstallation(ctx, root)
 	if err != nil {
-		return none, err
+		return none, true, RepairCauseNone, err
 	}
 	defer func() { _ = record.Close() }()
 	if record.ID() != id {
-		return none, trust.ReasonInstallationInvalid
+		return none, true, RepairCauseNone, trust.ReasonInstallationInvalid
 	}
 	revalidate, release, err := holdRepairEntryPair(ctx, cell, root)
 	if errors.Is(err, localcell.ErrLocked) || errors.Is(err, lockfile.ErrBusy) {
-		return none, trust.ReasonInstallationBusy
+		return none, true, RepairCauseNone, trust.ReasonInstallationBusy
 	}
 	if err != nil {
-		return none, err
+		return none, true, RepairCauseNone, err
 	}
 	defer release()
 	check := func(ctx context.Context) error {
@@ -135,12 +136,16 @@ func republishRepairEntry(ctx context.Context, cell *localcell.Cell, root, id st
 		}
 	}
 	if err := check(ctx); err != nil {
-		return none, err
+		return none, true, RepairCauseNone, err
 	}
 	if beforeSession != nil {
 		beforeSession()
 	}
-	return trust.Republish(ctx, root, id, check)
+	if whole, cause := repairEntryLooks(root); !whole {
+		return none, false, cause, nil
+	}
+	result, err = trust.Republish(ctx, root, id, check)
+	return result, true, RepairCauseNone, err
 }
 
 // holdRepairEntryPair takes the strict existing pair unless a lock name is

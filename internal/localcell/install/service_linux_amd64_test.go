@@ -163,7 +163,8 @@ func TestServiceAdmission(t *testing.T) {
 		{"incomplete", ServiceUnfinished}, {"retained", ServiceUnfinished}, {"busy", ServiceBusy},
 		{"late-install", ServiceUnfinished}, {"late-update", ServiceUnfinished}, {"late-id", ServiceConflict},
 		{"late-busy", ServiceBusy}, {"late-incomplete", ServiceUnfinished}, {"late-retained", ServiceUnfinished},
-		{"no-data", ServiceUnfinished}, {"no-mark", ServiceUnfinished}, {"cancel-start", ServiceCancelled}, {"cancel-status", ServiceCancelled},
+		{"no-data", ServiceUnfinished}, {"no-mark", ServiceUnfinished}, {"no-mark-interrupted", ServiceUnfinished},
+		{"cancel-start", ServiceCancelled}, {"cancel-status", ServiceCancelled},
 	} {
 		check := func(t *testing.T, register bool) {
 			r, _ := serviceFixture(t)
@@ -222,8 +223,11 @@ func TestServiceAdmission(t *testing.T) {
 				changeManifest(tc.name)
 			case "no-data":
 				removeMust(t, os.RemoveAll(filepath.Join(root, "pg")))
-			case "no-mark":
+			case "no-mark", "no-mark-interrupted":
 				removeMust(t, os.Remove(filepath.Join(root, "pg", "PG_VERSION")))
+				if tc.name == "no-mark-interrupted" {
+					removeOpenOperation(t, root, "start")
+				}
 			case "busy":
 				removeHeld(t, root, ".owner.lock")
 			case "cancel-start":

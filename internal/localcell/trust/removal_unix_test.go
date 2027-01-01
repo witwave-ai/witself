@@ -551,6 +551,39 @@ func TestRemovalNewNames(t *testing.T) {
 	}
 }
 
+func TestRemovalAfterMarkerDeparture(t *testing.T) {
+	for _, name := range []string{"replacement_root", "reused_root"} {
+		t.Run(name, func(t *testing.T) {
+			root := installedRoot(t)
+			r := openTestRemoval(t, root)
+			requireInstallationPublishFixture(t, r.HoldRecord(t.Context()))
+			requireInstallationPublishFixture(t, r.Lock(t.Context()))
+			r.before = func(step int) error {
+				if step == 9 {
+					return ReasonStateIO
+				}
+				return nil
+			}
+			if err := r.Delete(); err != ReasonStateIO {
+				t.Fatalf("cut before deleting the root returned %v", err)
+			}
+			if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+				t.Fatal("the cut did not leave the empty root after marker departure")
+			}
+			if name == "replacement_root" {
+				requireInstallationPublishFixture(t, os.Rename(root, root+".moved"))
+			}
+			requireInstallationPublishFixture(t, CreateInstallation(t.Context(), root, "lc_bbcdefghijklmnop"))
+			parent := filepath.Dir(root)
+			before := installationSnapshot(t, parent)
+			if err := r.deleteRoot(); err != ReasonInstallationInvalid {
+				t.Fatalf("the old removal did not refuse at the root check, got %v", err)
+			}
+			requireUnchangedInstallation(t, parent, before)
+		})
+	}
+}
+
 func TestRemovalCheckLive(t *testing.T) {
 	root := installedRoot(t)
 	r := openTestRemoval(t, root)

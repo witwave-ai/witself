@@ -300,6 +300,7 @@ func TestRemoveRefusals(t *testing.T) {
 				removeServiceRecord(t, root, "systemd-user")
 			case "start_no_service":
 				removeOpenOperation(t, root, "start")
+				removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
 			case "process":
 				removeWrite(t, root, "run/server.json", []byte("{"))
 			default:

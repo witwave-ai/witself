@@ -47,6 +47,7 @@ var repairOrderSteps = map[string]string{
 	"holdRepairEntryPair":       "the operation hold",
 	"cell.OrdinaryWriterAdvice": "the writer question",
 	"check":                     "the outer admission",
+	"beforeSession":             "the seam before the session",
 	"cell.MaintenanceAdvice":    "the maintenance read",
 	"trust.Republish":           "the republication",
 	"ctx.Err":                   "the look at the context",
@@ -134,7 +135,9 @@ func TestRepairEntryOrder(t *testing.T) {
 	want := []string{
 		"the maintenance read", "the look at root/manifest.json", "the look at root/pg/PG_VERSION",
 		"the record hold in republishRepairEntry", "the operation hold in republishRepairEntry",
-		"the writer question in republishRepairEntry", "the outer admission in republishRepairEntry", "the republication in republishRepairEntry",
+		"the writer question in republishRepairEntry", "the outer admission in republishRepairEntry",
+		"the seam before the session in republishRepairEntry", "the look at root/manifest.json", "the look at root/pg/PG_VERSION",
+		"the republication in republishRepairEntry",
 		"the look at the service record", "the look at the context", "the fault repair",
 	}
 	if got := repairOrder(repairOrderParse(t, repairOrderFile, nil)); !slices.Equal(got, want) {
@@ -148,6 +151,8 @@ func TestRepairEntryOrder(t *testing.T) {
 		record  = "removeHasDescriptor(root)\n"
 		context = "outcome(ctx.Err() != nil)\n"
 		fault   = "cell.RepairFault(ctx)\n"
+		seam    = "\tbeforeSession()\n"
+		recheck = "\tlooks(root)\n"
 		helpers = `
 func looks(root string) bool { return look(root, "manifest.json") && look(root, "pg/PG_VERSION") }
 func look(root, name string) bool { _, err := os.Lstat(filepath.Join(root, name)); return err == nil }
@@ -156,7 +161,7 @@ func republishRepairEntry(ctx context.Context, root string) {
 	holdRepairEntryPair(ctx, root)
 	check := func(ctx context.Context) error { return cell.OrdinaryWriterAdvice(ctx, revalidate) }
 	check(ctx)
-	trust.Republish(ctx, root, id, check)
+` + seam + recheck + `	trust.Republish(ctx, root, id, check)
 }
 `
 	)
@@ -186,6 +191,9 @@ func republishRepairEntry(ctx context.Context, root string) {
 		"no operation hold":         repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, "holdRepairEntryPair(ctx, root)", "", 1)),
 		"no writer question":        repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, "cell.OrdinaryWriterAdvice(ctx, revalidate)", "nil", 1)),
 		"no outer admission":        repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, "\n\tcheck(ctx)", "", 1)),
+		"no held looks":             repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, recheck, "", 1)),
+		"held looks before seam":    repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, seam+recheck, recheck+seam, 1)),
+		"held looks before check":   repair(advice+looks+publish+record+context+fault, strings.Replace(helpers, "\tcheck(ctx)\n"+seam+recheck, recheck+"\tcheck(ctx)\n"+seam, 1)),
 		"operation before record":   repair(advice+looks+publish+record+context+fault, strings.NewReplacer("trust.HoldInstallation(ctx, root)", "holdRepairEntryPair(ctx, root)", "holdRepairEntryPair(ctx, root)", "trust.HoldInstallation(ctx, root)").Replace(helpers)),
 	} {
 		if slices.Equal(got, want) {

@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"os"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 // ErrUpdateOpen says that an update of the installation has begun and has not
@@ -149,7 +151,18 @@ func (c *Cell) RemovalAllows(ctx context.Context) error {
 		err = c.updateLineAllows(ctx)
 	}
 	if errors.Is(err, errMaintenanceFenceActive) || errors.Is(err, ErrUpdateOpen) {
+		if begun, markErr := c.RemovalBegun(ctx); markErr == nil && begun {
+			return nil
+		}
 		return errors.Join(ErrRemovalBlocked, err)
 	}
 	return err
+}
+
+// RemovalBegun reports whether the durable removal mark has been established.
+// The caller must hold the operation lock, or the installation record lock if
+// removal has already deleted the operation lock, to rely on the answer.
+func (c *Cell) RemovalBegun(ctx context.Context) (bool, error) {
+	mark, err := c.readUpdateMark(ctx)
+	return mark == update.NextExact, err
 }

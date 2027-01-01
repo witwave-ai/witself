@@ -41,6 +41,26 @@ func TestRemoveUpdateAdmissionOrder(t *testing.T) {
 			t.Fatal("RemovalAllows must follow successful removeUnregistered before syncRemovedUnit")
 		}
 	})
+	t.Run("RemovalBegun", func(t *testing.T) {
+		want := []byte(`	} else {
+		err = RemoveFailed
+	}
+	if err == nil && service.resume != nil {
+		begun, markErr := cell.RemovalBegun(ctx)
+		if markErr != nil || !begun || last.Interrupted == nil || *last.Interrupted != *service.resume {
+			err = RemoveUnfinished
+		}
+	}
+	if ctx.Err() != nil {
+		return result, RemoveCancelled
+	}`)
+		removeBody, _, _ := bytes.Cut(source, []byte("\nfunc syncRemovedUnit("))
+		guard := bytes.Index(removeBody, want)
+		admission := bytes.Index(removeBody, []byte("cell.RemovalAllows(ctx)"))
+		if bytes.Count(removeBody, []byte("cell.RemovalBegun(")) != 1 || admission < 0 || guard < admission {
+			t.Fatal("RemovalBegun must follow the final admission block before checking cancellation")
+		}
+	})
 }
 
 func TestRemoveLastGuards(t *testing.T) {
@@ -187,12 +207,12 @@ func TestRemoveMarkedUpdateAdmission(t *testing.T) {
 			// data directory was interrupted.
 			removeWrite(t, r.Root, "pg/base/1", []byte("data"))
 			removeOpenOperation(t, r.Root, "update")
-			want := RemoveUnfinished
 			if busy {
 				removeHeld(t, r.Root, ".owner.lock")
-				want = RemoveBusy
+				removeUnchanged(t.Context(), t, r, RemoveBusy, "account")
+			} else {
+				removeGone(t, r, "account")
 			}
-			removeUnchanged(t.Context(), t, r, want, "account")
 		})
 	}
 }

@@ -75,6 +75,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	sources := make(map[string]*ast.File)
 	helpers := make(map[string]bool)
 	ordinaryWriter := updateDeclarationKey{"update_writer.go", "Cell", "OrdinaryWriterAdvice"}
+	markReader := updateDeclarationKey{"update_mark.go", "Cell", "readUpdateMark"}
 	inventory := map[updateDeclarationKey]bool{
 		{"files.go", "Cell", "readUpdateJournal"}:                          true,
 		{"files.go", "", "validUpdateJournalStep"}:                         true,
@@ -170,7 +171,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
 			"update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
-			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go",
+			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
 		default:
@@ -312,12 +313,16 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 			return true
 		})
 		inspect := func(node ast.Node, owner string, admissions map[ast.Node]bool, writerAdmission bool) {
+			readingMark := name == markReader.file && owner == markReader.name
 			ast.Inspect(node, func(child ast.Node) bool {
 				if admissions[child] {
 					return false
 				}
 				switch child := child.(type) {
 				case *ast.SelectorExpr:
+					if readingMark && child.Sel.Name == "readMaintenanceFence" {
+						return false
+					}
 					if writerAdmission && (child.Sel.Name == "readMaintenanceFence" || child.Sel.Name == "updateLineAllows") {
 						return false
 					}
@@ -338,6 +343,10 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 						}
 					}
 				case *ast.Ident:
+					if readingMark && (child.Name == "updateMarkEntry" || child.Name == "updateMarkEntryNext" || nextRefs[child] &&
+						updateNextMarkReference("internal/localcell/"+name, "(*Cell)."+owner, child.Name)) {
+						return true
+					}
 					if writerAdmission && (child.Name == "errMaintenanceFenceActive" || child.Name == "ErrUpdateOpen" || child.Name == "MaintenanceCancelled") {
 						return true
 					}
@@ -361,7 +370,8 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 					violations = append(violations, name+": public update or Repair bridge was reintroduced")
 				}
 				key := updateDeclarationKey{name, updateReceiverName(declaration), declaration.Name.Name}
-				if inventory[key] && key != ordinaryWriter || key == (updateDeclarationKey{updateWriterFile, "Cell", "RemovalAllows"}) {
+				if inventory[key] && key != ordinaryWriter && key != markReader || key.file == updateWriterFile && key.receiver == "Cell" &&
+					(key.name == "RemovalAllows" || key.name == "RemovalBegun") {
 					continue
 				}
 				startReader := key == (updateDeclarationKey{"update_writer.go", "Cell", "updateLineAllows"})
@@ -423,6 +433,7 @@ const updateWriterFile = "update_writer.go"
 var updateRemovalNames = map[string]bool{
 	"RemovalAllows": true, "ErrRemovalBlocked": true, "setServiceDesiredStateForRemoval": true,
 	"WithGuardedRemoval": true, "guardedRemoval": true, "guardedRemovalKey": true,
+	"RemovalBegun": true, "readUpdateMark": true,
 }
 
 // The ordinary line guard reads the operation journal and settles a finished
@@ -441,8 +452,13 @@ var updateRemovalBodyPins = map[updateDeclarationKey]string{
 	{updateWriterFile, "Cell", "updateLineAllows"}: updateLineAdmissionBody,
 	{updateWriterFile, "Cell", "RemovalAllows"}: `err := c.maintenanceFenceAllows(ctx, 0)
 if err == nil { err = c.updateLineAllows(ctx) }
-if errors.Is(err, errMaintenanceFenceActive) || errors.Is(err, ErrUpdateOpen) { return errors.Join(ErrRemovalBlocked, err) }
+if errors.Is(err, errMaintenanceFenceActive) || errors.Is(err, ErrUpdateOpen) {
+ if begun, markErr := c.RemovalBegun(ctx); markErr == nil && begun { return nil }
+ return errors.Join(ErrRemovalBlocked, err)
+}
 return err`,
+	{updateWriterFile, "Cell", "RemovalBegun"}: `mark, err := c.readUpdateMark(ctx)
+return mark == update.NextExact, err`,
 	{updateWriterFile, "", "WithGuardedRemoval"}: `return context.WithValue(ctx, guardedRemovalKey{}, true)`,
 	{updateWriterFile, "", "guardedRemoval"}:     `return ctx.Value(guardedRemovalKey{}) == true`,
 }
@@ -498,6 +514,9 @@ func updateRemovalFoundationViolations(file string, declaration ast.Decl) []stri
 		}
 		switch node := node.(type) {
 		case *ast.FuncDecl:
+			if file == "update_mark.go" && updateReceiverName(node) == "Cell" && node.Name.Name == "readUpdateMark" {
+				admitted[node.Name] = true
+			}
 			if slices.Contains(expected, "guardedRemoval(ctx)") && node.Name.Name == "setServiceDesiredStateForRemoval" {
 				admitted[node.Name] = true
 			}
@@ -753,6 +772,12 @@ func TestUpdateRemovalFoundationGuardFixtures(t *testing.T) {
 		{"alias", "service_boot.go", "", `var removalAlias = (*Cell).RemovalAllows`, "unexpected removal admission selector RemovalAllows"},
 		{"marker", "service_boot.go", "", `func qualify(ctx context.Context) { _ = WithGuardedRemoval(ctx) }`, "unexpected removal admission name WithGuardedRemoval"},
 		{"other_foundation", "update_owner.go", "", `func (c *Cell) bad(ctx context.Context) { _ = c.RemovalAllows(ctx) }`, "unexpected removal admission selector RemovalAllows"},
+		{"begun_alias", "service_boot.go", "", `var removalAlias = (*Cell).RemovalBegun`, "unexpected removal admission selector RemovalBegun"},
+		{"mark_in_foundation", "update_owner.go", "", `func (c *Cell) bad(ctx context.Context) { _, _ = c.readUpdateMark(ctx) }`, "unexpected removal admission selector readUpdateMark"},
+		{"mark_reader_write", "update_mark.go", "fence, err := c.readMaintenanceFence(ctx)", "_ = c.updateLineAllows(ctx); fence, err := c.readMaintenanceFence(ctx)", "readUpdateMark references update helper updateLineAllows\nreadUpdateMark selects update helper updateLineAllows"},
+		{"mark_reader_next_facts", "update_mark.go", "fence, err := c.readMaintenanceFence(ctx)", "_ = update.NextFacts{}; fence, err := c.readMaintenanceFence(ctx)", "readUpdateMark references update helper NextFacts"},
+		{"mark_comparison", updateWriterFile, "mark == update.NextExact", "mark == update.NextAbsent", "changed removal admission body RemovalBegun"},
+		{"mark_refusal", updateWriterFile, "markErr == nil && begun", "markErr == nil || begun", "changed removal admission body RemovalAllows"},
 		{"fence_order", updateWriterFile, "if err == nil {\n\t\terr = c.updateLineAllows(ctx)", "if err != nil {\n\t\terr = c.updateLineAllows(ctx)", "changed removal admission body RemovalAllows"},
 		{"stop_retry_order", "service_control_exit.go", "repeated = true {", "repeated = false {", "changed removal request admission order"},
 		{"operation_hold", "removal_hold.go", "acquireLock(ctx, c.cfg.Root, false)", "acquireLock(ctx, c.cfg.Root, true)", "changed removal hold admission order StopInterruptedInstall"},
@@ -771,7 +796,10 @@ func TestUpdateRemovalFoundationGuardFixtures(t *testing.T) {
 					"update_fence.go": "package localcell\ntype maintenanceFence struct{}",
 					row.file:          mutant,
 				}, ending)
-				want := []string{row.file + ": " + row.want}
+				want := strings.Split(row.want, "\n")
+				for i := range want {
+					want[i] = row.file + ": " + want[i]
+				}
 				if got := updateFoundationViolations(candidate); !slices.Equal(got, want) {
 					t.Fatalf("removal guard mutation with %q reported %v, want %v", ending, got, want)
 				}

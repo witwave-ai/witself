@@ -65,7 +65,7 @@ github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivatePostgresOpen 
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenRoot github.com/witwave-ai/witself/internal/runtimeconfig.OpenSpoolRoot
 github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHold github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateHoldPath github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateNameIdentity github.com/witwave-ai/witself/internal/runtimeconfig.WindowsPrivateOpenFlush
 openPrivateFile openPrivateReader openPrivateWriter openPlainReader openPostgresReader readPrivateFile readPostgresFile createPrivateTemp
-openLockFile openRegular openRegularBy openRegularWriter readRegular openServiceRecord openAdmissionRecord openWindowsServiceSnapshot readServiceRecordJSON readManifestJSON readManifestBy readWindowsTaskRecord readJSON readMaintenanceFenceJSON (*Cell).RemovalAllows
+openLockFile openRegular openRegularBy openRegularWriter readRegular openServiceRecord openAdmissionRecord openWindowsServiceSnapshot readServiceRecordJSON readManifestJSON readManifestBy readWindowsTaskRecord readJSON readMaintenanceFenceJSON (*Cell).RemovalAllows (*Cell).RemovalBegun (*Cell).readUpdateMark
 (*Cell).observePostmaster (*Cell).postmaster (*Cell).checkOldPostmaster
 syncDirectory installPostgresSyncForTest (*Cell).openCheckpointSource (*Cell).holdCheckpoint (*Cell).holdRecovery
 (reflect.Value).Call (reflect.Value).CallSlice (reflect.Value).Method (reflect.Value).MethodByName (reflect.Type).Method (reflect.Type).MethodByName
@@ -1147,11 +1147,15 @@ update_witness_linux.go
 	(updateStore).publishUpdateCopyWitness (*updateCopySession).admitCopyEffects (updateStore).withUpdateCopyReader (updateStore).readUpdatePreparationSet
 	(updateStore).verifyWitnessedBytes (updateStore).withUpdateCopyReader
 	(updateStore).verifyUpdateTicketTrees (*Cell).verifyUpdateTicketCold (updateStore).withUpdateCopyReader
+update_mark.go
+	import context errors github.com/witwave-ai/witself/internal/localcell/update os path/filepath
+	(*Cell).readUpdateMark openPrivateReader privateDir readRegular
 update_writer.go
-	import bytes context crypto/sha256 errors os
+	import bytes context crypto/sha256 errors github.com/witwave-ai/witself/internal/localcell/update os
 	(*Cell).AdmitServiceRegistration (*Cell).updateLineAllows
 	(*Cell).OrdinaryWriterAdvice (*Cell).updateLineAllows
-	(*Cell).RemovalAllows (*Cell).updateLineAllows
+	(*Cell).RemovalAllows (*Cell).RemovalBegun (*Cell).updateLineAllows
+	(*Cell).RemovalBegun (*Cell).readUpdateMark
 	(*Cell).settleUpdateJournalClosure openRegularWriter
 	(*Cell).updateLineAllows (*Cell).settleUpdateJournalClosure
 `

@@ -484,6 +484,41 @@ func updateNextDisposalReference(path, owner, name string) bool {
 	return false
 }
 
+func updateNextMarkReference(path, owner, name string) bool {
+	switch {
+	case path == "internal/localcell/update_mark.go" && owner == "(*Cell).readUpdateMark":
+		return slices.Contains([]string{"NextProof", "NextAbsent", "NextOther", "NextExact"}, name)
+	case path == "internal/localcell/update_writer.go" && owner == "(*Cell).RemovalBegun":
+		return name == "NextExact"
+	default:
+		return false
+	}
+}
+
+func TestUpdateMarkNextReferenceFixtures(t *testing.T) {
+	const file = "internal/localcell/update_mark.go"
+	const read = "(*Cell).readUpdateMark"
+	const writer = "internal/localcell/update_writer.go"
+	const begun = "(*Cell).RemovalBegun"
+	for _, row := range []struct {
+		path, owner, name string
+		allowed           bool
+	}{
+		{file, read, "NextProof", true},
+		{file, read, "NextFacts", false},
+		{file, "(*Cell).Start", "NextProof", false},
+		{writer, begun, "NextExact", true},
+		{writer, begun, "NextAbsent", false},
+		{writer, "(*Cell).RemovalAllows", "NextExact", false},
+	} {
+		t.Run(row.path+"/"+row.owner+"/"+row.name, func(t *testing.T) {
+			if got := updateNextMarkReference(row.path, row.owner, row.name); got != row.allowed {
+				t.Fatalf("mark classifier reference allowed = %v, want %v", got, row.allowed)
+			}
+		})
+	}
+}
+
 func TestUpdateDisposalNextReferenceFixtures(t *testing.T) {
 	const file = "internal/localcell/update_dispose_linux.go"
 	const read = "(*updateDisposalSession).readUpdateDisposal"
@@ -666,6 +701,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const cold = "internal/localcell/update_cold_linux.go"
 	const terminal = "internal/localcell/update_terminal.go"
 	const startGuard = "internal/localcell/update_writer.go"
+	const markReader = "internal/localcell/update_mark.go"
+	const remove = "internal/localcell/install/remove_linux.go"
 	const registration = "internal/localcell/install/registration_linux.go"
 	const serviceLaunch = "internal/localcell/install/service_linux_amd64.go"
 	const repairEntry = "internal/localcell/install/repair_linux_amd64.go"
@@ -745,6 +782,17 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					}
 					var referenced bool
 					switch id.Name {
+					case "RemovalBegun":
+						referenced = (path != startGuard || owner != "(*Cell).RemovalAllows" &&
+							(owner != "(*Cell).RemovalBegun" || !isFunction || id != function.Name)) &&
+							(path != remove || owner != "Remove" && owner != "removeInspectService")
+					case "readUpdateMark":
+						referenced = (path != markReader || owner != "(*Cell).readUpdateMark" || !isFunction || id != function.Name) &&
+							(path != startGuard || owner != "(*Cell).RemovalBegun")
+					case "ReadMoveTicket":
+						referenced = (path != land || owner != "ReadMoveTicket" || !isFunction || id != function.Name) &&
+							(path != store || owner != "(updateStore).updateLandingScope") &&
+							(path != markReader || owner != "(*Cell).readUpdateMark")
 					case "AdmitServiceRegistration":
 						declaration := path == startGuard && owner == "(*Cell).AdmitServiceRegistration" && isFunction && id == function.Name
 						referenced = !declaration && id != registrationAdmission
@@ -1062,7 +1110,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 								path == reader && owner == "UpdateObservation" || path == namesReader && slices.Contains([]string{"(UpdateObservation).ObserveNames", "(*updateSession).observeNames", "readUpdateNames"}, owner)) ||
 							path == namesReader && owner == "updateNameVersion" && slices.Contains([]string{"NextVersion", "NextOriginal", "NextResult", "NextMissingVersion", "NextNotApplicable", "NextOtherVersion"}, id.Name)
 						claimReader := path == bridge && owner == "Claims" && slices.Contains([]string{"PayloadTemporary", "OriginalSynced", "TicketSynced"}, id.Name)
-						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) ||
+						referenced = factRefs[id] || nextRefs[id] && !factReader && !updateNextDisposalReference(path, owner, id.Name) &&
+							!updateNextMarkReference(path, owner, id.Name) ||
 							updateSweepProductionReference(path, owner, id.Name) && !claimReader || updateInputProductionReference(path, owner, id.Name)
 					}
 					if referenced {

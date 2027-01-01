@@ -22,20 +22,26 @@ import (
 )
 
 func TestRemoveRecordHeld(t *testing.T) {
-	for _, name := range []string{"repair", "registered", "earlier_start", "earlier_start_only", "interrupted_install"} {
+	for _, name := range []string{"repair", "registered", "earlier_start", "earlier_start_only", "interrupted_install", "marked_update"} {
 		t.Run(name, func(t *testing.T) {
 			var r RemoveRequest
 			var manager *removeManager
 			var pid int
 			var calls []string
 			const previous = "linux:previous:1"
-			if name == "interrupted_install" {
+			switch name {
+			case "marked_update":
+				r, manager = removeFixture(t)
+				pid = removalBystander(t)
+				removeProcess(t, r.Root, "server", pid, previous)
+				removeOpenOperation(t, r.Root, "update")
+			case "interrupted_install":
 				r, manager = removeFixture(t)
 				pid = removalBystander(t)
 				removeProcess(t, r.Root, "postgres", pid, previous)
 				removeProcess(t, r.Root, "postmaster", pid, "")
 				removeOpenOperation(t, r.Root, "install")
-			} else {
+			default:
 				var d localcell.ServiceDescriptor
 				r, manager, d = removeStopFixture(t)
 				calls = []string{"inspect"}

@@ -648,6 +648,9 @@ func TestServiceFailureSiteProducerInventory(t *testing.T) {
 			"publishUpdateManifest":      "readManifest",
 			"publishUpdateLandingRecord": "openUpdateOwnerRecord",
 		},
+		"update_mark.go": {
+			"readUpdateMark": "privateDir readManifest readRegular",
+		},
 	}
 	for path, expected := range want {
 		source, err := os.ReadFile(path)

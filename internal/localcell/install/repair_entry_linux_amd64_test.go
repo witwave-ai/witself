@@ -470,6 +470,47 @@ func TestRepairWriterBeforeSession(t *testing.T) {
 	}
 }
 
+func TestRepairUnmarkedRemovalOpenUpdate(t *testing.T) {
+	root, _ := repairWriterFixture(t)
+	repairEntryGone(t, root, removeDescriptor)
+	removeWrite(t, root, repairOperationLog, []byte(repairUpdateOpener()))
+	repairEntryRun(t.Context(), t, root, RepairResult{Reason: RepairNone, Entry: RepairEntry{Cause: RepairCauseMaintenance}})
+	repairEntryAbsent(t, root, repairEntryName, repairEntryTemporary)
+}
+
+func TestRepairWriterRechecksEntry(t *testing.T) {
+	for _, row := range []struct {
+		name, remove string
+		cause        RepairEntryCause
+	}{
+		{"manifest", "manifest.json", RepairCauseNone},
+		{"mark", "pg/PG_VERSION", RepairCauseIncomplete},
+		{"unreadable", "pg", RepairCauseUnreadable},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, _ := repairWriterFixture(t)
+			var before map[string]removeEntry
+			got := repair(t.Context(), root, func() {
+				repairEntryGone(t, root, row.remove)
+				if row.name == "unreadable" {
+					removeWrite(t, root, "pg", nil)
+				}
+				before = removeSnapshot(t, root)
+			})
+			if before == nil {
+				t.Fatal("the first look did not admit entry repair")
+			}
+			repairEntryAbsent(t, root, repairEntryName, repairEntryTemporary)
+			if want := (RepairEntry{Cause: row.cause}); got.Entry != want || got.EndedAtEntry || got.MayHaveChanged {
+				t.Fatalf("the held look gave %+v, want entry %+v and no effect", got, want)
+			}
+			if !maps.Equal(before, removeSnapshot(t, root)) {
+				t.Fatal("the held look changed the installation")
+			}
+		})
+	}
+}
+
 func TestRepairWriterSessionRefusal(t *testing.T) {
 	for _, row := range []struct {
 		name        string

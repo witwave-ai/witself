@@ -107,7 +107,7 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 			return result, err
 		}
 	}
-	// Only a descriptor-free install may remain open through deletion.
+	// A descriptor-free install keeps its own admission through deletion.
 	var pending *localcell.Interruption
 	if first.Interrupted != nil && first.Interrupted.Operation == "install" {
 		pending = first.Interrupted
@@ -148,7 +148,7 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if first.Manifest != nil && last.Manifest != nil {
 		same = last.Locked && last.Manifest.InstallationID == r.InstallationID
 	}
-	if err == nil && sameOperation && same {
+	if err == nil && (sameOperation || service.resume != nil) && same {
 		if err = removeUnregistered(ctx, cell, root, &service); err == nil {
 			if blocked := cell.RemovalAllows(ctx); blocked != nil {
 				err = removeLockError(ctx, blocked)
@@ -158,6 +158,12 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		err = RemoveUnfinished
 	} else {
 		err = RemoveFailed
+	}
+	if err == nil && service.resume != nil {
+		begun, markErr := cell.RemovalBegun(ctx)
+		if markErr != nil || !begun || last.Interrupted == nil || *last.Interrupted != *service.resume {
+			err = RemoveUnfinished
+		}
 	}
 	if ctx.Err() != nil {
 		return result, RemoveCancelled
@@ -247,6 +253,7 @@ type removeService struct {
 	registered                        bool
 	offline                           bool
 	repair                            bool
+	resume                            *localcell.Interruption
 }
 
 // ServiceDescriptor can return ErrNotExist for a missing manifest too.
@@ -282,7 +289,17 @@ func removeInspectService(ctx context.Context, root, id string, cell *localcell.
 		if op.Operation == "install" && !exists {
 			return s, nil
 		}
-		return s, RemoveUnfinished
+		if exists {
+			return s, RemoveUnfinished
+		}
+		begun, err := cell.RemovalBegun(ctx)
+		if ctx.Err() != nil {
+			return s, RemoveCancelled
+		}
+		if err != nil || !begun {
+			return s, RemoveUnfinished
+		}
+		s.resume = op
 	}
 	if !exists {
 		// A recorded unit may have started a host even after its descriptor

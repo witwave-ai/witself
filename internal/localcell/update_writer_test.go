@@ -291,11 +291,69 @@ func TestUpdateJournalClosureRefusesOtherFileBeforeSync(t *testing.T) {
 
 func TestRemovalAllowsFencePrecedesLine(t *testing.T) {
 	c, _ := unitCell(t)
+	seedRemovalVersion(t, c)
 	plantRemovalHoldBlocker(t, c, "update")
 	plantRemovalHoldBlocker(t, c, "fence")
 	err := c.RemovalAllows(t.Context())
 	if !errors.Is(err, ErrRemovalBlocked) || !errors.Is(err, errMaintenanceFenceActive) || errors.Is(err, ErrUpdateOpen) {
 		t.Fatalf("both blockers answered %v", err)
+	}
+}
+
+func TestRemovalAllowsSettlesClosure(t *testing.T) {
+	for _, row := range []struct {
+		name, journal string
+	}{
+		{"finished", journalUpdateTestClosed()},
+		{"aborted", journalUpdateTestPrefix(16) + journalUpdateTestStep("operation", "done")},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, cut := range []struct {
+				name string
+				fail bool
+			}{{"settled", false}, {"sync_failed", true}} {
+				t.Run(cut.name, func(t *testing.T) {
+					c, _ := unitCell(t)
+					seedRemovalVersion(t, c)
+					repairSeed(t, c, row.journal)
+					original := syncFile
+					t.Cleanup(func() { syncFile = original })
+					syncs := 0
+					syncFile = func(file *os.File) error {
+						if file.Name() != c.path("journal", "operations.jsonl") {
+							t.Fatal("removal synced a file other than the operation journal")
+						}
+						syncs++
+						if cut.fail {
+							return errors.New("injected journal sync failure")
+						}
+						return original(file)
+					}
+					err := c.RemovalAllows(t.Context())
+					if syncs != 1 {
+						t.Fatalf("removal synced the closing line %d times, want once", syncs)
+					}
+					if cut.fail && (err == nil || err.Error() != "cannot settle local cell journal") || !cut.fail && err != nil {
+						t.Fatalf("removal answered %v with sync failure %t", err, cut.fail)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestRemovalAllowsDamagedEvidenceOnMarkedRoot(t *testing.T) {
+	for _, damaged := range []string{"manifest.json", "journal/operations.jsonl", "journal/maintenance.json"} {
+		t.Run(damaged, func(t *testing.T) {
+			c, _ := unitCell(t)
+			plantRemovalHoldBlocker(t, c, "fence")
+			if err := testWriteFile(c.path(damaged), []byte("invalid record\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.RemovalAllows(t.Context()); !errors.Is(err, ErrRemovalBlocked) || !errors.Is(err, errMaintenanceFenceActive) {
+				t.Fatalf("damaged evidence admitted removal or changed the fence refusal: %v", err)
+			}
+		})
 	}
 }
 
@@ -305,6 +363,7 @@ func TestRemovalHoldsCheckBeforeEffects(t *testing.T) {
 			for _, blocker := range []string{"update", "fence", "none"} {
 				t.Run(blocker, func(t *testing.T) {
 					c, _ := unitCell(t)
+					seedRemovalVersion(t, c)
 					lock, err := acquireLock(t.Context(), c.cfg.Root, true)
 					if err != nil || lock.Close() != nil {
 						t.Fatal("cannot prepare removal locks")
@@ -349,6 +408,16 @@ func TestRemovalHoldsCheckBeforeEffects(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func seedRemovalVersion(t *testing.T, c *Cell) {
+	t.Helper()
+	if err := privateDir(c.path("pg"), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := testWriteFile(c.path("pg", "PG_VERSION"), []byte("16\n"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 
