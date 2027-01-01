@@ -181,7 +181,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
-			"update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
+			"update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			updateHelperEntryLinuxFile, updateHelperEntryOtherFile:
 			return true
@@ -1405,7 +1405,7 @@ func TestUpdateFoundationGuardDisposal(t *testing.T) {
 }
 
 func TestUpdateFoundationGuardOwnerStore(t *testing.T) {
-	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go"} {
+	for _, path := range []string{"update_owner.go", "update_store.go", "update_progress.go", "update_admit_cold_linux.go", "update_barrier.go", "update_capacity.go", "update_claim.go", "update_plan.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_copy_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_port_linux.go"} {
 		t.Run(path, func(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
@@ -1443,6 +1443,32 @@ func TestUpdateCommandFoundationDeclarations(t *testing.T) {
 					continue
 				}
 				t.Fatalf("line ending %q: want only %q, got %v", ending, row.want, got)
+			}
+		})
+	}
+}
+
+func TestUpdateColdAdmissionFoundationGuard(t *testing.T) {
+	for _, row := range []struct{ name, expression, helper string }{
+		{"shipped_selector", "scope.admitCommandCold()", "admitCommandCold"},
+		{"saved_method", "_ = scope.recheckCommandCold", "recheckCommandCold"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			const file = "update_admit_cold_linux.go"
+			source, err := os.ReadFile(file)
+			if err != nil {
+				t.Fatal("cannot read the cold admission source")
+			}
+			sources := map[string]string{
+				"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+				file:              string(source),
+				"shipped.go":      "package localcell\nfunc Start(scope *updateCommandScope) { " + row.expression + " }\n",
+			}
+			want := []string{"shipped.go: Start references update helper " + row.helper, "shipped.go: Start selects update helper " + row.helper}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+					t.Fatalf("want the shipped cold admission reference refused, got %v", got)
+				}
 			}
 		})
 	}
@@ -1493,6 +1519,7 @@ func TestUpdateFoundationGuardReserveLayout(t *testing.T) {
 func TestUpdateWitnessFoundationGuard(t *testing.T) {
 	for _, row := range []struct{ file, receiver, name string }{
 		{"update_witness_linux.go", "updateStore", "publishUpdateCopyWitness"},
+		{"update_witness_linux.go", "*updateCopySession", "compareAdmittedCopyMembers"},
 		{"update_witness_linux.go", "updateStore", "verifyUpdateCopyBytes"},
 		{"update_witness_linux.go", "updateStore", "verifyUpdateSourceBytes"},
 		{"update_cold_linux.go", "updateStore", "rebuildUpdateCopyPlan"},

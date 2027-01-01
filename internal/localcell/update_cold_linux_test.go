@@ -973,6 +973,12 @@ func TestUpdateColdBeforeSwitchAnswers(t *testing.T) {
 		{"started_candidate_after_restart", true, updateColdSwitchUnchanged},
 		{"descriptor_bytes", false, updateColdSwitchChanged},
 		{"descriptor_bytes_after_restart", true, updateColdSwitchChanged},
+		{"descriptor_and_caller", false, updateColdSwitchLost},
+		{"descriptor_and_caller_after_restart", true, updateColdSwitchLost},
+		{"plan_digest_stale", false, updateColdSwitchLost},
+		{"plan_digest_stale_after_restart", true, updateColdSwitchLost},
+		{"preparation_replaced_between_reads", false, updateColdSwitchLost},
+		{"preparation_replaced_between_reads_after_restart", true, updateColdSwitchLost},
 		{"descriptor_none", false, updateColdSwitchUnchanged},
 		{"descriptor_none_after_restart", true, updateColdSwitchUnchanged},
 		{"descriptor_appeared", false, updateColdSwitchChanged},
@@ -1032,9 +1038,12 @@ func TestUpdateColdBeforeSwitchAnswers(t *testing.T) {
 				f.fresh(t)
 				prior = nil
 			}
-			_, plan, err := f.store.readUpdatePreparationSet(t.Context(), filepath.Dir(f.copyDir))
+			dir := filepath.Dir(f.copyDir)
+			prep, plan, err := f.store.readUpdatePreparationSet(t.Context(), dir)
 			updateHoldCheck(t, err)
+			callerDescriptor := plan.PriorDescriptor
 			source := f.witness.initial.source
+			preparationReplaced := false
 			switch row.name {
 			case "started_candidate", "started_candidate_after_restart":
 				updateHoldCheck(t, os.WriteFile(filepath.Join(f.copyDir, "pg", "postmaster.pid"), nil, 0o600))
@@ -1050,6 +1059,45 @@ func TestUpdateColdBeforeSwitchAnswers(t *testing.T) {
 				if row.name == "source_loss_precedes_descriptor_change" {
 					updateHoldCheck(t, os.WriteFile(c.path("pg", "postmaster.pid"), nil, 0o600))
 				}
+			case "descriptor_and_caller", "descriptor_and_caller_after_restart":
+				raw, err := os.ReadFile(path)
+				updateHoldCheck(t, err)
+				changed := append(raw, ' ')
+				updateHoldCheck(t, os.WriteFile(path, changed, 0o600))
+				callerDescriptor = update.Digest(changed)
+			case "plan_digest_stale", "plan_digest_stale_after_restart":
+				journal, err := os.ReadFile(filepath.Join(dir, updateOldJournalName))
+				updateHoldCheck(t, err)
+				plan.ServiceEnabled = !plan.ServiceEnabled
+				changed, err := plan.updatePlanBytes(journal)
+				updateHoldCheck(t, err)
+				decoded, err := decodeUpdatePlan(changed, journal)
+				updateHoldCheck(t, err)
+				if !decoded.matchesUpdatePreparation(prep) || update.Digest(changed) == prep.BindingPlan {
+					t.Fatal("replacement plan must fit the preparation except for the stale digest")
+				}
+				updateHoldCheck(t, os.WriteFile(filepath.Join(dir, updatePlanName), changed, 0o600))
+			case "preparation_replaced_between_reads", "preparation_replaced_between_reads_after_restart":
+				replacement := prep
+				replacement.Witness.PID++
+				changed, err := f.store.updatePreparationBytes(replacement)
+				updateHoldCheck(t, err)
+				underlying := source.hostSession
+				calls := 0
+				source.hostSession = updateColdTestHost(func(ctx context.Context, path string) error {
+					calls++
+					// The cold data check revalidates after withUpdateOperation read the first preparation.
+					if calls == 2 {
+						updateHoldCheck(t, os.WriteFile(filepath.Join(dir, updatePreparationName), changed, 0o600))
+						stored, _, err := f.store.readUpdatePreparationSet(ctx, dir)
+						updateHoldCheck(t, err)
+						if stored.Witness != replacement.Witness {
+							t.Fatal("second read did not admit the replacement preparation set")
+						}
+						preparationReplaced = true
+					}
+					return underlying.RevalidateHostSession(ctx, path)
+				})
 			case "descriptor_absent":
 				updateHoldCheck(t, os.Remove(path))
 			case "descriptor_unproved":
@@ -1117,7 +1165,11 @@ func TestUpdateColdBeforeSwitchAnswers(t *testing.T) {
 			}
 			store, err := f.store.underUpdateColdSource(source)
 			updateHoldCheck(t, err)
-			if got := store.checkUpdateColdBeforeSwitch(t.Context(), f.key, prior, plan.PriorDescriptor); got != row.want {
+			got := store.checkUpdateColdBeforeSwitch(t.Context(), f.key, prior, callerDescriptor)
+			if strings.HasPrefix(row.name, "preparation_replaced_between_reads") && !preparationReplaced {
+				t.Fatal("the preparation was not replaced between the protected reads")
+			}
+			if got != row.want {
 				t.Fatalf("source check = %v, want %v", got, row.want)
 			}
 		})

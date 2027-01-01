@@ -196,6 +196,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).HoldUpdate", "(*Cell).HoldUpdateForStart", "(*Cell).holdUpdate",
 	"(*Cell).WithCommandUpdate", "(*updateCommandScope).checkCommandScope", "(*updateCommandScope).withCommandRead",
 	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume",
+	"(*updateCommandScope).admitCommandCold", "(*updateCommandScope).recheckCommandCold",
 	"(*Cell).readUpdateStableOwner", "(*Cell).loadUpdateStableOwner", "openUpdateOwnerRecord", "(*Cell).matchesUpdatePreparation",
 	"newUpdateStore", "(updateStore).checkUpdateStore", "(updateStore).checkReadUpdateStore", "readUpdateStoreBytes", "readUpdateStoreFile", "readUpdateStoreFileLimited", "(updateStore).canInitializeUpdateCounter", "(*updateStore).spendUpdateGeneration",
 	"(updateStore).withUpdateLandingNames", "(updateStore).publishUpdateLandingRecord", "(updateStore).updateLandingReference", "clearUpdateReferenceTemps",
@@ -217,6 +218,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(updateColdObservation).syncUpdateCold", "(updateColdObservation).recheckUpdateCold", "(updateColdWitness).checkUpdateColdAfterCopy", "(updateColdWitness).checkUpdateColdBeforeActivation",
 	"(updateColdSource).updateColdFenceMatches", "(updateColdSource).observeUpdateColdData", "(updateStore).rebuildUpdateCopyPlan", "(updateStore).checkUpdateColdBeforeSwitch",
 	"(updateColdObservation).proveUpdateBarrier", "(updateColdObservation).syncUpdateColdWith", "(updateColdSource).admitUpdateSource", "(*Cell).readUpdateBarrierBoot",
+	"(updateColdWitness).readUpdateAdmissionPG", "(updateStore).readUpdateAdmissionService", "readUpdateAdmissionDescriptor",
 	"(*Cell).observeUpdateProgress", "(*Cell).observeUpdateProgressPrefix", "(*Cell).settleUpdateProgress", "(updateStore).appendUpdateProgress", "readUpdateProgressRecord", "(*Cell).updateProgressFenceAllows", "readUpdateTerminal",
 	"readUpdateStageNames", "(updateStore).readUpdateStageClaims", "(updateStore).readUpdateStageMembers", "(updateStore).readUpdateStageTickets", "(updateStore).readUpdateStageTemporary", "(updateStore).ensureUpdateStageDir",
 	"(*Cell).readUpdateEvidence", "(*Cell).observeUpdateEvidence", "(*Cell).collectUpdateEvidence", "(*Cell).joinUpdateEvidence",
@@ -445,7 +447,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_cold_linux.go:(updateColdSource).admitUpdateSource":       "checkpointCustody checkpointRoom openRegularBy",
 	"update_cold_linux.go:(updateColdObservation).syncUpdateColdWith": "admitUpdateSource planUpdateCopy proveUpdateBarrier recheckUpdateCold syncUpdateColdPG",
 	"update_cold_linux.go:(updateStore).rebuildUpdateCopyPlan":        "checkUpdateStore observeUpdateColdWithPrior planUpdateCopy recheckUpdateCold withUpdateOperation",
-	"update_cold_linux.go:(updateStore).checkUpdateColdBeforeSwitch":  "checkUpdateStore observeUpdateColdData observeUpdateService updateColdFenceMatches withUpdateOperation",
+	"update_cold_linux.go:(updateStore).checkUpdateColdBeforeSwitch":  "checkUpdateStore observeUpdateColdData observeUpdateService readUpdatePreparationSet updateColdFenceMatches withUpdateOperation",
 	"update_copy_linux.go:planUpdateCopy":                             "openUpdateColdReader readManifestBy walkUpdateColdPG",
 	"update_copy_linux.go:(updateStore).withUpdateCopy":               "withUpdateCopyReader",
 	"update_copy_linux.go:(updateStore).withUpdateCopyReader":         "withUpdateOperation",
@@ -484,6 +486,11 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_sql_linux.go:(updateStore).recordUpdateSQL":               "observeUpdateSQL publishUpdateSQL readUpdatePreparationSet readUpdateSQL readUpdateSQL updateProcessHolds withUpdatePGSession",
 	"update_sql_linux.go:(updateStore).updateSQLVersions":             "readUpdateSQL",
 	"update_sql_linux.go:(updateStore).checkUpdateSQLShutdown":        "updateProcessHolds updateSQLVersions",
+
+	"update_admit_cold_linux.go:(*updateCommandScope).admitCommandCold":    "observeUpdateCold readUpdateAdmissionPG readUpdateAdmissionService syncUpdateCold withCommandRead",
+	"update_admit_cold_linux.go:(*updateCommandScope).recheckCommandCold":  "readUpdateAdmissionPG recheckUpdateCold withCommandRead",
+	"update_admit_cold_linux.go:(updateColdWitness).readUpdateAdmissionPG": "measureUpdatePGSource password validatePrincipalPasswords",
+	"update_admit_cold_linux.go:(updateStore).readUpdateAdmissionService":  "readUpdateAdmissionDescriptor",
 
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicket":           "prepareUpdateMoveTicketAt updateProcessHolds updateProcessHolds withUpdateOperation",
 	"update_ticket_linux.go:(updateStore).prepareUpdateMoveTicketAt":         "digestUpdateLandTree digestUpdateLandTree proveUpdateTicket readUpdateLandOldControl readUpdateStoreBytes saveUpdatePrivateRecord updateProcessHolds updateProgressFenceAllows",
@@ -1276,6 +1283,20 @@ func leaseWaitAnalyze(names []string, lf map[string]string) (result []string) {
 	for file, text := range leaseWaitCarryTexts {
 		failures["lease_wait_carry"] = failures["lease_wait_carry"] || strings.Count(lf[file], text) != 1
 	}
+	// Callbacks and session-bound readers use the same context as the call sites
+	// checked above. These bindings are not first arguments to named readers.
+	for site, text := range map[string]string{
+		"update_admit_cold_linux.go:readUpdateAdmissionPG:reader":         "reader := updateCopySession{ctx: ctx, dir: root}",
+		"update_admit_cold_linux.go:readUpdateAdmissionDescriptor:reader": "reader := updateCopySession{ctx: ctx}",
+		"update_admit_cold_linux.go:readUpdateAdmissionService:artifacts": "service(ctx, s.scope)",
+		"update_admit_cold_linux.go:readUpdateAdmissionService:manager":   "artifacts.inspect(ctx, d)",
+		"update_witness_linux.go:publishUpdateCopyWitness":                "c.compareAdmittedCopyMembers(inv)",
+		"update_witness_linux.go:compareAdmittedCopyMembers":              "c.compareCopyMember(root, e.Path, st, e)",
+		"update_witness_linux.go:withCopyMember":                          "read(io.LimitReader(checkpointContextReader{c.ctx, f}, before.Size+1))",
+	} {
+		file, _, _ := strings.Cut(site, ":")
+		failures["lease_wait_scope:"+site] = strings.Count(lf[file], text) != 1
+	}
 	for _, site := range slices.Concat(slices.Collect(maps.Keys(released)), slices.Collect(maps.Keys(leaseWaitReleasedCallers))) {
 		failures["lease_wait_released:"+site] = failures["lease_wait_released:"+site] || !slices.Contains(leaseWaitReleased, site) && released[site] != leaseWaitReleasedCallers[site]
 	}
@@ -1694,6 +1715,22 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"admission_lock", "service_adapter_admission.go", "lock, err = cell.own(ctx, false)", "lock, err = cell.own(context.Background(), false)", "lease_wait_placeholder:service_adapter_admission.go:serviceAdapterAdmissionForStep"},
 		{"update_hold_detached", "update_hold_linux.go", "acquireLock(ctx, c.cfg.Root, false)", "acquireLock(context.Background(), c.cfg.Root, false)", "lease_wait_live:update_hold_linux.go:(*Cell).holdUpdate"},
 		{"command_prefix_detached", "update_port_linux.go", "readUpdateLog(ctx)", "readUpdateLog(context.Background())", "lease_wait_live:update_port_linux.go:(*updateCommandScope).readCommandPrefix"},
+		{"update_fresh_scope_detached", "update_admit_cold_linux.go", "var admission updateColdAdmission\n\terr := s.withCommandRead(ctx,", "var admission updateColdAdmission\n\terr := s.withCommandRead(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).admitCommandCold"},
+		{"update_fresh_recheck_scope_detached", "update_admit_cold_linux.go", "var current updateColdAdmission\n\terr := s.withCommandRead(ctx,", "var current updateColdAdmission\n\terr := s.withCommandRead(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).recheckCommandCold"},
+		{"update_fresh_observation_detached", "update_admit_cold_linux.go", "source.observeUpdateCold(ctx,", "source.observeUpdateCold(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).admitCommandCold"},
+		{"update_fresh_sync_detached", "update_admit_cold_linux.go", "initial.syncUpdateCold(ctx,", "initial.syncUpdateCold(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).admitCommandCold"},
+		{"update_fresh_service_detached", "update_admit_cold_linux.go", "s.store.readUpdateAdmissionService(ctx,", "s.store.readUpdateAdmissionService(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).admitCommandCold"},
+		{"update_fresh_measure_initial_detached", "update_admit_cold_linux.go", "witness.readUpdateAdmissionPG(ctx,", "witness.readUpdateAdmissionPG(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).admitCommandCold"},
+		{"update_fresh_measure_again_detached", "update_admit_cold_linux.go", "w.readUpdateAdmissionPG(ctx,", "w.readUpdateAdmissionPG(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).recheckCommandCold"},
+		{"update_fresh_recheck_detached", "update_admit_cold_linux.go", "w.initial.recheckUpdateCold(ctx,", "w.initial.recheckUpdateCold(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(*updateCommandScope).recheckCommandCold"},
+		{"update_fresh_postgres_measure_detached", "update_admit_cold_linux.go", "w.measureUpdatePGSource(ctx)", "w.measureUpdatePGSource(context.Background())", "lease_wait_live:update_admit_cold_linux.go:(updateColdWitness).readUpdateAdmissionPG"},
+		{"update_fresh_password_detached", "update_admit_cold_linux.go", "c.password(ctx)", "c.password(context.Background())", "lease_wait_live:update_admit_cold_linux.go:(updateColdWitness).readUpdateAdmissionPG"},
+		{"update_fresh_credentials_detached", "update_admit_cold_linux.go", "c.validatePrincipalPasswords(ctx,", "c.validatePrincipalPasswords(context.Background(),", "lease_wait_live:update_admit_cold_linux.go:(updateColdWitness).readUpdateAdmissionPG"},
+		{"update_fresh_descriptor_detached", "update_admit_cold_linux.go", "readUpdateAdmissionDescriptor(ctx, root, s.scope)", "readUpdateAdmissionDescriptor(context.Background(), root, s.scope)", "lease_wait_live:update_admit_cold_linux.go:(updateStore).readUpdateAdmissionService"},
+		{"update_fresh_manifest_reader_detached", "update_admit_cold_linux.go", "reader := updateCopySession{ctx: ctx, dir: root}", "reader := updateCopySession{ctx: context.Background(), dir: root}", "lease_wait_scope:update_admit_cold_linux.go:readUpdateAdmissionPG:reader"},
+		{"update_fresh_descriptor_reader_detached", "update_admit_cold_linux.go", "reader := updateCopySession{ctx: ctx}", "reader := updateCopySession{ctx: context.Background()}", "lease_wait_scope:update_admit_cold_linux.go:readUpdateAdmissionDescriptor:reader"},
+		{"update_fresh_artifacts_detached", "update_admit_cold_linux.go", "service(ctx, s.scope)", "service(context.Background(), s.scope)", "lease_wait_scope:update_admit_cold_linux.go:readUpdateAdmissionService:artifacts"},
+		{"update_fresh_manager_detached", "update_admit_cold_linux.go", "artifacts.inspect(ctx, d)", "artifacts.inspect(context.Background(), d)", "lease_wait_scope:update_admit_cold_linux.go:readUpdateAdmissionService:manager"},
 		{"update_barrier_boot_detached", "update_barrier.go", "openRegularBy(ctx, openUpdateColdReader,", "openRegularBy(context.Background(), openUpdateColdReader,", "lease_wait_live:update_barrier.go:(*Cell).readUpdateBarrierBoot"},
 		{"update_process_intent_detached", "update_process_linux.go", "s.beginUpdatePermit(ctx, intent)", "s.beginUpdatePermit(context.Background(), intent)", "lease_wait_live:update_process_linux.go:launchUpdateProcess"},
 		{"update_process_helper_detached", "update_helper_entry_linux.go", "runUpdateProcessHelper(ctx,", "runUpdateProcessHelper(context.Background(),", "lease_wait_live:update_helper_entry_linux.go:DispatchUpdateProcessHelper"},
@@ -1732,6 +1769,10 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 			"lease_wait_live:update_store.go:(updateStore).observeUpdatePreparation"},
 		{"update_cold_stat_reader_detached", "update_cold_linux.go", "return c.readUpdateColdPGWithStat(ctx,", "return c.readUpdateColdPGWithStat(context.Background(),", "lease_wait_placeholder:update_cold_linux.go:(*Cell).readUpdateColdPG"},
 		{"update_cold_profile_reader_detached", "update_cold_linux.go", "source.cell.readUpdateColdPGTree(ctx, syscall.Fstat, true, nil)", "source.cell.readUpdateColdPGTree(context.Background(), syscall.Fstat, true, nil)", "lease_wait_live:update_cold_linux.go:(updateColdWitness).measureUpdatePGSource"},
+		{"update_switch_plan_detached", "update_cold_linux.go", "s.readUpdatePreparationSet(ctx,", "s.readUpdatePreparationSet(context.Background(),", "lease_wait_live:update_cold_linux.go:(updateStore).checkUpdateColdBeforeSwitch"},
+		{"update_witness_admitted_comparison_bypassed", "update_witness_linux.go", "c.compareAdmittedCopyMembers(inv)", "c.compareCopyTree(inv, true)", "lease_wait_scope:update_witness_linux.go:publishUpdateCopyWitness"},
+		{"update_witness_member_comparison_bypassed", "update_witness_linux.go", "c.compareCopyMember(root, e.Path, st, e) != nil", "root == nil || st.Size != *e.Size", "lease_wait_scope:update_witness_linux.go:compareAdmittedCopyMembers"},
+		{"update_witness_member_reader_detached", "update_witness_linux.go", "checkpointContextReader{c.ctx, f}", "checkpointContextReader{context.Background(), f}", "lease_wait_scope:update_witness_linux.go:withCopyMember"},
 		{"update_retry_detached", "update_hold_linux.go", "retryServiceContention(ctx,", "retryServiceContention(context.Background(),", "lease_wait_live:update_hold_linux.go:(*Cell).HoldUpdateForStart"},
 		{"update_retry_callback_detached", "update_hold_linux.go", "hold, err = c.holdUpdate(ctx)", "hold, err = c.holdUpdate(context.Background())", "lease_wait_live:update_hold_linux.go:(*Cell).HoldUpdateForStart"},
 		{"update_reap_recheck_detached", "update_reap.go", "now, err := s.readUpdateReapInventory(ctx)\n\tif err != nil || !view.sameUpdateReapInventory(now) {",
@@ -1931,10 +1972,15 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 				if !slices.Contains(failures, row.want) {
 					t.Fatalf("lease wait source contract reported keys %v without the row key %s", failures, row.want)
 				}
-				if row.name == "command_prefix_detached" || strings.HasPrefix(row.name, "update_temporary_") {
-					want := []string{row.want, "lease_wait_placeholder:" + strings.TrimPrefix(row.want, "lease_wait_live:")}
+				if row.name == "command_prefix_detached" || row.name == "update_switch_plan_detached" ||
+					strings.HasPrefix(row.name, "update_fresh_") || strings.HasPrefix(row.name, "update_witness_") ||
+					strings.HasPrefix(row.name, "update_temporary_") {
+					want := []string{row.want}
+					if site, live := strings.CutPrefix(row.want, "lease_wait_live:"); live {
+						want = append(want, "lease_wait_placeholder:"+site)
+					}
 					if !slices.Equal(failures, want) {
-						t.Fatalf("detached call reported keys %v, want %v", failures, want)
+						t.Fatalf("reversed context boundary reported keys %v, want %v", failures, want)
 					}
 				}
 			})

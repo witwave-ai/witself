@@ -1678,6 +1678,9 @@ func checkpointSourceContract(sources map[string]string) []string {
 		"update_witness_linux.go:readCopyManifest:checkpointInventory":               1,
 		"update_witness_linux.go:readWitnessedCopy:checkpointInventory":              1,
 
+		"update_witness_linux.go:compareAdmittedCopyMembers:checkpointInventory":      1,
+		"update_witness_linux.go:compareAdmittedCopyMembers:checkpointInventoryEntry": 1,
+
 		// The saved copy inventory admits an exact private-profile removal.
 		"update_postgres_linux.go:updatePGInventoryMatches:checkpointInventory":      1,
 		"update_postgres_linux.go:updatePGInventoryMatches:checkpointInventoryEntry": 1,
@@ -2550,6 +2553,7 @@ func TestCheckpointSourceContract(t *testing.T) {
 		{"snapshot_tree_unclosed", "checkpoint.go", "defer tree.close()\n\tif tree.hold() != nil", "if tree.hold() != nil", "checkpoint_reader:checkpoint.go:validateRecovery:tree"},
 		{"listing_stage_missing", "checkpoint.go", "c.checkpointStage(\"listed\")", "", "checkpoint_reader:checkpoint.go:listCheckpoints:listed"},
 		{"rebuild_rechecks_checkpoint_room", "update_cold_linux.go", "plan, err := planUpdateCopy(ctx, s.cell, key.installation)", "_ = s.cell.checkpointRoom(ctx)\n\t\tplan, err := planUpdateCopy(ctx, s.cell, key.installation)", "reference:update_cold_linux.go:checkpointRoom"},
+		{"update_admitted_inventory_type_missing", "update_witness_linux.go", "compareAdmittedCopyMembers(inv checkpointInventory)", "compareAdmittedCopyMembers(inv struct{})", "journal_repair_reference:update_witness_linux.go:compareAdmittedCopyMembers:checkpointInventory"},
 		{"adopt_without_retention", "checkpoint_tree_unix.go", "\t\tif err := t.retain(fd); err != nil {\n\t\t\treturn err\n\t\t}\n", "", "checkpoint_reader:checkpoint_tree_unix.go:adopt:record"},
 		{"witness_missing_parent", "checkpoint_tree_unix.go", "return checkpointWitness{}, false, cut\n\t}\n\tif err != nil", "return checkpointWitness{}, false, cut\n\t}\n\tif errors.Is(err, fs.ErrNotExist) { return checkpointWitness{}, false, nil }\n\tif err != nil", "checkpoint_reader:checkpoint_tree_unix.go:witness:cut"},
 		// The copy reaches every name below recovery/ through its tree (LC-CKPT-WALK-1B).
@@ -2669,10 +2673,9 @@ func TestCheckpointSourceContract(t *testing.T) {
 			}
 			for _, ending := range []string{"\n", "\r\n"} {
 				input[row.file] = strings.ReplaceAll(strings.Replace(source, row.before, row.after, 1), "\n", ending)
-				if row.name == "drill_copy_windows_write" {
-					// A writer refusal falling through to a reader changes only this guard.
+				if row.name == "drill_copy_windows_write" || row.name == "update_admitted_inventory_type_missing" {
 					if failures := checkpointSourceContract(input); !slices.Equal(failures, []string{row.want}) {
-						t.Errorf("checkpoint writer branch contract (%q endings) reported %v, want only %s", ending, failures, row.want)
+						t.Errorf("checkpoint contract (%q endings) reported %v, want only %s", ending, failures, row.want)
 					}
 					continue
 				}

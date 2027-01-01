@@ -150,6 +150,37 @@ func (c *updateCopySession) compareCopyTree(inv checkpointInventory, source bool
 	return nil
 }
 
+func (c *updateCopySession) compareAdmittedCopyMembers(inv checkpointInventory) error {
+	remaining := make(map[string]checkpointInventoryEntry)
+	for _, e := range inv.Entries {
+		if e.Path != "pg" && !strings.HasPrefix(e.Path, "pg/") {
+			remaining[e.Path] = e
+		}
+	}
+	root := c.store.hold.directories[0]
+	for _, member := range c.witness.plan.entries {
+		if member.path == "pg" || strings.HasPrefix(member.path, "pg/") {
+			continue
+		}
+		e, present := remaining[member.path]
+		if !present || member.directory != (e.Type == "dir") {
+			return errUpdateCopyInvalid
+		}
+		delete(remaining, member.path)
+		if member.directory {
+			continue
+		}
+		st, planned := c.witness.plan.source[e.Path]
+		if !planned || c.compareCopyMember(root, e.Path, st, e) != nil {
+			return errUpdateCopyInvalid
+		}
+	}
+	if len(remaining) != 0 {
+		return errUpdateCopyInvalid
+	}
+	return nil
+}
+
 func (c *updateCopySession) compareCopyMember(dir *os.File, name string, st unix.Stat_t, e checkpointInventoryEntry) error {
 	return c.withCopyMember(dir, name, st, func(r io.Reader) error {
 		digest, size, err := checkpointHash(r)
@@ -185,6 +216,9 @@ func (c *updateCopySession) readWitnessedCopy() (checkpointInventory, error) {
 }
 
 func (s updateStore) publishUpdateCopyWitness(ctx context.Context, key updateTxnKey, w updateColdWitness) (digest string, err error) {
+	if w.plan == nil {
+		return "", errUpdateCopyInvalid
+	}
 	err = s.withUpdateCopyReader(ctx, key, w, func(c *updateCopySession) (err error) {
 		if c.dir == nil || c.admitCopyEffects(ctx) != nil {
 			return errUpdateCopyInvalid
@@ -211,7 +245,7 @@ func (s updateStore) publishUpdateCopyWitness(ctx context.Context, key updateTxn
 		if err != nil || !reflect.DeepEqual(stored, c.prep) || plan.Custody != witness.Custody || w.checkUpdateColdAfterCopy(ctx, c.fence) != nil {
 			return errUpdateCopyInvalid
 		}
-		if err := c.compareCopyTree(inv, true); err != nil {
+		if c.compareCopyTree(inv, true) != nil || c.compareAdmittedCopyMembers(inv) != nil {
 			return errUpdateCopyInvalid
 		}
 		defer func() { c.store.hold.failUpdatePublication(err) }()

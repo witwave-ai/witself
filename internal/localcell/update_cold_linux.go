@@ -261,6 +261,10 @@ func (s updateStore) checkUpdateColdBeforeSwitch(ctx context.Context, key update
 				cold.host != prior.initial.host || cold.launches != prior.initial.launches) {
 			return errUpdateColdChanged
 		}
+		stored, plan, err := s.readUpdatePreparationSet(ctx, s.cell.path("journal", "updates", key.operation))
+		if err != nil || !reflect.DeepEqual(stored, prep) || priorDescriptor != plan.PriorDescriptor {
+			return errUpdateColdChanged
+		}
 		live := updateCopySession{ctx: ctx, dir: s.hold.directories[0]}
 		copied := updateCopySession{ctx: ctx, key: key, prep: prep, witness: updateColdWitness{initial: cold, barrier: prep.Barrier}}
 		copied.dir, err = copied.openDirectory(parent, updateCopyDirectory)
@@ -277,8 +281,8 @@ func (s updateStore) checkUpdateColdBeforeSwitch(ctx context.Context, key update
 		descriptor, descriptorErr := live.readCopyMember("service/descriptor.json", updateStoreMaxBytes, nil)
 		fenceMatches, fenceErr := s.cold.updateColdFenceMatches(ctx, &prep.Fence)
 		serviceErr := s.cell.observeUpdateService(ctx, key.installation)
-		sameDescriptor := descriptorErr == nil && update.Digest(descriptor) == priorDescriptor ||
-			descriptorErr == os.ErrNotExist && priorDescriptor == updatePlanNoPriorDescriptor
+		sameDescriptor := descriptorErr == nil && update.Digest(descriptor) == plan.PriorDescriptor ||
+			descriptorErr == os.ErrNotExist && plan.PriorDescriptor == updatePlanNoPriorDescriptor
 		if manifestErr != nil || copyErr != nil || fenceErr != nil || descriptorErr != nil && descriptorErr != os.ErrNotExist ||
 			sameDescriptor && serviceErr == errUpdateServiceUnverified ||
 			!updateCopyNamed(parent, updateCopyDirectory, copied.dir, true) ||

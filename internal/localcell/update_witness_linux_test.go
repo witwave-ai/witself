@@ -77,13 +77,12 @@ func TestUpdateCopyWitnessCustody(t *testing.T) {
 func TestUpdateCopyWitnessReopens(t *testing.T) {
 	f := completeUpdateWitnessFixture(t)
 	f.fresh(t)
-	independent := f.witness
-	independent.plan = nil
-	if digest, err := f.store.publishUpdateCopyWitness(t.Context(), f.key, independent); err != nil || !update.ValidDigest(digest) {
-		t.Fatal("the witness writer depended on the copy writer's plan")
-	}
+	planless := f
+	planless.witness.plan = nil
+	assertUpdateWitnessRefused(t, planless)
+	publishUpdateWitnessFixture(t, f)
 	f.fresh(t)
-	independent = f.witness
+	independent := f.witness
 	independent.plan = nil
 	store, err := f.store.underUpdateColdSource(f.witness.initial.source)
 	updateHoldCheck(t, err)
@@ -284,6 +283,149 @@ func TestUpdateCopyWitnessRejectsSelfConsistentCopy(t *testing.T) {
 			assertUpdateWitnessRefused(t, f)
 		})
 	}
+}
+
+func TestUpdateCopyWitnessAdmittedMembers(t *testing.T) {
+	members := []string{"manifest.json"}
+	for _, purpose := range append([]credentialPurpose{credentialBootstrap}, principalCredentialPurposes[:]...) {
+		parts, err := credentialPathParts(purpose)
+		updateHoldCheck(t, err)
+		members = append(members, strings.Join(parts, "/"))
+	}
+	for _, member := range members {
+		t.Run(member, func(t *testing.T) {
+			t.Run("changed_live", func(t *testing.T) {
+				f := completeUpdateWitnessFixture(t)
+				live := f.store.cell.path(member)
+				original, err := os.ReadFile(live)
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.WriteFile(live, differentUpdateWitnessMember(t, member, original), 0o600))
+				m, err := readManifest(t.Context(), f.store.cell.cfg.Root)
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, f.store.cell.checkpointCustody(t.Context(), m))
+				assertUpdateWitnessRefused(t, f)
+			})
+			t.Run("different_live_inode", func(t *testing.T) {
+				f := completeUpdateWitnessFixture(t)
+				live := f.store.cell.path(member)
+				original, err := os.ReadFile(live)
+				updateHoldCheck(t, err)
+				before, err := os.Stat(live)
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, writeAtomicBytes(live, original, nil))
+				after, err := os.Stat(live)
+				updateHoldCheck(t, err)
+				if os.SameFile(before, after) {
+					t.Fatal("fixture retained the admitted source inode")
+				}
+				assertUpdateWitnessRefused(t, f)
+			})
+			t.Run("changed_copy_and_inventory", func(t *testing.T) {
+				f := completeUpdateWitnessFixture(t)
+				inventory := f.expect(t, updateCopyComplete).inventory
+				original, err := os.ReadFile(filepath.Join(f.copyDir, member))
+				updateHoldCheck(t, err)
+				writeUpdateWitnessInventoryFile(t, f, &inventory, member, differentUpdateWitnessMember(t, member, original))
+				writeUpdateWitnessInventory(t, f, inventory)
+				assertUpdateWitnessRefused(t, f)
+			})
+			t.Run("omitted_copy_and_inventory", func(t *testing.T) {
+				f := completeUpdateWitnessFixture(t)
+				inventory := f.expect(t, updateCopyComplete).inventory
+				inventory.Entries = slices.DeleteFunc(inventory.Entries, func(e checkpointInventoryEntry) bool { return e.Path == member })
+				updateHoldCheck(t, os.Remove(filepath.Join(f.copyDir, member)))
+				writeUpdateWitnessInventory(t, f, inventory)
+				if member == "manifest.json" {
+					// The existing manifest read would independently refuse publication.
+					assertAdmittedWitnessMembersRefused(t, f)
+				}
+				assertUpdateWitnessRefused(t, f)
+			})
+			if member != "manifest.json" {
+				t.Run("exchange_equal_size", func(t *testing.T) {
+					other := members[1]
+					if member == other {
+						other = members[2]
+					}
+					f := completeUpdateWitnessFixture(t)
+					inventory := f.expect(t, updateCopyComplete).inventory
+					a, err := os.ReadFile(filepath.Join(f.copyDir, member))
+					updateHoldCheck(t, err)
+					b, err := os.ReadFile(filepath.Join(f.copyDir, other))
+					updateHoldCheck(t, err)
+					if len(a) != len(b) || bytes.Equal(a, b) {
+						t.Fatal("fixture needs distinct equal-sized credentials")
+					}
+					writeUpdateWitnessInventoryFile(t, f, &inventory, member, b)
+					writeUpdateWitnessInventoryFile(t, f, &inventory, other, a)
+					writeUpdateWitnessInventory(t, f, inventory)
+					assertUpdateWitnessRefused(t, f)
+				})
+			}
+		})
+	}
+	t.Run("extra_credential_and_inventory", func(t *testing.T) {
+		f := completeUpdateWitnessFixture(t)
+		inventory := f.expect(t, updateCopyComplete).inventory
+		raw, err := os.ReadFile(filepath.Join(f.copyDir, members[1]))
+		updateHoldCheck(t, err)
+		writeUpdateWitnessInventoryFile(t, f, &inventory, "run/credentials/extra", differentUpdateWitnessMember(t, members[1], raw))
+		writeUpdateWitnessInventory(t, f, inventory)
+		assertUpdateWitnessRefused(t, f)
+	})
+	t.Run("planned_directory_type", func(t *testing.T) {
+		f := completeUpdateWitnessFixture(t)
+		inventory := f.expect(t, updateCopyComplete).inventory
+		for i, entry := range inventory.Entries {
+			if entry.Path == "run" {
+				size := int64(0)
+				inventory.Entries[i] = checkpointInventoryEntry{Path: entry.Path, Type: "file", Size: &size, SHA256: update.Digest(nil)}
+			}
+		}
+		writeUpdateWitnessInventory(t, f, inventory)
+		assertAdmittedWitnessMembersRefused(t, f)
+	})
+	t.Run("planned_file_size", func(t *testing.T) {
+		f := completeUpdateWitnessFixture(t)
+		inventory := f.expect(t, updateCopyComplete).inventory
+		for _, entry := range inventory.Entries {
+			if entry.Path == members[1] {
+				(*entry.Size)++
+			}
+		}
+		writeUpdateWitnessInventory(t, f, inventory)
+		assertAdmittedWitnessMembersRefused(t, f)
+	})
+}
+
+func differentUpdateWitnessMember(t *testing.T, member string, original []byte) []byte {
+	t.Helper()
+	if member == "manifest.json" {
+		changed := bytes.Replace(original, []byte("acc_aaaaaaaaaaaaaaaa"), []byte("acc_aaaaaaaaaaaaaaab"), 1)
+		if bytes.Equal(changed, original) {
+			t.Fatal("fixture account was missing from the manifest")
+		}
+		return changed
+	}
+	changed := bytes.Clone(original)
+	if changed[0] == 'A' {
+		changed[0] = 'B'
+	} else {
+		changed[0] = 'A'
+	}
+	return changed
+}
+
+func assertAdmittedWitnessMembersRefused(t *testing.T, f updateCopyTestFixture) {
+	t.Helper()
+	updateHoldCheck(t, f.store.withUpdateCopyReader(t.Context(), f.key, f.witness, func(c *updateCopySession) error {
+		inventory, _, _, err := c.readCopyInventory()
+		updateHoldCheck(t, err)
+		if c.compareAdmittedCopyMembers(inventory) != errUpdateCopyInvalid {
+			t.Fatal("comparison accepted an inventory differing from the admitted plan")
+		}
+		return nil
+	}))
 }
 
 func writeUpdateWitnessInventory(t *testing.T, f updateCopyTestFixture, i checkpointInventory) {
