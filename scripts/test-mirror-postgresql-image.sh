@@ -283,21 +283,33 @@ raise 'tripwire cannot block required CI gate' unless ci.fetch('go').fetch('need
 aggregate = ci.fetch('go').fetch('steps').find { |step| step['name'] == 'Require scoped CI gates' }
 raise 'required gate does not inspect all tripwire results' unless aggregate && aggregate.dig('env', 'NEEDS_JSON') == '${{ toJSON(needs) }}' && aggregate['run'] == 'node scripts/ci-product-gate.mjs'
 gate_needs = ci.fetch('go').fetch('needs').to_h { |name| [name, {'result' => 'success'}] }
-gate_needs.fetch('docs')['result'] = 'skipped'
-gate_needs['changes']['outputs'] = {'application' => 'true', 'docs' => 'false', 'docs_index' => 'false',
-                                   'docs_only' => 'false', 'website' => 'true', 'website_only' => 'false'}
+%w[docs apple].each { |name| gate_needs.fetch(name)['result'] = 'skipped' }
+gate_needs['changes']['outputs'] = {'apple' => 'false', 'apple_only' => 'false', 'application' => 'true',
+                                   'docs' => 'false', 'docs_index' => 'false', 'docs_only' => 'false',
+                                   'website' => 'true', 'website_only' => 'false'}
 %w[success failure skipped cancelled].each do |result|
   gate_needs['postgres-image-mirror']['result'] = result
   _, _, status = Open3.capture3({'NEEDS_JSON' => JSON.generate(gate_needs)}, 'bash', '-c', aggregate.fetch('run'), chdir: root)
   raise "application gate accepted wrong mirror result: #{result}" unless status.success? == (result == 'success')
 end
 gate_needs.each { |name, value| value['result'] = 'skipped' unless %w[changes website].include?(name) }
-gate_needs['changes']['outputs'] = {'application' => 'false', 'docs' => 'false', 'docs_index' => 'false',
-                                   'docs_only' => 'false', 'website' => 'true', 'website_only' => 'true'}
+gate_needs['changes']['outputs'] = {'apple' => 'false', 'apple_only' => 'false', 'application' => 'false',
+                                   'docs' => 'false', 'docs_index' => 'false', 'docs_only' => 'false',
+                                   'website' => 'true', 'website_only' => 'true'}
 _, _, status = Open3.capture3({'NEEDS_JSON' => JSON.generate(gate_needs)}, 'bash', '-c', aggregate.fetch('run'), chdir: root)
 raise 'website-only gate rejected its scoped mirror skip' unless status.success?
 gate_needs['postgres-image-mirror']['result'] = 'failure'
 _, _, status = Open3.capture3({'NEEDS_JSON' => JSON.generate(gate_needs)}, 'bash', '-c', aggregate.fetch('run'), chdir: root)
 raise 'website-only gate hid a failed mirror tripwire' if status.success?
+# The same two for a change of the WitSelf app alone.
+gate_needs.each { |name, value| value['result'] = %w[changes apple].include?(name) ? 'success' : 'skipped' }
+gate_needs['changes']['outputs'] = {'apple' => 'true', 'apple_only' => 'true', 'application' => 'false',
+                                   'docs' => 'false', 'docs_index' => 'false', 'docs_only' => 'false',
+                                   'website' => 'false', 'website_only' => 'false'}
+_, _, status = Open3.capture3({'NEEDS_JSON' => JSON.generate(gate_needs)}, 'bash', '-c', aggregate.fetch('run'), chdir: root)
+raise 'app-only gate rejected its scoped mirror skip' unless status.success?
+gate_needs['postgres-image-mirror']['result'] = 'failure'
+_, _, status = Open3.capture3({'NEEDS_JSON' => JSON.generate(gate_needs)}, 'bash', '-c', aggregate.fetch('run'), chdir: root)
+raise 'app-only gate hid a failed mirror tripwire' if status.success?
 puts 'PostgreSQL mirror release independence, PR tripwire, signing, and provenance checks passed'
 RUBY
