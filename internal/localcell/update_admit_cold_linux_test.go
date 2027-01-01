@@ -344,7 +344,8 @@ func TestCommandColdAdmissionHolds(t *testing.T) {
 
 func TestCommandColdAdmissionCanceledRead(t *testing.T) {
 	withColdAdmissionScope(t, nil, func(_ *Cell, scope *updateCommandScope) {
-		ctx, cancel := context.WithCancel(t.Context())
+		// The driver's work ends while its operation, which the holds answer to, lives on.
+		ctx, cancel := context.WithCancel(WithUpdateOperation(t.Context(), t.Context()))
 		defer cancel()
 		service := func(observed context.Context, store updateStoreScope) (updateAdmissionService, error) {
 			if observed != ctx {
