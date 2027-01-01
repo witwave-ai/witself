@@ -55,15 +55,16 @@ func (c *Cell) readUpdateEvidenceScope(ctx context.Context) (updateStoreScope, e
 	return updateStoreScope{id, c.cfg.Root, uid}, err
 }
 
-func (c *Cell) readUpdateEvidence(ctx context.Context, hold, preparedHold *UpdateHold, reader updateEvidenceReader) updateEvidence {
-	if hold == nil || hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
+func (s updateStore) readUpdateEvidence(ctx context.Context, preparedHold *UpdateHold, reader updateEvidenceReader) updateEvidence {
+	c, hold := s.cell, s.hold
+	if c == nil || hold == nil || hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
 		return updateEvidence{reason: updateEvidenceHoldLost}
 	}
 	if ctx.Err() != nil {
 		return updateEvidence{reason: updateEvidenceChanged}
 	}
 	return c.collectUpdateEvidence(ctx, hold, preparedHold, reader, func(log updateLog, subject updateTxnSubject) (updateProgressObservation, updateLog, error) {
-		return c.settleUpdateProgress(ctx, hold, log, subject, nil)
+		return c.settleUpdateProgress(ctx, hold, log, subject, &s)
 	})
 }
 

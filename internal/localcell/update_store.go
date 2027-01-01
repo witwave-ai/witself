@@ -425,7 +425,7 @@ func (s updateStore) readUpdateDisposalProgress(ctx context.Context, parent *os.
 	}
 	intent := plan.updatePlanIntent(prep)
 	subject := updateTxnSubject{intent.id, intent.key, prep.updateTxnOwner()}
-	seen, err := s.cell.observeUpdateProgress(ctx, log, subject)
+	seen, err := s.cell.observeUpdateProgressPrefix(ctx, log, subject, true)
 	progress, valid := updateTxnScanPrefix(subject, seen.progress)
 	if err != nil || !valid || !sameUpdatePGDir(parent, dir) || !s.checkUpdateStore(ctx) {
 		return updatePlan{}, updateTxnScanResult{}, errUpdateStoreRecord

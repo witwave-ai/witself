@@ -1667,7 +1667,7 @@ func TestUpdateFoundationGuardEvidence(t *testing.T) {
 	const packageLine = "package localcell\n"
 	const evidence = "update_evidence.go"
 	for _, row := range []struct{ name, file, source, want string }{
-		{"read", "ordinary.go", "func Start(c *Cell) { c.readUpdateEvidence() }", "ordinary.go: Start selects update helper readUpdateEvidence"},
+		{"read", "ordinary.go", "func Start(s updateStore) { s.readUpdateEvidence() }", "ordinary.go: Start selects update helper readUpdateEvidence"},
 		{"observe", "ordinary.go", "var observe = (*Cell).observeUpdateEvidence", "ordinary.go: package initializer selects update helper observeUpdateEvidence"},
 		{"join", "ordinary.go", "func Repair(c *Cell) { c.joinUpdateEvidence() }", "ordinary.go: Repair selects update helper joinUpdateEvidence"},
 		{"selection", "ordinary.go", "var selection = update.HandoffSelection{}", "ordinary.go: package initializer selects update helper HandoffSelection"},
@@ -1678,7 +1678,7 @@ func TestUpdateFoundationGuardEvidence(t *testing.T) {
 			for _, ending := range []string{"\n", "\r\n"} {
 				sources := map[string]string{
 					"update_fence.go": packageLine + "type maintenanceFence struct{}\n",
-					evidence: packageLine + "func (*Cell) readUpdateEvidence() {}\n" +
+					evidence: packageLine + "func (updateStore) readUpdateEvidence() {}\n" +
 						"func (*Cell) observeUpdateEvidence() {}\nfunc (*Cell) joinUpdateEvidence() {}\n",
 				}
 				sources[row.file] = strings.Replace(sources[row.file], packageLine, "", 1)
@@ -2961,6 +2961,23 @@ func TestUpdateEvidenceObservationReachability(t *testing.T) {
 		}
 	}
 
+	t.Run("status_settling_callback", func(t *testing.T) {
+		const file = "update_evidence.go"
+		const original = "seen, err := c.observeUpdateProgress(ctx, log, subject)\n\t\treturn seen, log, err"
+		const mutated = "return c.settleUpdateProgress(ctx, nil, log, subject, nil)"
+		if strings.Count(strings.ReplaceAll(sources[file], "\r\n", "\n"), original) != 1 {
+			t.Fatal("status observation callback must occur once")
+		}
+		for _, ending := range []string{"\n", "\r\n"} {
+			ended := referencesEnding(sources, ending)
+			ended[file] = strings.Replace(ended[file], strings.ReplaceAll(original, "\n", ending), mutated, 1)
+			_, effects := updateProgressObservationReferences(t, ended, "observeUpdateEvidence")
+			if !slices.Equal(effects, []string{"settleUpdateProgress"}) {
+				t.Fatalf("status callback reversal with %q reached %v, want only settleUpdateProgress", ending, effects)
+			}
+		}
+	})
+
 	for _, row := range []struct{ name, root, helper, effect string }{
 		{"status_settlement", "observeUpdateEvidence", "(*Cell).settleUpdateProgress", "settleUpdateProgress"},
 		{"joined_write", "joinUpdateEvidence", "updateStore.writeUpdateStoreRecord", "writeUpdateStoreRecord"},
@@ -3244,13 +3261,23 @@ func TestUpdateCleanTailSourceContract(t *testing.T) {
 		}
 
 		const file, boundary = "update_progress.go", "var seen updateProgressObservation"
-		if !strings.Contains(ended[file], boundary) {
+		source := ended[file]
+		if !strings.Contains(source, boundary) {
 			t.Fatal("progress observer mutation boundary is missing")
 		}
 		ended[file] = strings.Replace(ended[file], boundary, boundary+ending+"\tseen.progress.tail = updateTxnCleanTail", 1)
 		want := []string{file + ": clean tail used outside held settlement or scan"}
 		if violations := updateCleanTailSourceViolations(t, ended); !slices.Equal(violations, want) {
 			t.Fatalf("observer assignment reversal reported %v, want %v", violations, want)
+		}
+		const assignment = "seen.progress.tail = updateTxnCleanTail"
+		if strings.Count(source, assignment) != 1 {
+			t.Fatal("held settlement assignment must occur once")
+		}
+		ended[file] = strings.Replace(source, assignment, assignment+ending+"\t"+assignment, 1)
+		want = []string{"expected one clean tail assignment in held settlement"}
+		if violations := updateCleanTailSourceViolations(t, ended); !slices.Equal(violations, want) {
+			t.Fatalf("extra settlement assignment reversal reported %v, want %v", violations, want)
 		}
 	}
 }

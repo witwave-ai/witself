@@ -213,13 +213,13 @@ func TestUpdateEvidenceSettledSwitchBinding(t *testing.T) {
 	const health = 16
 	f := newUpdateEvidenceFixture(t, false)
 	f.appendThrough(t, health)
-	seen, _, err := f.cell.settleUpdateProgress(t.Context(), f.hold, updateLogObserve(t, f.cell), f.events[0].subject, nil)
+	seen, _, err := f.cell.settleUpdateProgress(t.Context(), f.hold, updateLogObserve(t, f.cell), f.events[0].subject, &f.updateStore)
 	updateHoldCheck(t, err)
 	scanned, ok := updateTxnScan(f.events[0].subject, seen.progress)
 	if !ok || scanned.health.link != f.events[health-1].link {
 		t.Fatal("settled scan lacked the complete health event")
 	}
-	observed := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, f.reader(update.HandoffCommitted, false))
+	observed := f.readUpdateEvidence(t.Context(), nil, f.reader(update.HandoffCommitted, false))
 	expectUpdateEvidenceReason(t, observed, updateEvidenceComplete)
 	intent := observed.input.preparation.expected
 	want := f.referenceBinding(seen.progress.entries[15])
@@ -320,7 +320,7 @@ func TestUpdateEvidenceSwitchNeedsCompleteHealth(t *testing.T) {
 				repairSeed(t, f.cell, prefix+line)
 				wantCount, wantState = health, event.state
 			}
-			joined := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
+			joined := f.readUpdateEvidence(t.Context(), nil, reader)
 			expectUpdateEvidenceReason(t, joined, updateEvidenceComplete)
 			if joined.input.progress.head.revision != wantCount {
 				t.Fatal("held selection read the wrong complete prefix")
@@ -385,7 +385,7 @@ func TestUpdateEvidenceWrittenImages(t *testing.T) {
 							if continuous {
 								prepared = f.hold
 							}
-							evidence := f.cell.readUpdateEvidence(t.Context(), f.hold, prepared, f.reader(image.image, continuous))
+							evidence := f.readUpdateEvidence(t.Context(), prepared, f.reader(image.image, continuous))
 							if count == updateTxnEventLimit && image.image != update.HandoffCommitted {
 								if evidence.reason != updateEvidenceReferenceImage {
 									t.Fatalf("completed prefix admitted a noncommitted reference image (reason %v)", evidence.reason)
@@ -422,21 +422,44 @@ func TestUpdateEvidenceWrittenImages(t *testing.T) {
 func TestUpdateEvidenceBeforeMaintenanceMark(t *testing.T) {
 	f := openUpdateEvidenceFixture(t, false, false)
 	reader := f.reader(update.HandoffOld, false)
-	refused := func() {
+	refused := func(t *testing.T) {
 		t.Helper()
+		tree := updateHoldTree(t, f.cell)
 		expectUpdateEvidenceReason(t, f.cell.observeUpdateEvidence(t.Context(), reader), updateEvidenceFence)
-		expectUpdateEvidenceReason(t, f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader), updateEvidenceFence)
+		expectUpdateEvidenceReason(t, f.readUpdateEvidence(t.Context(), nil, reader), updateEvidenceFence)
+		updateHoldUnchanged(t, f.cell, tree)
 	}
-	refused()
+	t.Run("before_progress", func(t *testing.T) {
+		noProgressPublication(t, "reading evidence without the fence")
+		refused(t)
+	})
 	event := f.events[0]
 	updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
-	refused()
+	t.Run("after_progress", func(t *testing.T) {
+		noProgressPublication(t, "reading evidence without the fence")
+		refused(t)
+	})
 	updateHoldCheck(t, f.publishUpdateMaintenance(t.Context(), f.preparation, updateLogObserve(t, f.cell)))
-	got := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
+	got := f.readUpdateEvidence(t.Context(), nil, reader)
 	expectUpdateEvidenceReason(t, got, updateEvidenceComplete)
 	if got.input.progress.head != event.link {
 		t.Fatal("the marked update lost its first event")
 	}
+}
+
+func TestUpdateEvidenceBeforeClosingLine(t *testing.T) {
+	f := newUpdateTerminalFixture(t, updateTerminalAborted, 1)
+	f.step(t, updateTerminalFenceReplayed)
+	f.step(t, updateTerminalWritten)
+	f.step(t, updateTerminalFenceRemoved)
+	f.assertFence(t, false)
+	prepared := f.hold
+	f.successor(t)
+	tree := updateHoldTree(t, f.cell)
+	noProgressPublication(t, "reading evidence without the fence")
+	expectUpdateEvidenceReason(t, f.cell.observeUpdateEvidence(t.Context(), updateEvidenceReader{}), updateEvidenceFence)
+	expectUpdateEvidenceReason(t, f.readUpdateEvidence(t.Context(), prepared, updateEvidenceReader{}), updateEvidenceFence)
+	updateHoldUnchanged(t, f.cell, tree)
 }
 
 func TestUpdateEvidenceRetainedReferenceImages(t *testing.T) {
@@ -521,7 +544,7 @@ func checkUpdateEvidenceReference(t *testing.T, f updateEvidenceFixture, reader 
 			t.Fatalf("%s left usable evidence after refusing the reference", name)
 		}
 	}
-	check("held read", f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader))
+	check("held read", f.readUpdateEvidence(t.Context(), nil, reader))
 	before := updateHoldTree(t, f.cell)
 	check("status", f.cell.observeUpdateEvidence(t.Context(), reader))
 	if !maps.Equal(before, updateHoldTree(t, f.cell)) {
@@ -533,13 +556,13 @@ func TestUpdateEvidenceBoundSourceReference(t *testing.T) {
 	f := openUpdateEvidenceFixture(t, false, true)
 	f.appendThrough(t, 1)
 	reader := f.reader(update.HandoffOld, false)
-	bound := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
+	bound := f.readUpdateEvidence(t.Context(), nil, reader)
 	if bound.reason != updateEvidenceComplete || bound.input.preparation.currentRetained.sourceData != f.plan.SourceBinding.CandidateData {
 		t.Fatal("joined read lost the admitted prior binding's retained data")
 	}
 	f.appendThrough(t, updateTxnEventLimit)
 	reader = f.reader(update.HandoffCommitted, false)
-	if old := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader); old.reason != updateEvidenceReferenceImage {
+	if old := f.readUpdateEvidence(t.Context(), nil, reader); old.reason != updateEvidenceReferenceImage {
 		t.Fatalf("retained original after completion got reason %v", old.reason)
 	}
 	path := f.cell.path("journal", "updates", updateReferenceName)
@@ -562,7 +585,7 @@ func TestUpdateEvidenceBoundSourceReference(t *testing.T) {
 			} else {
 				updateHoldCheck(t, os.WriteFile(path, row.data, 0o600))
 			}
-			if got := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader); got.reason != updateEvidenceReference {
+			if got := f.readUpdateEvidence(t.Context(), nil, reader); got.reason != updateEvidenceReference {
 				t.Fatalf("unusable bound-source reference got reason %v", got.reason)
 			}
 		})
@@ -617,7 +640,7 @@ func TestUpdateEvidenceSuccessorComparisonPrecedence(t *testing.T) {
 					return revision, ok
 				},
 			}
-			evidence := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
+			evidence := f.readUpdateEvidence(t.Context(), nil, reader)
 			expectUpdateEvidenceReason(t, evidence, row.want)
 			if evidence.input != (updateTxnInput{}) || evidence.observer != nil {
 				t.Fatal("a refused join left usable evidence")
@@ -644,15 +667,15 @@ func TestUpdateEvidenceContinuityNeedsOriginalHold(t *testing.T) {
 				}
 				f.appendThrough(t, 1)
 			}
-			hold, prepared := f.hold, f.hold
+			store, prepared := f.updateStore, f.hold
 			switch name {
 			case "unproven_hold":
 				prepared = nil
 			case "reacquired_hold":
-				updateHoldCheck(t, hold.Close())
-				hold = openUpdateStoreFixture(t, f.cell).hold
+				updateHoldCheck(t, store.hold.Close())
+				store = openUpdateStoreFixture(t, f.cell)
 			}
-			got := f.cell.readUpdateEvidence(t.Context(), hold, prepared, f.reader(update.HandoffOld, name != "observer_unproven"))
+			got := store.readUpdateEvidence(t.Context(), prepared, f.reader(update.HandoffOld, name != "observer_unproven"))
 			if _, fresh := got.observer.(updateTxnFresh); got.reason != updateEvidenceComplete || !fresh {
 				t.Fatalf("read did not fall back to fresh evidence (reason %v)", got.reason)
 			}
@@ -665,7 +688,7 @@ func TestUpdateEvidenceExclusion(t *testing.T) {
 	f := newUpdateEvidenceFixture(t, false)
 	read := func(image update.HandoffMeaning) updateEvidence {
 		t.Helper()
-		got := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, f.reader(image, false))
+		got := f.readUpdateEvidence(t.Context(), nil, f.reader(image, false))
 		if got.reason != updateEvidenceComplete || !updateTxnIDs(got.input.exclusionProof) {
 			t.Fatalf("joined read did not create a proof (reason %v)", got.reason)
 		}
@@ -749,34 +772,47 @@ func TestUpdateEvidenceSettlesOnlyHeldEntry(t *testing.T) {
 				wantObserved, wantPrefix, wantCount, wantState = wantPrefix[:len(wantPrefix)-cutSize], before, 1, ""
 			}
 			reader := f.reader(update.HandoffOld, false)
-			syncs := 0
+			wantHead := f.events[wantCount-1].link
+			fileSyncs, folderSyncs, storeSyncs := 0, 0, 0
+			realFolderSync, realStoreSync := syncUpdateJournalDirectory, syncUpdateStoreDirectory
+			t.Cleanup(func() {
+				syncUpdateJournalDirectory, syncUpdateStoreDirectory = realFolderSync, realStoreSync
+			})
+			syncUpdateJournalDirectory = func(dir string) error {
+				folderSyncs++
+				return realFolderSync(dir)
+			}
+			syncUpdateStoreDirectory = func(dir string) error {
+				storeSyncs++
+				return realStoreSync(dir)
+			}
 			var flushedFiles map[string]updateHoldTreeEntry
 			syncFile = func(file *os.File) error {
+				fileSyncs++
 				err := realSync(file)
 				if file.Name() == path {
-					syncs++
 					flushedFiles = updateHoldTree(t, f.cell)
 				}
 				return err
 			}
 			beforeStatus := updateHoldTree(t, f.cell)
 			status := f.cell.observeUpdateEvidence(t.Context(), reader)
-			if status.reason != updateEvidenceComplete || status.input.progress.head.revision != wantCount ||
-				status.input.progress.tail != updateTxnTailObserved || syncs != 0 ||
+			if status.reason != updateEvidenceComplete || status.input.progress.head != wantHead ||
+				status.input.progress.tail != updateTxnTailObserved || fileSyncs != 0 || folderSyncs != 0 || storeSyncs != 0 ||
 				updateLogContents(t, path) != wantObserved || !maps.Equal(beforeStatus, updateHoldTree(t, f.cell)) {
-				t.Fatalf("status did not preserve the unsynchronized observation (reason %v, count %d, tail %v, syncs %d)",
-					status.reason, status.input.progress.head.revision, status.input.progress.tail, syncs)
+				t.Fatalf("status did not preserve the unsynchronized observation (reason %v, count %d, tail %v, syncs %d/%d/%d)",
+					status.reason, status.input.progress.head.revision, status.input.progress.tail, fileSyncs, folderSyncs, storeSyncs)
 			}
 			if decision := updateTxnEvaluate(status.input, status.observer); decision.outcome != updateTxnHold {
 				t.Fatal("status conferred a recovery direction")
 			}
 			fresh := openUpdateStoreFixture(t, f.cell)
-			settled := f.cell.readUpdateEvidence(t.Context(), fresh.hold, nil, reader)
-			if settled.reason != updateEvidenceComplete || settled.input.progress.head.revision != wantCount ||
-				settled.input.progress.tail != updateTxnCleanTail || syncs != 1 ||
+			settled := fresh.readUpdateEvidence(t.Context(), f.hold, reader)
+			if settled.reason != updateEvidenceComplete || settled.input.progress.head != wantHead ||
+				settled.input.progress.tail != updateTxnCleanTail || fileSyncs != 1 || folderSyncs != 1 || storeSyncs != 0 ||
 				updateLogContents(t, path) != wantPrefix || !maps.Equal(flushedFiles, updateHoldTree(t, f.cell)) {
-				t.Fatalf("held read did not flush and join the surviving prefix once (reason %v, count %d, tail %v, syncs %d)",
-					settled.reason, settled.input.progress.head.revision, settled.input.progress.tail, syncs)
+				t.Fatalf("held read did not flush and join the surviving prefix once (reason %v, count %d, tail %v, syncs %d/%d/%d)",
+					settled.reason, settled.input.progress.head.revision, settled.input.progress.tail, fileSyncs, folderSyncs, storeSyncs)
 			}
 			updateTxnWant(t, updateTxnEvaluate(settled.input, settled.observer), updateTxnAbort, wantState, updateTxnSelectedSource)
 		})
@@ -874,7 +910,7 @@ func TestUpdateEvidenceRequiredRecords(t *testing.T) {
 					}
 					updateHoldCheck(t, os.WriteFile(path, raw, 0o600))
 				}
-				expectUpdateEvidenceReason(t, f.cell.readUpdateEvidence(t.Context(), f.hold, nil, updateEvidenceReader{}), record.reason)
+				expectUpdateEvidenceReason(t, f.readUpdateEvidence(t.Context(), nil, updateEvidenceReader{}), record.reason)
 			})
 		}
 	}
@@ -904,7 +940,7 @@ func expectUpdateEvidenceReason(t *testing.T, result updateEvidence, want update
 func TestUpdateEvidenceReasons(t *testing.T) {
 	t.Run("nothing_open", func(t *testing.T) {
 		store := newUpdateStoreFixture(t)
-		result := store.cell.readUpdateEvidence(t.Context(), store.hold, nil, updateEvidenceReader{})
+		result := store.readUpdateEvidence(t.Context(), nil, updateEvidenceReader{})
 		expectUpdateEvidenceReason(t, result, updateEvidenceNothingOpen)
 		if decision := updateTxnEvaluate(result.input, result.observer); decision.outcome != updateTxnNothing {
 			t.Fatal("empty operation was reported without independently validated absence")
@@ -945,7 +981,7 @@ func TestUpdateEvidenceReasons(t *testing.T) {
 				f.appendThrough(t, 1)
 			}
 			row.mutate(t, f)
-			expectUpdateEvidenceReason(t, f.cell.readUpdateEvidence(t.Context(), f.hold, nil, updateEvidenceReader{}), row.reason)
+			expectUpdateEvidenceReason(t, f.readUpdateEvidence(t.Context(), nil, updateEvidenceReader{}), row.reason)
 		})
 	}
 	t.Run("selection_absent", func(t *testing.T) {
@@ -954,7 +990,7 @@ func TestUpdateEvidenceReasons(t *testing.T) {
 		reader.selection = func(context.Context, int, updatePreparationInput, updateProgressObservation) update.HandoffSelection {
 			return update.HandoffSelection{}
 		}
-		expectUpdateEvidenceReason(t, f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader), updateEvidenceSelection)
+		expectUpdateEvidenceReason(t, f.readUpdateEvidence(t.Context(), nil, reader), updateEvidenceSelection)
 	})
 	t.Run("premature_successor", func(t *testing.T) {
 		f := newUpdateEvidenceFixture(t, false)
@@ -963,7 +999,7 @@ func TestUpdateEvidenceReasons(t *testing.T) {
 			proof: update.Digest([]byte("premature health proof")),
 		})
 		f.landReference(t, binding)
-		expectUpdateEvidenceReason(t, f.cell.readUpdateEvidence(t.Context(), f.hold, nil, f.reader(update.HandoffOld, false)), updateEvidenceReferenceImage)
+		expectUpdateEvidenceReason(t, f.readUpdateEvidence(t.Context(), nil, f.reader(update.HandoffOld, false)), updateEvidenceReferenceImage)
 	})
 }
 
@@ -1029,7 +1065,7 @@ func TestUpdateEvidenceChangedDuringSelection(t *testing.T) {
 				}
 				return revision, row.name != "revision_unreadable"
 			}
-			result := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
+			result := f.readUpdateEvidence(t.Context(), nil, reader)
 			expectUpdateEvidenceReason(t, result, row.reason)
 			if selections != 1 || confirmations > 1 {
 				t.Fatal("the join retried a read")
@@ -1070,7 +1106,7 @@ func TestUpdateEvidenceChangedDuringSettlement(t *testing.T) {
 				return sync(file)
 			}
 			reader := f.reader(update.HandoffOld, false)
-			result := f.cell.readUpdateEvidence(t.Context(), f.hold, nil, reader)
+			result := f.readUpdateEvidence(t.Context(), nil, reader)
 			if !changed || result.reason != want {
 				t.Fatalf("settlement lost the %s change (reason %v)", record, result.reason)
 			}
@@ -1108,7 +1144,7 @@ func TestUpdateEvidenceSettlesClosedLogBeforeAbsence(t *testing.T) {
 		return sync(file)
 	}
 	fresh := openUpdateStoreFixture(t, f.cell)
-	result := f.cell.readUpdateEvidence(t.Context(), fresh.hold, nil, updateEvidenceReader{})
+	result := fresh.readUpdateEvidence(t.Context(), f.hold, updateEvidenceReader{})
 	if result.reason != updateEvidenceNothingOpen || flushes != 1 || updateLogContents(t, path) != visible {
 		t.Fatalf("absence lacked the settled closure (reason %v, flushes %d)", result.reason, flushes)
 	}

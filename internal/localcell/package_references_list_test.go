@@ -197,7 +197,7 @@ updateExitOrder openUpdateExitProcess (updateStore).updateExitInertHelper classi
 openUpdateProcessLog runUpdateProcessHelper openUpdatePGDir updatePGStopEntry (*Cell).readUpdatePGControl
 (*UpdateHold).check (*UpdateHold).RevalidatePair (*UpdateHold).PublicationUnproved (*Cell).updateFenceAbsent writeUpdateJournalLine writeUpdateJournalBytes
 (updateStore).readUpdateReference (updateStore).currentUpdateReference (updateStore).readUpdateReapInventory (updateStore).readUpdateReapFolder (updateStore).reapUpdatePreparations (updateStore).removeUpdateReapMember (updateStore).removeUpdateCounterPending (updateStore).syncUpdateReapDirectory readUpdateHistoryNames
-(*Cell).readUpdateEvidence (*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence
+(updateStore).readUpdateEvidence (*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence
 (*Cell).readUpdateEvidenceScope (*Cell).joinUpdateEvidence (*Cell).readUpdateIdleEvidence (*Cell).sameUpdateEvidenceLog
 (updateStore).canInitializeUpdateJournalNames (*Cell).matchesUpdatePreparation decodeUpdateLocalRecord
 (updateStore).createUpdateReserve (updateStore).readUpdateReserve (updateStore).shrinkUpdateReserve (updateStore).releaseUpdateReserve (updateStore).disposeUpdateReserve
@@ -1031,10 +1031,10 @@ update_evidence.go
 	(*Cell).collectUpdateEvidence (*Cell).joinUpdateEvidence (*Cell).loadUpdateStableOwner (*Cell).readUpdateEvidenceScope (*Cell).readUpdateIdleEvidence (*Cell).readUpdateLog (*Cell).readUpdateStableOwner (*UpdateHold).RevalidatePair x2 (updateStore).readUpdatePreparationSet x2 privateDir readUpdateStoreBytes updateOperation x2
 	(*Cell).joinUpdateEvidence (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog (*UpdateHold).RevalidatePair x3 (updateStore).currentUpdateReference github.com/witwave-ai/witself/internal/localcell/update.BindingCommitment updateOperation x3
 	(*Cell).observeUpdateEvidence (*Cell).collectUpdateEvidence (*Cell).observeUpdateProgress
-	(*Cell).readUpdateEvidence (*Cell).collectUpdateEvidence (*Cell).settleUpdateProgress (*UpdateHold).RevalidatePair updateOperation
 	(*Cell).readUpdateEvidenceScope readUpdateStoreFileLimited
 	(*Cell).readUpdateIdleEvidence (*Cell).readUpdateEvidenceScope (*Cell).readUpdateLog (*Cell).sameUpdateEvidenceLog x2 (*UpdateHold).RevalidatePair x2 (updateStore).readUpdateReapInventory newUpdateStore updateOperation x2
 	(*Cell).sameUpdateEvidenceLog (*Cell).sameUpdateLogDirectory
+	(updateStore).readUpdateEvidence (*Cell).collectUpdateEvidence (*Cell).settleUpdateProgress (*UpdateHold).RevalidatePair updateOperation
 update_fence.go
 	import bytes context encoding/json errors io os time
 	(*Cell).readMaintenanceFence readMaintenanceFenceJSON
@@ -1150,9 +1150,9 @@ update_progress.go
 	import bytes context crypto/sha256 encoding/json errors fmt github.com/witwave-ai/witself/internal/localcell/update os path/filepath strings time
 	(*Cell).checkUpdateDerived (*Cell).readUpdateDerivedIntent (*Cell).updateRecordPath readUpdateStoreBytes
 	(*Cell).observeUpdateProgress (*Cell).observeUpdateProgressPrefix
-	(*Cell).observeUpdateProgressPrefix (*Cell).checkUpdateDerived (*Cell).matchesUpdatePreparation (*Cell).updateProgressFenceAllows os.ReadDir privateDir x3 readUpdateProgressRecord x2 validateUpdateProgressProof x2
+	(*Cell).observeUpdateProgressPrefix (*Cell).checkUpdateDerived (*Cell).matchesUpdatePreparation (*Cell).updateProgressFenceAllows os.ReadDir privateDir x3 readUpdateProgressRecord x2 readUpdateStoreBytes validateUpdateProgressProof x2
 	(*Cell).readUpdateDerivedIntent (*Cell).updateIntentPath readUpdateStoreBytes
-	(*Cell).settleUpdateProgress (*Cell).observeUpdateProgressPrefix x2 (*Cell).settleUpdateLog x2 (*Cell).updateFenceAbsent (*UpdateHold).RevalidatePair (updateStore).checkUpdateStore readUpdateTerminal updateOperation x2
+	(*Cell).settleUpdateProgress (*Cell).observeUpdateProgressPrefix x2 (*Cell).settleUpdateLog x2 (*Cell).updateFenceAbsent (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore x2 readUpdateTerminal updateOperation
 	(updateStore).appendUpdateProgress (*Cell).changeUpdateLog (*Cell).observeUpdateProgress x2 (*Cell).readUpdateLog (*Cell).settleUpdateLog (*Cell).updateProgressFenceAllows (updateStore).checkUpdateStore x2 (updateStore).ensureUpdateStoreRecord x2 github.com/witwave-ai/witself/internal/localcell/update.ProgressEvidenceKind updateOperation validateUpdateProgressProof
 	(updateStore).writeUpdateDerived (*Cell).readUpdateDerivedIntent (*Cell).readUpdateLog (*Cell).settleUpdateProgress (*Cell).updateRecordPath (updateStore).checkUpdateStore (updateStore).writeUpdateStoreRecord
 	readUpdateProgressRecord readUpdateStoreBytes
@@ -1295,7 +1295,7 @@ update_store.go
 	(*updateStore).publishUpdatePreparation (updateStore).checkUpdateStore x3 (updateStore).readUpdatePreparationSet (updateStore).updatePreparationRecords os.Mkdir publishUpdatePrivateRecord readUpdateStoreBytes syncDirectory x2 updateOperation
 	(*updateStore).spendUpdateGeneration (updateStore).canInitializeUpdateCounter (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord x2 privateDir x2 readUpdateStoreBytes syncDirectory updateOperation
 	(updateStore).ensureUpdateStoreRecord (updateStore).checkUpdateStore x3 (updateStore).writeUpdateStoreRecord privateDir readUpdateStoreBytes x2 syncDirectory updateOperation
-	(updateStore).readUpdateDisposalProgress (*Cell).observeUpdateProgress (*Cell).readUpdateLog (updateStore).checkUpdateStore (updateStore).readUpdatePreparationSet
+	(updateStore).readUpdateDisposalProgress (*Cell).observeUpdateProgressPrefix (*Cell).readUpdateLog (updateStore).checkUpdateStore (updateStore).readUpdatePreparationSet
 	(updateStore).readUpdateDisposalRecords (updateStore).readUpdateDisposalProgress readUpdateDisposalRecord
 	(updateStore).recordUpdateAbort (updateStore).readUpdateDisposalProgress (updateStore).withUpdateOperation (updateStore).writeUpdateDisposalRecord updateTxnSelect
 	(updateStore).writeUpdateDisposalRecord (updateStore).saveUpdatePrivateRecord

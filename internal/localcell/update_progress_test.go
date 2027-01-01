@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -277,7 +278,7 @@ func TestUpdateProgressEighteenLines(t *testing.T) {
 			t.Fatalf("event %d lost its subject, previous head, or proof", i+1)
 		}
 	}
-	seen, _, err := f.cell.settleUpdateProgress(t.Context(), f.hold, updateLogObserve(t, f.cell), f.events[0].subject, nil)
+	seen, _, err := f.cell.settleUpdateProgress(t.Context(), f.hold, updateLogObserve(t, f.cell), f.events[0].subject, &f.updateStore)
 	updateHoldCheck(t, err)
 	scanned, ok := updateTxnScan(f.events[0].subject, seen.progress)
 	if !ok || scanned.completed != updateCommitted || scanned.health.link != f.events[15].link {
@@ -453,7 +454,9 @@ func TestUpdateProgressReplaysOnlyExactOrphanProof(t *testing.T) {
 	f.updateStore = bindStoppedUpdateStore(t, openUpdateStoreFixture(t, f.cell))
 	seen, err := f.observe(t)
 	updateHoldCheck(t, err)
-	if seen.replay.number != number || seen.replay.event != "surviving-link-seventeen" ||
+	raw, err := os.ReadFile(f.path("proof", number))
+	updateHoldCheck(t, err)
+	if seen.replay != (updateProgressReplay{number: number, event: "surviving-link-seventeen", proof: string(raw)}) ||
 		seen.progress.head.revision != number-1 || seen.suffix != (updateLogSuffix{}) || seen.proposed != (updateTxnEvent{}) {
 		t.Fatal("observer did not preserve the orphan proof separately from progress")
 	}
@@ -490,6 +493,186 @@ func TestUpdateProgressReplaysOnlyExactOrphanProof(t *testing.T) {
 	if !os.SameFile(before, after) || updateLogContents(t, path) != prefix+line {
 		t.Fatal("replay did not preserve the proof and append exactly one event")
 	}
+}
+
+func TestUpdateProgressNextMembers(t *testing.T) {
+	const number = 3
+	for _, row := range []string{"neither", "proof", "pair", "event_only", "wrong_subject", "wrong_identity", "wrong_previous", "extra", "unknown"} {
+		t.Run(row, func(t *testing.T) {
+			f := progressTestBefore(t, number)
+			event := f.events[number-1]
+			line := progressTestLine(event)
+			proof := progressTestProof(event)
+			prefix := updateLogContents(t, f.cell.path(repairLog))
+			before, err := f.observe(t)
+			updateHoldCheck(t, err)
+			switch row {
+			case "wrong_subject":
+				foreign := progressTestBefore(t, number)
+				next := foreign.events[number-1]
+				proof = progressTestProof(next)
+				foreign.seedProof(t, next, progressTestLine(next), true, proof)
+				got, err := foreign.observe(t)
+				updateHoldCheck(t, err)
+				if got.proposed.link != next.link || proof.Subject == updateProgressProofSubject(event, number) {
+					t.Fatal("foreign proof fixture lacked a valid, distinct subject")
+				}
+			case "wrong_identity":
+				proof.Event = "different-next-event"
+			case "wrong_previous":
+				event.previous.id = "different-complete-head"
+			}
+			raw := updateEvidenceTestJSON(t, proof)
+			switch row {
+			case "neither":
+			case "extra", "unknown":
+				name := f.path("proof", number+1)
+				if row == "unknown" {
+					name = filepath.Join(f.dir, "event-unknown.json")
+				}
+				updateHoldCheck(t, os.WriteFile(name, raw, 0o600))
+			default:
+				f.seedProof(t, event, line, row != "proof", proof)
+				if row == "event_only" {
+					updateHoldCheck(t, os.Remove(f.path("proof", number)))
+				}
+			}
+			updateHoldCheck(t, f.hold.Close())
+			f.updateStore = openUpdateStoreFixture(t, f.cell)
+			noProgressPublication(t, "reading the next member")
+			tree := updateHoldTree(t, f.cell)
+			seen, err := f.observe(t)
+			switch row {
+			case "neither", "proof", "pair":
+				updateHoldCheck(t, err)
+				want := before
+				want.replay, want.proposed, want.suffix = updateProgressReplay{}, updateTxnEvent{}, updateLogSuffix{}
+				if row == "proof" {
+					want.replay = updateProgressReplay{number: number, event: event.link.id, proof: string(raw)}
+				}
+				if row == "pair" {
+					event.proof = updateProgressDigest(raw)
+					want.proposed = event
+					want.suffix = updateLogSuffix{operationID: event.subject.key.operation, line: line}
+				}
+				if !reflect.DeepEqual(seen.preparation, want.preparation) || !reflect.DeepEqual(seen.evidence, want.evidence) {
+					t.Fatal("next member changed the authenticated preparation or completed evidence")
+				}
+				seen.preparation, seen.evidence = want.preparation, want.evidence
+				if seen != want || seen.progress.head != f.events[number-2].link || seen.acked {
+					t.Fatal("next member failed to preserve the exact replay or proposal separately from the complete head")
+				}
+			default:
+				if err != errUpdateProgress || seen != (updateProgressObservation{}) {
+					t.Fatal("inadmissible next member returned usable progress")
+				}
+				if row == "extra" || row == "unknown" {
+					log := updateLogObserve(t, f.cell)
+					seen, err := f.cell.observeUpdateProgressPrefix(t.Context(), log, event.subject, true)
+					if err != errUpdateProgress || seen != (updateProgressObservation{}) {
+						t.Fatal("complete-only reading admitted a forbidden progress name")
+					}
+				}
+			}
+			if updateLogContents(t, f.cell.path(repairLog)) != prefix {
+				t.Fatal("reading the next member changed the complete journal bytes")
+			}
+			updateHoldUnchanged(t, f.cell, tree)
+		})
+	}
+	t.Run("direct_predecessor", func(t *testing.T) {
+		f := progressTestBefore(t, number)
+		seen, err := f.observe(t)
+		updateHoldCheck(t, err)
+		event := f.events[number-1]
+		event.proof = updateProgressDigest(updateEvidenceTestJSON(t, progressTestProof(event)))
+		seen.progress.entries[number-1], seen.progress.head = event, event.link
+		if _, ok := updateTxnScanPrefix(event.subject, seen.progress); !ok {
+			t.Fatal("direct check lacked a valid complete chain")
+		}
+		event.previous.id = "different-complete-head"
+		seen.progress.entries[number-1] = event
+		if _, ok := updateTxnScanPrefix(event.subject, seen.progress); ok {
+			t.Fatal("direct check admitted a different previous link")
+		}
+	})
+}
+
+func TestUpdateProgressAppendConflictsBeforeEffect(t *testing.T) {
+	const number = 16
+	for _, row := range []string{"proof_body", "proposal_time", "complete_time", "complete_proof", "caller_digest"} {
+		t.Run(row, func(t *testing.T) {
+			f := progressTestBefore(t, number)
+			event := f.events[number-1]
+			line := progressTestLine(event)
+			proof := progressTestProof(event)
+			journal := f.cell.path(repairLog)
+			before := updateLogContents(t, journal)
+			f.seedProof(t, event, line, row != "proof_body", proof)
+			if row == "complete_time" || row == "complete_proof" {
+				before += line
+				repairSeed(t, f.cell, before)
+			}
+			updateHoldCheck(t, f.hold.Close())
+			f.updateStore = bindStoppedUpdateStore(t, openUpdateStoreFixture(t, f.cell))
+			original, err := f.observe(t)
+			updateHoldCheck(t, err)
+			if row == "proof_body" && original.replay.number != number ||
+				(row == "proposal_time" || row == "caller_digest") && original.suffix.line != line ||
+				(row == "complete_time" || row == "complete_proof") && original.progress.head != event.link {
+				t.Fatal("conflict fixture did not reach its replay comparison")
+			}
+			changed, differentLine, differentBody := event, line, proof.Body
+			switch row {
+			case "proof_body", "complete_proof":
+				differentBody = bytes.Replace(proof.Body, []byte(`"AP8B"`), []byte(`"AP8C"`), 1)
+				other, valid := update.DecodeProgressEvidence(number, proof.Kind, differentBody)
+				if !valid || other.Health == nil || bytes.Equal(proof.Body, differentBody) {
+					t.Fatal("conflict must use a different valid proof body")
+				}
+			case "proposal_time", "complete_time":
+				differentLine = strings.Replace(line, "2026-", "2027-", 1)
+				if differentLine == line || !validUpdateProgressLine(event, differentLine) {
+					t.Fatal("conflict must change just the canonical line time")
+				}
+			case "caller_digest":
+				changed.proof = updateProgressDigest([]byte("different caller proof"))
+			}
+			t.Run("refusal", func(t *testing.T) {
+				noProgressPublication(t, "conflicting append")
+				tree := updateHoldTree(t, f.cell)
+				if err := f.appendUpdateProgress(t.Context(), changed, differentLine, proof.Kind, differentBody, updateFenceAcknowledgment{}); err != errUpdateProgress {
+					t.Fatal("append did not refuse the isolated conflict")
+				}
+				updateHoldUnchanged(t, f.cell, tree)
+			})
+			updateHoldCheck(t, f.appendUpdateProgress(t.Context(), event, line, proof.Kind, proof.Body, updateFenceAcknowledgment{}))
+			updateHoldCheck(t, f.appendUpdateProgress(t.Context(), event, line, proof.Kind, proof.Body, updateFenceAcknowledgment{}))
+			if !strings.HasSuffix(before, line) {
+				before += line
+			}
+			if got := updateLogContents(t, journal); got != before || len(updateLogObserve(t, f.cell).lines) != number {
+				t.Fatal("exact replay did not leave precisely one line")
+			}
+		})
+	}
+}
+
+func noProgressPublication(t *testing.T, action string) {
+	t.Helper()
+	file, logFolder, storeFolder := syncFile, syncUpdateJournalDirectory, syncUpdateStoreDirectory
+	t.Cleanup(func() {
+		syncFile, syncUpdateJournalDirectory, syncUpdateStoreDirectory = file, logFolder, storeFolder
+	})
+	syncFile = func(*os.File) error {
+		t.Errorf("%s attempted a file sync", action)
+		return errUpdateProgress
+	}
+	folder := func(string) error {
+		t.Errorf("%s attempted a directory sync", action)
+		return errUpdateProgress
+	}
+	syncUpdateJournalDirectory, syncUpdateStoreDirectory = folder, folder
 }
 
 func TestUpdateProgressRefusesInvalidOrphanProof(t *testing.T) {
@@ -636,7 +819,14 @@ func TestUpdateProgressFence(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					f.seed(t, event, line, eventVisible)
-					if got, err := f.observe(t); err != errUpdateProgress || got != (updateProgressObservation{}) {
+					got, err := f.observe(t)
+					if row.number == 1 {
+						if err != nil || got.preparation == nil || got.progress.head != (updateTxnLink{id: event.subject.intent}) ||
+							got.proposed != (updateTxnEvent{}) || got.suffix != (updateLogSuffix{}) || got.replay != (updateProgressReplay{}) ||
+							got.evidence != nil || got.acked {
+							t.Fatal("event one beside the replayed fence was not left outside the complete prefix")
+						}
+					} else if err != errUpdateProgress || got != (updateProgressObservation{}) {
 						t.Fatal("observer accepted the wrong fence before the event line")
 					}
 				})
@@ -715,15 +905,40 @@ func TestUpdateProgressSuccessorCannotReplayAcknowledgment(t *testing.T) {
 			if cut == "proof_only" {
 				updateHoldCheck(t, os.Remove(f.path("event", 6)))
 			}
-			f.updateStore = openUpdateStoreFixture(t, f.cell)
+			f.updateStore = bindStoppedUpdateStore(t, openUpdateStoreFixture(t, f.cell))
 			seen, err := f.observe(t)
 			updateHoldCheck(t, err)
-			if seen.acked || seen.progress.head.revision != 5 || cut == "proof_only" && seen.replay.number != 6 {
+			if seen.acked || seen.progress.head != f.events[4].link || seen.progress.entries[5] != (updateTxnEvent{}) {
 				t.Fatal("incomplete acknowledgment counted as completed progress")
 			}
-			if err := f.append(t, event, line); err != errUpdateProgress || updateLogContents(t, path) != prefix {
+			assertProgressTestEvidence(t, seen, 6, nil)
+			ack := f.ack()
+			proof := progressTestProof(event)
+			proof.Body = updateEvidenceTestJSON(t, ack)
+			wantProof := updateEvidenceTestJSON(t, proof)
+			gotProof, err := os.ReadFile(f.path("proof", 6))
+			updateHoldCheck(t, err)
+			if !bytes.Equal(gotProof, wantProof) || ack.source != f.cold ||
+				!validateUpdateAcknowledgment(event, ack, f.preparation.StopEpoch) {
+				t.Fatal("successor fixture did not supply the same valid acknowledgment bytes under its fresh hold")
+			}
+			if cut == "proof_only" {
+				if seen.replay != (updateProgressReplay{number: 6, event: event.link.id, proof: string(gotProof)}) || seen.proposed != (updateTxnEvent{}) {
+					t.Fatal("unlined acknowledgment proof lost its exact replay evidence")
+				}
+			} else {
+				proposed := event
+				proposed.proof = updateProgressDigest(gotProof)
+				if seen.proposed != proposed || seen.suffix.line != line || seen.replay != (updateProgressReplay{}) {
+					t.Fatal("unlined acknowledgment pair lost its separate proposal")
+				}
+			}
+			noProgressPublication(t, "conflicting append")
+			tree := updateHoldTree(t, f.cell)
+			if err := f.appendUpdateProgress(t.Context(), event, line, "", nil, ack); err != errUpdateProgress || updateLogContents(t, path) != prefix {
 				t.Fatal("a successor replayed an incomplete acknowledgment from another hold")
 			}
+			updateHoldUnchanged(t, f.cell, tree)
 		})
 	}
 }
@@ -940,6 +1155,10 @@ func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
 				updateHoldCheck(t, f.hold.Close())
 				f.updateStore = openUpdateStoreFixture(t, f.cell)
 				f.bindStopped(t)
+				if ack.source == f.cold || !validateUpdateAcknowledgment(event, ack, f.preparation.StopEpoch) {
+					t.Fatal("source comparison fixture changed another acknowledgment field")
+				}
+				noProgressPublication(t, "conflicting append")
 			case "other_installation":
 				ack.InstallationID = "other-installation"
 			case "other_fence":
@@ -947,13 +1166,29 @@ func TestUpdateProgressRequiresHeldAcknowledgment(t *testing.T) {
 			case "held_fence_location":
 				ack.Fence.Since = ack.Fence.Since.In(time.FixedZone("other", 0))
 			case "other_link":
-				ack.Previous.ID = "other-event"
+				t.Run("validator", func(t *testing.T) {
+					if !validateUpdateAcknowledgment(event, ack, f.preparation.StopEpoch) {
+						t.Fatal("acknowledgment fixture lacked the valid prior link")
+					}
+					ack.Previous.ID = "other-event"
+					if validateUpdateAcknowledgment(event, ack, f.preparation.StopEpoch) {
+						t.Fatal("acknowledgment validator admitted a changed prior link")
+					}
+				})
 			case "unknown_evaluator":
 				ack.Evaluator = update.EvaluatorIdentity{}
 			case "unknown_revision":
 				ack.JournalRevision = 0
 			case "wrong_epoch":
-				ack.JournalRevision++
+				t.Run("validator", func(t *testing.T) {
+					if !validateUpdateAcknowledgment(event, ack, f.preparation.StopEpoch) {
+						t.Fatal("acknowledgment fixture lacked the valid stop epoch")
+					}
+					ack.JournalRevision++
+					if validateUpdateAcknowledgment(event, ack, f.preparation.StopEpoch) {
+						t.Fatal("acknowledgment validator admitted a changed stop epoch")
+					}
+				})
 			case "opaque_on_disk":
 				proof := progressTestProof(event)
 				proof.Body = []byte{0, 0xff, 1}

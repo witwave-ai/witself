@@ -202,7 +202,7 @@ func TestUpdateOperationExclusionCancellation(t *testing.T) {
 			if cut == "before" {
 				endWork()
 			}
-			seen := f.cell.readUpdateEvidence(work, f.hold, nil, reader)
+			seen := f.readUpdateEvidence(work, nil, reader)
 			want, wantReread := updateEvidenceChanged, updateEvidenceComplete
 			if lost {
 				defer restore()
@@ -211,7 +211,7 @@ func TestUpdateOperationExclusionCancellation(t *testing.T) {
 			if seen.reason != want || seen.input.exclusionProof != "" {
 				t.Fatalf("canceled read returned reason %v and exclusion = %v", seen.reason, seen.input.exclusionProof != "")
 			}
-			seen = f.cell.readUpdateEvidence(operation, f.hold, nil, f.reader(update.HandoffOld, false))
+			seen = f.readUpdateEvidence(operation, nil, f.reader(update.HandoffOld, false))
 			if seen.reason != wantReread || (seen.input.exclusionProof != "") != (wantReread == updateEvidenceComplete) {
 				t.Fatalf("reread returned reason %v and exclusion = %v", seen.reason, seen.input.exclusionProof != "")
 			}
@@ -233,11 +233,11 @@ func TestUpdateOperationIdleCancellation(t *testing.T) {
 					}
 				}
 			}
-			seen := s.cell.readUpdateEvidence(work, s.hold, nil, updateEvidenceReader{})
+			seen := s.readUpdateEvidence(work, nil, updateEvidenceReader{})
 			if seen.reason != updateEvidenceChanged || seen.input.presence != updateTxnUnknown || work.Err() == nil {
 				t.Fatalf("canceled idle read returned reason %v and presence %v", seen.reason, seen.input.presence)
 			}
-			seen = s.cell.readUpdateEvidence(operation, s.hold, nil, updateEvidenceReader{})
+			seen = s.readUpdateEvidence(operation, nil, updateEvidenceReader{})
 			if seen.reason != updateEvidenceNothingOpen || seen.input.presence != updateTxnAbsent {
 				t.Fatalf("same-hold idle reread returned reason %v and presence %v", seen.reason, seen.input.presence)
 			}
@@ -1051,7 +1051,7 @@ func TestUpdateRecordCancellationLogCloseReread(t *testing.T) {
 	if _, err := s.cell.closeUpdateLog(operation, s.hold, closed, closure, nil); err == nil {
 		t.Fatal("second closure was not refused")
 	}
-	_, reread, err := s.cell.settleUpdateProgress(operation, s.hold, closed, updateTxnSubject{}, nil)
+	_, reread, err := s.cell.settleUpdateProgress(operation, s.hold, closed, updateTxnSubject{}, &s)
 	updateHoldCheck(t, err)
 	if !reread.updateComplete || updateLogContents(t, s.cell.path(repairLog)) != open+closure.line {
 		t.Fatal("repeated closure refusal disabled settlement of the exact existing end")

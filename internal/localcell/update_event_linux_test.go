@@ -834,7 +834,7 @@ func TestUpdateEventContinuationRange(t *testing.T) {
 	reader = updateEventTestReader(t, f.cell, false, nil)
 	f.assertHold(t, fresh, f.key, 17, reader, nil)
 	f.assertHold(t, fresh, f.key, 18, reader, nil)
-	observed := f.cell.readUpdateEvidence(t.Context(), fresh.hold, nil, reader)
+	observed := fresh.readUpdateEvidence(t.Context(), nil, reader)
 	expectUpdateEvidenceReason(t, observed, updateEvidenceComplete)
 	updateTxnWant(t, updateTxnEvaluate(observed.input, observed.observer), updateTxnAbort, updateMigrating, updateTxnSelectedSource)
 	updateHoldUnchanged(t, f.cell, before)

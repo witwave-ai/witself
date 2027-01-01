@@ -195,6 +195,16 @@ func (c *Cell) observeUpdateProgressPrefix(ctx context.Context, log updateLog, s
 			return seen, errUpdateProgress
 		}
 	}
+	if !completeOnly && len(log.lines) == 0 {
+		raw, err := readUpdateStoreBytes(ctx, c.path("journal", "maintenance.json"))
+		if !errors.Is(err, os.ErrNotExist) {
+			if err != nil || log.tornTail || !bytes.Equal(raw, updateMaintenanceBytes(prep.Fence)) {
+				return seen, errUpdateProgress
+			}
+			// After replay, only complete lines contribute progress.
+			completeOnly = true
+		}
+	}
 
 	seen.progress.tail, seen.progress.head.id = updateTxnTailObserved, subject.intent
 	for i := range next {
@@ -266,6 +276,10 @@ func (c *Cell) observeUpdateProgressPrefix(ctx context.Context, log updateLog, s
 // Only the held flush and subsequent observation establish a settled prefix.
 // Return the log read after the flush so a caller can check that prefix again.
 func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log updateLog, subject updateTxnSubject, store *updateStore) (updateProgressObservation, updateLog, error) {
+	if store == nil || store.cell != c || hold == nil || store.hold != hold || hold.starting ||
+		hold.PublicationUnproved() || !store.checkUpdateStore(ctx) {
+		return updateProgressObservation{}, updateLog{}, errUpdatePartialState
+	}
 	if log.pending == nil && log.updateComplete && subject == (updateTxnSubject{}) {
 		settled, err := c.settleUpdateLog(ctx, hold, log, updateLogSuffix{}, store)
 		return updateProgressObservation{}, settled, err
@@ -280,7 +294,9 @@ func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log u
 	terminal := !errors.Is(terminalErr, os.ErrNotExist)
 	if log.tornTail || closed || terminal {
 		prefix := log
-		prefix.tornTail = false
+		if terminal || closed {
+			prefix.tornTail = false
+		}
 		if closed {
 			prefix.pending = &Interruption{Operation: "update"}
 		}
@@ -314,7 +330,7 @@ func (c *Cell) settleUpdateProgress(ctx context.Context, hold *UpdateHold, log u
 		prefix.pending = &Interruption{Operation: "update"}
 	}
 	seen, err := c.observeUpdateProgressPrefix(ctx, prefix, subject, terminal)
-	if store != nil && !store.checkUpdateStore(ctx) || store == nil && hold.RevalidatePair(updateOperation(ctx), c.cfg.Root) != nil {
+	if !store.checkUpdateStore(ctx) {
 		return updateProgressObservation{}, updateLog{}, errUpdatePartialState
 	}
 	if err != nil {

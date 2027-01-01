@@ -102,8 +102,12 @@ var packageReferencesRows = []struct {
 		[]string{"ref:update_store.go:savedPrivatePGOrigin:" + updatePrivatePGOriginOwner}},
 	{"update_private_pg_origin_pidfd_info_omitted", [][4]string{{updatePrivatePGOriginFile, "replace", `info, err := os.ReadFile("/proc/self/fdinfo/" + strconv.FormatUint(uint64(fd), 10))`, "info, err := []byte(nil), error(nil)"}},
 		[]string{"ref:" + updatePrivatePGOriginFile + ":" + updatePrivatePGOriginOwner + ":os.ReadFile"}},
-	{"update_evidence_ordinary_reference", [][4]string{{"update_evidence.go", "append", "", "\nvar ordinaryEvidence = (*Cell).readUpdateEvidence\n"}},
-		[]string{"ref:update_evidence.go:ordinaryEvidence:(*Cell).readUpdateEvidence"}},
+	{"update_evidence_ordinary_reference", [][4]string{{"update_evidence.go", "append", "", "\nvar ordinaryEvidence = (updateStore).readUpdateEvidence\n"}},
+		[]string{"ref:update_evidence.go:ordinaryEvidence:(updateStore).readUpdateEvidence"}},
+	{"update_progress_direct_pair_check", [][4]string{{"update_progress.go", "before", "\tseen.progress.tail = updateTxnCleanTail", "\t_ = hold.RevalidatePair\n"}},
+		[]string{"ref:update_progress.go:(*Cell).settleUpdateProgress:(*UpdateHold).RevalidatePair"}},
+	{"update_progress_other_publication_owner", [][4]string{{"update_progress.go", "append", "", "\nfunc updateProgressPublicationElsewhere() { _ = (*UpdateHold).PublicationUnproved }\n"}},
+		[]string{"ref:update_progress.go:updateProgressPublicationElsewhere:(*UpdateHold).PublicationUnproved"}},
 	{"update_evidence_status_settlement", [][4]string{{"update_evidence.go", "append", "", "\nvar unheldSettlement = (*Cell).settleUpdateProgress\n"}},
 		[]string{"ref:update_evidence.go:unheldSettlement:(*Cell).settleUpdateProgress"}},
 	{"update_binding_ordinary_reference", [][4]string{{"update_selector.go", "append", "", "\nfunc ordinaryBinding() { _ = update.BindingCommitment }\n"}},
@@ -1177,14 +1181,13 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						ownerReader := path == "internal/localcell/update_owner.go" && owner == "(*Cell).readUpdateStableOwner"
 						journalWriter := path == log && owner == "(*Cell).changeUpdateLog"
 						coldReader := path == cold && (owner == "updateColdPairHold" || owner == "(updateColdSource).checkUpdateColdHolds")
-						progressSettlement := path == "internal/localcell/update_progress.go" && owner == "(*Cell).settleUpdateProgress"
 						trustEntry := path == session && (owner == "revalidateUpdateOperationPair" || owner == "UpdateOperationPair")
 						processLauncher := path == process && owner == "updateProcessHolds"
 						repairPair := path == repairEntry && owner == "holdRepairEntryPair"
 						evidenceReader := path == evidenceJoin && slices.Contains([]string{
-							"(*Cell).readUpdateEvidence", "(*Cell).collectUpdateEvidence", "(*Cell).joinUpdateEvidence", "(*Cell).readUpdateIdleEvidence",
+							"(updateStore).readUpdateEvidence", "(*Cell).collectUpdateEvidence", "(*Cell).joinUpdateEvidence", "(*Cell).readUpdateIdleEvidence",
 						}, owner)
-						referenced = !ownerReader && !journalWriter && !progressSettlement && !coldReader && !trustEntry && !processLauncher && !repairPair && !evidenceReader
+						referenced = !ownerReader && !journalWriter && !coldReader && !trustEntry && !processLauncher && !repairPair && !evidenceReader
 					case "MarkPublicationAttempted":
 						referenced = path != session || owner != "UpdateOperationPair" && owner != "(*updateSession).withUpdatePublication"
 					case "PublicationAttempted":
@@ -1202,6 +1205,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != host || owner != "withUpdateHost") &&
 							(path != progressEvent || owner != "(updateStore).updateEventHeld") &&
+							(path != "internal/localcell/update_progress.go" || owner != "(*Cell).settleUpdateProgress") &&
 							(path != log || owner != "(*updateStore).openUpdateLog") &&
 							(path != updateCommandFile || owner != "(*updateCommandScope).checkCommandScope") &&
 							(path != pgDeparture || owner != "(updatePGDeparture).updatePGDepartureHeld")
@@ -2956,8 +2960,7 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 	var fields []*ast.Field
 	fieldName := "hold"
-	evidenceEntry := path == "internal/localcell/update_evidence.go" &&
-		(owner == "(*Cell).readUpdateEvidence" || owner == "(*Cell).collectUpdateEvidence")
+	evidenceCollection := path == "internal/localcell/update_evidence.go" && owner == "(*Cell).collectUpdateEvidence"
 	switch declaration := node.(type) {
 	case *ast.FuncDecl:
 		if path == "internal/localcell/update_store.go" && owner == "newUpdateStore" ||
@@ -2965,14 +2968,14 @@ func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 			path == "internal/localcell/update_progress.go" && owner == "(*Cell).settleUpdateProgress" ||
 			path == updateCommandFile && (owner == "(*Cell).WithCommandUpdate" || owner == "(*Cell).withUpdateStore") ||
 			path == updateStartingFile && owner == "(*Cell).WithStartingUpdate" ||
-			evidenceEntry || path == "internal/localcell/update_evidence.go" && owner == "(*Cell).readUpdateIdleEvidence" ||
+			evidenceCollection || path == "internal/localcell/update_evidence.go" && owner == "(*Cell).readUpdateIdleEvidence" ||
 			path == "internal/localcell/update_log.go" && slices.Contains([]string{"(*Cell).settleUpdateLog", "(*Cell).closeUpdateLog", "(*Cell).changeUpdateLog"}, owner) {
 			fields = declaration.Type.Params.List
 		}
 		if path == "internal/localcell/update_log.go" && owner == "(*UpdateHold).failUpdatePublication" {
 			fields, fieldName = declaration.Recv.List, "h"
 		}
-		if path == "internal/localcell/update_evidence.go" && owner == "(*Cell).joinUpdateEvidence" {
+		if path == "internal/localcell/update_evidence.go" && (owner == "(*Cell).joinUpdateEvidence" || owner == "(updateStore).readUpdateEvidence") {
 			fields, fieldName = declaration.Type.Params.List, "preparedHold"
 		}
 		if path == "internal/localcell/update_event_linux.go" && (owner == "(updateStore).continueUpdateProgress" || owner == "(updateStore).readUpdateEventSelection") {
@@ -2994,7 +2997,7 @@ func updateRetainedHoldType(path, owner string, node ast.Node) *ast.Ident {
 	for _, field := range fields {
 		if pointer, ok := field.Type.(*ast.StarExpr); ok &&
 			(len(field.Names) == 1 && field.Names[0].Name == fieldName ||
-				evidenceEntry && len(field.Names) == 2 && field.Names[0].Name == "hold" && field.Names[1].Name == "preparedHold") {
+				evidenceCollection && len(field.Names) == 2 && field.Names[0].Name == "hold" && field.Names[1].Name == "preparedHold") {
 			identifier, _ := pointer.X.(*ast.Ident)
 			if (path == updateCommandFile || path == updateStartingFile) && (identifier == nil || identifier.Name != "UpdateHold") {
 				return nil

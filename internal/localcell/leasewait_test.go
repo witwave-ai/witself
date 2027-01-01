@@ -236,7 +236,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).observeUpdateProgress", "(*Cell).observeUpdateProgressPrefix", "(*Cell).settleUpdateProgress", "(updateStore).appendUpdateProgress", "readUpdateProgressRecord", "(*Cell).updateProgressFenceAllows", "readUpdateTerminal",
 	"(updateStore).continueUpdateProgress", "(updateStore).readUpdateEventStart", "(updateStore).readUpdateEventSelection", "(updateStore).readUpdateEventLanding", "(updateStore).updateEventHeld",
 	"readUpdateStageNames", "(updateStore).readUpdateStageClaims", "(updateStore).readUpdateStageMembers", "(updateStore).readUpdateStageTickets", "(updateStore).readUpdateStageTemporary", "(updateStore).ensureUpdateStageDir",
-	"(*Cell).readUpdateEvidence", "(*Cell).observeUpdateEvidence", "(*Cell).collectUpdateEvidence", "(*Cell).joinUpdateEvidence",
+	"(updateStore).readUpdateEvidence", "(*Cell).observeUpdateEvidence", "(*Cell).collectUpdateEvidence", "(*Cell).joinUpdateEvidence",
 	"(*Cell).readUpdateEvidenceScope", "(*Cell).readUpdateIdleEvidence",
 	"(updateStore).writeUpdateStageClaim", "(updateStore).writeUpdateStageTicket", "(updateStore).advanceUpdateStageTicket",
 	"(updateStore).updateStageWriteView", "(updateStore).removeUpdateStageRecord", "(updateStore).consumeUpdateStageClaim", "(updateStore).advanceUpdateStageRecords",
@@ -392,8 +392,8 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_log.go:(*Cell).changeUpdateLog":                       "checkUpdateStore observeUpdateLog observeUpdateLog openRegularWriter",
 	"update_log.go:(*updateStore).openUpdateLog":                  "checkUpdateStore cleanupInterruption observeUpdateLog observeUpdateLog observeUpdateLog openRegularWriter readMaintenanceFence readUpdateStoreFile readUpdateStoreFile",
 	"update_progress.go:(*Cell).observeUpdateProgress":            "observeUpdateProgressPrefix",
-	"update_progress.go:(*Cell).observeUpdateProgressPrefix":      "checkUpdateDerived matchesUpdatePreparation readUpdateProgressRecord readUpdateProgressRecord updateProgressFenceAllows",
-	"update_progress.go:(*Cell).settleUpdateProgress":             "checkUpdateStore observeUpdateProgressPrefix observeUpdateProgressPrefix readUpdateTerminal settleUpdateLog settleUpdateLog",
+	"update_progress.go:(*Cell).observeUpdateProgressPrefix":      "checkUpdateDerived matchesUpdatePreparation readUpdateProgressRecord readUpdateProgressRecord readUpdateStoreBytes updateProgressFenceAllows",
+	"update_progress.go:(*Cell).settleUpdateProgress":             "checkUpdateStore checkUpdateStore observeUpdateProgressPrefix observeUpdateProgressPrefix readUpdateTerminal settleUpdateLog settleUpdateLog",
 	"update_progress.go:(updateStore).appendUpdateProgress":       "changeUpdateLog checkUpdateStore checkUpdateStore ensureUpdateStoreRecord ensureUpdateStoreRecord observeUpdateProgress observeUpdateProgress readUpdateLog settleUpdateLog updateProgressFenceAllows",
 	"update_progress.go:(*Cell).updateProgressFenceAllows":        "readUpdateStoreBytes",
 	"update_progress.go:readUpdateProgressRecord":                 "readUpdateStoreBytes",
@@ -408,7 +408,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_claim.go:(updateStore).readUpdateStageClaims":         "checkReadUpdateStore checkReadUpdateStore readUpdateStageMembers readUpdateStageNames",
 	"update_claim.go:(updateStore).readUpdateStageMembers":        "readUpdateProgressRecord readUpdateStageNames readUpdateStageTemporary readUpdateStageTickets",
 	"update_claim.go:(updateStore).readUpdateStageTickets":        "readUpdateProgressRecord readUpdateStageNames readUpdateStageTemporary",
-	"update_evidence.go:(*Cell).readUpdateEvidence":               "collectUpdateEvidence settleUpdateProgress",
+	"update_evidence.go:(updateStore).readUpdateEvidence":         "collectUpdateEvidence settleUpdateProgress",
 	"update_evidence.go:(*Cell).observeUpdateEvidence":            "collectUpdateEvidence observeUpdateProgress",
 	"update_evidence.go:(*Cell).collectUpdateEvidence":            "joinUpdateEvidence loadUpdateStableOwner readMaintenanceFence readMaintenanceFence readUpdateEvidenceScope readUpdateIdleEvidence readUpdateLog readUpdatePreparationSet readUpdatePreparationSet readUpdateStableOwner readUpdateStoreBytes",
 	"update_evidence.go:(*Cell).joinUpdateEvidence":               "currentUpdateReference readUpdateLog",
@@ -571,7 +571,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_cold_linux.go:(*Cell).verifyUpdateTicketCold":                    "readUpdateColdPG",
 	"update_store.go:(updateStore).recordUpdateAbort":                        "readUpdateDisposalProgress withUpdateOperation writeUpdateDisposalRecord",
 	"update_store.go:(updateStore).readUpdateDisposalRecords":                "readUpdateDisposalProgress readUpdateDisposalRecord",
-	"update_store.go:(updateStore).readUpdateDisposalProgress":               "checkUpdateStore observeUpdateProgress readUpdateLog readUpdatePreparationSet",
+	"update_store.go:(updateStore).readUpdateDisposalProgress":               "checkUpdateStore observeUpdateProgressPrefix readUpdateLog readUpdatePreparationSet",
 	"update_store.go:(updateStore).writeUpdateDisposalRecord":                "saveUpdatePrivateRecord",
 	"update_store.go:(updateStore).syncUpdateDisposalRecord":                 "saveUpdatePrivateRecord",
 	"update_store.go:(updateStore).saveUpdatePrivateRecord":                  "readUpdateStoreFile readUpdateStoreFile readUpdateStoreFile updateProcessHolds updateProcessHolds updateProcessHolds",
@@ -838,7 +838,7 @@ var leaseWaitUpdateContextReaders = map[string]string{
 	"update_copy_linux.go:(*updateCopySession).giveBack":             "c.ctx = updateOperation(ctx)",
 	"update_evidence.go:(*Cell).collectUpdateEvidence":               "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
 	"update_evidence.go:(*Cell).joinUpdateEvidence":                  "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
-	"update_evidence.go:(*Cell).readUpdateEvidence":                  "hold.RevalidatePair(updateOperation(ctx))",
+	"update_evidence.go:(updateStore).readUpdateEvidence":            "hold.RevalidatePair(updateOperation(ctx))",
 	"update_evidence.go:(*Cell).readUpdateIdleEvidence":              "hold.RevalidatePair(updateOperation(ctx)); hold.RevalidatePair(updateOperation(ctx))",
 	"update_log.go:(*Cell).changeUpdateLog":                          "hold.RevalidatePair(updateOperation(ctx)); ctx = updateOperation(ctx)",
 	"update_log.go:(*updateStore).openUpdateLog":                     "ctx = updateOperation(ctx)",
@@ -853,7 +853,7 @@ var leaseWaitUpdateContextReaders = map[string]string{
 	"update_postgres_linux.go:(updateStore).prepareUpdatePGProfile":  "dirCtx = updateOperation(ctx)",
 	updatePrivatePGOriginSite:                                        "ctx = updateOperation(ctx)",
 	"update_process_linux.go:updateProcessHolds":                     "op := updateOperation(ctx)",
-	"update_progress.go:(*Cell).settleUpdateProgress":                "ctx = updateOperation(ctx); hold.RevalidatePair(updateOperation(ctx))",
+	"update_progress.go:(*Cell).settleUpdateProgress":                "ctx = updateOperation(ctx)",
 	"update_progress.go:(updateStore).appendUpdateProgress":          "ctx = updateOperation(ctx)",
 	"update_reap.go:(updateStore).removeUpdateCounterPending":        "ctx = updateOperation(ctx)",
 	"update_reap.go:(updateStore).removeUpdateReapMember":            "ctx = updateOperation(ctx)",
@@ -1336,11 +1336,28 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		`waitCtx, cancel := context.WithTimeout(ctx, p.timeout)
 		defer cancel()`,
 	},
+	"update_evidence.go:(updateStore).readUpdateEvidence": {
+		`return c.settleUpdateProgress(ctx, hold, log, subject, &s)`,
+	},
+	"update_progress.go:(*Cell).observeUpdateProgressPrefix": {
+		`raw, err := readUpdateStoreBytes(ctx, c.path("journal", "maintenance.json"))`,
+	},
 	"update_progress.go:(*Cell).settleUpdateProgress": {
+		`if store == nil || store.cell != c || hold == nil || store.hold != hold || hold.starting ||
+		hold.PublicationUnproved() || !store.checkUpdateStore(ctx) {
+			return updateProgressObservation{}, updateLog{}, errUpdatePartialState
+		}
+		if log.pending == nil && log.updateComplete && subject == (updateTxnSubject{}) {
+			settled, err := c.settleUpdateLog(ctx, hold, log, updateLogSuffix{}, store)`,
+		`observed, err := c.observeUpdateProgressPrefix(ctx, prefix, subject, terminal || closed)`,
 		`if err := ctx.Err(); err != nil { return updateProgressObservation{}, updateLog{}, err }
 		ctx = updateOperation(ctx)
-		log, err := c.settleUpdateLog(ctx,`,
-		`seen, err := c.observeUpdateProgressPrefix(ctx, prefix, subject, terminal)`,
+		log, err := c.settleUpdateLog(ctx, hold, log, suffix, store)`,
+		`seen, err := c.observeUpdateProgressPrefix(ctx, prefix, subject, terminal)
+		if !store.checkUpdateStore(ctx) { return updateProgressObservation{}, updateLog{}, errUpdatePartialState }`,
+	},
+	"update_store.go:(updateStore).readUpdateDisposalProgress": {
+		`seen, err := s.cell.observeUpdateProgressPrefix(ctx, log, subject, true)`,
 	},
 	"update_progress.go:(updateStore).appendUpdateProgress": {
 		`if err := ctx.Err(); err != nil { return err }
@@ -3166,6 +3183,31 @@ func TestLeaseWaitUpdateContextRows(t *testing.T) {
 			[]string{"lease_wait_update_context:update_owner.go:(*Cell).readUpdateStableOwner"}},
 		{"shadowed_hold", "update_owner.go", "if hold == nil || hold.RevalidatePair(updateOperation(ctx)", "if ctx := context.WithoutCancel(ctx); hold == nil || hold.RevalidatePair(updateOperation(ctx)",
 			[]string{"lease_wait_update_context:update_owner.go:(*Cell).readUpdateStableOwner"}},
+		{"update_evidence_settlement_detached", "update_evidence.go", "return c.settleUpdateProgress(ctx, hold, log, subject, &s)", "return c.settleUpdateProgress(context.WithoutCancel(ctx), hold, log, subject, &s)",
+			[]string{"lease_wait_update_context:update_evidence.go:(updateStore).readUpdateEvidence"}},
+		{"update_evidence_settlement_store_lost", "update_evidence.go", "return c.settleUpdateProgress(ctx, hold, log, subject, &s)", "return c.settleUpdateProgress(ctx, hold, log, subject, nil)",
+			[]string{"lease_wait_update_context:update_evidence.go:(updateStore).readUpdateEvidence"}},
+		{"update_progress_replay_fence_detached", "update_progress.go", `raw, err := readUpdateStoreBytes(ctx, c.path("journal", "maintenance.json"))
+		if !errors.Is(err, os.ErrNotExist)`, `raw, err := readUpdateStoreBytes(context.WithoutCancel(ctx), c.path("journal", "maintenance.json"))
+		if !errors.Is(err, os.ErrNotExist)`, []string{"lease_wait_update_context:update_progress.go:(*Cell).observeUpdateProgressPrefix"}},
+		{"update_progress_admission_check_detached", "update_progress.go", "hold.PublicationUnproved() || !store.checkUpdateStore(ctx)", "hold.PublicationUnproved() || !store.checkUpdateStore(context.WithoutCancel(ctx))",
+			[]string{"lease_wait_update_context:update_progress.go:(*Cell).settleUpdateProgress"}},
+		{"update_progress_starting_hold_admitted", "update_progress.go", "store.hold != hold || hold.starting ||", "store.hold != hold ||",
+			[]string{"lease_wait_update_context:update_progress.go:(*Cell).settleUpdateProgress"}},
+		{"update_progress_closed_sync_detached", "update_progress.go", "settled, err := c.settleUpdateLog(ctx, hold, log, updateLogSuffix{}, store)", "settled, err := c.settleUpdateLog(context.WithoutCancel(ctx), hold, log, updateLogSuffix{}, store)",
+			[]string{"lease_wait_update_context:update_progress.go:(*Cell).settleUpdateProgress"}},
+		{"update_progress_prefix_detached", "update_progress.go", "observed, err := c.observeUpdateProgressPrefix(ctx, prefix, subject, terminal || closed)", "observed, err := c.observeUpdateProgressPrefix(context.WithoutCancel(ctx), prefix, subject, terminal || closed)",
+			[]string{"lease_wait_update_context:update_progress.go:(*Cell).settleUpdateProgress"}},
+		{"update_progress_sync_detached", "update_progress.go", "log, err := c.settleUpdateLog(ctx, hold, log, suffix, store)", "log, err := c.settleUpdateLog(context.WithoutCancel(ctx), hold, log, suffix, store)",
+			[]string{"lease_wait_update_context:update_progress.go:(*Cell).settleUpdateProgress"}},
+		{"update_progress_reread_detached", "update_progress.go", "seen, err := c.observeUpdateProgressPrefix(ctx, prefix, subject, terminal)", "seen, err := c.observeUpdateProgressPrefix(context.WithoutCancel(ctx), prefix, subject, terminal)",
+			[]string{"lease_wait_update_context:update_progress.go:(*Cell).settleUpdateProgress"}},
+		{"update_progress_reread_check_detached", "update_progress.go", "if !store.checkUpdateStore(ctx) {", "if !store.checkUpdateStore(context.WithoutCancel(ctx)) {",
+			[]string{"lease_wait_update_context:update_progress.go:(*Cell).settleUpdateProgress"}},
+		{"update_disposal_progress_detached", "update_store.go", "seen, err := s.cell.observeUpdateProgressPrefix(ctx, log, subject, true)", "seen, err := s.cell.observeUpdateProgressPrefix(context.WithoutCancel(ctx), log, subject, true)",
+			[]string{"lease_wait_update_context:update_store.go:(updateStore).readUpdateDisposalProgress"}},
+		{"update_disposal_progress_includes_proposal", "update_store.go", "seen, err := s.cell.observeUpdateProgressPrefix(ctx, log, subject, true)", "seen, err := s.cell.observeUpdateProgressPrefix(ctx, log, subject, false)",
+			[]string{"lease_wait_update_context:update_store.go:(updateStore).readUpdateDisposalProgress"}},
 		{"productive_operation", "update_evidence.go", "log, err := c.readUpdateLog(ctx)", "log, err := c.readUpdateLog(updateOperation(ctx))",
 			[]string{"lease_wait_update_context:update_evidence.go:(*Cell).collectUpdateEvidence"}},
 		{"command_operation_too_early", "update_port_linux.go", "if err := scope.checkCommandScope(ctx); err != nil", "if err := scope.checkCommandScope(updateOperation(ctx)); err != nil",
@@ -3504,7 +3546,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_sql_resume_detached", "update_sql_linux.go", "s.readUpdateSQL(ctx, key, identity, final)", "s.readUpdateSQL(context.Background(), key, identity, final)", "lease_wait_live:update_sql_linux.go:(updateStore).recordUpdateSQL"},
 		{"update_sql_versions_detached", "update_sql_linux.go", "s.readUpdateSQL(ctx, updateTxnKey{", "s.readUpdateSQL(context.Background(), updateTxnKey{", "lease_wait_live:update_sql_linux.go:(updateStore).updateSQLVersions"},
 		{"update_evidence_log_detached", "update_evidence.go", "log, err := c.readUpdateLog(ctx)", "log, err := c.readUpdateLog(context.Background())", "lease_wait_live:update_evidence.go:(*Cell).collectUpdateEvidence"},
-		{"update_evidence_settlement_detached", "update_evidence.go", "return c.settleUpdateProgress(ctx, hold, log, subject, nil)", "return c.settleUpdateProgress(context.Background(), hold, log, subject, nil)", "lease_wait_live:update_evidence.go:(*Cell).readUpdateEvidence"},
+		{"update_evidence_settlement_detached", "update_evidence.go", "return c.settleUpdateProgress(ctx, hold, log, subject, &s)", "return c.settleUpdateProgress(context.Background(), hold, log, subject, &s)", "lease_wait_live:update_evidence.go:(updateStore).readUpdateEvidence"},
 		{"update_sql_shutdown_detached", "update_sql_linux.go", "s.updateSQLVersions(ctx, scope, start)", "s.updateSQLVersions(context.Background(), scope, start)", "lease_wait_live:update_sql_linux.go:(updateStore).checkUpdateSQLShutdown"},
 		{"update_permit_scope_detached", "update_permit.go", `readUpdateStoreBytes(ctx, filepath.Join(operation, "preparation.json"))`, `readUpdateStoreBytes(context.Background(), filepath.Join(operation, "preparation.json"))`, "lease_wait_live:update_permit.go:(updateStore).checkUpdatePermitScope"},
 		{"update_attempt_reader_detached", "update_attempts_linux.go", "s.readUpdateAttemptsWith(ctx,", "s.readUpdateAttemptsWith(context.Background(),", "lease_wait_live:update_attempts_linux.go:(updateStore).readUpdateAttempts"},
