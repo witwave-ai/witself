@@ -848,9 +848,12 @@ func TestUpdateForwardPGNativeSQLLimits(t *testing.T) {
 
 			// Closing the client cannot cancel a PostgreSQL connection
 			// waiting on the lock. It can still be present briefly here.
-			for f.persist(work, t) != nil {
+			// The two effects have one limit each, so this try outlasts both.
+			again, stop := context.WithTimeout(ctx, 3*timeout)
+			defer stop()
+			for f.persist(again, t) != nil {
 				select {
-				case <-work.Done():
+				case <-again.Done():
 					t.Fatal("the same hold could not finish after the fixture lock was released")
 				case <-tick.C:
 				}
