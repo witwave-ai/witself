@@ -498,15 +498,178 @@ func TestUpdateStageClaimPendingPublication(t *testing.T) {
 				s = stageClaimTestResume(t, s)
 				members, err := s.readUpdateStageClaims(t.Context())
 				updateHoldCheck(t, err)
-				obs := update.StageObservation{Kind: update.StageWhole}
+				obs := update.StageObservation{Kind: update.StageWhole, Object: pending.Name()}
 				stageClaimTestClassify(t, members[pending.Name()], obs, false, update.StageWP, update.StageSweep)
 				stageClaimTestClassify(t, members[pending.Name()], obs, true, update.StageWP, update.StageKeep)
 				stageClaimTestAbsent(t, path)
 				if _, err := os.Stat(pending.Name()); err != nil {
 					t.Fatal("an interrupted temporary did not survive census")
 				}
+				syncs := stageClaimTestSyncs(t)
+				updateHoldCheck(t, s.sweepUpdateStageTemporary(t.Context(), pending.Name(), obs, false))
+				stageClaimTestAbsent(t, path)
+				stageClaimTestAbsent(t, pending.Name())
+				if syncs[filepath.Dir(path)] != 1 || len(syncs) != 1 {
+					t.Fatal("a temporary sweep must sync only its parent once")
+				}
 			})
 		}
+	}
+}
+
+func TestUpdateStageTemporaryPrefixes(t *testing.T) {
+	for _, name := range []string{"claim", "ticket"} {
+		t.Run(name, func(t *testing.T) {
+			s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
+			var record any = claim
+			dir := filepath.Dir(stageClaimTestFile(s, claim))
+			if name == "ticket" {
+				record = ticket
+				dir = filepath.Dir(stageClaimTestTicketFile(s, ticket, "ticket"))
+				updateHoldCheck(t, os.Mkdir(dir, 0o700))
+			}
+			raw, err := json.Marshal(record)
+			updateHoldCheck(t, err)
+			path := filepath.Join(dir, ".pending-7")
+			o := update.StageObservation{Object: path, Kind: update.StageWhole}
+			syncs := stageClaimTestSyncs(t)
+			log := s.cell.path(repairLog)
+			prior, err := os.Stat(log)
+			updateHoldCheck(t, err)
+			logBytes, err := os.ReadFile(log)
+			updateHoldCheck(t, err)
+			for n := 0; n <= len(raw); n++ {
+				for _, tail := range [][]byte{nil, {0, 0}} {
+					data := append(bytes.Clone(raw[:n]), tail...)
+					updateHoldCheck(t, os.WriteFile(path, data, 0o600))
+					if err := s.sweepUpdateStageTemporary(t.Context(), path, o, false); err != nil {
+						t.Fatalf("prefix length %d, zero tail length %d: %v", n, len(tail), err)
+					}
+					stageClaimTestAbsent(t, path)
+				}
+			}
+			if syncs[dir] != 2*(len(raw)+1) || len(syncs) != 1 {
+				t.Fatal("each sweep must sync only its own parent")
+			}
+			after, err := os.Stat(log)
+			updateHoldCheck(t, err)
+			got, err := os.ReadFile(log)
+			updateHoldCheck(t, err)
+			if !os.SameFile(prior, after) || prior.ModTime() != after.ModTime() || !bytes.Equal(got, logBytes) {
+				t.Fatal("a temporary sweep changed the opener")
+			}
+		})
+	}
+}
+
+func TestUpdateStageTemporaryRefusals(t *testing.T) {
+	for _, name := range []string{
+		"abort", "wrong_object", "classification", "missing", "noncanonical_name", "outside_view", "claim", "ticket", "mark",
+		"foreign_prefix", "foreign_installation", "foreign_operation", "embedded_zero", "trailing_rubbish", "invalid_member",
+		"changed_zero_tail", "exchanged_file",
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, claim, ticket := stageClaimTestFixture(t, update.StageIntroduced)
+			claimPath := stageClaimTestFile(s, claim)
+			dir := filepath.Dir(claimPath)
+			path := filepath.Join(dir, ".pending-7")
+			raw, err := os.ReadFile(claimPath)
+			updateHoldCheck(t, err)
+			data := append(bytes.Clone(raw), 0, 0)
+			switch name {
+			case "foreign_prefix":
+				data = append([]byte(`{"Foreign":true}`), 0, 0)
+			case "foreign_installation":
+				foreign := claim
+				foreign.Installation = "foreign-installation"
+				foreignBytes, err := json.Marshal(foreign)
+				updateHoldCheck(t, err)
+				data = append(foreignBytes, 0)
+			case "foreign_operation":
+				foreign := claim
+				foreign.Operation = s.operation
+				foreignBytes, err := json.Marshal(foreign)
+				updateHoldCheck(t, err)
+				data = append(foreignBytes, 0)
+			case "embedded_zero":
+				data[len(raw)/2] = 0
+			case "trailing_rubbish":
+				data[len(data)-1] = 'x'
+			case "outside_view":
+				updateHoldCheck(t, os.WriteFile(path, data, 0o600))
+				path = s.cell.path("journal", ".pending-7")
+			case "noncanonical_name":
+				path = filepath.Join(dir, ".pending-007")
+			case "invalid_member":
+				updateHoldCheck(t, os.WriteFile(filepath.Join(dir, "foreign"), nil, 0o600))
+			case "ticket", "mark":
+				updateHoldCheck(t, s.writeUpdateStageTicket(t.Context(), ticket, stageClaimTestWhole(ticket), false))
+				path = stageClaimTestTicketFile(s, ticket, "ticket")
+				if name == "mark" {
+					path = stageClaimTestTicketFile(s, ticket, "absent")
+					stageClaimTestWriteJSON(t, path, ticket)
+				}
+			case "claim":
+				path = claimPath
+			}
+			switch name {
+			case "missing", "claim", "ticket", "mark":
+			default:
+				updateHoldCheck(t, os.WriteFile(path, data, 0o600))
+			}
+			o := update.StageObservation{Object: path, Kind: update.StageWhole}
+			if name == "wrong_object" {
+				o.Object = path + "-elsewhere"
+			}
+			if name == "classification" {
+				o.Kind = update.StageAbsent
+			}
+			installation := s.installation
+			var checks int
+			s.installation = updateStoreTestInstallation(func(ctx context.Context, root string) error {
+				checks++
+				// The first check opens the view. The second closes it after its census.
+				if checks == 2 {
+					switch name {
+					case "changed_zero_tail":
+						updateHoldCheck(t, os.WriteFile(path, data[:len(data)-1], 0o600))
+					case "exchanged_file":
+						temp := filepath.Join(dir, ".replacement")
+						updateHoldCheck(t, os.WriteFile(temp, raw[:len(raw)/2], 0o600))
+						updateHoldCheck(t, os.Rename(temp, path))
+					}
+				}
+				return installation.RevalidateInstallation(ctx, root)
+			})
+			before := updateHoldTree(t, s.cell)
+			syncs := stageClaimTestSyncs(t)
+			if err := s.sweepUpdateStageTemporary(t.Context(), path, o, name == "abort"); !errors.Is(err, errUpdateStageClaim) {
+				t.Fatalf("temporary sweep error = %v, want a refusal", err)
+			}
+			if len(syncs) != 0 {
+				t.Fatal("a refused temporary sweep synced a directory")
+			}
+			switch name {
+			case "changed_zero_tail", "exchanged_file":
+				want := data[:len(data)-1]
+				if name == "exchanged_file" {
+					want = raw[:len(raw)/2]
+				}
+				got, err := os.ReadFile(path)
+				updateHoldCheck(t, err)
+				if !bytes.Equal(got, want) {
+					t.Fatal("the exchanged record did not survive the comparison")
+				}
+			default:
+				updateHoldUnchanged(t, s.cell, before)
+			}
+			if name == "abort" && checks != 0 {
+				t.Fatal("abort entered the staging census")
+			}
+			if !s.checkUpdateStore(t.Context()) {
+				t.Fatal("refusal before the first effect ended the hold")
+			}
+		})
 	}
 }
 
@@ -553,6 +716,12 @@ func TestUpdateStageClaimLostHold(t *testing.T) {
 				return s.advanceUpdateStageTicket(t.Context(), ticket.ID, stageClaimTestAbsence(ticket.Claims[0].Object(), ticket.ID), false)
 			}
 		}},
+		{"sweep_temporary", func(t *testing.T) (updateStore, func(updateStore) error) {
+			s, path, o := stageClaimTestTemporary(t)
+			return s, func(s updateStore) error {
+				return s.sweepUpdateStageTemporary(t.Context(), path, o, false)
+			}
+		}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			var total int
@@ -586,6 +755,73 @@ func TestUpdateStageClaimLostHold(t *testing.T) {
 						t.Fatal("the operation reported success before all remaining held effects")
 					}
 				})
+			}
+		})
+	}
+}
+
+func stageClaimTestTemporary(t *testing.T) (updateStore, string, update.StageObservation) {
+	t.Helper()
+	s, claim, _ := stageClaimTestFixture(t, update.StageIntroduced)
+	path := filepath.Join(filepath.Dir(stageClaimTestFile(s, claim)), ".pending-7")
+	updateHoldCheck(t, os.WriteFile(path, []byte{0}, 0o600))
+	return s, path, update.StageObservation{Object: path, Kind: update.StageWhole}
+}
+
+func TestUpdateStageTemporaryRemovalEffects(t *testing.T) {
+	for _, name := range []string{"hold_before_unlink", "hold_before_sync", "hold_after_sync", "sync_failure"} {
+		t.Run(name, func(t *testing.T) {
+			s, path, o := stageClaimTestTemporary(t)
+			installation := s.installation
+			var checks, syncs int
+			s.installation = updateStoreTestInstallation(func(ctx context.Context, root string) error {
+				checks++
+				if name == "hold_before_unlink" && checks == 3 || name == "hold_before_sync" && checks == 4 ||
+					name == "hold_after_sync" && checks == 5 {
+					return errUpdateStoreScope
+				}
+				return installation.RevalidateInstallation(ctx, root)
+			})
+			sync := syncUpdateJournalDirectory
+			t.Cleanup(func() { syncUpdateJournalDirectory = sync })
+			syncUpdateJournalDirectory = func(dir string) error {
+				syncs++
+				if dir != filepath.Dir(path) {
+					t.Fatal("sweeping synced an unrelated parent")
+				}
+				if name == "sync_failure" && syncs == 1 {
+					return errors.New("cut during temporary parent sync")
+				}
+				return sync(dir)
+			}
+			if err := s.sweepUpdateStageTemporary(t.Context(), path, o, false); !errors.Is(err, errUpdateStageClaim) {
+				t.Fatalf("temporary sweep error = %v, want an effect failure", err)
+			}
+			switch name {
+			case "hold_before_unlink":
+				if _, err := os.Stat(path); err != nil || syncs != 0 {
+					t.Fatal("lost hold before unlink changed the file or synced its parent")
+				}
+			case "hold_before_sync":
+				stageClaimTestAbsent(t, path)
+				if syncs != 0 {
+					t.Fatal("lost hold after unlink synced its parent")
+				}
+			case "hold_after_sync", "sync_failure":
+				stageClaimTestAbsent(t, path)
+				if syncs != 1 {
+					t.Fatal("the sweep did not reach the failing sync")
+				}
+			}
+			next := filepath.Join(filepath.Dir(path), ".pending-8")
+			updateHoldCheck(t, os.WriteFile(next, nil, 0o600))
+			o.Object = next
+			priorSyncs := syncs
+			if err := s.sweepUpdateStageTemporary(t.Context(), next, o, false); !errors.Is(err, errUpdateStageClaim) {
+				t.Fatalf("later writer error = %v, want refusal under failed hold", err)
+			}
+			if _, err := os.Stat(next); err != nil || syncs != priorSyncs {
+				t.Fatal("a later writer removed a file or synced a parent after losing the hold")
 			}
 		})
 	}

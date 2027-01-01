@@ -147,7 +147,7 @@ newUpdateStore (updateStore).checkUpdateStore (updateStore).checkReadUpdateStore
 (updateStore).writeUpdateStageClaim (updateStore).readUpdateStageClaims (updateStore).writeUpdateStageTicket (updateStore).advanceUpdateStageTicket
 (updateStore).updateStageClaimPath (updateStore).readUpdateStageTickets (updateStore).ensureUpdateStageDir readUpdateStageNames (updateStore).readUpdateStageTemporary
 (updateStore).readUpdateStageMembers updateStageObligations
-(updateStore).updateStageWriteView (updateStore).removeUpdateStageRecord (updateStore).consumeUpdateStageClaim (updateStore).advanceUpdateStageRecords
+(updateStore).updateStageWriteView (updateStore).removeUpdateStageRecord (updateStore).consumeUpdateStageClaim (updateStore).advanceUpdateStageRecords (updateStore).sweepUpdateStageTemporary
 (updateStore).settleUpdateStageOpener (updateStore).settleUpdateStageTicket
 (updateInstallationHold).RevalidateInstallation
 (*Cell).readUpdateLog (*Cell).observeUpdateLog (*Cell).observeUpdateLogCleanup (*Cell).settleUpdateLog (*Cell).closeUpdateLog (*Cell).changeUpdateLog
@@ -843,7 +843,7 @@ update_capacity.go
 	walkUpdateCapacityTree openUpdateCapacityEntry x2
 update_claim.go
 	import bytes context encoding/json errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix io os path/filepath slices strings
-	(updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).ensureUpdateStoreRecord x2 (updateStore).removeUpdateStageRecord x4 (updateStore).settleUpdateStoreRecord x2 (updateStore).updateStageClaimPath golang.org/x/sys/unix.Renameat2
+	(updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).ensureUpdateStoreRecord x2 (updateStore).removeUpdateStageRecord x2 (updateStore).settleUpdateStoreRecord x2 (updateStore).updateStageClaimPath golang.org/x/sys/unix.Renameat2
 	(updateStore).advanceUpdateStageTicket (updateStore).advanceUpdateStageRecords (updateStore).checkUpdateStore (updateStore).settleUpdateStageTicket syncDirectory
 	(updateStore).consumeUpdateStageClaim (updateStore).checkUpdateStore x2 (updateStore).removeUpdateStageRecord (updateStore).updateStageClaimPath (updateStore).updateStageWriteView syncDirectory x2
 	(updateStore).ensureUpdateStageDir (updateStore).checkUpdateStore x2 os.Mkdir privateDir x2 syncDirectory
@@ -854,6 +854,7 @@ update_claim.go
 	(updateStore).removeUpdateStageRecord (updateStore).checkUpdateStore readUpdateStoreBytes removePrivateFile syncDirectory
 	(updateStore).settleUpdateStageOpener (*Cell).readUpdateLog (*Cell).settleUpdateLog
 	(updateStore).settleUpdateStageTicket (updateStore).settleUpdateStoreRecord (updateStore).updateStageWriteView
+	(updateStore).sweepUpdateStageTemporary (updateStore).removeUpdateStageRecord (updateStore).updateStageWriteView readUpdateStoreBytes
 	(updateStore).updateStageWriteView (updateStore).readUpdateStageClaims
 	(updateStore).writeUpdateStageClaim (updateStore).checkUpdateStore (updateStore).ensureUpdateStageDir (updateStore).ensureUpdateStoreRecord (updateStore).settleUpdateStageOpener (updateStore).updateStageClaimPath (updateStore).updateStageWriteView privateDir x2 readUpdateStoreBytes updateStageObligations
 	(updateStore).writeUpdateStageTicket (updateStore).ensureUpdateStageDir (updateStore).ensureUpdateStoreRecord (updateStore).settleUpdateStageOpener (updateStore).settleUpdateStoreRecord (updateStore).updateStageClaimPath (updateStore).updateStageWriteView

@@ -438,6 +438,13 @@ func TestUpdateSessionScopeAndVerification(t *testing.T) {
 	if _, err := escaped.StageUpdate(UpdateStageRequest{}); err != ReasonInstallationInvalid {
 		t.Errorf("escaped staging returned %v", err)
 	}
+	stage, stageErr := escaped.PublishStage(UpdateObservation{}, HandoffAnchor{}, func() (map[string]update.StageMember, error) {
+		t.Fatal("escaped staged publication read a claim")
+		return nil, nil
+	})
+	if stageErr != ReasonInstallationInvalid || stage.Outcome != UpdateSwitchUnproved || stage.Publication.Attempt != 0 {
+		t.Error("escaped staged publication acquired authority")
+	}
 	if _, err := verifier.Load(); err != ReasonInstallationInvalid {
 		t.Errorf("escaped verifier Load returned %v", err)
 	}

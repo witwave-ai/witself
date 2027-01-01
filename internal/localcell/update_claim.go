@@ -124,6 +124,7 @@ func (s updateStore) readUpdateStageTemporary(ctx context.Context, path, operati
 		return false
 	}
 	raw, err := readUpdateStoreBytes(ctx, path)
+	raw = bytes.TrimRight(raw, "\x00")
 	// A pending publication is attributable to its managed directory and scope.
 	scope := `{"Installation":"` + s.scope.InstallationID + `",`
 	prefix := scope + `"Operation":"` + operation + `",`
@@ -321,16 +322,49 @@ func (s updateStore) updateStageWriteView(ctx context.Context) (map[string]updat
 	return members, err == nil
 }
 
-func (s updateStore) removeUpdateStageRecord(ctx context.Context, path string, raw []byte) bool {
+func (s updateStore) sweepUpdateStageTemporary(ctx context.Context, path string, o update.StageObservation, abort bool) error {
+	if abort {
+		return errUpdateStageClaim
+	}
+	raw, err := readUpdateStoreBytes(ctx, path)
+	if err != nil {
+		return errUpdateStageClaim
+	}
+	members, ok := s.updateStageWriteView(ctx)
+	m, found := members[path]
+	_, step := update.ClassifyStageClaim(m, o, false)
+	if !ok || !found || o.Object != path || step != update.StageSweep {
+		return errUpdateStageClaim
+	}
+	effect, removed := s.removeUpdateStageRecord(ctx, path, raw)
+	if !removed {
+		if effect {
+			s.hold.failUpdatePublication(errUpdateStageClaim)
+		}
+		return errUpdateStageClaim
+	}
+	return nil
+}
+
+// removeUpdateStageRecord reports whether it attempted unlink or sync and whether removal succeeded.
+func (s updateStore) removeUpdateStageRecord(ctx context.Context, path string, raw []byte) (effect, ok bool) {
 	check := func() bool {
 		return s.checkUpdateStore(ctx)
 	}
 	got, err := readUpdateStoreBytes(ctx, path)
-	if !errors.Is(err, os.ErrNotExist) && (err != nil || raw == nil || !bytes.Equal(got, raw) ||
-		!check() || removePrivateFile(path) != nil) {
-		return false
+	if !errors.Is(err, os.ErrNotExist) {
+		if err != nil || raw == nil || !bytes.Equal(got, raw) || !check() {
+			return false, false
+		}
+		effect = true
+		if removePrivateFile(path) != nil {
+			return effect, false
+		}
 	}
-	return check() && syncUpdateJournalDirectory(filepath.Dir(path)) == nil && check()
+	if !check() {
+		return effect, false
+	}
+	return true, syncUpdateJournalDirectory(filepath.Dir(path)) == nil && check()
 }
 
 func (s updateStore) consumeUpdateStageClaim(ctx context.Context, c update.StageClaim, o update.StageObservation, abort bool) (err error) {
@@ -362,7 +396,7 @@ func (s updateStore) consumeUpdateStageClaim(ctx context.Context, c update.Stage
 	}
 	defer func() { s.hold.failUpdatePublication(err) }()
 	raw, _ := json.Marshal(c)
-	if !s.removeUpdateStageRecord(ctx, path, raw) {
+	if _, ok := s.removeUpdateStageRecord(ctx, path, raw); !ok {
 		return errUpdateStageClaim
 	}
 	return nil
@@ -404,7 +438,7 @@ func (s updateStore) advanceUpdateStageRecords(ctx context.Context, m update.Sta
 		}
 		for _, claim := range t.Claims {
 			data, _ := json.Marshal(claim)
-			if !s.removeUpdateStageRecord(ctx, s.updateStageClaimPath(claim), data) {
+			if _, ok := s.removeUpdateStageRecord(ctx, s.updateStageClaimPath(claim), data); !ok {
 				return errUpdateStageClaim
 			}
 		}
@@ -415,9 +449,13 @@ func (s updateStore) advanceUpdateStageRecords(ctx context.Context, m update.Sta
 		unix.Renameat2(unix.AT_FDCWD, ticket, unix.AT_FDCWD, retiring, unix.RENAME_NOREPLACE) != nil) {
 		return errUpdateStageClaim
 	}
-	if s.settleUpdateStoreRecord(ctx, retiring, raw) != nil || !s.removeUpdateStageRecord(ctx, absent, raw) ||
-		!s.removeUpdateStageRecord(ctx, consumed, raw) || !s.removeUpdateStageRecord(ctx, retiring, raw) {
+	if s.settleUpdateStoreRecord(ctx, retiring, raw) != nil {
 		return errUpdateStageClaim
+	}
+	for _, path := range []string{absent, consumed, retiring} {
+		if _, ok := s.removeUpdateStageRecord(ctx, path, raw); !ok {
+			return errUpdateStageClaim
+		}
 	}
 	return nil
 }

@@ -1,12 +1,16 @@
 package trust
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
@@ -392,18 +396,59 @@ func TestUpdateSweepCensus(t *testing.T) {
 func TestUpdateSweepCensusOpenLimit(t *testing.T) {
 	root := installedRoot(t)
 	marker, pair := updateSessionHolds(t, root)
-	members := map[string]update.StageMember{"journal/updates/tickets/.pending": {Temporary: true}}
+	pending := filepath.Join(root, "journal", "updates", "tickets", ".pending-7")
+	requireInstallationPublishFixture(t, os.MkdirAll(filepath.Dir(pending), 0700))
+	requireInstallationPublishFixture(t, os.WriteFile(pending, nil, 0600))
+	members := map[string]update.StageMember{pending: {Temporary: true}}
 	for n := 1; n <= 256; n++ {
 		members[fmt.Sprintf("stable-%d-0123456789abcdef", n)] = update.StageMember{}
 	}
 	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(s UpdateSession, _ TrustState) error {
 		found, err := s.ObserveStages(nil, members)
-		if err != nil || len(found) != 257 {
+		if err != nil || len(found) != 259 {
 			t.Fatal("a pending record prevented observing the 256 named objects")
+		}
+		if obs := found[pending]; obs.Object != pending || obs.Kind != update.StageWhole || obs.PayloadTemporary {
+			t.Fatal("census did not report the exact private temporary as present")
 		}
 		members["stable-257-0123456789abcdef"] = update.StageMember{}
 		if _, err := s.ObserveStages(nil, members); err != ReasonStateInvalid {
 			t.Fatal("the census admitted a 257th named object")
+		}
+		return nil
+	}))
+}
+
+func TestUpdateSweepCensusCombinedLimit(t *testing.T) {
+	root := installedRoot(t)
+	marker, pair := updateSessionHolds(t, root)
+	pending := filepath.Join(root, "journal", "updates", sweepOrigin, "claims", ".pending-7")
+	requireInstallationPublishFixture(t, os.MkdirAll(filepath.Dir(pending), 0700))
+	requireInstallationPublishFixture(t, os.WriteFile(pending, nil, 0600))
+	members := map[string]update.StageMember{pending: {Temporary: true}}
+	for n := 1; n <= 256; n++ {
+		members[fmt.Sprintf("stable-%d-0123456789abcdef", n)] = update.StageMember{}
+	}
+	for _, op := range []string{sweepOrigin, sweepIssuer} {
+		dir := filepath.Join(root, "journal", "updates", op, "build")
+		requireInstallationPublishFixture(t, os.MkdirAll(dir, 0700))
+		limit := 256
+		if op == sweepIssuer {
+			limit = 254
+		}
+		for n := range limit {
+			requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("other-%d", n)), nil, 0600))
+		}
+	}
+	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(s UpdateSession, _ TrustState) error {
+		ops := []string{sweepOrigin, sweepIssuer}
+		found, err := s.ObserveStages(ops, members)
+		if err != nil || len(found) != 769 || found[pending].Kind != update.StageWhole || found[pending].Object != pending {
+			t.Fatal("the private temporary spent one of 768 combined census entries")
+		}
+		requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(root, "journal", "updates", sweepIssuer, "build", "extra"), nil, 0600))
+		if _, err := s.ObserveStages(ops, members); err != ReasonStateInvalid {
+			t.Fatal("the census admitted a 769th bounded entry")
 		}
 		return nil
 	}))
@@ -772,4 +817,351 @@ func TestUpdateSweepBounds(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUpdateSweepTrustTemporaryNamesAndContents(t *testing.T) {
+	for _, leaf := range []string{".trust-state.json.pending", ".trust-state-4294967295"} {
+		for _, content := range []string{"empty", "half", "complete"} {
+			t.Run(leaf+"/"+content, func(t *testing.T) {
+				f := newStageCutFixture(t)
+				trustDir := filepath.Join(f.input.root, "trust")
+				key := "trust/" + leaf
+				untouched := []string{"trust-state.json", ".trust-state.lock", ".trust-state-x", ".trust-state-007", ".trust-state-4294967296", ".other", ".handoff.json.pending", ".handoff-tmp-7"}
+				for _, name := range untouched[2:] {
+					requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(trustDir, name), []byte("keep"), 0600))
+				}
+				requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, f.pair, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+					before, err := s.Observe()
+					if err != nil {
+						return err
+					}
+					if f.next.Trust.Releases[f.next.Channel].Sequence <= before.Trust.Releases[f.next.Channel].Sequence {
+						t.Fatal("fixture did not prepare a newer trust image")
+					}
+					raw, err := json.Marshal(f.next.Trust)
+					requireInstallationPublishFixture(t, err)
+					switch content {
+					case "empty":
+						raw = nil
+					case "half":
+						raw = raw[:len(raw)/2]
+					}
+					name := filepath.Join(trustDir, leaf)
+					requireInstallationPublishFixture(t, os.WriteFile(name, raw, 0600))
+					found, err := s.ObserveStages(nil, nil)
+					if err != nil || found[key].Kind != update.StageWhole || found[key].Object != key || !found[key].PayloadTemporary {
+						t.Fatal("census did not recognise the owned trust temporary")
+					}
+					read := func() (update.StageMember, error) { return update.StageMember{}, nil }
+					for _, candidate := range untouched {
+						ignored := "trust/" + candidate
+						if _, exists := found[ignored]; exists {
+							t.Fatal("census judged a name outside the trust temporary spellings")
+						}
+					}
+					if _, step, _, err := s.Sweep(key, read, true); err != nil || step != update.StageKeep || !sweepExists(t, name) {
+						t.Fatal("abort changed the trust temporary")
+					}
+					if _, step, out, err := s.Sweep(key, read, false); err != nil || step != update.StageDelete || !sweepAbsence(out) || sweepExists(t, name) {
+						t.Fatal("trust temporary unlink and parent sync were not proved")
+					}
+					after, err := s.Observe()
+					if err != nil || after.trustRecord != before.trustRecord {
+						t.Fatal("sweep changed the authority of the trust record")
+					}
+					for _, candidate := range untouched[2:] {
+						raw, err := os.ReadFile(filepath.Join(trustDir, candidate))
+						if err != nil || !bytes.Equal(raw, []byte("keep")) {
+							t.Fatal("sweep changed an unrelated trust name")
+						}
+					}
+					return nil
+				}))
+			})
+		}
+	}
+}
+
+func TestUpdateSweepTrustTemporaryRefusesForeignShape(t *testing.T) {
+	for _, leaf := range []string{".trust-state.json.pending", ".trust-state-7"} {
+		for _, shape := range []string{"folder", "symlink", "second_link", "wrong_mode", "too_large"} {
+			t.Run(leaf+"/"+shape, func(t *testing.T) {
+				f := newStageCutFixture(t)
+				name := filepath.Join(f.input.root, "trust", leaf)
+				switch shape {
+				case "folder":
+					requireInstallationPublishFixture(t, os.Mkdir(name, 0700))
+				case "symlink":
+					requireInstallationPublishFixture(t, os.Symlink("trust-state.json", name))
+				case "second_link":
+					requireInstallationPublishFixture(t, os.WriteFile(name, nil, 0600))
+					requireInstallationPublishFixture(t, os.Link(name, name+".other"))
+				case "wrong_mode":
+					requireInstallationPublishFixture(t, os.WriteFile(name, nil, 0644))
+				case "too_large":
+					requireInstallationPublishFixture(t, os.WriteFile(name, nil, 0600))
+					requireInstallationPublishFixture(t, os.Truncate(name, maxStateBytes+1))
+				}
+				pair := updatePairTestAdapter{f.pair, func(ctx context.Context, root string) error {
+					if stageStackContains("stageSync") || stageStackContains("removeStageNode") {
+						t.Fatal("staging began sweeping with a foreign trust name in the census")
+					}
+					return f.pair.RevalidatePair(ctx, root)
+				}}
+				if err := f.run(t, pair, nil); err != ReasonStateInvalid || !sweepExists(t, name) || len(f.steps) != 0 || f.pair.PublicationAttempted() {
+					t.Fatal("foreign trust temporary did not prevent all staging effects")
+				}
+			})
+		}
+	}
+}
+
+func TestUpdateSweepSeparatePendingReceipts(t *testing.T) {
+	for _, present := range []string{"absent_both", "only_payload", "only_trust"} {
+		t.Run(present, func(t *testing.T) {
+			f := newStageCutFixture(t)
+			f.useStagedTarget(t)
+			payload := filepath.Join(f.input.root, "payload", ".handoff.json.pending")
+			trust := filepath.Join(f.input.root, "trust", ".trust-state.json.pending")
+			if present == "only_payload" {
+				requireInstallationPublishFixture(t, os.WriteFile(payload, nil, 0600))
+			}
+			if present == "only_trust" {
+				requireInstallationPublishFixture(t, os.WriteFile(trust, nil, 0600))
+			}
+			var syncs int
+			pair := updatePairTestAdapter{f.pair, func(ctx context.Context, root string) error {
+				if stageStackContains("stageSync") {
+					syncs++
+				}
+				return f.pair.RevalidatePair(ctx, root)
+			}}
+			requireInstallationPublishFixture(t, f.run(t, pair, nil))
+			if syncs != 2 || sweepExists(t, payload) || sweepExists(t, trust) {
+				t.Fatalf("staged reuse checked %d directory syncs, want independent receipts for both fixed names", syncs)
+			}
+		})
+	}
+}
+
+func TestUpdateSweepTrustTemporaryRechecksBeforeEffect(t *testing.T) {
+	for _, name := range []string{"trust/.trust-state.json.pending", "trust/.trust-state-7"} {
+		for _, change := range []string{"exchange", "edit"} {
+			t.Run(name+"/"+change, func(t *testing.T) {
+				root := installedRoot(t)
+				marker, pair := updateSessionHolds(t, root)
+				leaf := filepath.Join(root, name)
+				requireInstallationPublishFixture(t, os.WriteFile(leaf, []byte("old"), 0600))
+				var changed bool
+				var syncs int
+				proof := updatePairTestAdapter{pair, func(ctx context.Context, root string) error {
+					if !changed && stageStackContains("removeStageNode") {
+						changed = true
+						if change == "exchange" {
+							requireInstallationPublishFixture(t, os.Rename(leaf, leaf+".parked"))
+						}
+						requireInstallationPublishFixture(t, os.WriteFile(leaf, []byte("new"), 0600))
+					}
+					if stageStackContains("stageSync") {
+						syncs++
+					}
+					return pair.RevalidatePair(ctx, root)
+				}}
+				requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), marker, proof, marker.ID(), func(s UpdateSession, _ TrustState) error {
+					_, _, obs, err := s.Sweep(name, emptyStageMember, false)
+					if err != ReasonStateIO || obs != (update.StageObservation{}) || !changed || syncs != 0 {
+						t.Fatal("temporary changed after inspection was swept or synced")
+					}
+					got, err := os.ReadFile(leaf)
+					if err != nil || string(got) != "new" {
+						t.Fatal("the fresh replacement file did not survive")
+					}
+					return nil
+				}))
+			})
+		}
+	}
+}
+
+func emptyStageMember() (update.StageMember, error) { return update.StageMember{}, nil }
+
+func TestUpdateSweepTrustTemporaryLostHolds(t *testing.T) {
+	holds := append([]string{installationMarker, ".owner.lock", "run/operation.lock"}, sessionFenceTestNames()...)
+	for _, hold := range holds {
+		for _, effect := range []string{"removeStageNode", "stageSync"} {
+			t.Run(filepath.Base(hold)+"/"+effect, func(t *testing.T) {
+				f := newStageCutFixture(t)
+				const key = "trust/.trust-state.json.pending"
+				name := filepath.Join(f.input.root, key)
+				requireInstallationPublishFixture(t, os.WriteFile(name, nil, 0600))
+				fullHold := filepath.Join(f.input.root, hold)
+				lost := false
+				var refused error
+				err := WithUpdateSession(t.Context(), f.marker, f.pair, f.marker.ID(), func(s UpdateSession, state TrustState) error {
+					session := state.(*updateSession)
+					outer := session.checkOuter
+					session.checkOuter = func(ctx context.Context) error {
+						if !lost && stageStackContains(effect) {
+							lost = true
+							requireInstallationPublishFixture(t, os.Rename(fullHold, fullHold+".parked"))
+						}
+						return outer(ctx)
+					}
+					_, _, seen, err := s.Sweep(key, emptyStageMember, false)
+					refused = err
+					if lost {
+						requireInstallationPublishFixture(t, os.Rename(fullHold+".parked", fullHold))
+					}
+					if !lost || err == nil || seen != (update.StageObservation{}) || sweepExists(t, name) != (effect == "removeStageNode") {
+						t.Fatal("hold loss did not refuse the named sweep effect")
+					}
+					if _, _, _, again := s.Sweep(key, emptyStageMember, false); again == nil {
+						t.Fatal("restoring the hold revived the failed sweep session")
+					}
+					return nil
+				})
+				if err != refused {
+					t.Fatal("the sweep session callback did not preserve the hold failure")
+				}
+				f.resetHolds(t)
+				f.useStagedTarget(t)
+				var syncs int
+				next := updatePairTestAdapter{f.pair, func(ctx context.Context, root string) error {
+					if stageStackContains("stageSync") {
+						syncs++
+					}
+					return f.pair.RevalidatePair(ctx, root)
+				}}
+				requireInstallationPublishFixture(t, f.run(t, next, nil))
+				if syncs != 2 || sweepExists(t, name) {
+					t.Fatal("fresh staging did not sync the trust directory after the cut")
+				}
+			})
+		}
+	}
+}
+
+func TestUpdateSweepTrustTemporaryNamesOutsideTrust(t *testing.T) {
+	for _, leaf := range []string{".trust-state.json.pending", ".trust-state-7"} {
+		for _, inGeneration := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/generation_%t", leaf, inGeneration), func(t *testing.T) {
+				f := newStageCutFixture(t)
+				f.useStagedTarget(t)
+				object := leaf
+				dir := filepath.Join(f.input.root, "payload")
+				if inGeneration {
+					object = f.next.Name
+					dir = filepath.Join(dir, object)
+					requireInstallationPublishFixture(t, os.Chmod(dir, 0700))
+				}
+				name := filepath.Join(dir, leaf)
+				requireInstallationPublishFixture(t, os.WriteFile(name, nil, 0600))
+				if inGeneration {
+					requireInstallationPublishFixture(t, os.Chmod(dir, 0500))
+				}
+				requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), f.marker, f.pair, f.marker.ID(), func(s UpdateSession, _ TrustState) error {
+					got, err := s.ObserveStages(nil, nil)
+					if err != nil || got[object].Kind != update.StageForeign || got[object].PayloadTemporary || !sweepExists(t, name) {
+						t.Fatal("census recognised a trust temporary outside the trust directory")
+					}
+					return nil
+				}))
+			})
+		}
+	}
+}
+
+func TestUpdateSweepTrustTemporaryForeignOwner(t *testing.T) {
+	const variable = "WITSELF_STAGE_FOREIGN_UID_FIXTURE"
+	names := []string{".trust-state.json.pending", ".trust-state-7"}
+	if fixture := os.Getenv(variable); fixture != "" {
+		t.Run("ordinary_owner", func(t *testing.T) {
+			if os.Geteuid() == 0 {
+				t.Fatal("privileged setup did not run the session as an ordinary owner")
+			}
+			t.Setenv("WITSELF_HOME", t.TempDir())
+			root := installedRoot(t)
+			marker, pair := updateSessionHolds(t, root)
+			proof := updatePairTestAdapter{pair, func(ctx context.Context, root string) error {
+				if stageStackContains("stageSync") || stageStackContains("removeStageNode") {
+					t.Fatal("an ordinary owner attempted an effect on another user's temporary")
+				}
+				return pair.RevalidatePair(ctx, root)
+			}}
+			for _, name := range names {
+				requireInstallationPublishFixture(t, os.Rename(filepath.Join(fixture, name), filepath.Join(root, "trust", name)))
+			}
+			requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), marker, proof, marker.ID(), func(s UpdateSession, _ TrustState) error {
+				found, err := s.ObserveStages(nil, nil)
+				if err != nil {
+					return err
+				}
+				for _, name := range names {
+					key := "trust/" + name
+					var st unix.Stat_t
+					requireInstallationPublishFixture(t, unix.Lstat(filepath.Join(root, key), &st))
+					if st.Uid != 0 || st.Nlink != 1 || st.Mode != unix.S_IFREG|0600 || found[key].Kind != update.StageForeign {
+						t.Fatal("census did not recognise the foreign UID of an otherwise private file")
+					}
+					_, step, _, err := s.Sweep(key, emptyStageMember, false)
+					if err != nil || step != update.StageRefuse || !sweepExists(t, filepath.Join(root, key)) {
+						t.Fatal("sweep did not keep the foreign owner's temporary")
+					}
+				}
+				return nil
+			}))
+		})
+		return
+	}
+	if os.Geteuid() != 0 {
+		t.Skip("NOT RUN native foreign-UID setup requires root to start the ordinary_owner child")
+	}
+	const childUID = 65534
+	scratch, err := os.MkdirTemp("/tmp", "ws-stage-owner-")
+	requireInstallationPublishFixture(t, err)
+	t.Cleanup(func() { requireInstallationPublishFixture(t, os.RemoveAll(scratch)) })
+	requireInstallationPublishFixture(t, os.Chmod(scratch, 0711))
+	fixture := filepath.Join(scratch, "fixture")
+	requireInstallationPublishFixture(t, os.Mkdir(fixture, 0700))
+	for _, name := range names {
+		requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(fixture, name), nil, 0600))
+	}
+	requireInstallationPublishFixture(t, os.Chown(fixture, childUID, childUID))
+	executable, err := os.Executable()
+	requireInstallationPublishFixture(t, err)
+	image, err := os.ReadFile(executable)
+	requireInstallationPublishFixture(t, err)
+	child := filepath.Join(scratch, "trust.test")
+	requireInstallationPublishFixture(t, os.WriteFile(child, image, 0755))
+	cmd := exec.CommandContext(t.Context(), child, "-test.v", "-test.run", "^TestUpdateSweepTrustTemporaryForeignOwner$") //nolint:gosec // own test binary
+	cmd.Dir = fixture
+	cmd.Env = []string{"TMPDIR=" + fixture, variable + "=" + fixture}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: childUID, Gid: childUID}}
+	out, err := cmd.CombinedOutput()
+	if err != nil || !bytes.Contains(out, []byte("--- PASS: TestUpdateSweepTrustTemporaryForeignOwner/ordinary_owner")) {
+		t.Fatalf("foreign-UID child did not run as an ordinary owner: %v\n%s", err, out)
+	}
+	t.Log("native ordinary_owner child passed for both trust temporary names")
+}
+
+func TestUpdateSweepTrustFolderBound(t *testing.T) {
+	root := installedRoot(t)
+	marker, pair := updateSessionHolds(t, root)
+	dir := filepath.Join(root, "trust")
+	existing, err := os.ReadDir(dir)
+	requireInstallationPublishFixture(t, err)
+	for n := len(existing); n < 256; n++ {
+		requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("other-%d", n)), nil, 0600))
+	}
+	requireInstallationPublishFixture(t, WithUpdateSession(t.Context(), marker, pair, marker.ID(), func(s UpdateSession, _ TrustState) error {
+		found, err := s.ObserveStages(nil, nil)
+		if err != nil || len(found) != 2 || found["trust/.trust-state.json.pending"].Kind != update.StageAbsent {
+			t.Fatal("bounded trust listing did not ignore unrelated names")
+		}
+		requireInstallationPublishFixture(t, os.WriteFile(filepath.Join(dir, "extra"), nil, 0600))
+		if _, err := s.ObserveStages(nil, nil); err != ReasonGenerationInvalid {
+			t.Fatal("trust listing accepted a 257th entry")
+		}
+		return nil
+	}))
 }

@@ -178,9 +178,9 @@ func updateObservationEffect(entry, name string) string {
 		return "activation intent"
 	case "PublishActivationCommit", "publishActivationCommit":
 		return "activation commit"
-	case "switchActivation":
+	case "switchActivation", "publishHandoff":
 		return "activation switch"
-	case "StageUpdate", "stageUpdate", "advanceStageTrust":
+	case "StageUpdate", "stageUpdate", "PublishStage", "publishStage", "advanceStageTrust":
 		return "generation staging"
 	case "ReadUpdateInput", "readUpdateInput":
 		if entry != "readUpdateInput" {
@@ -345,7 +345,10 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"observe", "publication", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).publishUpdateRecordWith", ""},
 		{"observe", "activation intent", "update_read.go", trustRead, "_ = (*updateSession).publishActivationIntent\n\t" + trustRead, ""},
 		{"observe", "activation switch", "update_read.go", trustRead, "_ = (*updateSession).switchActivation\n\t" + trustRead, ""},
+		{"observe", "activation switch", "update_read.go", trustRead, "_ = (*updateSession).publishHandoff\n\t" + trustRead, ""},
 		{"observe", "generation staging", "update_read.go", trustRead, "_ = (*updateSession).stageUpdate\n\t" + trustRead, ""},
+		{"observe", "generation staging", "update_read.go", trustRead, "_ = (*updateSession).publishStage\n\t" + trustRead, ""},
+		{"observe", "generation staging", "update_read.go", trustRead, "_ = (UpdateSession{}).PublishStage\n\t" + trustRead, ""},
 		{"observe", "set intake", "update_read.go", trustRead, "_ = (*updateSession).readUpdateInput\n\t" + trustRead, ""},
 		{"observe", "settle", "update_session_linux.go", "checkOuter := func(ctx context.Context) error {", "checkOuter := func(ctx context.Context) error {\n\t\t_ = (*updateSession).settleUpdateRecord", ""},
 		{"observe", "publication session", "update_read.go", trustRead, "_ = (*updateSession).withUpdatePublication\n\t" + trustRead, ""},
@@ -365,6 +368,9 @@ func TestUpdateObservationReachability(t *testing.T) {
 		{"WithUpdateHost", "publication", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ publishUpdateRecord() }) { s.publishUpdateRecord() }\n"},
 		{"WithUpdateHost", "activation commit", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ PublishActivationCommit() }) { _ = s.PublishActivationCommit }\n"},
 		{"WithUpdateHost", "generation staging", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ StageUpdate() }) { _ = s.StageUpdate }\n"},
+		{"WithUpdateHost", "generation staging", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s UpdateSession) { _ = s.PublishStage }\n"},
+		{"WithUpdateHost", "generation staging", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ publishStage() }) { _ = s.publishStage }\n"},
+		{"WithUpdateHost", "activation switch", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ publishHandoff() }) { _ = s.publishHandoff }\n"},
 		{"WithUpdateHost", "set intake", "update_host_linux.go", "view, err := openInstallationView(", "hostObservationReversal()\n\tview, err := openInstallationView(", "\nfunc hostObservationReversal(s interface{ ReadUpdateInput() }) { _ = s.ReadUpdateInput }\n"},
 		{"WithUpdateHost", "selection read", "update_host_linux.go", "view, err := openInstallationView(", "hostSelectionReversal()\n\tview, err := openInstallationView(", "\nfunc hostSelectionReversal(s interface{ ReadUpdateSelection() }) { _ = s.ReadUpdateSelection }\n"},
 		{"WithUpdateHost", "budget computation", "update_host_linux.go", "view, err := openInstallationView(", "_ = MeasureUpdateTrust\n\tview, err := openInstallationView(", ""},
@@ -724,7 +730,7 @@ func updateSessionCallbackCapabilities(file *ast.File) (fields, wiring []string)
 					name := field.Names[0].Name
 					if _, callable := field.Type.(*ast.FuncType); !callable || name == "PublishActivationIntent" || name == "PublishActivationCommit" || name == "StageUpdate" {
 						name += " " + types.ExprString(field.Type)
-					} else if name == "ProjectEntry" || name == "ProjectBinding" || name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" || name == "ObserveNames" || name == "SettleHandoff" || name == "ReadUpdateInput" || name == "LookIdleNames" || name == "RestoreIdleNames" || name == "ReadUpdateSelection" {
+					} else if name == "ProjectEntry" || name == "ProjectBinding" || name == "ObserveStages" || name == "Sweep" || name == "GenerationCapacity" || name == "ObserveNames" || name == "SettleHandoff" || name == "ReadUpdateInput" || name == "LookIdleNames" || name == "RestoreIdleNames" || name == "ReadUpdateSelection" || name == "PublishStage" {
 						name += " " + handoffGuardSyntax(field.Type)
 					}
 					fields = append(fields, name)
@@ -970,6 +976,7 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 	const idleLookSignature = "func(expected HandoffJournal) (exact bool, err error)"
 	const idleRestoreSignature = "func(expected HandoffJournal) error"
 	const selectionSignature = "func(UpdateObservation) (UpdateSelectionInput, error)"
+	const stageSignature = "func(expected UpdateObservation, anchor HandoffAnchor, read func() (map[string]update.StageMember, error)) (UpdateSwitchResult, error)"
 	wantFields := []string{"HostSession UpdateHostSession", "Observe",
 		"ObserveNames func(expected UpdateObservation, source, target string, member update.HostMember) (update.NextVersion, update.NextVersion, error)",
 		"LookIdleNames " + idleLookSignature, "RestoreIdleNames " + idleRestoreSignature,
@@ -980,13 +987,14 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		"ReadUpdateInput " + intakeSignature,
 		"ReadUpdateSelection " + selectionSignature,
 		"StageUpdate func(UpdateStageRequest) (Generation, error)",
+		"PublishStage " + stageSignature,
 		"PublishActivationIntent " + switchSignature, "PublishActivationCommit " + switchSignature}
 	wantWiring := []string{"HostSession=s", "Observe=s.observe", "ObserveNames=s.observeNames", "Revalidate=s.revalidate",
 		"LookIdleNames=s.lookIdleNames", "RestoreIdleNames=s.restoreIdleNames", "SettleHandoff=s.settleHandoff",
 		"ProjectEntry=s.projectEntry", "ProjectBinding=s.projectBinding",
 		"PublishActivationIntent=s.publishActivationIntent", "PublishActivationCommit=s.publishActivationCommit",
 		"ObserveStages=s.observeStages", "Sweep=s.sweepStage", "GenerationCapacity=s.generationCapacity", "ReadUpdateInput=s.readUpdateInput",
-		"ReadUpdateSelection=s.readUpdateSelection", "StageUpdate=s.stageUpdate"}
+		"ReadUpdateSelection=s.readUpdateSelection", "StageUpdate=s.stageUpdate", "PublishStage=s.publishStage"}
 	fields, wiring := updateSessionCallbackCapabilities(entrySourceParse(t, name, source))
 	if !slices.Equal(fields, wantFields) || !slices.Equal(wiring, wantWiring) {
 		t.Fatalf("callback capabilities fields=%q wiring=%q", fields, wiring)
@@ -1023,14 +1031,128 @@ func TestUpdateSessionCallbackCapabilities(t *testing.T) {
 		{"selection_without_observation", selectionSignature, "func() (UpdateSelectionInput, error)"},
 		{"unreviewed_selection", "s.readUpdateSelection", "s.uncheckedSelection"},
 		{"unreviewed_generation_staging", "s.stageUpdate", "s.uncheckedStageUpdate"},
+		{"stage_publication_wired_to_build", "s.publishStage", "s.stageUpdate"},
+		{"missing_stage_publication", "PublishStage: s.publishStage,", ""},
+		{"stage_publication_without_read", stageSignature, "func(expected UpdateObservation, anchor HandoffAnchor) (UpdateSwitchResult, error)"},
+		{"stage_publication_with_snapshot", stageSignature, "func(expected UpdateObservation, anchor HandoffAnchor, read map[string]update.StageMember) (UpdateSwitchResult, error)"},
+		{"stage_publication_unnamed_parameters", stageSignature, "func(UpdateObservation, HandoffAnchor, func() (map[string]update.StageMember, error)) (UpdateSwitchResult, error)"},
 		{"unchecked_sweep_records", "read func() (update.StageMember, error)", "member update.StageMember"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			mutant := strings.Replace(source, row.before, row.after, 1)
+			if mutant == source {
+				t.Fatal("callback capability mutation did not change its site")
+			}
 			for _, eol := range []string{"\n", "\r\n"} {
 				fields, wiring := updateSessionCallbackCapabilities(entrySourceParse(t, name, strings.ReplaceAll(mutant, "\n", eol)))
 				if slices.Equal(fields, wantFields) && slices.Equal(wiring, wantWiring) {
 					t.Fatal("callback capabilities accepted an unreviewed exposure")
+				}
+			}
+		})
+	}
+}
+
+func TestStageMetadataCloseResult(t *testing.T) {
+	const name = "update_stage_linux.go"
+	const opened = `file := os.NewFile(uintptr(fd), "generation.json")`
+	const checked = `defer func() {
+		if file.Close() != nil && result == nil {
+			result = ReasonStateIO
+		}
+	}()`
+	const synced = `return s.stageMutation("sync metadata", file.Sync)`
+	const discarded = `defer func() { _ = file.Close() }()`
+	fixture := entrySourceParse(t, name, "package trust\nfunc closeMetadata() { "+checked+" }")
+	checkedSyntax := handoffGuardSyntax(fixture.Decls[0].(*ast.FuncDecl).Body.List[0])
+	raw, err := os.ReadFile(name)
+	requireInstallationPublishFixture(t, err)
+	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	if strings.Count(source, checked) != 1 {
+		t.Fatal("metadata close result reversal needs the checked close")
+	}
+	for _, row := range []struct {
+		name, source string
+		accepted     bool
+	}{
+		{"checked", source, true},
+		{"discarded", strings.Replace(source, checked, discarded, 1), false},
+		{"masks_earlier_failure", strings.Replace(source, checked, strings.Replace(checked, " && result == nil", "", 1), 1), false},
+		{"second_close", strings.Replace(source, checked, checked+"\n\t_ = file.Close()", 1), false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				file := entrySourceParse(t, name, strings.ReplaceAll(row.source, "\n", ending))
+				var accepted bool
+				for _, decl := range file.Decls {
+					fn, ok := decl.(*ast.FuncDecl)
+					if !ok || fn.Name.Name != "writeStageMetadata" {
+						continue
+					}
+					body := fn.Body.List
+					results := fn.Type.Results.List
+					if len(results) != 1 || len(results[0].Names) != 1 || results[0].Names[0].Name != "result" || handoffGuardSyntax(results[0].Type) != "error" {
+						break
+					}
+					closes := 0
+					ast.Inspect(fn.Body, func(node ast.Node) bool {
+						if selector, ok := node.(*ast.SelectorExpr); ok && entrySourceName(selector) == "file.Close" {
+							closes++
+						}
+						return true
+					})
+					for i := 0; i+1 < len(body); i++ {
+						if closes == 1 && handoffGuardSyntax(body[i]) == opened && handoffGuardSyntax(body[i+1]) == checkedSyntax && handoffGuardSyntax(body[len(body)-1]) == synced {
+							accepted = true
+							break
+						}
+					}
+				}
+				if accepted != row.accepted {
+					t.Fatalf("metadata close result accepted = %t, want %t with %q", accepted, row.accepted, ending)
+				}
+			}
+		})
+	}
+}
+
+func TestStagePublicationRequiresStagedCapacity(t *testing.T) {
+	const name = "update_stage_linux.go"
+	const condition = "!capacity.Staged || !capacity.Fits"
+	raw, err := os.ReadFile(name)
+	requireInstallationPublishFixture(t, err)
+	source := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	if strings.Count(source, condition) != 1 {
+		t.Fatal("capacity reversal needs one staging capacity check")
+	}
+	for _, row := range []struct {
+		name, condition string
+		accepted        bool
+	}{
+		{"staged_and_fits", condition, true},
+		{"fits_only", "!capacity.Fits", false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				candidate := strings.Replace(source, condition, row.condition, 1)
+				file := entrySourceParse(t, name, strings.ReplaceAll(candidate, "\n", ending))
+				var checks int
+				for _, decl := range file.Decls {
+					fn, ok := decl.(*ast.FuncDecl)
+					if !ok || fn.Name.Name != "publishStage" {
+						continue
+					}
+					ast.Inspect(fn.Body, func(node ast.Node) bool {
+						check, ok := node.(*ast.IfStmt)
+						if ok && handoffGuardSyntax(check.Cond) == condition && len(check.Body.List) == 1 &&
+							handoffGuardSyntax(check.Body.List[0]) == `return "", "", ReasonPayloadBudget` {
+							checks++
+						}
+						return true
+					})
+				}
+				if (checks == 1) != row.accepted {
+					t.Fatalf("staging capacity check present = %t, want %t with %q", checks == 1, row.accepted, ending)
 				}
 			}
 		})

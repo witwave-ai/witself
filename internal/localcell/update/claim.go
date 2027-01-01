@@ -103,7 +103,7 @@ type StageObservation struct {
 	Object, StageTicketID, Digest string
 	OriginalSynced, TicketSynced  bool
 	Retained, Needed              bool
-	PayloadTemporary              bool // A recognized pending name in payload.
+	PayloadTemporary              bool // A recognized pending name in payload/ or trust/.
 }
 
 // StageAbsence reports durable absence at both places for the named object.

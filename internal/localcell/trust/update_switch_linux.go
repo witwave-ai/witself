@@ -34,22 +34,40 @@ func (s *updateSession) publishActivationCommit(expected UpdateObservation, sour
 	return s.switchActivation(expected, source, target, binding, proof, update.SwitchCommit)
 }
 
-func (s *updateSession) switchActivation(expected UpdateObservation, source HandoffPredecessor, target, binding string, proof update.SwitchProof, moment update.SwitchMoment) (result UpdateSwitchResult) {
-	result.Publication.Record = UpdatePublicationHandoff
+func (s *updateSession) switchActivation(expected UpdateObservation, source HandoffPredecessor, target, binding string, proof update.SwitchProof, moment update.SwitchMoment) UpdateSwitchResult {
 	check, finalCheck := proof.SwitchChecks(binding, moment)
 	if check == nil {
+		var result UpdateSwitchResult
+		result.Publication.Record = UpdatePublicationHandoff
 		result.Outcome = UpdateSwitchNotReplaced
 		result.Publication.FirstError = ReasonStateInvalid
 		return result
 	}
+	var afterReplace func(UpdateObservation) error
+	if moment == update.SwitchIntent {
+		afterReplace = func(after UpdateObservation) error {
+			s.intentAfter = after.switchSeal
+			return nil
+		}
+	}
+	result, _ := s.publishHandoff(expected, check, finalCheck, func(before UpdateObservation) (string, string, error) {
+		return s.activationSwitchImage(before, source, target, binding, moment)
+	}, afterReplace)
+	return result
+}
+
+func (s *updateSession) publishHandoff(expected UpdateObservation, beforeRename, finalCheck func() error,
+	prepare func(UpdateObservation) (string, string, error), afterReplace func(UpdateObservation) error,
+) (result UpdateSwitchResult, secondErr error) {
+	result.Publication.Record = UpdatePublicationHandoff
 	result.Publication.FirstError = ReasonInstallationInvalid
 	if !s.mu.TryLock() {
 		s.switchBlocked.Store(true)
-		return result
+		return result, nil
 	}
 	defer s.mu.Unlock()
 	if s.closed.Load() || s.switchBlocked.Load() || s.pair.PublicationUnproved() {
-		return result
+		return result, nil
 	}
 	defer func() {
 		if result.Outcome == UpdateSwitchUnproved {
@@ -61,7 +79,7 @@ func (s *updateSession) switchActivation(expected UpdateObservation, source Hand
 	}()
 	if s.failed != nil {
 		result.Publication.FirstError = s.failed
-		return result
+		return result, nil
 	}
 
 	before, err := s.issueSwitchObservation()
@@ -69,18 +87,18 @@ func (s *updateSession) switchActivation(expected UpdateObservation, source Hand
 	if err != nil {
 		result.Publication.FirstError = err
 		s.failed = err
-		return result
+		return result, nil
 	}
 	if expected.switchSeal == nil || *expected.switchSeal != *before.switchSeal || !reflect.DeepEqual(expected, before) {
 		result.Publication.FirstError = ReasonStateInvalid
-		return result
+		return result, nil
 	}
 
 	var next string
-	next, result.ReceiptIdentity, result.Publication.FirstError = s.activationSwitchImage(before, source, target, binding, moment)
+	next, result.ReceiptIdentity, result.Publication.FirstError = prepare(before)
 	if result.Publication.FirstError == nil {
 		probe := s.switchProbe
-		probe.beforeRename = check
+		probe.beforeRename = beforeRename
 		probe.finalCheck = finalCheck
 		var publishedPin *os.File
 		probe.publishedIdentity = &result.Publication.PublishedIdentity
@@ -105,12 +123,12 @@ func (s *updateSession) switchActivation(expected UpdateObservation, source Hand
 			after.handoffRecord.identity == result.Publication.PublishedIdentity &&
 			after.handoffRecord.bytes == next && sameUpdateSwitchContext(before, after):
 			result.Outcome = UpdateSwitchReplaced
-			if moment == update.SwitchIntent {
-				s.intentAfter = after.switchSeal
+			if afterReplace != nil {
+				return result, afterReplace(after)
 			}
 		}
 	}
-	return result
+	return result, err
 }
 
 func (s *updateSession) activationSwitchImage(before UpdateObservation, source HandoffPredecessor, target, binding string, moment update.SwitchMoment) (string, string, error) {

@@ -32,6 +32,13 @@ type UpdateStageRequest struct {
 	StageRecord func(string, update.StageMember, update.StageObservation, update.StageStep) (update.StageMember, error)
 }
 
+type updateStagePublication struct {
+	generation Generation
+	claim      update.StageClaim
+	budget     uint64
+	seal       updateObservationSeal
+}
+
 func (s *updateSession) stageUpdate(r UpdateStageRequest) (Generation, error) {
 	var g Generation
 	var before UpdateObservation
@@ -119,11 +126,82 @@ func (s *updateSession) stageUpdate(r UpdateStageRequest) (Generation, error) {
 		if err := s.recheckStageAuthority(before); err != nil {
 			return err
 		}
-		return s.introduceUpdateStage(build, g)
+		sealed, err := s.introduceUpdateStage(build, g)
+		if err == nil {
+			s.stagePublication = &updateStagePublication{generation: sealed, claim: claim, budget: r.Budget, seal: *before.switchSeal}
+		}
+		return err
 	}); err != nil {
 		return Generation{}, err
 	}
 	return g, nil
+}
+
+func (s *updateSession) publishStage(expected UpdateObservation, anchor HandoffAnchor, read func() (map[string]update.StageMember, error)) (UpdateSwitchResult, error) {
+	var stage *updateStagePublication
+	if err := s.use(func() error { stage = s.stagePublication; return nil }); err != nil {
+		s.switchBlocked.Store(true)
+		var result UpdateSwitchResult
+		result.Publication.Record = UpdatePublicationHandoff
+		result.Publication.FirstError = err
+		return result, err
+	}
+	var claimErr error
+	if stage != nil && read != nil {
+		claimErr = checkStageClaim(read, stage.claim)
+	}
+	result, secondErr := s.publishHandoff(expected, nil, nil, func(before UpdateObservation) (string, string, error) {
+		if stage == nil || s.stagePublication != stage {
+			return "", "", ReasonHandoffTransition
+		}
+		if claimErr != nil {
+			return "", "", claimErr
+		}
+		if read == nil || stage.seal != *before.switchSeal {
+			return "", "", ReasonStateInvalid
+		}
+		g := stage.generation
+		if anchor.Document != g.ManifestDigest || !HandoffAnchorAdmitted(anchor, before.Trust) {
+			return "", "", ReasonPayloadIdentity
+		}
+		journal, err := HandoffUpdateStage(before.Journal, g.Name, anchor)
+		if err != nil {
+			return "", "", err
+		}
+		image, err := HandoffCanonical(journal)
+		if err != nil {
+			return "", "", err
+		}
+		capacity, err := readGenerationCapacity(before.Root, g, stage.budget, journal)
+		if err != nil {
+			return "", "", err
+		}
+		if !capacity.Staged || !capacity.Fits {
+			return "", "", ReasonPayloadBudget
+		}
+		s.stagePublication = nil
+		return image, "", nil
+	}, func(after UpdateObservation) error {
+		_, err := s.checkOrdinaryStaged(after, stage.generation)
+		holdErr := s.checkPublicationEffect()
+		if err != nil {
+			return err
+		}
+		return holdErr
+	})
+	if result.Outcome == UpdateSwitchUnproved {
+		s.switchBlocked.Store(true)
+	}
+	if claimErr != nil {
+		result.Publication.FirstError = claimErr
+	}
+	if result.Publication.FirstError != nil {
+		return result, result.Publication.FirstError
+	}
+	if secondErr != nil || result.Outcome == UpdateSwitchReplaced {
+		return result, secondErr
+	}
+	return result, ReasonStateIO
 }
 
 func (s *updateSession) recheckStageAuthority(expected UpdateObservation) error {
@@ -183,7 +261,14 @@ func (s *updateSession) proveStageClaim(r UpdateStageRequest, claim update.Stage
 	if err := r.WriteClaim(claim); err != nil {
 		return err
 	}
-	members, err := r.ReadMembers()
+	if err := checkStageClaim(r.ReadMembers, claim); err != nil {
+		return err
+	}
+	return s.use(s.checkPublicationEffect)
+}
+
+func checkStageClaim(read func() (map[string]update.StageMember, error), claim update.StageClaim) error {
+	members, err := read()
 	if err != nil {
 		return err
 	}
@@ -191,11 +276,11 @@ func (s *updateSession) proveStageClaim(r UpdateStageRequest, claim update.Stage
 	if m.Invalid || m.Ticket != nil || m.Temporary || len(m.Claims) != 1 || m.Claims[0] != claim {
 		return ReasonStateInvalid
 	}
-	return s.use(s.checkPublicationEffect)
+	return nil
 }
 
 func (s *updateSession) sweepUpdateStage(r UpdateStageRequest, staged bool) error {
-	syncedPending := false
+	syncedPending := map[string]bool{".handoff.json.pending": false, "trust/.trust-state.json.pending": false}
 	for range 4096 {
 		members, err := r.ReadMembers()
 		if err != nil {
@@ -205,24 +290,21 @@ func (s *updateSession) sweepUpdateStage(r UpdateStageRequest, staged bool) erro
 		if err != nil {
 			return err
 		}
-		for name, m := range members {
+		for name := range members {
 			if _, ok := observed[name]; !ok {
-				if !m.Temporary {
-					return ReasonStateInvalid
-				}
-				observed[name] = update.StageObservation{Object: name, Kind: update.StageAbsent}
+				return ReasonStateInvalid
 			}
 		}
 		var name string
 		var step update.StageStep
 		for _, key := range slices.Sorted(maps.Keys(observed)) {
 			m, o := members[key], observed[key]
-			if key == ".handoff.json.pending" && o.Kind == update.StageAbsent {
-				o.OriginalSynced = syncedPending
+			if o.Kind == update.StageAbsent {
+				o.OriginalSynced = syncedPending[key]
 			}
 			m.Temporary = m.Temporary || o.PayloadTemporary
 			_, action := update.ClassifyStageClaim(m, o, false)
-			if action == update.StageRefuse || !staged && slices.ContainsFunc(m.Claims, func(c update.StageClaim) bool {
+			if o.Kind == update.StagePartial && validGenerationName(key) || action == update.StageRefuse || !staged && slices.ContainsFunc(m.Claims, func(c update.StageClaim) bool {
 				return c.Operation == r.Operation
 			}) {
 				return ReasonStateInvalid
@@ -231,7 +313,7 @@ func (s *updateSession) sweepUpdateStage(r UpdateStageRequest, staged bool) erro
 				name, step = key, action
 			}
 		}
-		if name == "" || staged {
+		if name == "" {
 			return nil
 		}
 		m, o := members[name], observed[name]
@@ -250,7 +332,9 @@ func (s *updateSession) sweepUpdateStage(r UpdateStageRequest, staged bool) erro
 			m.Temporary = m.Temporary || o.PayloadTemporary
 			_, step = update.ClassifyStageClaim(m, o, false)
 			if step == update.StageKeep {
-				syncedPending = syncedPending || name == ".handoff.json.pending" && o.OriginalSynced
+				if _, pending := syncedPending[name]; pending && o.OriginalSynced {
+					syncedPending[name] = true
+				}
 				continue
 			}
 			if step != update.StageConsume && step != update.StageRetire {
@@ -326,7 +410,8 @@ func (s *updateSession) buildUpdateStage(build string, g Generation, archives ma
 	if err := s.stageMutation("sync operation directory", func() error { return s.stageSync(op) }); err != nil {
 		return err
 	}
-	return verifyUpdateStageTree(dir, g, 0700)
+	_, err = verifyUpdateStageTree(dir, g, 0700)
+	return err
 }
 
 func (s *updateSession) extractUpdateStage(dir *os.File, c GenerationComponent, archive *os.File) error {
@@ -381,7 +466,7 @@ func (s *updateSession) stageMutation(step string, effect func() error) error {
 	return nil
 }
 
-func (s *updateSession) writeStageMetadata(dir *os.File, g Generation) error {
+func (s *updateSession) writeStageMetadata(dir *os.File, g Generation) (result error) {
 	raw, err := json.Marshal(g)
 	if err != nil || len(raw) > maxStateBytes {
 		return ReasonStateInvalid
@@ -394,60 +479,64 @@ func (s *updateSession) writeStageMetadata(dir *os.File, g Generation) error {
 		return ReasonStateIO
 	}
 	file := os.NewFile(uintptr(fd), "generation.json")
-	defer func() { _ = file.Close() }()
+	defer func() {
+		if file.Close() != nil && result == nil {
+			result = ReasonStateIO
+		}
+	}()
 	if err := s.stageMutation("write metadata", func() error { _, err := file.Write(raw); return err }); err != nil {
 		return err
 	}
 	return s.stageMutation("sync metadata", file.Sync)
 }
 
-func verifyUpdateStageTree(dir *os.File, g Generation, mode uint32) error {
+func verifyUpdateStageTree(dir *os.File, g Generation, mode uint32) (Generation, error) {
 	var st unix.Stat_t
 	if unix.Fstat(int(dir.Fd()), &st) != nil || st.Mode != unix.S_IFDIR|mode {
-		return ReasonGenerationInvalid
+		return Generation{}, ReasonGenerationInvalid
 	}
 	stored, err := stageMetadata(dir, g.Name)
 	if err != nil {
-		return ReasonGenerationInvalid
+		return Generation{}, ReasonGenerationInvalid
 	}
 	want, _ := json.Marshal(g)
 	got, _ := json.Marshal(stored)
 	if !bytes.Equal(want, got) {
-		return ReasonGenerationInvalid
+		return Generation{}, ReasonGenerationInvalid
 	}
 	_, nodes, err := stageTree(dir, stageNode{name: g.Name, stat: st}, "")
 	if err != nil {
-		return ReasonGenerationInvalid
+		return Generation{}, ReasonGenerationInvalid
 	}
 	complete, err := checkStageInventory(dir, nodes, g)
 	if err != nil || !complete {
-		return ReasonGenerationInvalid
+		return Generation{}, ReasonGenerationInvalid
 	}
-	return nil
+	return stored, nil
 }
 
-func (s *updateSession) introduceUpdateStage(build string, g Generation) error {
+func (s *updateSession) introduceUpdateStage(build string, g Generation) (Generation, error) {
 	source, err := s.openStageIssuer(build)
 	if err != nil {
-		return err
+		return Generation{}, err
 	}
 	defer func() { _ = source.Close() }()
 	payload, err := s.openStageIssuer("payload")
 	if err != nil {
-		return err
+		return Generation{}, err
 	}
 	defer func() { _ = payload.Close() }()
 	dir, st, err := openStageName(source, g.Name, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
-		return ReasonStateIO
+		return Generation{}, ReasonStateIO
 	}
 	defer func() { _ = dir.Close() }()
-	if err := verifyUpdateStageTree(dir, g, 0700); err != nil {
-		return err
+	if _, err := verifyUpdateStageTree(dir, g, 0700); err != nil {
+		return Generation{}, err
 	}
 	node := stageNode{name: g.Name, stat: st}
 	if err := s.stageBefore("introduce generation"); err != nil {
-		return err
+		return Generation{}, err
 	}
 	if err := s.stageEffect(source, g.Name, &node, func() error {
 		if err := s.checkStageParent(payload); err != nil {
@@ -455,36 +544,37 @@ func (s *updateSession) introduceUpdateStage(build string, g Generation) error {
 		}
 		return unix.Renameat2(int(source.Fd()), g.Name, int(payload.Fd()), g.Name, unix.RENAME_NOREPLACE)
 	}); err != nil {
-		return err
+		return Generation{}, err
 	}
 	for _, parent := range []*os.File{source, payload} {
 		if err := s.stageMutation("sync introduction parent", func() error { return s.stageSync(parent) }); err != nil {
-			return err
+			return Generation{}, err
 		}
 	}
 	if err := s.stageBefore("seal generation"); err != nil {
-		return err
+		return Generation{}, err
 	}
 	if err := s.stageEffect(payload, g.Name, &node, func() error { return dir.Chmod(0500) }); err != nil {
-		return err
+		return Generation{}, err
 	}
 	node.stat.Mode = unix.S_IFDIR | 0500
 	if err := s.stageMutation("sync sealed generation", func() error { return s.stageEffect(payload, g.Name, &node, dir.Sync) }); err != nil {
-		return err
+		return Generation{}, err
 	}
 	if err := s.stageMutation("sync sealed parent", func() error { return s.stageSync(payload) }); err != nil {
-		return err
+		return Generation{}, err
 	}
 	final, finalStat, err := openStageName(payload, g.Name, unix.O_RDONLY|unix.O_DIRECTORY)
 	if err != nil {
-		return ReasonStateIO
+		return Generation{}, ReasonStateIO
 	}
 	defer func() { _ = final.Close() }()
 	if st.Dev != finalStat.Dev || st.Ino != finalStat.Ino {
-		return ReasonGenerationInvalid
+		return Generation{}, ReasonGenerationInvalid
 	}
-	if err := verifyUpdateStageTree(final, g, 0500); err != nil {
-		return err
+	sealed, err := verifyUpdateStageTree(final, g, 0500)
+	if err != nil {
+		return Generation{}, err
 	}
-	return s.stageEffect(payload, g.Name, &node, func() error { return nil })
+	return sealed, s.stageEffect(payload, g.Name, &node, func() error { return nil })
 }

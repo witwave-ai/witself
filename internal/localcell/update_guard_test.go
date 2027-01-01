@@ -123,6 +123,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	helpers["checkPublicationEffect"] = true
 	helpers["PublishActivationIntent"] = true
 	helpers["PublishActivationCommit"] = true
+	helpers["PublishStage"] = true
 	helpers["NewSwitchProof"] = true
 	helpers["SwitchMoment"] = true
 	helpers["SwitchIntent"] = true
@@ -1119,6 +1120,29 @@ func (c *Cell) maintenanceFenceAllows(generation int) error { return nil }
 	}
 }
 
+func TestUpdateStageFoundationEntriesStayUnwired(t *testing.T) {
+	for _, row := range []struct{ name, source, helper string }{
+		{"stage_publication_call", `func shipped(session any) { session.PublishStage(nil, nil, nil) }`, "PublishStage"},
+		{"stage_publication_value", `func shipped(session any) { _ = session.PublishStage }`, "PublishStage"},
+		{"temporary_sweep_call", `func shipped(s updateStore) { s.sweepUpdateStageTemporary() }`, "sweepUpdateStageTemporary"},
+		{"temporary_sweep_value", `func shipped(s updateStore) { _ = s.sweepUpdateStageTemporary }`, "sweepUpdateStageTemporary"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			sources := map[string]string{
+				"update_fence.go": "package localcell\nfunc maintenanceFixture() {}\n",
+				"update_claim.go": "package localcell\nfunc (updateStore) sweepUpdateStageTemporary() {}\n",
+				"shipped.go":      "package localcell\n" + row.source + "\n",
+			}
+			want := []string{"shipped.go: shipped references update helper " + row.helper, "shipped.go: shipped selects update helper " + row.helper}
+			for _, ending := range []string{"\n", "\r\n"} {
+				if got := updateFoundationViolations(referencesEnding(sources, ending)); !slices.Equal(got, want) {
+					t.Fatalf("shipped caller with %q yielded %v, want %v", ending, got, want)
+				}
+			}
+		})
+	}
+}
+
 func TestUpdateFoundationGuardOrdinaryWriter(t *testing.T) {
 	const writer = `package localcell
 func (c *Cell) OrdinaryWriterAdvice(ctx context.Context) MaintenanceAdvice {
@@ -1519,6 +1543,7 @@ var updateProgressWriteEffects = []string{
 	"removeUpdateCounterPending", "syncUpdateReapDirectory",
 	"spendUpdateGeneration",
 	"writeUpdateStageClaim", "writeUpdateStageTicket", "advanceUpdateStageTicket", "consumeUpdateStageClaim", "ensureUpdateStageDir", "removeUpdateStageRecord", "advanceUpdateStageRecords",
+	"sweepUpdateStageTemporary", "PublishStage",
 	"settleUpdateStageTicket", "settleUpdateStageOpener",
 	"syncFile", "syncDirectory", "syncUpdateJournalDirectory", "syncUpdateStoreDirectory", "removeUpdateReap", "syncUpdateReap", "HoldUpdate", "HoldUpdateForStart",
 	"updateTxnEvaluate", "updateTxnSelect", "updateTxnSelectObserved",
@@ -1588,10 +1613,11 @@ var updateAbortStagingEntries = []string{
 	"readUpdateStageClaims", "readUpdateStageNames", "readUpdateStageMembers", "readUpdateStageTemporary", "readUpdateStageTickets",
 	"updateStageClaimPath", "updateStageObligations", "updateStageWriteView",
 	"ensureUpdateStageDir", "writeUpdateStageClaim", "settleUpdateStageOpener", "writeUpdateStageTicket", "settleUpdateStageTicket",
-	"removeUpdateStageRecord", "consumeUpdateStageClaim", "advanceUpdateStageTicket", "advanceUpdateStageRecords",
+	"removeUpdateStageRecord", "consumeUpdateStageClaim", "advanceUpdateStageTicket", "advanceUpdateStageRecords", "sweepUpdateStageTemporary",
 	"ObserveStages", "observeStages", "stageCensus", "stageFolderNames", "openStageName", "openStageParent", "stageNames",
 	"inspectStage", "openStageSite", "stageTree", "observeStageObject", "stageMetadata", "checkStageInventory",
 	"Sweep", "sweepStage", "sweepUpdateStage", "StageUpdate", "stageUpdate", "GenerationCapacity", "generationCapacity",
+	"PublishStage", "publishStage", "publishHandoff",
 	"ReadMembers", "WriteClaim", "StageRecord", "advanceStageTrust", "buildUpdateStage", "introduceUpdateStage",
 	"stageEffect", "stageSync", "syncStageAbsence", "openStageIssuer", "moveStage", "deleteStage", "removeStageNode",
 	"AcquireExisting", "AcquireFirstUse", "acquireSessionFences", "acquireSessionFencesWith", "withUpdatePublication",
@@ -1768,6 +1794,42 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 	}
 }
 
+func TestUpdateAbortStagePublicationEffects(t *testing.T) {
+	const fixture = `package localcell
+type updateStore struct{}
+func (updateStore) sweepUpdateStageTemporary() {}
+type UpdateSession struct { PublishStage func() }
+func (*UpdateSession) publishStage() {}
+func (*UpdateSession) publishHandoff() {}
+`
+	for _, row := range []struct{ effect, expression string }{
+		{"sweepUpdateStageTemporary", "updateStore.sweepUpdateStageTemporary"},
+		{"PublishStage", "(UpdateSession{}).PublishStage"},
+		{"publishStage", "(*UpdateSession).publishStage"},
+		{"publishHandoff", "(*UpdateSession).publishHandoff"},
+	} {
+		t.Run(row.effect, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				source := strings.ReplaceAll(fixture+"func abort() { _ = "+row.expression+" }\n", "\n", ending)
+				fset := token.NewFileSet()
+				file, err := parser.ParseFile(fset, "abort.go", source, parser.SkipObjectResolution)
+				if err != nil {
+					t.Fatal(err)
+				}
+				files := []*ast.File{file}
+				info := &types.Info{Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}}
+				if _, err := new(types.Config).Check("localcell", fset, files, info); err != nil {
+					t.Fatal(err)
+				}
+				_, effects := indexUpdateAbortSources(files, info).reachable("abort", updateAbortStagingEntries)
+				if !slices.Equal(effects, []string{row.effect}) {
+					t.Fatalf("abort reached staging effects %v, want %s with %q", effects, row.effect, ending)
+				}
+			}
+		})
+	}
+}
+
 func updateRemovedStagingReferences(t *testing.T, sources map[string]string) []string {
 	t.Helper()
 	var violations []string
@@ -1938,6 +2000,8 @@ func TestUpdateCommandObservationReachability(t *testing.T) {
 	for _, row := range []struct{ root, reader, receiver, writer string }{
 		{"readCommandPrefix", "readUpdateLog", "*Cell", "settleUpdateLog"},
 		{"readCommandClaims", "readUpdateStageClaims", "updateStore", "writeUpdateStageClaim"},
+		{"readCommandClaims", "readUpdateStageClaims", "updateStore", "sweepUpdateStageTemporary"},
+		{"readCommandClaims", "readUpdateStageClaims", "UpdateSession", "PublishStage"},
 		{"readCommandVolume", "observeUpdateCapacityVolume", "*updateStore", "spendUpdateGeneration"},
 	} {
 		t.Run(row.root, func(t *testing.T) {

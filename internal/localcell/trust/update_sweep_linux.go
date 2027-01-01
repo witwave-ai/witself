@@ -85,10 +85,15 @@ func stageNames(dir *os.File, limit int) ([]string, error) {
 }
 
 func stageTemporary(name string) bool {
-	if name == ".handoff.json.pending" {
-		return true
-	}
-	suffix, legacy := strings.CutPrefix(name, ".handoff-tmp-")
+	return name == ".handoff.json.pending" || stageTemporaryNumber(name, ".handoff-tmp-")
+}
+
+func stageTrustTemporary(name string) bool {
+	return name == ".trust-state.json.pending" || stageTemporaryNumber(name, ".trust-state-")
+}
+
+func stageTemporaryNumber(name, prefix string) bool {
+	suffix, legacy := strings.CutPrefix(name, prefix)
 	number, err := strconv.ParseUint(suffix, 10, 32)
 	return legacy && err == nil && strconv.FormatUint(number, 10) == suffix
 }
@@ -100,6 +105,9 @@ func stageOperation(name string) bool {
 
 func stageObjectName(object string) (string, string, bool) {
 	if operation, generation, private := strings.Cut(object, "/"); private {
+		if operation == "trust" {
+			return "trust", generation, stageTrustTemporary(generation)
+		}
 		return "journal/updates/" + operation + "/build", generation, stageOperation(operation) && validGenerationName(generation)
 	}
 	return "payload", object, validGenerationName(object) || stageTemporary(object)
@@ -349,7 +357,7 @@ func (s *updateSession) inspectStage(object string, m update.StageMember, j Hand
 		}) {
 		return ReasonGenerationInvalid
 	}
-	temporary := parent == "payload" && stageTemporary(leaf)
+	temporary := parent == "trust" || parent == "payload" && stageTemporary(leaf)
 	document := ""
 	if m.Ticket != nil {
 		document = m.Ticket.Claims[0].Document
@@ -675,9 +683,9 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 	if len(operations) > 256 {
 		return nil, ReasonStateInvalid
 	}
-	// The fixed pending name also provides a way to sync the payload after a
-	// cut that erased the only visible name of a legacy temporary.
-	keys := map[string]bool{".handoff.json.pending": true}
+	// The fixed names let a later sweep sync each folder after a cut erased
+	// the only visible temporary.
+	keys := map[string]bool{".handoff.json.pending": true, "trust/.trust-state.json.pending": true}
 	ops, slots := map[string]bool{}, map[string]string{}
 	if operations == nil {
 		// The bound on open claims does not include finished operation folders.
@@ -727,6 +735,18 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 			keys[name] = true
 		}
 	}
+	names, err = s.stageFolderNames("trust", 256)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		if stageTrustTemporary(name) {
+			keys["trust/"+name] = true
+		}
+	}
+	if len(keys) > 768 {
+		return nil, ReasonStateInvalid
+	}
 	for op, build := range ops {
 		if s.ctx.Err() != nil {
 			return nil, ReasonStateIO
@@ -770,6 +790,11 @@ func (s *updateSession) stageCensus(operations []string, members map[string]upda
 			found[object] = update.StageObservation{Kind: update.StageForeign}
 		} else if err != nil {
 			return nil, ReasonStateIO
+		}
+	}
+	for object, member := range members {
+		if _, exists := found[object]; !exists && member.Temporary && !member.Invalid {
+			found[object] = update.StageObservation{Object: object, Kind: update.StageWhole}
 		}
 	}
 	if operations == nil {

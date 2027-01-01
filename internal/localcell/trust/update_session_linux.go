@@ -53,9 +53,11 @@ type UpdateSession struct {
 	ReadUpdateInput func(directory string, roots []PublicKey, clock Clock, expectedTag, targetOS, arch string) (SetBundle, error)
 	// ReadUpdateSelection verifies the selected release against a session observation.
 	ReadUpdateSelection func(UpdateObservation) (UpdateSelectionInput, error)
-	// StageUpdate returns a verified sealed tree. A new tree keeps its claim
-	// for a separate handoff publication.
+	// StageUpdate returns a verified sealed tree and remembers a newly introduced
+	// tree for PublishStage. An already-staged tree needs no publication.
 	StageUpdate func(UpdateStageRequest) (Generation, error)
+	// PublishStage records the session's new tree as staged and rechecks it.
+	PublishStage func(expected UpdateObservation, anchor HandoffAnchor, read func() (map[string]update.StageMember, error)) (UpdateSwitchResult, error)
 
 	PublishActivationIntent func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult
 	PublishActivationCommit func(UpdateObservation, HandoffPredecessor, string, string, update.SwitchProof) UpdateSwitchResult
@@ -110,7 +112,7 @@ func WithUpdateSession(ctx context.Context, installation *InstallationHold, pair
 		ProjectEntry:  s.projectEntry, ProjectBinding: s.projectBinding,
 		PublishActivationIntent: s.publishActivationIntent, PublishActivationCommit: s.publishActivationCommit,
 		ObserveStages: s.observeStages, Sweep: s.sweepStage, GenerationCapacity: s.generationCapacity,
-		ReadUpdateInput: s.readUpdateInput, ReadUpdateSelection: s.readUpdateSelection, StageUpdate: s.stageUpdate,
+		ReadUpdateInput: s.readUpdateInput, ReadUpdateSelection: s.readUpdateSelection, StageUpdate: s.stageUpdate, PublishStage: s.publishStage,
 	}, s)
 }
 
@@ -132,24 +134,25 @@ func revalidateUpdateOperationPair(ctx context.Context, pair UpdateOperationPair
 }
 
 type updateSession struct {
-	mu              sync.Mutex
-	ctx             context.Context
-	closed          atomic.Bool
-	writer          *writerSession
-	pair            UpdateOperationPair
-	checkOuter      func(context.Context) error
-	failed          error
-	verification    MemoryState
-	input           updateInputReceipt
-	inputProbe      func(string)
-	stageStarted    bool
-	stageProbe      func(string) error
-	projectionProbe func(string) error
-	switchProbe     managedPublicationProbe
-	switchBlocked   atomic.Bool
-	switchIssuer    byte
-	switchTried     [2]bool
-	intentAfter     *updateObservationSeal
+	mu               sync.Mutex
+	ctx              context.Context
+	closed           atomic.Bool
+	writer           *writerSession
+	pair             UpdateOperationPair
+	checkOuter       func(context.Context) error
+	failed           error
+	verification     MemoryState
+	input            updateInputReceipt
+	inputProbe       func(string)
+	stageStarted     bool
+	stagePublication *updateStagePublication
+	stageProbe       func(string) error
+	projectionProbe  func(string) error
+	switchProbe      managedPublicationProbe
+	switchBlocked    atomic.Bool
+	switchIssuer     byte
+	switchTried      [2]bool
+	intentAfter      *updateObservationSeal
 }
 
 var updatePublicationAttempt atomic.Uint64

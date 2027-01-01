@@ -223,6 +223,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).readUpdateEvidenceScope", "(*Cell).readUpdateIdleEvidence",
 	"(updateStore).writeUpdateStageClaim", "(updateStore).writeUpdateStageTicket", "(updateStore).advanceUpdateStageTicket",
 	"(updateStore).updateStageWriteView", "(updateStore).removeUpdateStageRecord", "(updateStore).consumeUpdateStageClaim", "(updateStore).advanceUpdateStageRecords",
+	"(updateStore).sweepUpdateStageTemporary",
 	"(updateStore).settleUpdateStageOpener", "(updateStore).settleUpdateStageTicket",
 	"(updateInstallationHold).RevalidateInstallation",
 	"(updateStore).readUpdateReference", "(updateStore).currentUpdateReference", "(updateStore).readUpdateReapInventory", "(updateStore).readUpdateReapFolder", "(updateStore).reapUpdatePreparations", "(updateStore).removeUpdateReapMember", "(updateStore).removeUpdateCounterPending", "(updateStore).syncUpdateReapDirectory", "readUpdateHistoryNames",
@@ -373,8 +374,9 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_claim.go:(updateStore).updateStageWriteView":          "readUpdateStageClaims",
 	"update_claim.go:(updateStore).removeUpdateStageRecord":       "checkUpdateStore readUpdateStoreBytes",
 	"update_claim.go:(updateStore).consumeUpdateStageClaim":       "checkUpdateStore checkUpdateStore removeUpdateStageRecord updateStageWriteView",
+	"update_claim.go:(updateStore).sweepUpdateStageTemporary":     "readUpdateStoreBytes removeUpdateStageRecord updateStageWriteView",
 	"update_claim.go:(updateStore).advanceUpdateStageTicket":      "advanceUpdateStageRecords checkUpdateStore settleUpdateStageTicket",
-	"update_claim.go:(updateStore).advanceUpdateStageRecords":     "checkUpdateStore ensureUpdateStoreRecord ensureUpdateStoreRecord removeUpdateStageRecord removeUpdateStageRecord removeUpdateStageRecord removeUpdateStageRecord settleUpdateStoreRecord settleUpdateStoreRecord",
+	"update_claim.go:(updateStore).advanceUpdateStageRecords":     "checkUpdateStore ensureUpdateStoreRecord ensureUpdateStoreRecord removeUpdateStageRecord removeUpdateStageRecord settleUpdateStoreRecord settleUpdateStoreRecord",
 	"update_reference.go:(updateStore).currentUpdateReference":    "checkReadUpdateStore checkReadUpdateStore checkReadUpdateStore readUpdateLog readUpdateReapInventory readUpdateReference readUpdateStoreBytes",
 	"update_reference.go:(updateStore).readUpdateReference":       "readUpdateStoreBytes",
 	"update_reap.go:(updateStore).readUpdateReapFolder":           "readUpdateStoreFile readUpdateStoreFileLimited",
@@ -1715,6 +1717,9 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_pg_hard_abort_detached", "update_pgstop_linux.go", `s.proveUpdateDeparture(ctx, scope, updateExitAbort,`, `s.proveUpdateDeparture(context.Background(), scope, updateExitAbort,`, "lease_wait_live:update_pgstop_linux.go:(updateStore).hardAbortUpdatePostgres"},
 		{"update_pg_settings_read_detached", "update_postgres_linux.go", `readUpdateStoreFileLimited(ctx, "/proc/self/fd/"`, `readUpdateStoreFileLimited(context.Background(), "/proc/self/fd/"`, "lease_wait_live:update_postgres_linux.go:removeUpdatePGProfile"},
 		{"update_stage_ticket_read_detached", "update_claim.go", `readUpdateProgressRecord(ctx, path, &t)`, `readUpdateProgressRecord(context.Background(), path, &t)`, "lease_wait_live:update_claim.go:(updateStore).readUpdateStageTickets"},
+		{"update_temporary_read_detached", "update_claim.go", "\traw, err := readUpdateStoreBytes(ctx, path)\n\tif err != nil {\n\t\treturn errUpdateStageClaim\n\t}\n\tmembers", "\traw, err := readUpdateStoreBytes(context.Background(), path)\n\tif err != nil {\n\t\treturn errUpdateStageClaim\n\t}\n\tmembers", "lease_wait_live:update_claim.go:(updateStore).sweepUpdateStageTemporary"},
+		{"update_temporary_view_detached", "update_claim.go", "s.updateStageWriteView(ctx)\n\tm, found := members[path]", "s.updateStageWriteView(context.Background())\n\tm, found := members[path]", "lease_wait_live:update_claim.go:(updateStore).sweepUpdateStageTemporary"},
+		{"update_temporary_unlink_detached", "update_claim.go", "effect, removed := s.removeUpdateStageRecord(ctx, path, raw)", "effect, removed := s.removeUpdateStageRecord(context.Background(), path, raw)", "lease_wait_live:update_claim.go:(updateStore).sweepUpdateStageTemporary"},
 		{"update_reap_history_detached", "update_reap.go", `readUpdateHistoryNames(ctx, parent, view.parent)`, `readUpdateHistoryNames(context.Background(), parent, view.parent)`, "lease_wait_live:update_reap.go:(updateStore).readUpdateReapInventory"},
 		{"update_installation_hold_detached", "update_store.go", `s.installation.RevalidateInstallation(ctx, s.scope.Root)`, `s.installation.RevalidateInstallation(context.Background(), s.scope.Root)`, "lease_wait_live:update_store.go:(updateStore).checkReadUpdateStore"},
 		{"update_preparation_set_read_detached", "update_store.go", "raw[i], err = readUpdateStoreBytes(ctx,", "raw[i], err = readUpdateStoreBytes(context.Background(),",
@@ -1922,10 +1927,10 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 				if !slices.Contains(failures, row.want) {
 					t.Fatalf("lease wait source contract reported keys %v without the row key %s", failures, row.want)
 				}
-				if row.name == "command_prefix_detached" {
-					want := []string{row.want, "lease_wait_placeholder:update_port_linux.go:(*updateCommandScope).readCommandPrefix"}
+				if row.name == "command_prefix_detached" || strings.HasPrefix(row.name, "update_temporary_") {
+					want := []string{row.want, "lease_wait_placeholder:" + strings.TrimPrefix(row.want, "lease_wait_live:")}
 					if !slices.Equal(failures, want) {
-						t.Fatalf("detached command reader reported keys %v, want %v", failures, want)
+						t.Fatalf("detached call reported keys %v, want %v", failures, want)
 					}
 				}
 			})
