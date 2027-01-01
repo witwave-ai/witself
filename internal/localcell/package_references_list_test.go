@@ -139,7 +139,7 @@ drillSourceNameMatches drillSourcePortsValid drillReadStartup drillReadStartupFi
 (*startingUpdateHold).RevalidateInstallation (*startingUpdateHold).RevalidateHostSession (updateStore).checkStartingHold
 (*github.com/witwave-ai/witself/internal/localcell/lockfile.Guard).RevalidateAt
 WithUpdateOperation updateOperation
-(*updateCommandScope).readCommandPrefix (*updateCommandScope).readCommandClaims (*updateCommandScope).readCommandVolume (*updateCommandScope).readCommandTargetVersions
+(*updateCommandScope).readCommandPrefix (*updateCommandScope).readCommandClaims (*updateCommandScope).readCommandVolume (*updateCommandScope).readCommandTargetVersions (*updateCommandScope).useCommandTarget (*updateCommandScope).keptTargetVersions
 (*updateCommandScope).readUpdateSource (*updateCommandScope).admitUpdateCold (*updateCommandScope).readUpdateServiceArtifacts
 (*updateCommandScope).writeCommandStageClaim (*updateCommandScope).issueCommandStageTicket (*updateCommandScope).settleCommandStageTicket
 (*updateCommandScope).sweepCommandStageRecord (*updateCommandScope).consumeCommandStageClaim (*updateCommandScope).advanceCommandStageTicket
@@ -1118,7 +1118,7 @@ update_plan.go
 	decodeUpdatePlan (updatePlan).updatePlanBytes
 update_port_linux.go
 	import context github.com/witwave-ai/witself/internal/localcell/update github.com/witwave-ai/witself/internal/localcell/update/port sync
-	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).writeCommandStageClaim x2
+	(*Cell).WithCommandUpdate (*Cell).withUpdateStore (*updateCommandScope).advanceCommandStageTicket x2 (*updateCommandScope).consumeCommandStageClaim x2 (*updateCommandScope).issueCommandStageTicket x2 (*updateCommandScope).admitUpdateCold x2 (*updateCommandScope).readCommandClaims x2 (*updateCommandScope).readCommandPrefix x2 (*updateCommandScope).readCommandTargetVersions x2 (*updateCommandScope).readCommandVolume x2 (*updateCommandScope).readUpdateSource x2 (*updateCommandScope).settleCommandStageTicket x2 (*updateCommandScope).sweepCommandStageRecord x2 (*updateCommandScope).useCommandTarget x2 (*updateCommandScope).writeCommandStageClaim x2
 	(*Cell).withUpdateStore (*UpdateHold).RevalidatePair (*updateCommandScope).checkCommandScope x2 (updateStore).underUpdateColdSource newUpdateStore updateOperation
 	(*updateCommandScope).checkCommandScope (*UpdateHold).PublicationUnproved (updateStore).checkUpdateStore updateOperation x3
 	(*updateCommandScope).withCommandRead (*updateCommandScope).checkCommandScope x2
@@ -1339,7 +1339,8 @@ update_store.go
 	readUpdateStoreFileLimited openPrivateReader openRegularBy
 	readUpdateDisposalRecord readUpdateStoreBytes
 update_target_linux.go
-	import context crypto/sha256 encoding/hex golang.org/x/sys/unix io path/filepath
+	import context crypto/sha256 encoding/hex github.com/witwave-ai/witself/internal/localcell/update/port golang.org/x/sys/unix io path/filepath
+	(*updateCommandScope).useCommandTarget (*updateCommandScope).withCommandRead (updateStore).underUpdateTarget
 	(updateStore).withUpdateTargetPostgres openUpdateCapacityEntry updateProcessHolds x2
 update_ticket_linux.go
 	import context encoding/hex errors github.com/witwave-ai/witself/internal/localcell/update golang.org/x/sys/unix maps os path/filepath reflect slices strconv

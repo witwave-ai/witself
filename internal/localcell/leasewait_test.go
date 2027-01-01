@@ -202,7 +202,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*Cell).HoldUpdate", "(*Cell).HoldUpdateForStart", "(*Cell).holdUpdate",
 	"(*Cell).WithCommandUpdate", "(*Cell).WithStartingUpdate", "(*Cell).withUpdateStore", "(*updateCommandScope).checkCommandScope", "(*updateCommandScope).withCommandRead",
 	"(*startingUpdateHold).RevalidateInstallation", "(*startingUpdateHold).RevalidateHostSession",
-	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume", "(*updateCommandScope).readCommandTargetVersions",
+	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume", "(*updateCommandScope).readCommandTargetVersions", "(*updateCommandScope).useCommandTarget",
 	"(*updateCommandScope).readUpdateSource",
 	"(*updateCommandScope).writeCommandStageClaim", "(*updateCommandScope).issueCommandStageTicket", "(*updateCommandScope).settleCommandStageTicket",
 	"(*updateCommandScope).sweepCommandStageRecord", "(*updateCommandScope).consumeCommandStageClaim", "(*updateCommandScope).advanceCommandStageTicket", "(*updateCommandScope).admitUpdateCold", "(*updateCommandScope).readUpdateServiceArtifacts",
@@ -582,6 +582,7 @@ var leaseWaitServiceCalls = map[string]string{
 	"update_target_linux.go:(updateStore).withUpdateTargetPostgres":          "updateProcessHolds updateProcessHolds",
 	"update_versions_linux.go:(updateStore).readUpdateTargetVersions":        "measureTargetVersions readUpdateLog readUpdatePermits readUpdatePreparationSet readUpdateTicketProgress",
 	"update_versions_linux.go:(updateStore).measureTargetVersions":           "updateProcessHolds updateProcessHolds",
+	"update_target_linux.go:(*updateCommandScope).useCommandTarget":          "withCommandRead",
 	"update_custody_linux.go:(updateStore).settleUpdateCustody":              "readUpdateFinalSQL readUpdatePermits readUpdateSQL readUpdateTicketProgress removeUpdatePGSettings settleUpdateCopyCustody updateProcessHolds updateProcessHolds withUpdateOperation",
 	"update_custody_linux.go:(*updateCopySession).settleUpdateCopyCustody":   "updateProcessHolds",
 	"update_cold_linux.go:(*Cell).verifyUpdateTicketCold":                    "readUpdateColdPG",
@@ -1164,6 +1165,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 			return use(port.Local{ Recovery: port.Recovery{ReadPrefix: scope.readCommandPrefix, ReadTargetVersions: scope.readCommandTargetVersions}, ReadClaims: scope.readCommandClaims, ReadVolume: scope.readCommandVolume, ReadSource: scope.readUpdateSource,
 				WriteStageClaim: scope.writeCommandStageClaim, IssueStageTicket: scope.issueCommandStageTicket, SettleStageTicket: scope.settleCommandStageTicket,
 				SweepStageRecord: scope.sweepCommandStageRecord, ConsumeStageClaim: scope.consumeCommandStageClaim, AdvanceStageTicket: scope.advanceCommandStageTicket,
+				UseTarget: scope.useCommandTarget,
 				AdmitCold: func(work context.Context, registration func(context.Context) (string, string, error)) error {
 					adapter, _ := NewServiceAdapter().(*systemdUserAdapter)
 					return scope.admitUpdateCold(work, adapter, registration)
@@ -1713,7 +1715,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
 
-	"update_port_linux.go:(*Cell).WithCommandUpdate":            11,
+	"update_port_linux.go:(*Cell).WithCommandUpdate":            12,
 	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":      2,
 	leaseWaitUpdateAdmissionSource:                              1,
 	"update_owner.go:openUpdateOwnerRecord":                     1,
@@ -3829,6 +3831,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 		{"update_target_stop_detached", "update_pgstop_linux.go", "s.withUpdateTargetPostgres(ctx, permits[", "s.withUpdateTargetPostgres(context.Background(), permits[", "lease_wait_live:update_pgstop_linux.go:(updateStore).readStoppedUpdatePostgres"},
 		{"update_target_ticket_detached", "update_ticket_linux.go", "s.withUpdateTargetPostgres(ctx, intent", "s.withUpdateTargetPostgres(context.Background(), intent", "lease_wait_live:update_ticket_linux.go:(updateStore).proveUpdateTicketData"},
 		{"update_target_digest_detached", "update_target_linux.go", "checkpointContextReader{ctx: ctx, reader: f}", "checkpointContextReader{ctx: context.Background(), reader: f}", "lease_wait_scope:update_target_linux.go:withUpdateTargetPostgres:reader"},
+		{"update_target_command_detached", "update_target_linux.go", "s.withCommandRead(ctx,", "s.withCommandRead(context.Background(),", "lease_wait_live:update_target_linux.go:(*updateCommandScope).useCommandTarget"},
 		{"update_manifest_readback_detached", "update_manifest_linux.go", "readManifest(ctx, s.scope.Root)",
 			"readManifest(context.Background(), s.scope.Root)", "lease_wait_live:update_manifest_linux.go:(updateStore).publishUpdateManifest"},
 		{"update_reference_readback_detached", "update_reference.go", "got, err := s.updateLandingReference(ctx,",

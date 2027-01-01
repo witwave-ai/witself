@@ -8,7 +8,46 @@ import (
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
+
+func (s *updateCommandScope) useCommandTarget(ctx context.Context, target port.Target) error {
+	return s.withCommandRead(ctx, func() error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		// Cold admission reads the source store before entering its own reading.
+		if s.coldAdmitting {
+			return errUpdateCommandUnavailable
+		}
+
+		noVersions := target.PostgreSQL == "" && target.Server == "" && target.Worker == ""
+		allVersions := target.PostgreSQL != "" && target.Server != "" && target.Worker != ""
+		if !noVersions && !allVersions {
+			return errUpdateStoreScope
+		}
+		switch {
+		case s.target.Control == "":
+			bound, err := s.store.underUpdateTarget(target.Control)
+			if err != nil {
+				return err
+			}
+			s.store = &bound
+		case target == s.target:
+			return nil
+		case target.Control != s.target.Control || s.target.PostgreSQL != "":
+			return errUpdateStoreScope
+		}
+		s.target = target
+		return nil
+	})
+}
+
+func (s *updateCommandScope) keptTargetVersions() (postgresql, server, worker string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.target.PostgreSQL, s.target.Server, s.target.Worker
+}
 
 // The target programs read only the candidate. Source and witness reads keep
 // the source cell's programs.

@@ -54,6 +54,28 @@ func startingUpdateTestCommand(ctx context.Context, c *Cell, pair *UpdateHold, i
 	return c.WithCommandUpdate(ctx, pair, installation, host, use)
 }
 
+func TestCommandUpdateUseTarget(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		return c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			if local.UseTarget == nil {
+				t.Fatal("command port has no target setter")
+			}
+			first := commandTargetTestValues()
+			updateHoldCheck(t, local.UseTarget(ctx, first))
+			second := first
+			second.Control = update.Digest([]byte("another target control"))
+			if err := local.UseTarget(ctx, second); err != errUpdateStoreScope {
+				t.Fatalf("command port accepted a second target digest: %v", err)
+			}
+			return nil
+		})
+	}))
+}
+
 func TestCommandUpdateReadSource(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	t.Setenv("DSH_HOME", t.TempDir())

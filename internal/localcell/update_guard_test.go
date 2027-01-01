@@ -2398,6 +2398,7 @@ func TestUpdateWitnessFoundationGuard(t *testing.T) {
 		{"update_custody_linux.go", "updateStore", "settleUpdateCustody"},
 		{"update_store.go", "updateStore", "underUpdateTarget"},
 		{"update_target_linux.go", "updateStore", "withUpdateTargetPostgres"},
+		{"update_target_linux.go", "*updateCommandScope", "useCommandTarget"},
 		{"update_cold_linux.go", "*Cell", "verifyUpdateTicketCold"},
 		{"update_store.go", "updateStore", "saveUpdatePrivateRecord"},
 	} {

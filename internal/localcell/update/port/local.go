@@ -34,6 +34,12 @@ type Layouts struct {
 	Cell, Principals int
 }
 
+// Target names the accepted pg_controldata digest and the trimmed version lines
+// of the target PostgreSQL, server and worker programs.
+type Target struct {
+	Control, PostgreSQL, Server, Worker string
+}
+
 // Local provides the local observations and staging records scoped to one command callback.
 type Local struct {
 	Recovery
@@ -46,6 +52,10 @@ type Local struct {
 	SweepStageRecord   func(context.Context, string, update.StageObservation) error
 	ConsumeStageClaim  func(context.Context, update.StageClaim, update.StageObservation) error
 	AdvanceStageTicket func(context.Context, string, update.StageObservation) error
+	// UseTarget is called once per scope before the first private start. The same
+	// four values may be passed again. The version lines may all be empty until
+	// the first issue of the ticket and may be filled together once.
+	UseTarget func(context.Context, Target) error
 	// AdmitCold checks the stopped source after the caller has admitted its pair.
 	// The registration reader reports two empty paths for proved absence.
 	AdmitCold func(context.Context, func(context.Context) (string, string, error)) error

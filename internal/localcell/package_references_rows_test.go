@@ -2864,6 +2864,7 @@ func updateCommandPortDeclaration(path, owner string, node ast.Node) map[*ast.Id
 func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
 	allowedImport := path == updateCommandFile || path == updateCommandTest || path == updateStartingFile || path == updateStartingTest ||
 		path == updateAdmissionFile || path == updateAdmissionTest ||
+		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest
 	for _, spec := range file.Imports {

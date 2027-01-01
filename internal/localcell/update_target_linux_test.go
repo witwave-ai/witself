@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
 
 const updateTargetTestControl = `#!/bin/sh
@@ -297,4 +298,191 @@ func TestUpdateTargetSetter(t *testing.T) {
 			t.Fatal("target binding accepted a second digest")
 		}
 	})
+}
+
+func newCommandTargetTestScope(t *testing.T) *updateCommandScope {
+	t.Helper()
+	store := newUpdateStoreFixture(t)
+	store, err := store.underUpdateColdSource(updateColdSource{
+		cell: store.cell, hold: store.hold, installationID: store.scope.InstallationID,
+		hostSession: updateColdTestHost(func(context.Context, string) error { return nil }),
+	})
+	updateHoldCheck(t, err)
+	return &updateCommandScope{store: &store, ctx: t.Context()}
+}
+
+func TestUseCommandTargetStore(t *testing.T) {
+	scope := newCommandTargetTestScope(t)
+	installed := scope.store
+	c := installed.cell
+	c.cfg.Binaries.PostgresDir = t.TempDir()
+	const installedSystem = "54321"
+	source := strings.Replace(updateTargetTestControl, "12345", installedSystem, 1)
+	updateHoldCheck(t, os.WriteFile(filepath.Join(c.cfg.Binaries.PostgresDir, "pg_controldata"), []byte(source), 0o700))
+	updateHoldCheck(t, os.Mkdir(c.path("pg"), 0o700))
+	candidate := c.path("copy", "pg")
+	updateHoldCheck(t, os.MkdirAll(candidate, 0o700))
+	marker := c.path("target-ran")
+	image := markUpdateTargetTestImage(updateTargetTestControl, marker)
+	updateHoldCheck(t, os.WriteFile(c.path("pg_controldata"), image, 0o700))
+	ctx := t.Context()
+	readCandidate := func() (string, error) {
+		var system string
+		err := scope.store.withUpdateTargetPostgres(ctx, updatePermitIntent{Program: "postgres"}, false, func(target *Cell) error {
+			control, _, err := target.readUpdatePGControl(ctx, candidate)
+			system = control.SystemIdentifier
+			return err
+		})
+		return system, err
+	}
+	if _, err := readCandidate(); err != errUpdatePGControl {
+		t.Fatalf("unbound store read candidate control: %v", err)
+	}
+	assertUpdateTargetTestMarker(t, marker, false)
+	updateHoldCheck(t, scope.useCommandTarget(ctx, port.Target{Control: update.Digest(image)}))
+	if system, err := readCandidate(); err != nil || system != "12345" {
+		t.Fatalf("bound store did not read candidate control with the target program: %v", err)
+	}
+	assertUpdateTargetTestMarker(t, marker, true)
+	if installed.targetControlDigest != "" || scope.store.cold != installed.cold {
+		t.Fatal("binding the candidate changed the installed store or cold source")
+	}
+	control, _, err := scope.store.cold.cell.readUpdatePGControl(ctx, c.path("pg"))
+	if err != nil || control.SystemIdentifier != installedSystem {
+		t.Fatalf("cold source did not keep its installed control program: %v", err)
+	}
+}
+
+func commandTargetTestValues() port.Target {
+	return port.Target{
+		Control: update.Digest([]byte("target control")), PostgreSQL: "postgres (PostgreSQL) 16.8",
+		Server: "witself-server v0.0.400", Worker: "witself-worker v0.0.400",
+	}
+}
+
+func assertKeptCommandTarget(t *testing.T, scope *updateCommandScope, want port.Target) {
+	t.Helper()
+	if scope.store.targetControlDigest != want.Control {
+		t.Fatal("scope retained the wrong control digest")
+	}
+	postgresql, server, worker := scope.keptTargetVersions()
+	if postgresql != want.PostgreSQL || server != want.Server || worker != want.Worker {
+		t.Fatal("scope retained the wrong target version lines")
+	}
+}
+
+func TestUseCommandTargetVersions(t *testing.T) {
+	for _, row := range []struct {
+		name   string
+		change func(*port.Target)
+	}{
+		{name: "same_filled"},
+		{name: "changed_control", change: func(target *port.Target) { target.Control = update.Digest([]byte("another control")) }},
+		{name: "changed_postgresql", change: func(target *port.Target) { target.PostgreSQL += " changed" }},
+		{name: "changed_server", change: func(target *port.Target) { target.Server += " changed" }},
+		{name: "changed_worker", change: func(target *port.Target) { target.Worker += " changed" }},
+		{name: "cleared_versions", change: func(target *port.Target) { *target = port.Target{Control: target.Control} }},
+		{name: "partial_after_filled", change: func(target *port.Target) { target.Worker = "" }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			scope := newCommandTargetTestScope(t)
+			first := commandTargetTestValues()
+			updateHoldCheck(t, scope.useCommandTarget(t.Context(), first))
+			assertKeptCommandTarget(t, scope, first)
+			next, want := first, error(nil)
+			if row.change != nil {
+				row.change(&next)
+				want = errUpdateStoreScope
+			}
+			if err := scope.useCommandTarget(t.Context(), next); err != want {
+				t.Fatalf("second target call returned %v, want %v", err, want)
+			}
+			assertKeptCommandTarget(t, scope, first)
+		})
+	}
+}
+
+func TestUseCommandTargetDeferredVersions(t *testing.T) {
+	scope := newCommandTargetTestScope(t)
+	filled := commandTargetTestValues()
+	empty := port.Target{Control: filled.Control}
+	ctx := t.Context()
+	if err := scope.useCommandTarget(ctx, empty); err != nil {
+		t.Fatalf("initial binding with deferred version lines failed: %v", err)
+	}
+	assertKeptCommandTarget(t, scope, empty)
+	updateHoldCheck(t, scope.useCommandTarget(ctx, empty))
+	updateHoldCheck(t, scope.useCommandTarget(ctx, filled))
+	assertKeptCommandTarget(t, scope, filled)
+	updateHoldCheck(t, scope.useCommandTarget(ctx, filled))
+}
+
+func TestUseCommandTargetRefusesUnboundValues(t *testing.T) {
+	full := commandTargetTestValues()
+	for _, row := range []struct {
+		name  string
+		first port.Target
+		next  port.Target
+	}{
+		{name: "empty_tuple"},
+		{name: "empty_control", next: port.Target{PostgreSQL: full.PostgreSQL, Server: full.Server, Worker: full.Worker}},
+		{name: "malformed_control", next: port.Target{Control: "invalid", PostgreSQL: full.PostgreSQL, Server: full.Server, Worker: full.Worker}},
+		{name: "partial_initial", next: port.Target{Control: full.Control, PostgreSQL: full.PostgreSQL}},
+		{name: "partial_fill", first: port.Target{Control: full.Control}, next: port.Target{Control: full.Control, PostgreSQL: full.PostgreSQL}},
+		{name: "changed_pending_control", first: port.Target{Control: full.Control}, next: port.Target{Control: update.Digest([]byte("another control"))}},
+		{name: "changed_control_on_fill", first: port.Target{Control: update.Digest([]byte("another control"))}, next: full},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			scope := newCommandTargetTestScope(t)
+			ctx := t.Context()
+			if row.first.Control != "" {
+				updateHoldCheck(t, scope.useCommandTarget(ctx, row.first))
+			}
+			before := scope.store
+			if err := scope.useCommandTarget(ctx, row.next); err != errUpdateStoreScope {
+				t.Fatalf("invalid target call returned %v, want %v", err, errUpdateStoreScope)
+			}
+			if scope.store != before {
+				t.Fatal("refused target replaced the scope's store")
+			}
+			assertKeptCommandTarget(t, scope, row.first)
+		})
+	}
+}
+
+func TestUseCommandTargetAuthority(t *testing.T) {
+	for _, row := range []string{"busy_reader", "cold_admission", "ended_pair", "lost_pair"} {
+		t.Run(row, func(t *testing.T) {
+			scope := newCommandTargetTestScope(t)
+			ctx, target := t.Context(), commandTargetTestValues()
+			switch row {
+			case "busy_reader":
+				updateHoldCheck(t, scope.withCommandRead(ctx, func() error {
+					if err := scope.useCommandTarget(ctx, target); err != errUpdateCommandUnavailable {
+						t.Fatalf("busy reader admitted target binding: %v", err)
+					}
+					return nil
+				}))
+			case "cold_admission":
+				scope.mu.Lock()
+				scope.coldAdmitting = true
+				scope.mu.Unlock()
+				if err := scope.useCommandTarget(ctx, target); err != errUpdateCommandUnavailable {
+					t.Fatalf("cold admission admitted target binding: %v", err)
+				}
+			case "ended_pair":
+				updateHoldCheck(t, scope.store.hold.Close())
+				if err := scope.useCommandTarget(ctx, target); err != errUpdateStoreScope {
+					t.Fatalf("ended pair admitted target binding: %v", err)
+				}
+			case "lost_pair":
+				restore := commandAuthorityExchange(t, scope.store.cell, updateHoldRunFile)
+				defer restore()
+				if err := scope.useCommandTarget(ctx, target); err != errUpdateStoreScope {
+					t.Fatalf("lost pair admitted target binding: %v", err)
+				}
+			}
+			assertKeptCommandTarget(t, scope, port.Target{})
+		})
+	}
 }

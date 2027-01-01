@@ -20,6 +20,7 @@ type updateCommandScope struct {
 	closed          bool
 	failed          bool
 	reader          chan struct{}
+	target          port.Target
 	sourceRead      uint64
 	sourceAdmission *updateSourceAdmission
 	coldAdmitting   bool
@@ -50,6 +51,7 @@ func (c *Cell) WithCommandUpdate(
 			SweepStageRecord:   scope.sweepCommandStageRecord,
 			ConsumeStageClaim:  scope.consumeCommandStageClaim,
 			AdvanceStageTicket: scope.advanceCommandStageTicket,
+			UseTarget:          scope.useCommandTarget,
 			AdmitCold: func(work context.Context, registration func(context.Context) (string, string, error)) error {
 				adapter, _ := NewServiceAdapter().(*systemdUserAdapter)
 				return scope.admitUpdateCold(work, adapter, registration)
