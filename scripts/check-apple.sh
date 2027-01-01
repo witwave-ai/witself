@@ -56,6 +56,7 @@ if [ -x "$developer/usr/bin/xcodebuild" ]; then xcode=$developer; fi
 git ls-files --stage -z -- "$app" > "$work/tracked" || fail "cannot list the tracked files below $app"
 #    A signing key, certificate or provisioning profile is refused by its name, in any letter case.
 #    This is a guard against a slip, not a scan: it does not read what a file holds.
+#    GitHub's secret scanning with push protection, which is on for this repository, does.
 files=0
 while IFS= read -r -d '' entry; do
   meta=${entry%%$'\t'*}

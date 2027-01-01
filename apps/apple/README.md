@@ -66,7 +66,14 @@ It runs on a Mac with Xcode and on a machine without:
 1. Every tracked file below `apps/apple` is a regular file, and none is
    signing material by its name: `*.p8`, `*.p12`, `*.pem`, `*.key`, `*.cer`,
    `*.mobileprovision` or `AuthKey_*`, in any letter case. The repository is
-   public.
+   public. This row goes by the name only. What a file holds is read by
+   GitHub's secret scanning with push protection, which is on for this
+   repository: it refuses a push that carries a known kind of key or token,
+   and reports one that is already in the repository. When a push is
+   refused, take the secret out of the commit; never choose the bypass. A
+   real secret that has left this machine is replaced, not only removed. A
+   made-up value in a test fixture is rewritten so that it does not look
+   like a real key.
 2. No tracked file holds a conflict marker.
 3. Every tracked file is one a product release can take. A release packs the
    whole repository and refuses a name with a space or any other character
