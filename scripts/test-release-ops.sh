@@ -494,22 +494,64 @@ case "$name" in
           count release_lists
           if [ "$scenario" = no-release-run ]; then printf '[]\n'; exit 0; fi
           printf '[{"databaseId":70,"headBranch":"v9.9.9","event":"push","status":"completed","conclusion":"success"},{"databaseId":71,"headBranch":"v1.2.4","event":"workflow_dispatch","status":"completed","conclusion":"success"},{"databaseId":72,"headBranch":"v1.2.4","event":"push","status":"completed","conclusion":"success"}]\n'
+        elif [ "${RO_TEST_MERGING:-false}" = true ] && [[ " $* " == *' --commit '* ]]; then
+          # The push runs of one commit. release-merge-pr.sh asks for the merge commit's own
+          # runs first (run 63). Where none of them is left to decide, it asks
+          # nearest-application-run.sh about a later commit, which asks commit by commit, with
+          # more fields: the later commit (run 64), then the merge commit where that run took a lane.
+          [[ " $* " == *' --workflow ci.yml --branch main --event push --commit '* ]] || exit 98
+          sha=''; args=("$@")
+          for ((i=0; i < ${#args[@]}; i++)); do
+            if [ "${args[$i]}" = --commit ]; then sha=${args[$((i+1))]}; fi
+          done
+          run() { printf '{"databaseId":%s,"headSha":"%s","headBranch":"main","event":"push","status":"%s","conclusion":"%s"}' "$1" "${4:-$sha}" "$2" "$3"; }
+          case "$scenario" in
+            post-failure|post-failed-*) merge_run=$(run 63 completed failure) ;;
+            post-cancelled|post-cancelled-*) merge_run=$(run 63 completed cancelled) ;;
+            post-running-*) merge_run=$(run 63 in_progress '') ;;
+            post-unrelated|post-no-own) merge_run='' ;;
+            *) merge_run=$(run 63 completed success) ;;
+          esac
+          if [[ " $* " == *' --json databaseId,headSha,headBranch,event,status,conclusion '* ]]; then
+            count nearest_lists
+            case "$sha" in
+              "$RO_TEST_HEAD") printf '[%s]\n' "$(run 64 completed success)" ;;
+              "$RO_TEST_MERGE") printf '[%s]\n' "$merge_run" ;;
+              *) exit 98 ;;
+            esac
+          else
+            count own_lists
+            [ "$sha" = "$RO_TEST_MERGE" ] && [[ " $* " == *' --limit 20 --json databaseId,headSha,status,conclusion '* ]] || exit 98
+            case "$scenario" in
+              # A cancelled run of the merge commit beside its green one changes nothing.
+              post-own-success) printf '[%s,%s]\n' "$merge_run" "$(run 62 completed cancelled)" ;;
+              # One run of the merge commit failed and another is still going: the failure decides.
+              post-own-rerun) printf '[%s,%s]\n' "$(run 66 queued '')" "$(run 63 completed timed_out)" ;;
+              post-own-unnumbered) printf '[{"headSha":"%s","status":"in_progress","conclusion":""}]\n' "$sha" ;;
+              post-own-other) printf '[%s]\n' "$(run 63 completed success "$RO_TEST_HEAD")" ;;
+              *) printf '[%s]\n' "$merge_run" ;;
+            esac
+          fi
         else
           count ci_lists
           status=completed; conclusion=success
           case "$scenario" in
-            ci-failure|post-failure) conclusion=failure ;;
-            ci-cancelled|post-cancelled) conclusion=cancelled ;;
+            ci-failure) conclusion=failure ;;
+            ci-cancelled) conclusion=cancelled ;;
             ci-pending) status=in_progress; conclusion='' ;;
           esac
           if [ "${RO_TEST_MERGING:-false}" = true ]; then
-            if [ "$scenario" = post-failure ] || { [ "$scenario" = post-cancelled ] && [ "$n" = 1 ]; }; then
-              printf '[{"databaseId":63,"headSha":"%s","status":"completed","conclusion":"%s"}]\n' "$RO_TEST_MERGE" "$conclusion"
-            elif [ "$scenario" = post-unrelated ]; then
-              printf '[{"databaseId":64,"headSha":"%s","status":"completed","conclusion":"success"}]\n' "$RO_TEST_OLDER"
-            else
-              printf '[{"databaseId":64,"headSha":"%s","status":"completed","conclusion":"success"}]\n' "$RO_TEST_HEAD"
-            fi
+            # The newest push runs on main, newest first as GitHub lists them. release-merge-pr.sh
+            # reads them only when the merge commit has no run of its own left to decide.
+            [[ " $* " == *' --workflow ci.yml --branch main --event push --limit 15 --json databaseId,headSha,status,conclusion '* ]] || exit 98
+            later=$(printf '{"databaseId":64,"headSha":"%s","status":"completed","conclusion":"success"}' "$RO_TEST_HEAD")
+            cancelled=$(printf '{"databaseId":63,"headSha":"%s","status":"completed","conclusion":"cancelled"}' "$RO_TEST_MERGE")
+            case "$scenario" in
+              post-cancelled) if [ "$n" = 1 ]; then printf '[%s]\n' "$cancelled"; else printf '[%s,%s]\n' "$later" "$cancelled"; fi ;;
+              post-cancelled-*) printf '[%s,%s]\n' "$later" "$cancelled" ;;
+              post-unrelated) printf '[{"databaseId":64,"headSha":"%s","status":"completed","conclusion":"success"}]\n' "$RO_TEST_OLDER" ;;
+              *) printf '[%s]\n' "$later" ;;
+            esac
           else
             parent=success
             [ "$scenario" != nearest-parent-failed ] || parent=failure
@@ -518,7 +560,15 @@ case "$name" in
           fi
         fi ;;
       'run view')
-        if [[ " $* " == *' jobs '* ]] && [[ "$3" =~ ^(59|60|61)$ ]]; then
+        if [[ " $* " == *' jobs '* ]] && [ "${RO_TEST_MERGING:-false}" = true ]; then
+          # The jobs of the later commit's run, which release-merge-pr.sh's proof reads. A run
+          # that took a lane skipped go-rest.
+          count nearest_views
+          rest=success
+          case "$scenario" in post-*-lane) rest=skipped ;; esac
+          [ "$3" = 64 ] || exit 98
+          printf '{"jobs":[{"name":"changes","conclusion":"success"},{"name":"go-rest","conclusion":"%s"},{"name":"go","conclusion":"success"}]}\n' "$rest"
+        elif [[ " $* " == *' jobs '* ]] && [[ "$3" =~ ^(59|60|61)$ ]]; then
           # The jobs of a CI run: nearest-application-run.sh looks for go-rest, which only a run
           # of the product's own checks has run. In these cases the release commit's run took a
           # lane and skipped it.
@@ -559,6 +609,8 @@ case "$name" in
     case "$scenario" in
       nearest-stepped|nearest-parent-failed)
         if [ "$3" = "$RO_TEST_MERGE" ]; then printf '{"application":false,"reason":"app-only"}\n'; exit 0; fi ;;
+      post-*-lane)
+        if [ "$3" = "$RO_TEST_HEAD" ]; then printf '{"application":false,"reason":"app-only"}\n'; exit 0; fi ;;
     esac
     printf '{"application":true,"reason":"application-or-shared-change"}\n' ;;
   witself|yq|shasum) exit 98 ;;
@@ -994,12 +1046,15 @@ RO_TEST_INHERITED=true
 run "$MERGE" 12 --expect-head "$RO_TEST_HEAD" --execute
 expect_rc 0
 contains "$OUT/calls" "gh <pr> <merge> <12> <--repo> <witwave-ai/witself> <--squash> <--match-head-commit> <$RO_TEST_HEAD> <--delete-branch>"
-contains "$OUT/stdout" 'post-merge CI run 64 success'
+# The merge commit's own green run is the proof, and nothing else is read.
+last_line "release-merge-pr: PASS #12 merged as ${RO_TEST_MERGE:0:8}; post-merge CI run 63 success"
+contains "$OUT/calls" "gh <run> <list> <--repo> <witwave-ai/witself> <--workflow> <ci.yml> <--branch> <main> <--event> <push> <--commit> <$RO_TEST_MERGE> <--limit> <20> <--json> <databaseId,headSha,status,conclusion>"
+[ "$(cat "$OUT/own_lists")" = 1 ] || fail 'T3 did not stop at the first read of the merge commit'
+[ ! -e "$OUT/ci_lists" ] && [ ! -e "$OUT/nearest_lists" ] || fail 'T3 read later runs although the merge commit has its own'
 merge_call=$(grep '^gh <pr> <merge>' "$OUT/calls")
 [ "${merge_call%% CONTROL_PLANE_EDGE_TOKEN=*}" = "gh <pr> <merge> <12> <--repo> <witwave-ai/witself> <--squash> <--match-head-commit> <$RO_TEST_HEAD> <--delete-branch>" ] || fail 'T3 merge argv is not exact'
 contains "$OUT/calls" 'sleep <20>'; contains "$OUT/calls" 'sleep <10>'; contains "$OUT/calls" 'sleep <60>'
 [ "$(cat "$OUT/checks")" = 2 ] || fail 'T3 did not wait for settled checks'
-contains "$OUT/calls" "<merge-base> <--is-ancestor> <$RO_TEST_MERGE> <$RO_TEST_HEAD>"
 secret_audit
 pass T3
 
@@ -1029,11 +1084,111 @@ for scenario in post-failure post-cancelled post-unrelated missing-merge; do
   if [ "$scenario" = post-cancelled ]; then
     expect_rc 0; [ "$(cat "$OUT/ci_lists")" = 2 ] || fail 'T4 cancelled run not ignored'
   else expect_rc 1; contains "$OUT/stdout" 'release-merge-pr: FAIL'; fi
+  # A green run on a commit that does not contain the merge is not asked about.
+  if [ "$scenario" = post-unrelated ]; then
+    contains "$OUT/calls" "<merge-base> <--is-ancestor> <$RO_TEST_MERGE> <$RO_TEST_OLDER>"
+    [ ! -e "$OUT/nearest_lists" ] || fail 'T4 post-unrelated asked about a run that does not contain the merge'
+  fi
   if [ "$scenario" = post-failure ]; then
     contains "$OUT/stdout" 'release-merge-pr: FAIL post-merge CI failed on the merge commit'
-    [ "$(cat "$OUT/ci_lists")" = 1 ] || fail 'T4 post-failure did not stop at the first CI list'
+    [ "$(cat "$OUT/own_lists")" = 1 ] || fail 'T4 post-failure did not stop at the first read of the merge commit'
   fi
 done
+
+# The merge commit's own run decides whenever there is one that was not cancelled. Only without
+# one is a later commit's green run looked at, and it is not proof by itself: a brochure,
+# document or app change is green without the product's own checks having run. It counts only
+# where those checks ran at the merge commit or above it.
+merge_case() {
+  CASE="T4 $1"
+  reset_case "$1"
+  RO_TEST_MERGING=true
+  RO_TEST_INHERITED=true
+  run "$MERGE" 12 --expect-head "$RO_TEST_HEAD" --ci-timeout-min 3 --execute
+  contains "$OUT/calls" 'gh <pr> <merge>'
+}
+refused_after_the_wait() {
+  expect_rc 1
+  last_line 'release-merge-pr: FAIL post-merge CI exceeded the CI timeout'
+  [ "$(cat "$OUT/own_lists")" = 4 ] || fail "$CASE did not ask for the merge commit's own run at every poll of the wait"
+}
+later_runs_not_read() {
+  [ ! -e "$OUT/ci_lists" ] && [ ! -e "$OUT/nearest_lists" ] || fail "$CASE read later runs although the merge commit's own run decides"
+}
+later_runs_read_at_every_poll() {
+  [ "$(cat "$OUT/ci_lists")" = 4 ] || fail "$CASE did not read the later runs at every poll of the wait"
+}
+# Its own run is still going: it is waited for, whether the later commit's green run took a lane
+# or ran the product's checks.
+for scenario in post-running-lane post-running-full; do
+  merge_case "$scenario"
+  refused_after_the_wait
+  later_runs_not_read
+done
+# Its own run failed: refused at once, whatever came later. One failed run of the merge commit
+# is not outvoted by another that is still going.
+for scenario in post-failed-lane post-failed-full post-own-rerun; do
+  merge_case "$scenario"
+  expect_rc 1
+  last_line 'release-merge-pr: FAIL post-merge CI failed on the merge commit'
+  [ "$(cat "$OUT/own_lists")" = 1 ] || fail "$CASE did not stop at the first read of the merge commit"
+  later_runs_not_read
+done
+# Its own run passed: that run is named, and a cancelled run of the same commit beside it
+# changes nothing.
+merge_case post-own-success
+expect_rc 0
+last_line "release-merge-pr: PASS #12 merged as ${RO_TEST_MERGE:0:8}; post-merge CI run 63 success"
+later_runs_not_read
+# Its own run was cancelled and the later commit's green run took a lane: not accepted. The
+# later commit is an app change, and below it the walk meets the cancelled run.
+merge_case post-cancelled-lane
+refused_after_the_wait
+later_runs_read_at_every_poll
+contains "$OUT/calls" 'gh <run> <view> <64> <--repo> <witwave-ai/witself> <--json> <jobs>'
+contains "$OUT/calls" "node <scripts/ci-product-scope.mjs> <--commit> <$RO_TEST_HEAD>"
+contains "$OUT/calls" "gh <run> <list> <--repo> <witwave-ai/witself> <--workflow> <ci.yml> <--branch> <main> <--event> <push> <--commit> <$RO_TEST_MERGE> <--limit> <20> <--json> <databaseId,headSha,headBranch,event,status,conclusion>"
+secret_audit
+# Its own run was cancelled and the later commit's run ran the product's checks: accepted, and
+# the run and the commit that prove it are named.
+merge_case post-cancelled-full
+expect_rc 0
+last_line "release-merge-pr: PASS #12 merged as ${RO_TEST_MERGE:0:8}; post-merge CI run 64 success on ${RO_TEST_HEAD:0:8}, which contains it"
+[ "$(cat "$OUT/own_lists")" = 1 ] && [ "$(cat "$OUT/ci_lists")" = 1 ] || fail "$CASE did not accept the later full run at the first poll"
+contains "$OUT/calls" 'gh <run> <list> <--repo> <witwave-ai/witself> <--workflow> <ci.yml> <--branch> <main> <--event> <push> <--limit> <15> <--json> <databaseId,headSha,status,conclusion>'
+contains "$OUT/calls" "<merge-base> <--is-ancestor> <$RO_TEST_MERGE> <$RO_TEST_HEAD>"
+contains "$OUT/calls" "gh <run> <list> <--repo> <witwave-ai/witself> <--workflow> <ci.yml> <--branch> <main> <--event> <push> <--commit> <$RO_TEST_HEAD> <--limit> <20> <--json> <databaseId,headSha,headBranch,event,status,conclusion>"
+absent "$OUT/calls" 'node <scripts/ci-product-scope.mjs>'
+# The same where the merge commit has no run of its own at all.
+merge_case post-no-own
+expect_rc 0
+last_line "release-merge-pr: PASS #12 merged as ${RO_TEST_MERGE:0:8}; post-merge CI run 64 success on ${RO_TEST_HEAD:0:8}, which contains it"
+# A run of the merge commit that cannot be told from another, and an answer about another
+# commit, are not read as "no run".
+for scenario in post-own-unnumbered post-own-other; do
+  merge_case "$scenario"
+  expect_rc 1
+  last_line 'release-merge-pr: FAIL invalid post-merge CI run'
+  later_runs_not_read
+done
+# What scripts/nearest-application-run.sh says is held to its one line, and to the merge commit:
+# without the script, with another line, and with the product's checks found only below the
+# merge commit, a later run proves nothing.
+nearest_stand_in() {
+  mv "$REPO/scripts/nearest-application-run.sh" "$TEST_ROOT/nearest-application-run.sh.away"
+  if [ -n "$1" ]; then
+    printf '%s\n' '#!/usr/bin/env bash' "printf '%s\\n' '$1'" > "$REPO/scripts/nearest-application-run.sh"
+  fi
+  merge_case post-cancelled-full
+  mv "$TEST_ROOT/nearest-application-run.sh.away" "$REPO/scripts/nearest-application-run.sh"
+  refused_after_the_wait
+  later_runs_read_at_every_poll
+}
+nearest_stand_in ''
+nearest_stand_in "nearest-application-run: PASS commit=$RO_TEST_HEAD run=64"
+nearest_stand_in "nearest-application-run: PASS commit=$RO_TEST_HEAD run=64 stepped_over=0 and more"
+nearest_stand_in "nearest-application-run: PASS commit=$RO_TEST_PARENT run=59 stepped_over=2"
+contains "$OUT/calls" "<merge-base> <--is-ancestor> <$RO_TEST_MERGE> <$RO_TEST_PARENT>"
 pass T4
 
 # Keep deploy's earlier v1.2.4 fixture intact until all 125A1 cases have run.

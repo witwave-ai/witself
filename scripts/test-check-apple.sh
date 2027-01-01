@@ -48,6 +48,20 @@ exit "${FAKE_XCODE_EXIT:-0}"
 FAKE_XCODE
 chmod 755 "$fake_xcode/usr/bin/xcodebuild"
 
+# A stand-in Node, for the cases in which the test report says one thing and the exit status
+# another: it reports both release snapshot rows as passed and ends well.
+fake_node=$work_dir/fake-node
+mkdir "$fake_node"
+cat > "$fake_node/node" << 'FAKE_NODE'
+#!/bin/sh
+printf '%s\n' 'TAP version 13' \
+  'ok 1 - tracked repository stays within 75 percent of the snapshot caps' \
+  'ok 2 - tracked repository satisfies the tagged snapshot inventory rules'
+if [ -n "${FAKE_NODE_ROW:-}" ]; then printf '%s\n' "$FAKE_NODE_ROW"; fi
+printf '%s\n' '1..2' "# fail ${FAKE_NODE_FAILED:-0}"
+FAKE_NODE
+chmod 755 "$fake_node/node"
+
 repo_git() {
   git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false \
     -c core.hooksPath=/dev/null "$@"
@@ -185,6 +199,7 @@ not_passed
 # A run that ends well without having run every test is not a pass.
 for summary in 'Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds' \
   'Executed 11 tests, with 1 test skipped and 0 failures (0 unexpected) in 9.000 (9.100) seconds' \
+  'Executed 11 tests, with 0 failures (0 unexpected) and 1 test skipped in 9.000 (9.100) seconds' \
   'Executed 11 tests, with 2 failures (0 unexpected) in 9.000 (9.100) seconds' \
   'Executed 11 tests, with 10 failures (10 unexpected) in 9.000 (9.100) seconds' ''; do
   run_case "an incomplete run [$summary]" 1 DEVELOPER_DIR="$fake_xcode" FAKE_XCODE_SUMMARY="$summary"
@@ -226,6 +241,16 @@ for state in skip absent; do
   refused 'a release snapshot row did not run: tracked repository satisfies the tagged snapshot inventory rules'
   not_passed
 done
+# The report is what counts, not only how Node ended: a failed row beside the two, and a count
+# of failures that is not zero, are refused although Node ended well.
+run_case 'a report of the two rows and nothing else' 0 PATH="$fake_node:$PATH"
+said 'check-apple: PASS without Xcode: see the NOT RUN line'
+run_case 'a failed row beside the two' 1 PATH="$fake_node:$PATH" FAKE_NODE_ROW='not ok 3 - another row'
+refused 'a release snapshot row did not run: tracked repository stays within 75 percent of the snapshot caps'
+not_passed
+run_case 'a count of failures that is not zero' 1 PATH="$fake_node:$PATH" FAKE_NODE_FAILED=1
+refused 'a release snapshot row did not run: tracked repository stays within 75 percent of the snapshot caps'
+not_passed
 run_case 'a snapshot test without the rows' 1 WITSELF_APPLE_SNAPSHOT_TEST=test/renamed.test.mjs
 refused 'a release snapshot row did not run: tracked repository stays within 75 percent of the snapshot caps'
 not_passed

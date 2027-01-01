@@ -423,9 +423,25 @@ wait_pr_checks() {
   done
 }
 
+# Print the commit whose CI run proves $2 through the green run of the later commit $3, and
+# fail when there is none. A later commit's green run is not proof by itself: a brochure,
+# document or app change is green without the product's own checks having run (its run took a
+# lane). scripts/nearest-application-run.sh finds the nearest run of those checks at or below
+# $3; it counts only when it ran at $2 or at a commit that contains $2.
+covering_application_commit() {
+  local deadline=$1 oid=$2 head=$3 proof proven
+  proof=$(run_before "$deadline" "post-merge CI ($oid)" \
+    bash "$REPO_ROOT/scripts/nearest-application-run.sh" "$head") || return 1
+  [[ "$proof" =~ ^nearest-application-run:\ PASS\ commit=([0-9a-f]{40})\ run=[0-9]+\ stepped_over=[0-9]+$ ]] || return 1
+  proven=${BASH_REMATCH[1]}
+  [ "$proven" = "$oid" ] || run_before "$deadline" "post-merge CI ($oid)" \
+    git merge-base --is-ancestor "$oid" "$proven" >/dev/null || return 1
+  printf '%s\n' "$proven"
+}
+
 wait_merge_ci() {
   local oid=$1 deadline=$((SECONDS + CI_TIMEOUT)) runs candidates head status conclusion waiting limit
-  local run_id attempt announced=''
+  local run_id attempt announced='' covering
   while :; do
     runs=$(poll_read "$deadline" "post-merge CI ($oid)" gh run list \
       --workflow ci.yml --branch main --event push --commit "$oid" \
@@ -487,8 +503,12 @@ wait_merge_ci() {
             case "$status/$conclusion" in
               completed/success)
                 [ "$SECONDS" -lt "$deadline" ] || die "post-merge CI ($oid) timed out"
-                log "Post-merge CI verified: $oid (own run cancelled; covered by $head)"
-                return
+                if covering=$(covering_application_commit "$deadline" "$oid" "$head"); then
+                  [ "$SECONDS" -lt "$deadline" ] || die "post-merge CI ($oid) timed out"
+                  log "Post-merge CI verified: $oid (own run cancelled; covered by $covering)"
+                  return
+                fi
+                waiting="Waiting for post-merge CI: $oid (own run cancelled; the run on $head does not prove the product's checks for it; waiting for a newer run)"
                 ;;
               queued/*|in_progress/*|waiting/*|pending/*|requested/*)
                 waiting="Waiting for post-merge CI: $oid (own run cancelled; waiting on $head)"

@@ -42,8 +42,9 @@ ROLL_OID=cccccccccccccccccccccccccccccccccccccccc
 DESCENDANT_OID=dddddddddddddddddddddddddddddddddddddddd
 OLDER_DESCENDANT_OID=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 UNRELATED_OID=ffffffffffffffffffffffffffffffffffffffff
+BELOW_OID=9999999999999999999999999999999999999999
 CI_RUN_ID=424242
-export ROLL_OID DESCENDANT_OID OLDER_DESCENDANT_OID UNRELATED_OID CI_RUN_ID
+export ROLL_OID DESCENDANT_OID OLDER_DESCENDANT_OID UNRELATED_OID BELOW_OID CI_RUN_ID
 OLD_DIGEST="sha256:$(printf 'a%.0s' {1..64})"
 BACKUP_DIGEST="sha256:$(printf 'b%.0s' {1..64})"
 SERVING_DIGEST="sha256:$(printf 'c%.0s' {1..64})"
@@ -868,7 +869,38 @@ if [[ "$SCENARIO" = digest_* ]]; then
   ' ".gitops/cells/$1/values.yaml"
 fi
 EOF_ROLL_CELL
-chmod +x "$STUB_BIN/"* "$FIXTURE_ROOT/scripts/roll-cell.sh"
+
+# Stands in for scripts/nearest-application-run.sh, which has its own test. The train asks it
+# about the newest later commit whose run is green, when the roll commit's own run was cancelled.
+cat >"$FIXTURE_ROOT/scripts/nearest-application-run.sh" <<'EOF_NEAREST'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'nearest-application-run' >>"$TEST_LOG"
+printf ' <%s>' "$@" >>"$TEST_LOG"
+printf '\n' >>"$TEST_LOG"
+[ "$#" = 1 ] && [ "$1" = "$DESCENDANT_OID" ] || exit 64
+case "$SCENARIO" in
+  postmerge_cancelled_lane)
+    # The later commit's run took a lane, and the walk below it meets the cancelled run.
+    printf "nearest-application-run: FAIL ci on %s is 'completed cancelled' (run %s)\n" "${ROLL_OID:0:8}" "$CI_RUN_ID" >&2
+    exit 1
+    ;;
+  postmerge_cancelled_lane_above_full)
+    # The later commit's run took a lane; the commit below it ran the product's own checks.
+    printf 'nearest-application-run: stepped over %s (app-only, CI run 7)\n' "${DESCENDANT_OID:0:8}" >&2
+    printf 'nearest-application-run: PASS commit=%s run=6 stepped_over=1\n' "$OLDER_DESCENDANT_OID"
+    ;;
+  postmerge_cancelled_below)
+    # The product's own checks ran only at a commit that does not contain the roll.
+    printf 'nearest-application-run: PASS commit=%s run=5 stepped_over=2\n' "$BELOW_OID"
+    ;;
+  postmerge_cancelled_unreadable)
+    printf 'nearest-application-run: PASS commit=%s run=8\n' "$DESCENDANT_OID"
+    ;;
+  *) printf 'nearest-application-run: PASS commit=%s run=8 stepped_over=0\n' "$DESCENDANT_OID" ;;
+esac
+EOF_NEAREST
+chmod +x "$STUB_BIN/"* "$FIXTURE_ROOT/scripts/roll-cell.sh" "$FIXTURE_ROOT/scripts/nearest-application-run.sh"
 
 export FIXTURE_ROOT STATE_DIR
 export PATH="$STUB_BIN:$ORIGINAL_PATH"
@@ -1578,6 +1610,8 @@ for scenario in postmerge_cancelled_success postmerge_cancelled_wait postmerge_c
     >"$TEST_ROOT/output" 2>&1 || fail "$scenario did not continue after covering CI"
   [ "$(grep -Fxc "roll-train: Post-merge CI verified: $ROLL_OID (own run cancelled; covered by $DESCENDANT_OID)" "$TEST_ROOT/output")" -eq 2 ] \
     || fail "$scenario did not certify both waves with the newest descendant"
+  [ "$(grep -Fxc "nearest-application-run <$DESCENDANT_OID>" "$TEST_LOG")" -eq 2 ] \
+    || fail "$scenario did not ask once per wave whether the newest descendant's run ran the product's checks"
   [ "$(grep -Fc 'gh <pr> <merge>' "$TEST_LOG")" -eq 2 ] || fail "$scenario did not complete both waves"
   grep -Fq '"version":"1.2.3"' "$TEST_ROOT/output" || fail "$scenario did not finish serving verification"
   if [ "$scenario" = postmerge_cancelled_wait ]; then
@@ -1595,6 +1629,53 @@ for scenario in postmerge_cancelled_success postmerge_cancelled_wait postmerge_c
   fi
 done
 printf 'roll train test: cancelled own CI accepts newest green coverage, waits for running or cancelled coverage, and searches beyond a full window\n'
+
+# A later commit's green run is not proof by itself: a brochure, document or app change is green
+# without the product's own checks having run. It counts only where those checks ran at the roll
+# commit or at a commit that contains it.
+reset_case
+SCENARIO=postmerge_cancelled_lane_above_full
+bash "$TRAIN" "$VERSION" --no-schema-change --workdir "$TEST_ROOT/work" --ci-timeout 30 --poll-interval 1 \
+  >"$TEST_ROOT/output" 2>&1 || fail 'a lane run above a full run that contains the roll did not certify it'
+[ "$(grep -Fxc "roll-train: Post-merge CI verified: $ROLL_OID (own run cancelled; covered by $OLDER_DESCENDANT_OID)" "$TEST_ROOT/output")" -eq 2 ] \
+  || fail 'the commit that ran the product checks was not named as the cover in both waves'
+[ "$(grep -Fxc "git <merge-base> <--is-ancestor> <$ROLL_OID> <$OLDER_DESCENDANT_OID>" "$TEST_LOG")" -eq 2 ] \
+  || fail 'the commit that ran the product checks was not checked to contain the roll'
+[ "$(grep -Fc 'gh <pr> <merge>' "$TEST_LOG")" -eq 2 ] || fail 'postmerge_cancelled_lane_above_full did not complete both waves'
+ci_poll_interval=1
+for scenario in postmerge_cancelled_lane postmerge_cancelled_below postmerge_cancelled_unreadable postmerge_cancelled_no_script; do
+  reset_case
+  SCENARIO=$scenario
+  if [ "$scenario" = postmerge_cancelled_no_script ]; then
+    mv "$FIXTURE_ROOT/scripts/nearest-application-run.sh" "$TEST_ROOT/nearest-application-run.sh.away"
+  fi
+  expect_failure "$VERSION" --no-schema-change --workdir "$TEST_ROOT/work" \
+    --ci-timeout "$((4 * ci_poll_interval))" --poll-interval "$ci_poll_interval"
+  if [ "$scenario" = postmerge_cancelled_no_script ]; then
+    mv "$TEST_ROOT/nearest-application-run.sh.away" "$FIXTURE_ROOT/scripts/nearest-application-run.sh"
+  fi
+  grep -Fq "post-merge CI ($ROLL_OID) timed out" "$TEST_ROOT/output" \
+    || fail "$scenario did not retain the original post-merge deadline"
+  [ "$(grep -Fxc "roll-train: Waiting for post-merge CI: $ROLL_OID (own run cancelled; the run on $DESCENDANT_OID does not prove the product's checks for it; waiting for a newer run)" "$TEST_ROOT/output")" -ge 2 ] \
+    || fail "$scenario did not keep waiting for a run of the product's checks"
+  if grep -Fq 'covered by' "$TEST_ROOT/output"; then fail "$scenario certified the roll with a run that does not prove it"; fi
+  if grep -Fq 'post-merge CI failed for' "$TEST_ROOT/output"; then fail "$scenario stopped the train as a failure"; fi
+  [ "$(grep -Fc 'createdAt' "$TEST_LOG")" -ge 2 ] || fail "$scenario did not repoll for a newer run"
+  [ "$(grep -Fc 'gh <pr> <merge>' "$TEST_LOG")" -eq 1 ] || fail "$scenario did not stop after the first merge"
+  if grep -Fq "roll-cell <$SERVING>" "$TEST_LOG"; then fail "$scenario started serving wave"; fi
+  case "$scenario" in
+    postmerge_cancelled_no_script)
+      if grep -Fq 'nearest-application-run <' "$TEST_LOG"; then fail "$scenario ran a script that is not there"; fi ;;
+    *)
+      [ "$(grep -Fxc "nearest-application-run <$DESCENDANT_OID>" "$TEST_LOG")" -ge 2 ] \
+        || fail "$scenario did not ask again about the newest descendant" ;;
+  esac
+  if [ "$scenario" = postmerge_cancelled_below ]; then
+    grep -Fxq "git <merge-base> <--is-ancestor> <$ROLL_OID> <$BELOW_OID>" "$TEST_LOG" \
+      || fail 'the commit that ran the product checks was not checked to contain the roll'
+  fi
+done
+printf "roll train test: after cancelled own CI a later lane run certifies nothing; a run of the product's checks counts only at or above the roll\n"
 
 for scenario in postmerge_cancelled_failure postmerge_cancelled_timed_out; do
   reset_case

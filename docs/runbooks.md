@@ -1567,9 +1567,14 @@ the live version checks before squash-merging with `--match-head-commit`. Both
 pin lines must change under
 standard text-merge semantics, so a newer pin arriving after the final read
 conflicts at merge. It then requires a successful `ci.yml` push run on that
-exact merge commit. If a newer push to `main` cancelled that run, the newest
-`ci.yml` push run whose head contains the merge commit decides instead: a failed
-one stops the train, and a cancelled one makes it wait for a newer run. If the
+exact merge commit. If that run was cancelled, the newest `ci.yml` push run
+whose head contains the merge commit decides instead: a failed one stops the
+train, and a cancelled one makes it wait for a newer run. A green one counts
+only where `scripts/nearest-application-run.sh` finds the product's own checks
+at the merge commit or at a commit that contains it: the run of a brochure,
+document or app change is green without them, and the train then waits for a
+newer run. `scripts/release-merge-pr.sh` reads a later commit's run by the same
+rule, and only when no run of the merge commit itself is left to decide. If the
 merge commit's own run fails, the train prints `ACTION REQUIRED` with the run id
 and waits, until the post-merge CI deadline, for a successful attempt of the
 same run. It never re-runs jobs itself and never accepts a failed run. Re-run a

@@ -259,7 +259,9 @@ for where in start between landing; do
   drop_run "$sha"
   run_case "no run ($where)" 1 -- "$c5" --repo fixture/repo
   refused "no ci push run on main for ${sha:0:8}"
-  for state in 'in_progress none' 'in_progress null' 'queued none' 'completed failure' 'completed cancelled' 'completed timed_out' 'completed skipped'; do
+  # A run that is not complete is not read as passed, whatever conclusion it still carries.
+  for state in 'in_progress none' 'in_progress null' 'in_progress success' 'queued none' 'queued success' \
+    'completed failure' 'completed cancelled' 'completed timed_out' 'completed skipped'; do
     new_data
     edit_run "$sha" "$id push main $state"
     run_case "a run that is $state ($where)" 1 -- "$c5" --repo fixture/repo
@@ -368,6 +370,22 @@ new_data
 printf '%s\n' "$ran" > "$data/jobs-100"
 run_case 'a commit without a parent whose run ran the product checks' 0 -- "$root" --repo fixture/repo
 passed "commit=$root run=100 stepped_over=0"
+# Main's own line of commits is the first-parent line: the commits a merge brought in from its
+# other side have no run on main, and are not asked about. Here a merge of an app change sits on
+# c5, and its other side is a newer commit that has no run.
+new_data
+later=$(($(git -C "$repo" show -s --format=%ct "$c51") + 1000))
+side=$(GIT_AUTHOR_DATE="@$later +0000" GIT_COMMITTER_DATE="@$later +0000" \
+  git -C "$repo" commit-tree -p "$c1" -m side "$c6^{tree}")
+merged=$(GIT_AUTHOR_DATE="@$((later + 1000)) +0000" GIT_COMMITTER_DATE="@$((later + 1000)) +0000" \
+  git -C "$repo" commit-tree -p "$c5" -p "$side" -m merge "$c6^{tree}")
+[ "$(git -C "$repo" rev-list -n 2 "$merged" | tail -n 1)" = "$side" ] || fail 'the fixture merge does not list its other side first'
+add_run "$merged 301 push main completed success"
+cp "$base/jobs-102" "$data/jobs-301"
+run_case 'a merge whose other side has no run' 0 -- "$merged" --repo fixture/repo
+passed "commit=$c1 run=101 stepped_over=5"
+grep -q -F -x -- "nearest-application-run: stepped over ${merged:0:8} (app-only, CI run 301)" "$err" || fail 'a merge: it was not stepped over as an app change'
+call_count "<--commit> <$side>" 0
 new_data
 run_case 'a commit this checkout does not have' 1 -- 0123456789abcdef0123456789abcdef01234567 --repo fixture/repo
 refused 'cannot read the history of 01234567'
