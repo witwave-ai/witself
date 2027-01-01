@@ -121,6 +121,14 @@ func TestStartingUpdateFirstEffectChecks(t *testing.T) {
 	s, _ := startingUpdateTestStore(t, newUpdateStoreFixture(t), nil, false)
 	// A closed scope distinguishes its own guard from a refusal by the store it calls.
 	scope := updateCommandScope{store: &s, ctx: t.Context(), closed: true}
+	portCause := func(t *testing.T, err error) error {
+		t.Helper()
+		refusal, ok := err.(*update.Refusal)
+		if !ok || refusal == nil || refusal.Token != update.ResultUnfinished || refusal.Reason != update.ReasonLockLost {
+			t.Fatalf("starting-host port effect returned %v, want unfinished with lock_lost", err)
+		}
+		return refusal.Cause
+	}
 	rows := []struct {
 		name string
 		call func(*testing.T) error
@@ -242,6 +250,14 @@ func TestStartingUpdateFirstEffectChecks(t *testing.T) {
 		}},
 		{"reapCommandPreparations", func(t *testing.T) error {
 			return scope.reapCommandPreparations(t.Context())
+		}},
+		{"prepareCommandUpdate", func(t *testing.T) error {
+			got, err := scope.prepareCommandUpdate(t.Context(), emptyUpdatePreparation())
+			assertStartingUpdateZero(t, got)
+			return portCause(t, err)
+		}},
+		{"openCommandUpdate", func(t *testing.T) error {
+			return portCause(t, scope.openCommandUpdate(t.Context()))
 		}},
 		{"startCommandCopy", func(t *testing.T) error {
 			return scope.startCommandCopy(t.Context())

@@ -255,6 +255,7 @@ func (s *updateStore) spendUpdateGeneration(ctx context.Context, minimum int) (i
 		operation := updateOperation(ctx)
 		if !s.checkUpdateStore(operation) || privateDir(dir, true) != nil ||
 			!s.checkUpdateStore(operation) || syncDirectory(s.cell.path("journal")) != nil {
+			s.hold.failUpdatePublication(errUpdateStoreRecord)
 			return 0, errUpdateStoreRecord
 		}
 		prior, _ = json.Marshal(counter)

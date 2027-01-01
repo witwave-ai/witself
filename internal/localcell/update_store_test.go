@@ -215,6 +215,35 @@ func TestUpdateStoreCounterDirectorySyncEndsHold(t *testing.T) {
 	}
 }
 
+func TestUpdateStoreCounterNewDirectoryUnprovedEndsHold(t *testing.T) {
+	s := newUpdateStoreFixture(t)
+	ctx := t.Context()
+	journal := s.cell.path("journal")
+	updates := s.cell.path("journal", "updates")
+	installation := s.installation
+	changed := false
+	s.installation = updateStoreTestInstallation(func(ctx context.Context, root string) error {
+		if !changed {
+			_, err := os.Lstat(updates)
+			if !errors.Is(err, os.ErrNotExist) {
+				updateHoldCheck(t, err)
+				updateHoldCheck(t, os.Chmod(journal, 0o744))
+				changed = true
+			}
+		}
+		return installation.RevalidateInstallation(ctx, root)
+	})
+	t.Cleanup(func() { updateHoldCheck(t, os.Chmod(journal, 0o700)) })
+	if spent, err := s.spendUpdateGeneration(ctx, 0); spent != 0 || err != errUpdateStoreRecord || !changed {
+		t.Fatal("spend did not refuse the journal made public after creating the updates directory")
+	}
+	updateReapAbsent(t, s.cell.path("journal", "updates", "high-water.json"))
+	updateHoldCheck(t, os.Chmod(journal, 0o700))
+	if s.checkUpdateStore(ctx) {
+		t.Fatal("restoring the journal mode revived the hold after an unproved directory publication")
+	}
+}
+
 func TestUpdateStoreCounterCut(t *testing.T) {
 	t.Run("before_increase", func(t *testing.T) {
 		s := newUpdateStoreFixture(t)

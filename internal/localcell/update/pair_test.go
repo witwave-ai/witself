@@ -702,6 +702,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const fault = "internal/localcell/trust/update_fault_linux.go"
 	const migrateAttempt = "internal/localcell/update_migrate_linux.go"
 	const localPort = "internal/localcell/update/port/local.go"
+	const prepare = "internal/localcell/update_prepare_linux.go"
 	const stagePort = "internal/localcell/update_stage_port_linux.go"
 	const stageRecords = "internal/localcell/update/run/stage_records.go"
 	const stageRun = "internal/localcell/update/run/stage_run_linux.go"
@@ -725,7 +726,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		"AtTicket":              {claim, sweep},
 		"PayloadTemporary":      {claim, sweep, stage},
 		"HostMember":            {binding, plan, session, trustProjection, localPort, "internal/localcell/trust/update_names_linux.go", "internal/localcell/trust/update_host_linux.go", "internal/localcell/trust/update_read.go"},
-		"EntryIdentity":         {binding, bridge, plan, trustSelection},
+		"EntryIdentity":         {binding, bridge, plan, trustSelection, prepare},
 		"EntryText":             {binding, plan, trustProjection},
 		"ValidHealth":           {binding, bridge, plan, "internal/localcell/update_reference.go", "internal/localcell/update_transaction.go", fault},
 		"TargetDiscardRevision": {projection, trustProjection},

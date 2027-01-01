@@ -46,6 +46,7 @@ type updateDeclarationKey struct {
 
 const updateStartingHoldFile = "update_start_hold_linux.go"
 const updateAdmissionSourceFile = "update_admit_linux.go"
+const updatePreparationSourceFile = "update_prepare_linux.go"
 
 func init() {
 	// The cold observer is allowed one read of the transition name.
@@ -200,7 +201,7 @@ func updateFoundationViolations(sourceText map[string]string) []string {
 	isUpdateFile := func(name string) bool {
 		switch name {
 		case "update_record.go", "update_fence.go", "update_transaction.go", "update_selector.go", "update_log.go", "update_owner.go", "update_store.go",
-			"update_admit_cold_linux.go", updateAdmissionSourceFile, "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
+			"update_admit_cold_linux.go", updateAdmissionSourceFile, "update_barrier.go", "update_budget_linux.go", "update_capacity.go", "update_claim.go", "update_cold.go", "update_cold_linux.go", "update_copy_linux.go", "update_plan.go", updatePreparationSourceFile, "update_progress.go", "update_reap.go", "update_reference.go", "update_terminal.go", "update_permit.go", "update_process_linux.go", "update_reserve_linux.go", "update_exit_linux.go",
 			"update_pgconfig.go", "update_postgres_linux.go", "update_pgstop_linux.go", "update_land_linux.go", "update_manifest_linux.go", "update_sql_linux.go", "update_prole_linux.go", "update_dispose_linux.go", "update_witness_linux.go", "update_evidence.go", "update_ticket_linux.go", "update_port_linux.go", "update_mark.go",
 			"update_sql_history_linux.go", "update_attempts_linux.go", "update_health_linux.go", updatePrivatePGOriginFile, "update_event_linux.go", "update_pgdepart_linux.go", updateLandStepFile, "update_custody_linux.go", "update_target_linux.go", "update_forward_pg_linux.go",
 			"update_recovery_source_linux.go", "update_context_linux.go", updateMigrationAttemptFile, "update_stage_port_linux.go", "update_copy_port_linux.go", "update_abort_linux.go", "update_remainder_linux.go", updateStartingHoldFile, updatePrefixFile, updatePhysicalSourceFile, updateDiscardFile, updateHelperEntryLinuxFile, updateHelperEntryOtherFile, "update_versions_linux.go":
@@ -2385,6 +2386,14 @@ func TestUpdateCommandColdAdmissionFoundationGuard(t *testing.T) {
 	for _, helper := range []string{"admitUpdateCold", "readUpdateServiceArtifacts", "reapCommandPreparations"} {
 		t.Run(helper, func(t *testing.T) {
 			checkUpdateAdmissionFoundationReference(t, updateAdmissionSourceFile, "_ = scope."+helper, helper)
+		})
+	}
+}
+
+func TestUpdateCommandPreparationFoundationGuard(t *testing.T) {
+	for _, helper := range []string{"prepareCommandUpdate", "openCommandUpdate", "withCommandEffect"} {
+		t.Run(helper, func(t *testing.T) {
+			checkUpdateAdmissionFoundationReference(t, updatePreparationSourceFile, "_ = scope."+helper, helper)
 		})
 	}
 }

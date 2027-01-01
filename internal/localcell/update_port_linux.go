@@ -26,6 +26,8 @@ type updateCommandScope struct {
 	coldAdmitting     bool
 	opening           updateOpeningReceipts
 	copyWitnessDigest string
+	prepareAttempted  bool
+	preparation       *updatePreparationInput
 }
 
 // WithCommandUpdate borrows the caller's installation, operation and writer
@@ -66,6 +68,8 @@ func (c *Cell) WithCommandUpdate(
 			CheckMigrationRoom: scope.checkCommandMigrationRoom,
 			CheckColdSource:    scope.recheckCommandSource,
 			Reap:               scope.reapCommandPreparations,
+			Prepare:            scope.prepareCommandUpdate,
+			Open:               scope.openCommandUpdate,
 			AdmitCold: func(work context.Context, registration func(context.Context) (string, string, error)) error {
 				adapter, _ := NewServiceAdapter().(*systemdUserAdapter)
 				return scope.admitUpdateCold(work, adapter, registration)
@@ -117,6 +121,7 @@ func (c *Cell) withUpdateStore(ctx context.Context, hold *UpdateHold, installati
 		scope.mu.Lock()
 		scope.closed = true
 		scope.sourceAdmission = nil
+		scope.preparation = nil
 		reader := scope.reader
 		scope.mu.Unlock()
 		if reader != nil {

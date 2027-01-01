@@ -37,6 +37,9 @@ const leaseWaitUpdateAdmissionSource = updateAdmissionSourceFile + ":(*updateCom
 const leaseWaitUpdateAdmissionCold = updateAdmissionSourceFile + ":(*updateCommandScope).admitUpdateCold"
 const leaseWaitUpdateAdmissionReap = updateAdmissionSourceFile + ":(*updateCommandScope).reapCommandPreparations"
 const leaseWaitUpdateServiceArtifacts = updateAdmissionSourceFile + ":(*updateCommandScope).readUpdateServiceArtifacts"
+const leaseWaitUpdatePrepare = updatePreparationSourceFile + ":(*updateCommandScope).prepareCommandUpdate"
+const leaseWaitUpdateOpen = updatePreparationSourceFile + ":(*updateCommandScope).openCommandUpdate"
+const leaseWaitCommandEffect = updatePreparationSourceFile + ":(*updateCommandScope).withCommandEffect"
 const leaseWaitForwardPGFile = "update_forward_pg_linux.go"
 const leaseWaitForwardPGEntry = leaseWaitForwardPGFile + ":(updateStore).withUpdateForwardPG"
 const leaseWaitForwardPGRecovery = leaseWaitForwardPGFile + ":(updateStore).recoverUpdateForwardPG"
@@ -220,6 +223,7 @@ var leaseWaitOpeners = slices.Concat(leaseWaitServiceOpeners, []string{"waitOutL
 	"(*updateCommandScope).readCommandPrefix", "(*updateCommandScope).readCommandClaims", "(*updateCommandScope).readCommandVolume", "(*updateCommandScope).readCommandTargetVersions", "(*updateCommandScope).useCommandTarget",
 	"(*updateCommandScope).readUpdateSource",
 	"(*updateCommandScope).reapCommandPreparations",
+	"(*updateCommandScope).prepareCommandUpdate", "(*updateCommandScope).openCommandUpdate", "(*updateCommandScope).withCommandEffect",
 	"(*updateCommandScope).writeCommandStageClaim", "(*updateCommandScope).issueCommandStageTicket", "(*updateCommandScope).settleCommandStageTicket",
 	"(*updateCommandScope).sweepCommandStageRecord", "(*updateCommandScope).consumeCommandStageClaim", "(*updateCommandScope).advanceCommandStageTicket", "(*updateCommandScope).admitUpdateCold", "(*updateCommandScope).readUpdateServiceArtifacts",
 	"(*updateCommandScope).startCommandCopy", "(*updateCommandScope).checkCommandCopyRoom", "(*updateCommandScope).copyCommandCold", "(*updateCommandScope).checkCommandStageRoom", "(*updateCommandScope).checkCommandRoom", "(*updateCommandScope).readCommandCopyEvent",
@@ -601,6 +605,9 @@ var leaseWaitServiceCalls = map[string]string{
 	leaseWaitUpdateAdmissionCold:                                           "admitCommandCold measureUpdateBudget readUpdateServiceArtifacts",
 	leaseWaitUpdateAdmissionReap:                                           "reapUpdatePreparations withCommandRead",
 	leaseWaitUpdateServiceArtifacts:                                        "ownedUnit readUpdateAdmissionDescriptor",
+	leaseWaitUpdatePrepare:                                                 "currentUpdateReference publishUpdatePreparation readUpdateStableOwner spendUpdateGeneration withCommandEffect",
+	leaseWaitUpdateOpen:                                                    "openUpdateLog readUpdateLog withCommandEffect",
+	leaseWaitCommandEffect:                                                 "withCommandRead",
 
 	leaseWaitForwardPGEntry:        "checkUpdatePGDeparture readUpdateAttempts readUpdateLog readUpdateSQL readUpdateTicketProgress withUpdateOperation",
 	leaseWaitForwardPGRecovery:     "readUpdateFinalSQL readUpdateForwardPassword recoverUpdatePostgres withUpdateForwardPG",
@@ -1255,7 +1262,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 				UseTarget: scope.useCommandTarget,
 				StartCopy: scope.startCommandCopy, CheckCopyRoom: scope.checkCommandCopyRoom, CopyCold: scope.copyCommandCold, CheckStageRoom: scope.checkCommandStageRoom,
 				CheckSweptRoom: scope.checkCommandSweptRoom, FinishCopy: scope.finishCommandCopy, CheckMigrationRoom: scope.checkCommandMigrationRoom, CheckColdSource: scope.recheckCommandSource,
-				Reap: scope.reapCommandPreparations,
+				Reap: scope.reapCommandPreparations, Prepare: scope.prepareCommandUpdate, Open: scope.openCommandUpdate,
 				AdmitCold: func(work context.Context, registration func(context.Context) (string, string, error)) error {
 					adapter, _ := NewServiceAdapter().(*systemdUserAdapter)
 					return scope.admitUpdateCold(work, adapter, registration)
@@ -1298,6 +1305,7 @@ var leaseWaitUpdateContextPins = map[string][]string{
 		`scope.mu.Lock()
 		scope.closed = true
 		scope.sourceAdmission = nil
+		scope.preparation = nil
 		reader := scope.reader
 		scope.mu.Unlock()
 		if reader != nil { <-reader }
@@ -1807,7 +1815,7 @@ var leaseWaitDetachedHeld = []string{"checkpoint_unix.go:(*Cell).openCheckpointS
 // file and declaration with their counts; leaseWaitReleasedCallers are the
 // non-test calls into leaseWaitReleased from outside it (G2, G5).
 var leaseWaitValueUses = map[string]int{
-	"update_port_linux.go:(*Cell).WithCommandUpdate":            24,
+	"update_port_linux.go:(*Cell).WithCommandUpdate":            26,
 	updateStartingHoldFile + ":(*Cell).WithStartingUpdate":      2,
 	leaseWaitUpdateAdmissionSource:                              1,
 	"update_owner.go:openUpdateOwnerRecord":                     1,
@@ -3743,6 +3751,7 @@ func TestLeaseWaitSourceContract(t *testing.T) {
 	t.Run("update_abort", func(t *testing.T) { checkDetached(t, "update_abort_linux.go") })
 	t.Run("update_opening", func(t *testing.T) { checkDetached(t, updatePrefixFile) })
 	t.Run("update_command_switch", func(t *testing.T) { checkDetached(t, updateDiscardFile) })
+	t.Run("update_command_preparation", func(t *testing.T) { checkDetached(t, updatePreparationSourceFile) })
 	t.Run("update_command_copy", func(t *testing.T) { checkDetached(t, "update_copy_port_linux.go") })
 	t.Run("update_physical", func(t *testing.T) { checkDetached(t, leaseWaitPhysicalFile) })
 	const reader, writer = "os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)", "os.OpenFile(path, flags|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, mode)"

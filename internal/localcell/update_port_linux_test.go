@@ -291,6 +291,57 @@ func TestCommandUpdateReadSource(t *testing.T) {
 	}))
 }
 
+func emptyUpdatePreparation() port.Preparation { return port.Preparation{} }
+
+func TestCommandUpdatePreparationMembers(t *testing.T) {
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	t.Setenv("DSH_HOME", t.TempDir())
+	c, marker, pair := newCommandUpdateTestFixture(t, coldAdmissionInstallation)
+	ctx := t.Context()
+	updateHoldCheck(t, trust.WithUpdateSession(ctx, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+		checkRefusal := func(t *testing.T, err error, want update.ResultReason) {
+			t.Helper()
+			refusal, ok := err.(*update.Refusal)
+			if !ok || refusal == nil || refusal.Token != update.ResultUnfinished || refusal.Reason != want || refusal.Object != "" {
+				t.Fatalf("returned %v, want *update.Refusal (unfinished, %s) and an empty object", err, want)
+			}
+		}
+		check := func(t *testing.T, local port.Local, want update.ResultReason) {
+			t.Helper()
+			t.Run("Prepare", func(t *testing.T) {
+				if local.Prepare == nil {
+					t.Fatal("command port omitted Prepare")
+				}
+				before := updateHoldTree(t, c)
+				prepared, err := local.Prepare(ctx, emptyUpdatePreparation())
+				checkRefusal(t, err, want)
+				if prepared != (port.Prepared{}) {
+					t.Fatal("refused Prepare returned an update ID or generation")
+				}
+				updateHoldUnchanged(t, c, before)
+			})
+			t.Run("Open", func(t *testing.T) {
+				if local.Open == nil {
+					t.Fatal("command port omitted Open")
+				}
+				before := updateHoldTree(t, c)
+				checkRefusal(t, local.Open(ctx), want)
+				updateHoldUnchanged(t, c, before)
+			})
+		}
+		var saved port.Local
+		updateHoldCheck(t, c.WithCommandUpdate(ctx, pair, marker, session.HostSession, func(local port.Local) error {
+			saved = local
+			t.Run("within_callback", func(t *testing.T) { check(t, local, update.ReasonStateUnclear) })
+			return nil
+		}))
+		updateHoldCheck(t, marker.RevalidateInstallation(ctx, c.cfg.Root))
+		updateHoldCheck(t, session.HostSession.RevalidateHostSession(ctx, c.cfg.Root))
+		t.Run("after_callback", func(t *testing.T) { check(t, saved, update.ReasonLockLost) })
+		return nil
+	}))
+}
+
 func TestCommandUpdateReadTargetVersions(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())
 	c, marker, pair := newCommandUpdateTestFixture(t, commandAuthorityFirst)

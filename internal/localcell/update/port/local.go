@@ -74,6 +74,28 @@ type Switch struct {
 	Binding             update.Binding
 }
 
+// Preparation supplies the admitted selection and the measured space budget.
+type Preparation struct {
+	Journal                                      string
+	Source, Target                               update.Set
+	SchemaFrom, SchemaTo                         update.Schemas
+	Migration, PostgreSQL                        string
+	Channel, ChannelAction                       string
+	SourceGeneration, SourceEntry, SourceReceipt string
+	TargetGeneration                             string
+	TargetDocument, TargetInstalled              string
+	Host                                         update.HostMember
+	OtherRows                                    string
+	TargetStaged                                 bool
+	WorkingBytes, SettlementBytes, BlockSize     uint64
+}
+
+// Prepared identifies the newly published preparation.
+type Prepared struct {
+	UpdateID   string
+	Generation uint64
+}
+
 // Local provides the local observations and effects scoped to one command callback.
 type Local struct {
 	Recovery
@@ -101,6 +123,8 @@ type Local struct {
 	// The registration reader reports two empty paths for proved absence.
 	AdmitCold func(context.Context, func(context.Context) (string, string, error)) error
 	Reap      func(context.Context) error
+	Prepare   func(context.Context, Preparation) (Prepared, error)
+	Open      func(context.Context) error
 	StartCopy func(context.Context) error
 	// The room checks ask for outstanding demand, including the stage tree,
 	// in blocks and names. The callback gets WORK, the block size and whether

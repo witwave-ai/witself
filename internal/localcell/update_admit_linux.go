@@ -216,9 +216,13 @@ const (
 	updateAdmissionReap
 )
 
+func updateAdmissionLockLost(err error) bool {
+	return errors.Is(err, errUpdateStoreScope) || errors.Is(err, errUpdateColdHold) || errors.Is(err, errUpdateCommandUnavailable)
+}
+
 func updateAdmissionRefusal(ctx context.Context, err error, stage updateAdmissionStage) *update.Refusal {
 	refusal := &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonRecordsNotReadable, Cause: err}
-	if errors.Is(err, errUpdateStoreScope) || errors.Is(err, errUpdateColdHold) || errors.Is(err, errUpdateCommandUnavailable) {
+	if updateAdmissionLockLost(err) {
 		refusal.Reason = update.ReasonLockLost
 		return refusal
 	}

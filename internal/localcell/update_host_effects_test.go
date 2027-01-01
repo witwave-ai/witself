@@ -57,6 +57,8 @@ var hostEffectRefusals = []hostEffectCheck{
 	{hostEffectName{"update_log.go", "openUpdateLog"}, "s.heldByStartingHost()", "updateLog{}, errUpdateStartingHost"},
 	{hostEffectName{"update_migrate_linux.go", "runUpdateMigration"}, "s.heldByStartingHost()", "updateMigrationProofLogin{}, errUpdateStartingHost"},
 	{hostEffectName{"update_migrate_linux.go", "runUpdateMigrationAttempt"}, "s.heldByStartingHost()", "updateMigrationAttempt{}, errUpdateStartingHost"},
+	{hostEffectName{updatePreparationSourceFile, "prepareCommandUpdate"}, "s.store.heldByStartingHost()", "port.Prepared{}, &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonLockLost, Cause: errUpdateStartingHost}"},
+	{hostEffectName{updatePreparationSourceFile, "openCommandUpdate"}, "s.store.heldByStartingHost()", "&update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonLockLost, Cause: errUpdateStartingHost}"},
 	{hostEffectName{"update_progress.go", "writeUpdateDerived"}, "s.heldByStartingHost()", "errUpdateStartingHost"},
 	{hostEffectName{"update_prole_linux.go", "createUpdateProofRole"}, "s.heldByStartingHost()", `"", errUpdateStartingHost`},
 	{hostEffectName{"update_reap.go", "readUpdateReapInventory"}, "s.heldByStartingHost()", "view, errUpdateStartingHost"},
@@ -94,6 +96,7 @@ var hostEffectInnerByFile = map[string]string{
 	"update_migrate_linux.go":  "proveUpdateMigrationDeparture appendHeldUpdateEvent",
 	"update_permit.go":         "reapUpdatePermit writeUpdatePermit",
 	"update_postgres_linux.go": "prepareUpdatePGProfile checkUpdatePGCopy waitUpdatePG",
+	"update_prepare_linux.go":  "buildUpdatePreparation withCommandEffect",
 	"update_process_linux.go":  "launchUpdateProcess",
 	"update_prole_linux.go":    "waitUpdateMigrationSessions",
 	"update_reap.go":           "readUpdateReapFolder syncUpdateReapDirectory removeUpdateCounterPending removeUpdateReapMember",
@@ -371,6 +374,7 @@ var hostEffectCommandAssembly = hostEffectName{"update_port_linux.go", "WithComm
 
 var hostEffectCommandMembers = map[string]bool{
 	"readUpdateSource": true, "admitUpdateCold": true, "reapCommandPreparations": true, "readCommandSwitch": true,
+	"prepareCommandUpdate": true, "openCommandUpdate": true,
 	"startCommandCopy": true, "copyCommandCold": true, "finishCommandCopy": true,
 	"writeCommandStageClaim": true, "issueCommandStageTicket": true, "settleCommandStageTicket": true,
 	"sweepCommandStageRecord": true, "consumeCommandStageClaim": true, "advanceCommandStageTicket": true,

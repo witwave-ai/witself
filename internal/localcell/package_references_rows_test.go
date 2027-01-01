@@ -3058,6 +3058,8 @@ const (
 	updateCommandTest       = "internal/localcell/update_port_linux_test.go"
 	updateAdmissionFile     = "internal/localcell/" + updateAdmissionSourceFile
 	updateAdmissionTest     = "internal/localcell/update_admit_linux_test.go"
+	updatePreparationFile   = "internal/localcell/" + updatePreparationSourceFile
+	updatePreparationTest   = "internal/localcell/update_prepare_linux_test.go"
 	updateOpeningFile       = "internal/localcell/" + updatePrefixFile
 	updateOpeningTest       = "internal/localcell/update_prefix_linux_test.go"
 	updatePhysicalFile      = "internal/localcell/" + updatePhysicalSourceFile
@@ -3134,7 +3136,7 @@ func updateCommandPortDeclaration(path, owner string, node ast.Node) map[*ast.Id
 
 func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
 	allowedImport := path == updateCommandFile || path == updateCommandTest || path == updateStartingFile || path == updateStartingTest ||
-		path == updateAdmissionFile || path == updateAdmissionTest ||
+		path == updateAdmissionFile || path == updateAdmissionTest || path == updatePreparationFile || path == updatePreparationTest ||
 		path == "internal/localcell/update_target_linux.go" || path == "internal/localcell/update_target_linux_test.go" || path == updateOpeningFile || path == updateOpeningTest ||
 		path == updateCommandSwitchFile || path == updateCommandSwitchTest ||
 		path == updateNormalizeFile || path == updateNormalizeTest ||
@@ -3261,6 +3263,8 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"renamed_import", updateCommandTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"admission_import", updateAdmissionFile, "import \"" + updateCommandPort + "\"", ""},
 		{"admission_test_import", updateAdmissionTest, "import \"" + updateCommandPort + "\"", ""},
+		{"preparation_import", updatePreparationFile, "import \"" + updateCommandPort + "\"", ""},
+		{"preparation_test_import", updatePreparationTest, "import \"" + updateCommandPort + "\"", ""},
 		{"opening_import", updateOpeningFile, "import \"" + updateCommandPort + "\"", ""},
 		{"opening_test_import", updateOpeningTest, "import \"" + updateCommandPort + "\"", ""},
 		{"opening_renamed_import", updateOpeningFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
