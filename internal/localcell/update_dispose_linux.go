@@ -20,7 +20,9 @@ const (
 	errUpdateDisposalLinks    fixedCause = "update_disposal_hard_link"
 	errUpdateDisposalEffect   fixedCause = "update_disposal_effect"
 	errUpdateDisposalSource   fixedCause = "localcell: update disposal source differs"
-	updateDisposalDepth                  = 64
+	// planUpdateCopy admits no deeper tree. The number may grow and never shrink,
+	// because another release may have to remove a copy that this one made.
+	updateDisposalDepth = 64
 )
 
 type updateDisposalSession struct {

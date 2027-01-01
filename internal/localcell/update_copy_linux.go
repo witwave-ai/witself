@@ -72,7 +72,9 @@ func planUpdateCopy(ctx context.Context, c *Cell, installationID string) (*updat
 	defer func() { _ = root.Close() }()
 	p := &updateCopyPlan{entries: plan.entries, source: make(map[string]unix.Stat_t)}
 	for _, e := range p.entries {
-		if !checkpointVerifyPath(e.path) {
+		// The disposal counts the copy itself as level 0, so a name with this many
+		// slashes lies one level too deep for it. What it cannot remove is not copied.
+		if !checkpointVerifyPath(e.path) || strings.Count(e.path, "/") >= updateDisposalDepth {
 			return nil, errUpdateCopyInvalid
 		}
 		if e.directory && e.path != "pg" && !strings.HasPrefix(e.path, "pg/") {

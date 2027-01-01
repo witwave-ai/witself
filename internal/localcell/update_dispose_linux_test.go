@@ -189,6 +189,72 @@ func TestUpdateDisposalWalkToTerminal(t *testing.T) {
 	}
 }
 
+// updateDepthTestName names an entry of the database folder that lies at the
+// given level below a copy, where the folder pg is level 1.
+func updateDepthTestName(c *Cell, level int, leaf string) string {
+	return c.path("pg") + strings.Repeat("/d", level-2) + "/" + leaf
+}
+
+func TestUpdateCopyAdmitsNoDeeperTreeThanDisposal(t *testing.T) {
+	f := newUpdateCopyTestFixture(t, nil, 0)
+	c := f.store.cell
+	for _, row := range []struct {
+		name  string
+		level int
+		file  bool
+	}{
+		{"folder_at_limit", updateDisposalDepth, false},
+		{"file_at_limit", updateDisposalDepth, true},
+		{"folder_beyond", updateDisposalDepth + 1, false},
+		{"file_beyond", updateDisposalDepth + 1, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			t.Cleanup(func() { updateHoldCheck(t, os.RemoveAll(c.path("pg", "d"))) })
+			name := updateDepthTestName(c, row.level, "leaf")
+			updateHoldCheck(t, os.MkdirAll(filepath.Dir(name), 0o700))
+			if row.file {
+				updateHoldCheck(t, os.WriteFile(name, []byte("leaf"), 0o600))
+			} else {
+				updateHoldCheck(t, os.Mkdir(name, 0o700))
+			}
+			plan, err := planUpdateCopy(t.Context(), c, f.key.installation)
+			if row.level > updateDisposalDepth {
+				if err != errUpdateCopyInvalid || plan != nil {
+					t.Fatalf("a tree that the disposal cannot remove was admitted: %v", err)
+				}
+				return
+			}
+			if err != nil || plan == nil {
+				t.Fatalf("the deepest tree that the disposal removes was refused: %v", err)
+			}
+		})
+	}
+}
+
+func TestUpdateDisposalRemovesDeepestCopy(t *testing.T) {
+	c, _ := unitCell(t)
+	writeUpdateBarrierPG(t, c)
+	leaf := updateDepthTestName(c, updateDisposalDepth, "leaf")
+	updateHoldCheck(t, os.MkdirAll(filepath.Dir(leaf), 0o700))
+	updateHoldCheck(t, os.WriteFile(leaf, []byte("leaf"), 0o600))
+	f := newDisposalFixtureFromCopy(t, newUpdateCopyTestFixture(t, c, updateCopyTestWorking))
+	f.fill(t)
+	if _, err := os.Lstat(f.copyDir + strings.TrimPrefix(leaf, c.cfg.Root)); err != nil {
+		t.Fatalf("the copy lacks its deepest member: %v", err)
+	}
+	updateHoldCheck(t, f.apply(t, update.NextRecordAbort))
+	if err := f.apply(t, update.NextPublishDisposal); err != nil {
+		t.Fatalf("the disposal refused the deepest admitted copy: %v", err)
+	}
+	f.renew(t)
+	f.runToTerminal(t, false)
+	if _, err := os.Lstat(f.copyDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("the deepest copy survived its disposal")
+	}
+	_, err := os.Lstat(leaf)
+	updateHoldCheck(t, err)
+}
+
 func TestUpdateDisposalRefusesUnsafeTreeBeforeUnlink(t *testing.T) {
 	for _, row := range []struct {
 		name  string
@@ -927,11 +993,11 @@ func (f disposalFixture) cutFirstUnlink(t *testing.T) {
 }
 
 func TestUpdateDisposalIgnoresUnneededSourceChanges(t *testing.T) {
-	for _, name := range []string{"file_times", "folder_times", "transient_file", "unfinished", "copy_gone"} {
+	for _, name := range []string{"file_times", "folder_times", "transient_file", "unfinished", "deep_folder", "copy_gone"} {
 		t.Run(name, func(t *testing.T) {
 			f := newDisposalFixtureFromCopy(t, newUpdateCopyTestFixture(t, nil, updateCopyTestWorking))
 			switch name {
-			case "unfinished":
+			case "unfinished", "deep_folder":
 				f.seedCopy(t)
 			case "copy_gone":
 				f.seedCopy(t)
@@ -954,6 +1020,9 @@ func TestUpdateDisposalIgnoresUnneededSourceChanges(t *testing.T) {
 					path := cell.path("pg", "base", "temporary")
 					updateHoldCheck(t, os.WriteFile(path, nil, 0o600))
 					updateHoldCheck(t, os.Remove(path))
+				case "deep_folder":
+					// The admission's depth limit must not become a limit of the abort.
+					updateHoldCheck(t, os.MkdirAll(updateDepthTestName(cell, updateDisposalDepth+1, "d"), 0o700))
 				default:
 					updateHoldCheck(t, os.WriteFile(cell.path(updateCopyTestRelation), []byte("changed relation"), 0o600))
 				}
