@@ -543,6 +543,7 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 	const migration = "internal/localcell/update/migration.go"
 	const landRunner = "internal/localcell/update_land_linux.go"
 	const landStore = "internal/localcell/update_store.go"
+	const ticket = "internal/localcell/update_ticket_linux.go"
 	const binding = "internal/localcell/update/binding.go"
 	const plan = "internal/localcell/update_plan.go"
 	const projection = "internal/localcell/update/projection.go"
@@ -579,6 +580,9 @@ func TestDiscardResultAndStageClaimRemainUnwired(t *testing.T) {
 		LandingRefusal ErrMoveTicket ErrLandingUnreadable ErrLandingArrangement ErrLandingSyncProof
 	`) {
 		entries[name] = []string{landing, landRunner, landStore, "internal/localcell/update_manifest_linux.go", "internal/localcell/update_reference.go"}
+	}
+	for _, name := range []string{"MoveTicket", "DataMove", "ManifestTuple", "ReadMoveTicket"} {
+		entries[name] = append(entries[name], ticket)
 	}
 	repo := os.DirFS("../../..")
 	fset := token.NewFileSet()
