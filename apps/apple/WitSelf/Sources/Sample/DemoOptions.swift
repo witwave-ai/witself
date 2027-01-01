@@ -8,9 +8,15 @@ import Foundation
 /// - `-WSDemoDate 2026-12-30` pins the local day.
 /// - `-WSDemoStill 1` holds the screen still: no sample events, no counting
 ///   seconds, no pulse.
-/// - `-WSDemoTab usage` opens on that tab: `now`, `usage` or `account`.
+/// - `-WSDemoTab usage` opens on that tab: `now`, `usage`, `avatar` or
+///   `account`.
 /// - `-WSDemoPeriod 31` opens the Usage screen on that period: `24`, `7` or
 ///   `31`.
+/// - `-WSDemoAgent juno` opens on that agent: `atlas`, `juno`, `pike` or
+///   `wren`.
+/// - `-WSDemoFilm 0.4` holds the Avatar screen's film at that share of its
+///   length, 0 ... 1.
+/// - `-WSDemoAvatar 0` leaves the Avatar screen out.
 ///
 /// They are read from the process's own arguments. The user-defaults API,
 /// which would also deliver them, may only be used with a reason declared in
@@ -21,19 +27,28 @@ struct DemoOptions: Equatable, Sendable {
     var isStill: Bool
     var tab: AppTab?
     var period: UsagePeriod?
+    var agentID: SampleAgent.ID?
+    var filmShare: Double?
+    var hasAvatar: Bool
 
     init(
         pinnedHour: Double? = nil,
         pinnedDay: CalendarDay? = nil,
         isStill: Bool = false,
         tab: AppTab? = nil,
-        period: UsagePeriod? = nil
+        period: UsagePeriod? = nil,
+        agentID: SampleAgent.ID? = nil,
+        filmShare: Double? = nil,
+        hasAvatar: Bool = AppTab.hasAvatar
     ) {
         self.pinnedHour = pinnedHour
         self.pinnedDay = pinnedDay
         self.isStill = isStill
         self.tab = tab
         self.period = period
+        self.agentID = agentID
+        self.filmShare = filmShare
+        self.hasAvatar = hasAvatar
     }
 
     /// Reads the options from a process's arguments: each name is followed
@@ -63,6 +78,16 @@ struct DemoOptions: Equatable, Sendable {
                 if let named = UsagePeriod.allCases.first(where: { String($0.barCount) == value }) {
                     period = named
                 }
+            case "-WSDemoAgent":
+                agentID = value.lowercased()
+            case "-WSDemoFilm":
+                if let share = Double(value), (0...1).contains(share) {
+                    filmShare = share
+                }
+            case "-WSDemoAvatar":
+                // It takes the screen out; it cannot bring it into an app
+                // without one.
+                hasAvatar = AppTab.hasAvatar && NSString(string: value).boolValue
             default:
                 break
             }

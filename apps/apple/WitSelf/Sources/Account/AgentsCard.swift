@@ -41,7 +41,7 @@ struct AgentsCard: View {
 
     private func row(_ agent: SampleAgent) -> some View {
         HStack(spacing: 11 * unit) {
-            AgentPortrait(portrait: agent.portrait)
+            AgentPortrait(agent: agent)
                 .frame(width: 32 * unit, height: 32 * unit)
             VStack(alignment: .leading, spacing: 1 * unit) {
                 Text(agent.name)

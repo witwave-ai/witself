@@ -25,11 +25,14 @@ struct ShellLayout: Equatable {
     /// the margin kept for it, as drawn; a negative value keeps the bar
     /// that far inside the safe area.
     let overhang: CGFloat
+    /// The width of the window inside its safe area.
+    private let windowWidth: CGFloat
 
     /// - Parameters:
     ///   - size: the window inside its safe area.
     ///   - safeArea: the safe area around it.
     init(size: CGSize, safeArea: EdgeInsets) {
+        windowWidth = size.width
         if size.width > size.height, size.height < 560 {
             placement = .leading
             scale = 1
@@ -46,6 +49,14 @@ struct ShellLayout: Equatable {
             overhang = safeArea.bottom - fromScreenEdge
             reserve = max(Self.barThickness * scale - overhang + 6 * scale, 0)
         }
+    }
+
+    /// The width of one of `count` items: the concept's 76 points, or less
+    /// where the window is too narrow for all of them.
+    func itemWidth(among count: Int) -> CGFloat {
+        guard placement == .bottom else { return 50 * scale }
+        let gaps = 4 * scale * CGFloat(count - 1) + 12 * scale
+        return min(76 * scale, (windowWidth - 2 * 10 - gaps) / CGFloat(max(count, 1)))
     }
 
     /// The edge the bar stands on.

@@ -129,7 +129,7 @@ struct UsageScreen: View {
     // where the screen is short. The activity card's rows give way instead.
 
     private func agentMenu(_ unit: CGFloat) -> some View {
-        AgentMenu(agents: model.agents, selection: selection, unit: unit)
+        AgentMenu(agents: model.agents, selection: selection, identifier: "usage.agentMenu", unit: unit)
     }
 
     private func periodControl(_ unit: CGFloat) -> some View {

@@ -53,4 +53,27 @@ struct CalendarDay: Hashable, Sendable {
     func adding(days: Int) -> CalendarDay {
         CalendarDay(noon: noon.addingTimeInterval(Double(days) * Self.secondsPerDay))
     }
+
+    // MARK: In words
+
+    private static let months = [
+        "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ]
+
+    /// The name of month 1 ... 12, cut to three letters with `short`.
+    static func name(ofMonth month: Int, short: Bool) -> String {
+        let name = months[month - 1]
+        return short ? String(name.prefix(3)) : name
+    }
+
+    /// As in "July 28", or "Jul 28" with `short`.
+    func monthAndDay(short: Bool) -> String {
+        "\(Self.name(ofMonth: month, short: short)) \(day)"
+    }
+
+    /// As in "Jul 28, 2026".
+    var monthDayAndYear: String {
+        "\(monthAndDay(short: true)), \(year)"
+    }
 }
