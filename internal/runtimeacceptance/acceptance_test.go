@@ -2,8 +2,6 @@ package runtimeacceptance
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -37,31 +35,6 @@ func TestNewStatePinsFourRuntimeDeliveryAndHistoryGate(t *testing.T) {
 				t.Fatalf("history prompt did not enter deterministic recall gate: %q", history.Text)
 			}
 		})
-	}
-}
-
-func TestPrivateStateRequiresPrivateRegularFile(t *testing.T) {
-	state := testState(t, transcriptcapture.RuntimeCodex, true)
-	path := filepath.Join(t.TempDir(), "nested", "state.json")
-	if err := WritePrivateState(path, state); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("mode = %o", got)
-	}
-	loaded, err := ReadPrivateState(path)
-	if err != nil || loaded.RunID != state.RunID {
-		t.Fatalf("loaded = %#v / %v", loaded, err)
-	}
-	if err := os.Chmod(path, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ReadPrivateState(path); err == nil || !strings.Contains(err.Error(), "mode-0600") {
-		t.Fatalf("public state error = %v", err)
 	}
 }
 

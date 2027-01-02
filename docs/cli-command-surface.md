@@ -742,7 +742,11 @@ witself operator delete --endpoint URL --token-file OPERATOR_TOKEN --yes OPERATO
 
 `witself operator create` creates a new operator principal and returns that
 operator's first token once. `witself token create --operator` is different: it mints
-another token for the already authenticated operator record.
+another token for the already authenticated operator record. `--out` of
+`operator create` follows the rules of [`witself auth login`](#witself-auth-login):
+an existing file is written in place, and a path that is inside saved accounts
+or is found not to be writable is refused before the request. The problems that
+show only when the token is written are the same too.
 
 An operator can also mint a short-lived, server-enforced curator credential for
 an existing agent. Both an audit name and an expiry are required; 24 hours is
@@ -847,11 +851,12 @@ removes. If it could not be renamed either, the command names the file to delete
 update them.
 
 The command never changes a local cell. A cell runs its own programs, which are
-installed under its root, and keeps its release. On Linux the command names each
-cell that is registered for your login after it has updated the program. It does
-not see a cell that is not registered or that belongs to another login. Homebrew
-and other program managers do not look for cells. A newer program still works
-with an older cell.
+installed under its root, and keeps its release. On Linux, after it has updated
+the program, the command names each cell that is registered for your login. It
+does not see a cell that is not registered, that belongs to another login, or
+that was registered with another `XDG_CONFIG_HOME`. Homebrew and other program
+managers do not look for cells. A newer program can still check, start, register,
+repair and remove an older cell.
 
 The command ends with code 0 when the program was updated, when it is up to
 date, and after a finished `--check`.
@@ -942,6 +947,7 @@ Flags:
 |---|---|
 | `--endpoint URL` | Specific remote managed, staging, private, localhost, or self-hosted API endpoint. |
 | `--bootstrap-token-file PATH` | Use a one-time self-hosted first-operator bootstrap file outside saved account storage. Login refuses a saved account file before reading it. Login stops at a redirect and reports its status and, when available, the target scheme and host. Check that address independently before retrying with `--endpoint`. |
+| `--out FILE` | Write the operator token to this file instead of stdout. An existing file is written in place and keeps its mode and owner; a new one gets mode `0600` or, on Windows, its access rights from its folder. A path that is inside saved accounts or is found not to be writable is refused before the request. Some problems show only when the token is written, for example a link to a missing file that cannot be created or, on Windows, a folder that does not allow new files. If the write fails after the request, login prints the token once on stdout and exits 1. If the file holds the token but the disk has not confirmed it, login says so, does not print the token, and exits 1. |
 
 Target flags (not implemented):
 
@@ -1256,7 +1262,7 @@ Flags:
 | `--display-name TEXT` | Customer account display name. |
 | `--email EMAIL` | Primary account/operator email. |
 | `--invite CODE` | Optional invite code; the server decides whether one is required. |
-| `--out FILE` | Also write the operator token to this file. |
+| `--out FILE` | Also write the operator token to this file. An existing file is written in place and keeps its mode and owner; a new one gets mode `0600` or, on Windows, its access rights from its folder. A path that is inside saved accounts or is found not to be writable is refused before anything is saved or sent. Some problems show only when the file is written, as with [`witself auth login`](#witself-auth-login); the account exists by then. |
 | `--challenge TOKEN` | Turnstile token copied from the signup challenge page after a challenge-required response. |
 | `--accept-terms` | Record acceptance of the current Terms of Service and Privacy Policy versions with the signup. Required without `--invite`. |
 
@@ -1329,6 +1335,11 @@ If another command removes the sign-up record just after the local save,
 create still writes the requested `--out` file. If the new binding has also
 disappeared, create prints the account ID, reports that the account was
 created and forgotten meanwhile, and exits 1.
+
+If writing the `--out` file fails after the signup, create exits 1. When the
+account and this token are still saved, the message names the saved token file
+and the token is not printed. Otherwise create prints the token once on stdout,
+unless the file holds it and only the disk has not confirmed it.
 
 When `--checkout` is used with `--json`, output should use the hosted provider
 session result from [json-contracts.md](json-contracts.md) for the payment setup
@@ -3303,9 +3314,16 @@ rank.
 
 The key lifecycle remains a local-client ceremony. It is intentionally CLI-only
 and is not exposed over MCP. Pairing secrets and recovery passphrases use the
-controlling terminal (`/dev/tty`) with hidden input where applicable. They have
-no argv flag, environment variable, stdin/pipe, JSON, or MCP representation.
-An unattended or model-only process without a controlling TTY fails closed.
+controlling terminal (`/dev/tty`, on Windows the console of the process) with
+hidden input where applicable. They have no argv flag, environment variable,
+stdin/pipe, JSON, or MCP representation.
+An unattended or model-only process without a controlling TTY fails closed. On
+Windows that includes a process whose console nobody can see, such as one that a
+tool started without a window or with a hidden one. In Git Bash that can be a
+command under `winpty`, or any command when its pseudo console support is off;
+use Windows Terminal, PowerShell or the Command Prompt there. On
+Windows a recovery file is exported only to a folder on a local NTFS drive, and
+one from a USB stick is first copied into the user's own profile to be read.
 
 The exact command surface is:
 
@@ -5920,7 +5938,7 @@ Flags:
 | `--agent NAME_OR_ID` | Create an agent token. |
 | `--operator` | Create an operator token. Operator/admin only. |
 | `--name TEXT` | Token display name. |
-| `--out PATH` | Write the new token to a file. A relative path can name a new file in an existing folder. For an independent connection, choose a location outside saved-account storage. |
+| `--out PATH` | Write the new token to a file. An existing file is written in place and keeps its mode and owner; a new one gets mode `0600` or, on Windows, its access rights from its folder. A path that is found not to be writable is refused before the request. Missing parent folders are made only after the server has created the token. If a folder cannot be made or the write fails then, the token is printed once on stdout, as described below. `-` means stdout. A relative path can name a new file in an existing folder. For an independent connection, choose a location outside saved-account storage. |
 | `--ttl DURATION` | Token lifetime. Optional for durable agent tokens. |
 
 Target flags (not implemented):
@@ -5950,6 +5968,15 @@ the token must match its local route or hosted directory address. The CLI
 checks where links point even when the target file does not yet exist.
 It refuses any other account's path or a mismatched server before requesting
 a token.
+
+Some problems with an `--out` path show only after the server has created the
+token, for example a missing parent folder that cannot be made, a link to a
+missing file that cannot be created or, on Windows, a folder that does not allow
+new files. The CLI then prints the token once on stdout and exits 1, so the token
+of an automated job can end up in its log. If the folder exists before you run
+the command, the path is checked before the request. If the file holds the token
+but the disk has not confirmed it, the CLI says so, does not print the token, and
+exits 1.
 
 For a hosted account, the CLI checks an explicit `--endpoint` against the
 directory before automatically saving a new agent or named operator token.
@@ -6924,9 +6951,9 @@ tree; the witness's access list is not re-checked at removal.
 Prepare a stopped cell on Linux amd64 and save its sign-in under a new local
 account name. The program accepts only a component set whose signatures lead to
 the production trust root compiled into it, and refuses any other set with
-`set_refused`. Release `v0.0.349` is the first one that has such a set. A build
-without a root refuses with `set_reason` of `no_trust_root`. There is no flag to
-supply a trust root.
+`set_refused`. Release `v0.0.349` is the first one with a set that has such
+signatures. A build without a root refuses with `set_reason` of `no_trust_root`.
+There is no flag to supply a trust root.
 
 The program also accepts only the set of its own release. `witself version`
 names that release, without the `v` of its tag. A set that passes the earlier
@@ -7044,10 +7071,10 @@ running. The first matching state wins.
 
 - `busy` means the cell is locked.
 - `unfinished` means a missing or incomplete manifest, retained removal,
-  interrupted install or update, or a stopped cell whose database directory or
-  whose file `pg/PG_VERSION` is gone. A removal deletes that file right after the
-  service record and before any other data. A removal that was cut off before
-  that can still show `stopped`.
+  interrupted install or update, or a stopped or interrupted cell whose database
+  directory or whose file `pg/PG_VERSION` is gone. A removal deletes that file
+  right after the service record and before any other data. A removal that was cut
+  off before that can still show `stopped`.
 - `faulted` means that the service recorded a fault: it stopped the cell for good
   and does not start it again by itself. The service record has the mark, or the
   service host recorded five failures that no repair has cleared. The receipt then has a
@@ -7146,9 +7173,9 @@ the directory above it.
 
 Only one removal can change an installation at a time. While a removal holds
 the installation's record, another `witself local remove` that reaches that
-record answers `busy` before checking the binding. An earlier check can give
-another of the reasons above. Let the first removal end, then run the command
-again if the installation is still there.
+record answers `busy` before it checks the binding, and changes nothing. An
+earlier check can give another of the reasons above. Let the first removal end,
+then run the command again if the installation is still there.
 
 `service_binding_unreadable` means that the removal had to settle this cell
 first, because a process with a number that this installation recorded still ran
@@ -7246,8 +7273,13 @@ user manager is restarting, retry `register` when it finishes.
   the checkpoints. No repair ends maintenance. Removing the installation deletes the database and the checkpoints.
 - `service_conflict` can mean that the program or unit changed, the unit
   belongs to a different installation, or a systemd directory is unsafe. It
-  also covers an entry or `service/binding.json` that cannot be read, is
-  missing, or names neither accepted activation when the command checks it.
+  also covers a `service/binding.json` that, when the command checks it, cannot
+  be read, is missing, or names neither the exact activation of the activated
+  generation nor the one it directly replaced. Without a service record a
+  missing entry gives this reason too. With one, `start` answers `exec_failed`
+  for a missing entry. When `register` confirms the running host of a unit that
+  was already registered, it also gives `service_conflict` if the entry cannot
+  be read, is missing, or names the host of neither generation.
   For a refusal about the entry or binding, stop the cell and run
   `witself local repair`, then try again. If a removal was cut off, finish it
   with `witself local remove`.
@@ -7275,7 +7307,9 @@ The entry and binding can each still name the generation that was directly
 replaced. Later starts leave both as they were.
 An invalid handover target or failed replacement gives `handover_failed` and
 exit code 6. If the journal cannot be read or has no settled activation, the
-host gives the journal's refusal. Check the disk before trying again.
+host gives the journal's refusal, also with exit code 6. Check
+`witself local status` before trying again. If a file is damaged or cannot be
+read, check the disk too.
 
 Running the activated host by its own path also requires an entry that names
 one of those two hosts. If the other checks pass and the entry is missing, is
@@ -7285,7 +7319,9 @@ its target is gone. Starting through a broken link fails before that host runs.
 With a settled journal, a host older than the directly replaced generation
 reports `payload_identity_changed` and exits with code 6. To restore the entry
 and binding to the activated generation, stop the host and run
-`witself local repair`.
+`witself local repair`. Repair does not replace an entry that is the wrong kind
+of file. Its message then gives the name to remove by hand before you run it
+again.
 
 The activated generation's own program can also say `payload_identity_changed`
 if its file has changed or it cannot read it. Repair leaves damaged or missing
@@ -7458,6 +7494,10 @@ Without it the cell also ends with the last session. To see whether a cell comes
 back after a restart, log in and wait for `witself local status` to report
 `running` and `ready` before you run `start`, `register` or `repair`.
 
+systemd does not restart a service host that was killed or that ended by itself.
+The cell then stays down until you start it again, for example with `register`,
+or until the login's user manager starts the next time.
+
 | Flag | Description |
 |---|---|
 | `--root` | Supply the absolute installation path exactly once. |
@@ -7523,14 +7563,19 @@ Run `witself local repair --root PATH` on Linux amd64 to clear the fault of an
 installed cell while no service host is running. The command first restores the
 installation's entry if it is missing or out of date, also when the cell has no
 fault. The entry is the link `witself-service-host` directly in the installation
-folder; it names the service host of the activated generation. It then looks
-after the record `binding.json` in the folder `service`, which names the
-activated generation. The first preparation by `start` or `register` writes
-`binding.json` or finds it already written, then writes a service record naming
-the entry. Later starts leave the binding as it is. After checking the entry
-and binding, the command
-settles an interrupted start or stop, stops the programs of this cell that still
-run, and clears the fault. It starts nothing, deletes no user data, does not
+folder; it is up to date when it names the service host of the activated
+generation. The command then checks the record `binding.json` in the folder
+`service` and restores it within the limits described below. That record is up to
+date when it names the exact activation of the same generation. The first
+preparation by `start` or `register` writes `binding.json` or finds it already
+written, then writes a service record naming the entry. Later starts leave the
+binding as it is.
+
+If the service records hold a fault, the command then settles an interrupted
+start or stop, stops the programs of this cell that still run, and clears the
+fault. Without a recorded fault it leaves such programs alone. The next host that
+`start` or `register` launches stops them before it starts the cell, and `remove`
+can stop them too. The command starts nothing, deletes no user data, does not
 contact systemd and never changes the requested state. It does not remove the
 cause of the fault: find that first, or the cell can fault again.
 
@@ -7560,7 +7605,7 @@ they are empty or false.
 |---|---|
 | `repaired` | The fault is cleared. |
 | `none` | The service records had no fault when the command read them last, and the command did not clear one. The message reports any observed or possible effects. |
-| `host_running` | The service records hold a fault, and an authenticated service host answers the observation or defers it. A live host is never repaired. Beside a running host without a recorded fault the answer is `none`. |
+| `host_running` | The service records hold a fault or an interrupted write, or cannot be read, and an authenticated service host answers the observation or defers it. A live host is never repaired. Beside a running host whose service records can be read and hold neither, the answer is `none`. |
 | `busy` | A lock is held by another command or by a service host whose observation is silent or refused. |
 | `maintenance` | The cell is under maintenance. |
 | `operation_open` | The installation is incomplete, an operation did not finish, or ownership or the records changed. The message states the evidence for the refusal and whether earlier steps could have changed the cell. |

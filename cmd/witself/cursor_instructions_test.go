@@ -178,7 +178,7 @@ func TestCursorMemoryRoutingPath(t *testing.T) {
 
 	t.Run("default", func(t *testing.T) {
 		home := t.TempDir()
-		t.Setenv("HOME", home)
+		setTestHome(t, home)
 		t.Setenv("CURSOR_CONFIG_DIR", " \t\n")
 		got, err := cursorMemoryRoutingPath()
 		if err != nil {
@@ -287,7 +287,7 @@ func TestCursorManagedRuleRefusesUnownedOrMixedContentWithoutMutation(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
-			if info.Mode().Perm() != 0o640 {
+			if !integrationFileModeMatches(info.Mode(), 0o640) {
 				t.Fatalf("rejected install changed mode to %04o", info.Mode().Perm())
 			}
 		})
@@ -319,7 +319,7 @@ func TestCursorManagedRuleInstallUninstallIsIdempotentAndPrivate(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Mode().Perm() != 0o600 {
+		if !integrationFileModeMatches(info.Mode(), 0o600) {
 			t.Fatalf("installed rule mode = %04o, want 0600", info.Mode().Perm())
 		}
 	}

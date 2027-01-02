@@ -232,7 +232,7 @@ func assertManagedRunner(t *testing.T, path, executable string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o755 {
+	if !fileModeIs(info, 0o755) {
 		t.Fatalf("runner mode = %o", info.Mode().Perm())
 	}
 }
@@ -259,5 +259,5 @@ func assertPinnedManagedLocation(t *testing.T, policy, location string) {
 }
 
 func tomlTestQuote(value string) string {
-	return `"` + strings.ReplaceAll(value, `"`, `\"`) + `"`
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(value) + `"`
 }

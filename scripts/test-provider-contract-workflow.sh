@@ -242,7 +242,7 @@ def check(text, workflow):
     if workflow == "ci":
         gate = job(text, "go")
         require(re.findall(r"^    needs: (.+)$", gate, re.M) == [
-                    "[changes, website, docs, apple, go-rest, go-rest-localcell, go-store, go-capture-principals, go-standalone-restart, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, macos-arm64-native, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]"] and
+                    "[changes, website, docs, apple, go-rest, go-rest-localcell, go-store, go-capture-principals, go-standalone-restart, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, client-windows, localcell-unix, macos-arm64-native, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]"] and
                 re.findall(r"^    if: (.+)$", gate, re.M) == ["${{ always() }}"] and
                 "NEEDS_JSON: ${{ toJSON(needs) }}" in gate and
                 "run: node scripts/ci-product-gate.mjs" in gate,

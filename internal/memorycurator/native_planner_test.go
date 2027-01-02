@@ -41,12 +41,30 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func TestNativePlannerProviderContracts(t *testing.T) {
-	t.Parallel()
+// installedClient returns this test binary as npm installs a client: on Windows
+// behind a .cmd file, here in a folder whose name cmd.exe has to see in quotes.
+func installedClient(t *testing.T) string {
+	t.Helper()
 	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS != "windows" {
+		return executable
+	}
+	client := filepath.Join(t.TempDir(), "John & Jane", "client.cmd")
+	if err := os.Mkdir(filepath.Dir(client), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(client, []byte("@\""+executable+"\" %*\r\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func TestNativePlannerProviderContracts(t *testing.T) {
+	t.Parallel()
+	client := installedClient(t)
 	tests := []struct {
 		provider NativeProvider
 		authEnv  string
@@ -88,7 +106,7 @@ func TestNativePlannerProviderContracts(t *testing.T) {
 				environment = append(environment, "GROK_HOME="+providerSourceHome)
 			}
 			planner := NativePlanner{
-				Provider: test.provider, Path: executable, Model: "native-model_1",
+				Provider: test.provider, Path: client, Model: "native-model_1",
 				Env: environment, TempDir: temp,
 			}
 			plan, err := planner.Plan(context.Background(), nativeTestEnvelope())

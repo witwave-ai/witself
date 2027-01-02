@@ -25,7 +25,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if brew tap | grep -Fqx "$tap_name"; then
+if grep -Fqx "$tap_name" <<<"$(brew tap)"; then
   echo "error: temporary test tap already exists: $tap_name" >&2
   exit 1
 fi

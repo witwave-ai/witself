@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -159,18 +158,13 @@ func TestCopilotAcceptsOnlyTheRealListForm(t *testing.T) {
 
 // A list that Copilot printed before it failed can hold values of the user.
 func TestCopilotFailureDoesNotShowTheList(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the fake Copilot is a shell script")
-	}
-	cli := filepath.Join(t.TempDir(), "copilot")
+	path := filepath.Join(t.TempDir(), "copilot")
 	for _, test := range []struct{ script, want string }{
 		{"echo '{\"TOKEN\":\"value of the user\"}'; echo 'Error: no answer' >&2; exit 1", "Error: no answer"},
 		{"echo '{\"TOKEN\":\"value of the user\"}'; exit 1", "GitHub Copilot gave no reason: exit status 1"},
 		{"echo '{\"TOKEN\":\"value of the user\"}'; /bin/sleep 5 &\nexit 0", "GitHub Copilot gave no reason: " + exec.ErrWaitDelay.Error()},
 	} {
-		if err := os.WriteFile(cli, []byte("#!/bin/sh\n"+test.script+"\n"), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		cli := writeTestProgram(t, path, "#!/bin/sh\n"+test.script+"\n")
 		if _, err := runCopilotCLICommand(cli, t.TempDir(), copilotCLITestTimeout, "mcp", "list", "--json"); err == nil || err.Error() != test.want {
 			t.Fatalf("error = %v, want %q", err, test.want)
 		}

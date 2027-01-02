@@ -101,8 +101,8 @@ func TestInstallCodexMemoryRoutingInstructionsIsIdempotentAndPreservesContent(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := info.Mode().Perm(); got != 0o640 {
-		t.Fatalf("mode = %o, want 640", got)
+	if !integrationFileModeMatches(info.Mode(), 0o640) {
+		t.Fatalf("mode = %o, want 640", info.Mode().Perm())
 	}
 
 	if _, err := installCodexMemoryRoutingInstructions(); err != nil {
@@ -144,8 +144,8 @@ func TestCodexMemoryRoutingInstructionsCreateUpdateRemoveAndRestore(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("created mode = %o, want 600", got)
+	if !integrationFileModeMatches(info.Mode(), 0o600) {
+		t.Fatalf("created mode = %o, want 600", info.Mode().Perm())
 	}
 	if _, err := removeCodexMemoryRoutingInstructions(); err != nil {
 		t.Fatal(err)
@@ -239,7 +239,7 @@ func TestCodexMemoryRoutingInstructionsPreserveEmptyFileAndSymlink(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if info.Size() != 0 || info.Mode().Perm() != 0o640 {
+		if info.Size() != 0 || !integrationFileModeMatches(info.Mode(), 0o640) {
 			t.Fatalf("empty file after uninstall: size=%d mode=%o", info.Size(), info.Mode().Perm())
 		}
 	})
@@ -425,8 +425,8 @@ func TestCodexInstallRestoresRoutingInstructionsWhenMCPRegistrationFails(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotMode := info.Mode().Perm(); gotMode != 0o640 {
-		t.Fatalf("restored mode = %o, want 640", gotMode)
+	if !integrationFileModeMatches(info.Mode(), 0o640) {
+		t.Fatalf("restored mode = %o, want 640", info.Mode().Perm())
 	}
 }
 
@@ -482,7 +482,7 @@ func setupCodexInstructionIntegrationTest(t *testing.T, failRegistration bool) (
 	t.Helper()
 	home = t.TempDir()
 	codexHome = filepath.Join(home, ".codex")
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
 	t.Setenv("CODEX_HOME", codexHome)
 	setInstallExecutableForTest(t)

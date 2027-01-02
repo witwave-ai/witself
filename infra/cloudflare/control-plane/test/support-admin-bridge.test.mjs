@@ -174,3 +174,58 @@ test("ticket reply and retriage routes preserve the strict cell bridge contract"
 
   await Promise.all(waitUntil);
 });
+
+test("a support_ai credential reaches the ticket surface and no other admin route", async (t) => {
+  const env = await testEnv();
+  await env.DIRECTORY.put(`admin:${ADMIN_ID}`, JSON.stringify({
+    admin_id: ADMIN_ID, handle: ADMIN_HANDLE, scope: "support_ai",
+  }));
+  env.DIRECTORY.list = async ({ prefix }) => ({
+    keys: [...env.DIRECTORY.values.keys()]
+      .filter((name) => name.startsWith(prefix))
+      .map((name) => ({ name })),
+    list_complete: true,
+  });
+  const upstream = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    upstream.push(String(input));
+    return Response.json({ events: [], tickets: [] });
+  };
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+  const call = (method, path) =>
+    worker.fetch(
+      new Request(`${ORIGIN}${path}`, {
+        method,
+        headers: { Authorization: `Bearer ${ADMIN_TOKEN}` },
+      }),
+      env,
+      { waitUntil() {} },
+    );
+
+  const ticket = `/v1/admin/accounts/${ACCOUNT}/tickets/${TICKET}`;
+  for (const [method, path] of [
+    ["GET", "/v1/admin/events"],
+    ["GET", "/v1/admin/cells"],
+    ["PATCH", `${ticket}/state`],
+    ["GET", `/v1/admin/accounts/${ACCOUNT}/support-policy`],
+    ["PATCH", `/v1/admin/accounts/${ACCOUNT}/support-policy`],
+  ]) {
+    const response = await call(method, path);
+    assert.equal(response.status, 403, `${method} ${path}`);
+  }
+  assert.deepEqual(upstream, [], "a refused request reached a cell");
+
+  for (const path of ["/v1/admin/whoami", "/v1/admin/tickets", ticket]) {
+    assert.equal((await call("GET", path)).status, 200, path);
+  }
+  assert.equal(upstream.length, 2);
+
+  // The same request from a full credential still answers.
+  await env.DIRECTORY.put(`admin:${ADMIN_ID}`, JSON.stringify({
+    admin_id: ADMIN_ID, handle: ADMIN_HANDLE,
+  }));
+  assert.equal((await call("GET", "/v1/admin/events")).status, 200);
+});

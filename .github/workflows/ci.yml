@@ -106,7 +106,7 @@ jobs:
   go:
     name: go
     if: ${{ always() }}
-    needs: [changes, website, docs, apple, go-rest, go-rest-localcell, go-store, go-capture-principals, go-standalone-restart, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, localcell-unix, macos-arm64-native, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
+    needs: [changes, website, docs, apple, go-rest, go-rest-localcell, go-store, go-capture-principals, go-standalone-restart, go-capture-mixed, go-infra, localcell-windows, localcell-windows-native, client-windows, localcell-unix, macos-arm64-native, postgres-backup-image, postgres-image-mirror, provider-contract-evidence, static-analysis]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -317,6 +317,52 @@ jobs:
         if: always()
         shell: pwsh
         run: ./scripts/ci-postgres16-windows.ps1 -Cleanup
+
+  # The client packages, whole. On our own Windows machine ./cmd/witself needs 20
+  # to 26 minutes and the twelve others together 5. Go's limits end a hanging test
+  # before the job's limit does, so the log names it.
+  client-windows:
+    needs: changes
+    if: needs.changes.outputs.application == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: go.sum
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - name: Vet client packages
+        shell: pwsh
+        run: go vet ./cmd/witself ./internal/agenttui ./internal/client ./internal/dashboard ./internal/legacyrunnercleanup ./internal/listenerdiagnostic ./internal/local ./internal/memorycurator ./internal/memoryhydration ./internal/processtree ./internal/sealed ./internal/secretclient ./internal/transcriptcapture
+      - name: Test client packages except the command
+        shell: pwsh
+        run: |
+          $goExit = 1
+          & {
+            go test -json ./internal/agenttui ./internal/client ./internal/dashboard ./internal/legacyrunnercleanup ./internal/listenerdiagnostic ./internal/local ./internal/memorycurator ./internal/memoryhydration ./internal/processtree ./internal/sealed ./internal/secretclient ./internal/transcriptcapture -count=1 -timeout=20m
+            $script:goExit = $LASTEXITCODE
+          } | node scripts/ci-go-test-json-check.mjs --whole './internal/agenttui,./internal/client,./internal/dashboard,./internal/legacyrunnercleanup,./internal/listenerdiagnostic,./internal/local,./internal/memorycurator,./internal/memoryhydration,./internal/processtree,./internal/sealed,./internal/secretclient,./internal/transcriptcapture' --require TestPrivateStoreLeftoverFolders,TestPrivateStoreForeignCopy
+          $parserExit = $LASTEXITCODE
+          if ($goExit -ne 0 -or $parserExit -ne 0) { exit 1 }
+      - name: Test the witself command
+        shell: pwsh
+        run: |
+          $goExit = 1
+          & {
+            go test -json ./cmd/witself -count=1 -timeout=60m
+            $script:goExit = $LASTEXITCODE
+          } | node scripts/ci-go-test-json-check.mjs --whole ./cmd/witself --require TestVaultTerminalWindows
+          $parserExit = $LASTEXITCODE
+          if ($goExit -ne 0 -or $parserExit -ne 0) { exit 1 }
 
   # The same required lifecycle protocol runs natively on each supported Unix
   # row. The macos-arm64 platform runs in macos-arm64-native.
@@ -806,7 +852,7 @@ jobs:
           go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.14.0
           golangci-lint run ./...
           # Keep Windows scope aligned with the check recipe in Makefile.
-          GOOS=windows GOARCH=amd64 golangci-lint run ./cmd/... ./internal/localcell/... ./internal/dashboard/... ./internal/listenerdiagnostic/... ./internal/memorycurator/... ./internal/memoryhydration/... ./internal/runtimeconfig/... ./internal/tools/capturemix/... ./internal/tools/localcellharness/...
+          GOOS=windows GOARCH=amd64 golangci-lint run ./cmd/... ./internal/localcell/... ./internal/dashboard/... ./internal/listenerdiagnostic/... ./internal/local/... ./internal/memorycurator/... ./internal/memoryhydration/... ./internal/processtree/... ./internal/runtimeconfig/... ./internal/secretclient/... ./internal/tools/capturemix/... ./internal/tools/localcellharness/... ./internal/transcriptcapture/...
 
       - name: Cloudflare agent-email Worker gates
         run: |

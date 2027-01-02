@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -23,6 +24,8 @@ type openClawIntegrationFixture struct {
 	workspace  string
 	witself    string
 	cli        string
+	script     string
+	foreign    []byte
 	state      string
 	log        string
 	token      string
@@ -53,7 +56,13 @@ func setupOpenClawIntegrationFixture(t *testing.T) openClawIntegrationFixture {
 		t.Fatal(err)
 	}
 	fixture.agentsJSON = string(agents)
-	t.Setenv("HOME", home)
+	fixture.foreign, err = json.Marshal(map[string]openClawMCPBinding{"witself": {
+		Command: filepath.Join(home, "foreign", "witself"), Args: []string{"serve"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
 	t.Setenv("OPENCLAW_STATE_DIR", fixture.stateDir)
 	t.Setenv("OPENCLAW_CONFIG_PATH", fixture.configPath)
@@ -61,9 +70,9 @@ func setupOpenClawIntegrationFixture(t *testing.T) openClawIntegrationFixture {
 	for _, key := range openClawUnsupportedSelectorEnvironment {
 		t.Setenv(key, "")
 	}
-	t.Setenv("OPENCLAW_CLI_PATH", fixture.cli)
 	t.Setenv(witselfExecutableTestEnv, executable)
 	t.Setenv("FAKE_OPENCLAW_AGENTS", fixture.agentsJSON)
+	t.Setenv("FAKE_OPENCLAW_FOREIGN", string(fixture.foreign))
 	t.Setenv("FAKE_OPENCLAW_STATE", fixture.state)
 	t.Setenv("FAKE_OPENCLAW_LOG", fixture.log)
 	t.Setenv("FAKE_OPENCLAW_EXPECT_WITSELF_HOME", filepath.Join(home, ".witself"))
@@ -71,7 +80,7 @@ func setupOpenClawIntegrationFixture(t *testing.T) openClawIntegrationFixture {
 	t.Setenv("FAKE_OPENCLAW_EXPECT_CONFIG_PATH", fixture.configPath)
 	t.Setenv("FAKE_OPENCLAW_EXPECT_PROFILE", fixture.profile)
 
-	script := `#!/bin/sh
+	fixture.script = `#!/bin/sh
 if [ "$WITSELF_HOME" != "$FAKE_OPENCLAW_EXPECT_WITSELF_HOME" ] || [ "$OPENCLAW_STATE_DIR" != "$FAKE_OPENCLAW_EXPECT_STATE_DIR" ] || [ "$OPENCLAW_CONFIG_PATH" != "$FAKE_OPENCLAW_EXPECT_CONFIG_PATH" ] || [ "$OPENCLAW_PROFILE" != "$FAKE_OPENCLAW_EXPECT_PROFILE" ]; then
   printf '%s\n' 'unexpected OpenClaw selector environment' >&2
   exit 11
@@ -96,7 +105,7 @@ if [ "$1 $2 $3" = "mcp list --json" ]; then
   if [ -f "$FAKE_OPENCLAW_STATE" ]; then
     if [ -n "$FAKE_OPENCLAW_VERIFY_MISMATCH_ONCE" ] && [ ! -f "$FAKE_OPENCLAW_VERIFY_MISMATCH_ONCE" ]; then
       printf '%s\n' 'used' > "$FAKE_OPENCLAW_VERIFY_MISMATCH_ONCE"
-      printf '%s\n' '{"witself":{"command":"/foreign/witself","args":[]}}'
+      printf '%s\n' "$FAKE_OPENCLAW_FOREIGN"
       exit 0
     fi
     /bin/cat "$FAKE_OPENCLAW_STATE"
@@ -142,9 +151,8 @@ if [ "$1 $2 $3" = "mcp unset witself" ]; then
 fi
 exit 2
 `
-	if err := os.WriteFile(fixture.cli, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	fixture.cli = writeTestProgram(t, fixture.cli, fixture.script)
+	t.Setenv("OPENCLAW_CLI_PATH", fixture.cli)
 	if err := os.WriteFile(fixture.token, []byte("agent-token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -263,14 +271,7 @@ func TestOpenClawInstallReinstallAndUninstallLifecycle(t *testing.T) {
 		}
 		t.Setenv(drift.key, drift.restored)
 	}
-	otherCLI := filepath.Join(fixture.home, "other-openclaw")
-	cliScript, err := os.ReadFile(fixture.cli)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(otherCLI, cliScript, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	otherCLI := writeTestProgram(t, filepath.Join(fixture.home, "other-openclaw"), fixture.script)
 	t.Setenv("OPENCLAW_CLI_PATH", otherCLI)
 	if code := installCmd(fixture.installArgs()); code != 1 {
 		t.Fatalf("changed-CLI reinstall code = %d", code)
@@ -314,8 +315,7 @@ func TestOpenClawInstallReinstallAndUninstallLifecycle(t *testing.T) {
 	if _, err := os.Stat(fixture.state); !os.IsNotExist(err) {
 		t.Fatalf("MCP state remains: %v", err)
 	}
-	if _, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeOpenClaw); !os.IsNotExist(err) &&
-		(err == nil || !strings.Contains(err.Error(), "no such file")) {
+	if _, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeOpenClaw); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("integration config remains: %v", err)
 	}
 	removedInstructions, err := os.ReadFile(agentsPath)
@@ -364,8 +364,7 @@ func TestOpenClawInstallRejectsHookFlagsMultipleAgentsAndForeignMCP(t *testing.T
 		if err := os.Chtimes(routingPath, oldTime, oldTime); err != nil {
 			t.Fatal(err)
 		}
-		foreign := []byte(`{"witself":{"command":"/usr/local/bin/foreign","args":["serve"]}}`)
-		if err := os.WriteFile(fixture.state, foreign, 0o600); err != nil {
+		if err := os.WriteFile(fixture.state, fixture.foreign, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if code := installCmd(fixture.installArgs()); code != 1 {
@@ -375,7 +374,7 @@ func TestOpenClawInstallRejectsHookFlagsMultipleAgentsAndForeignMCP(t *testing.T
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !bytes.Equal(got, foreign) {
+		if !bytes.Equal(got, fixture.foreign) {
 			t.Fatalf("foreign MCP registration changed: %s", got)
 		}
 		if _, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeOpenClaw); err == nil {
@@ -562,8 +561,7 @@ func TestOpenClawInterruptedStageNeverClaimsChangedForeignMCP(t *testing.T) {
 	if err := transcriptcapture.SaveConfig(staged); err != nil {
 		t.Fatal(err)
 	}
-	foreign := []byte(`{"witself":{"command":"/usr/local/bin/foreign","args":["serve"]}}`)
-	if err := os.WriteFile(fixture.state, foreign, 0o600); err != nil {
+	if err := os.WriteFile(fixture.state, fixture.foreign, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if code := installCmd(fixture.installArgs()); code != 1 {
@@ -573,7 +571,7 @@ func TestOpenClawInterruptedStageNeverClaimsChangedForeignMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(got, foreign) {
+	if !bytes.Equal(got, fixture.foreign) {
 		t.Fatalf("interrupted stage changed foreign registration: %s", got)
 	}
 	loaded, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeOpenClaw)
@@ -643,8 +641,7 @@ func TestOpenClawUninstallRejectsChangedMCPAndRestoresRouting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreign := []byte(`{"witself":{"command":"/usr/local/bin/foreign","args":["serve"]}}`)
-	if err := os.WriteFile(fixture.state, foreign, 0o600); err != nil {
+	if err := os.WriteFile(fixture.state, fixture.foreign, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if code := uninstallCmd([]string{"openclaw"}); code != 1 {
@@ -654,7 +651,7 @@ func TestOpenClawUninstallRejectsChangedMCPAndRestoresRouting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(got, foreign) {
+	if !bytes.Equal(got, fixture.foreign) {
 		t.Fatalf("foreign MCP registration changed: %s", got)
 	}
 	if _, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeOpenClaw); err != nil {
@@ -801,13 +798,13 @@ func TestOpenClawInstalledTopologyFailsClosedOnAgentDrift(t *testing.T) {
 func TestRestoreOpenClawMCPBindingUsesPersistedPreviousCommand(t *testing.T) {
 	fixture := setupOpenClawIntegrationFixture(t)
 	previous := transcriptcapture.Config{
-		Runtime: transcriptcapture.RuntimeOpenClaw, MCPCommand: "/opt/previous/witself",
+		Runtime: transcriptcapture.RuntimeOpenClaw, MCPCommand: filepath.Join(fixture.home, "previous", "witself"),
 		MCPEnvironment: fixture.mcpEnvironment(t), MCPConnectTimeoutSeconds: 45,
 		Account: "default", Realm: "default", Agent: "scott", AgentName: "scott",
 		Location: transcriptcapture.Location{Name: "home"},
 	}
 	attempted := previous
-	attempted.MCPCommand = "/opt/attempted/witself"
+	attempted.MCPCommand = filepath.Join(fixture.home, "attempted", "witself")
 	attempted.MCPConnectTimeoutSeconds = 60
 	attemptedBinding, err := openClawMCPBindingFromConfig(fixture.witself, attempted)
 	if err != nil {
@@ -855,15 +852,16 @@ func TestRestoreOpenClawMCPBindingUsesPersistedPreviousCommand(t *testing.T) {
 }
 
 func TestTranscriptHookSupportIsExplicitlyAllowlisted(t *testing.T) {
-	for _, runtimeName := range []string{
-		transcriptcapture.RuntimeCodex,
-		transcriptcapture.RuntimeClaudeCode,
-		transcriptcapture.RuntimeGrokBuild,
-		transcriptcapture.RuntimeCursor,
-		transcriptcapture.RuntimeDSH,
+	for runtimeName, onWindows := range map[string]bool{
+		transcriptcapture.RuntimeCodex:      true,
+		transcriptcapture.RuntimeClaudeCode: false,
+		transcriptcapture.RuntimeGrokBuild:  false,
+		transcriptcapture.RuntimeCursor:     false,
+		transcriptcapture.RuntimeDSH:        false,
 	} {
-		if !supportsTranscriptHooks(runtimeName) {
-			t.Errorf("%s should support transcript hooks", runtimeName)
+		want := runtime.GOOS != "windows" || onWindows
+		if got := supportsTranscriptHooks(runtimeName); got != want {
+			t.Errorf("%s transcript hooks = %t, want %t", runtimeName, got, want)
 		}
 	}
 	for _, runtimeName := range []string{
@@ -889,7 +887,7 @@ func TestOpenClawIsExcludedFromTranscriptDependentWorkflows(t *testing.T) {
 
 func TestOpenClawMCPEnvironmentCaptureAndExactOwnership(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", filepath.Join(home, "state", "..", ".witself"))
 	t.Setenv("OPENCLAW_CONFIG_PATH", "~/profiles/work.json")
 	t.Setenv("OPENCLAW_STATE_DIR", "~/profiles/state")
@@ -910,7 +908,7 @@ func TestOpenClawMCPEnvironmentCaptureAndExactOwnership(t *testing.T) {
 	if !equalOpenClawMCPEnvironment(environment, want) {
 		t.Fatalf("captured environment = %#v, want %#v", environment, want)
 	}
-	serveArgs := []string{"/usr/local/bin/witself", "mcp", "serve"}
+	serveArgs := []string{filepath.Join(home, "witself"), "mcp", "serve"}
 	binding, err := openClawMCPBindingFromServeArgsAndEnvironment(serveArgs, environment)
 	if err != nil {
 		t.Fatal(err)
@@ -1054,17 +1052,81 @@ func TestOpenClawCommandEnvironmentScrubsCaseInsensitiveSelectorDrift(t *testing
 }
 
 func TestOpenClawCLIJSONTimeoutIsBoundedAndDetectable(t *testing.T) {
-	home := t.TempDir()
-	cli := filepath.Join(home, "slow-openclaw")
-	if err := os.WriteFile(cli, []byte("#!/bin/sh\n/bin/sleep 1\nprintf '%s\\n' '{}'\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	const clientSleep = 10 * time.Second
+	cli := writeTestProgram(t, filepath.Join(t.TempDir(), "slow-openclaw"), fmt.Sprintf("#!/bin/sh\n/bin/sleep %d\nprintf '%%s\\n' '{}'\n", clientSleep/time.Second))
 	started := time.Now()
 	_, err := openClawCLIJSONWithTimeout(cli, nil, 25*time.Millisecond, "mcp", "list", "--json")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("timeout error = %v", err)
 	}
-	if elapsed := time.Since(started); elapsed > 750*time.Millisecond {
-		t.Fatalf("bounded timeout took %s", elapsed)
+	// Half the sleep leaves a slow machine time for the start and the stop.
+	if elapsed := time.Since(started); elapsed >= clientSleep/2 {
+		t.Fatalf("bounded timeout took %s, want well under the client's sleep of %s", elapsed, clientSleep)
+	}
+}
+
+// npm installs openclaw.cmd on Windows, which starts OpenClaw as a child, and
+// the program of this test has its script as a child there too.
+func TestOpenClawStoppedCommandChangesNothingLater(t *testing.T) {
+	starts := []string{"program"}
+	if runtime.GOOS == "windows" {
+		starts = append(starts, "cmd file") // npm installs it this way
+	}
+	for _, start := range starts {
+		t.Run(start, func(t *testing.T) {
+			folder := filepath.Join(t.TempDir(), "John Smith")
+			if err := os.Mkdir(folder, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			started, release, changed := filepath.Join(folder, "started"), filepath.Join(folder, "release"), filepath.Join(folder, "changed")
+			cli := writeTestProgram(t, filepath.Join(folder, "openclaw"), `#!/bin/sh
+: > "$1"
+while [ ! -f "$2" ]; do /bin/sleep 0.05; done
+: > "$3"
+`)
+			if start == "cmd file" {
+				cli = filepath.Join(folder, "openclaw.cmd")
+				if err := os.WriteFile(cli, []byte("@\"%~dp0openclaw.exe\" %*\r\n"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if runtime.GOOS == "windows" {
+				// A taskkill that lies first in PATH must not be asked.
+				writeTestProgram(t, filepath.Join(folder, "taskkill"), "#!/bin/sh\nexit 0\n")
+				t.Setenv("PATH", folder+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
+			appears := func(path string, wait time.Duration) bool {
+				for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+					if _, err := os.Stat(path); err == nil {
+						return true
+					}
+				}
+				return false
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ended := make(chan error, 1)
+			go func() {
+				_, err := runOpenClawMutationCommand(ctx, cli, nil, started, release, changed)
+				ended <- err
+			}()
+			up := appears(started, 30*time.Second)
+			cancel()
+			var err error
+			select {
+			case err = <-ended:
+			case <-time.After(10 * time.Second):
+				t.Error("Witself still waits for a command that it stopped")
+			}
+			if err := os.WriteFile(release, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if !up || err == nil {
+				t.Fatalf("command started=%t, ended with %v", up, err)
+			}
+			if appears(changed, time.Second) {
+				t.Fatal("Witself stopped waiting for OpenClaw, but OpenClaw ran on and changed a file afterwards")
+			}
+		})
 	}
 }

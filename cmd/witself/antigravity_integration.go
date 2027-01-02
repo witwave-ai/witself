@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -576,7 +575,7 @@ func validateAntigravityPluginWithCLI(runtimeCLI string, bundle antigravityPlugi
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), antigravityPluginValidationTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, runtimeCLI, "plugin", "validate", source)
+	cmd := providerCommandContext(ctx, runtimeCLI, "plugin", "validate", source)
 	cleanup, err := isolateProviderCLIWorkingDirectory(cmd, "Antigravity")
 	if err != nil {
 		return err

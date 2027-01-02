@@ -20,7 +20,7 @@ test("support_ai admits exactly the runner's surface", () => {
     assert.ok(adminScopeAllows(ADMIN_SCOPE_SUPPORT_AI, action), action);
   }
   for (const action of [
-    "change-ticket-state", "support-policy", "cells", "fleet-admin-surface",
+    "change-ticket-state", "support-policy", "cells", "events", "fleet-admin-surface",
   ]) {
     assert.ok(!adminScopeAllows(ADMIN_SCOPE_SUPPORT_AI, action), action);
   }
@@ -40,7 +40,7 @@ test("full and missing scope admit everything", () => {
   for (const scope of [ADMIN_SCOPE_FULL, undefined, null]) {
     for (const action of [
       "whoami", "list-tickets", "change-ticket-state",
-      "support-policy", "cells", "fleet-admin-surface", "brand-new-route",
+      "support-policy", "cells", "events", "fleet-admin-surface", "brand-new-route",
     ]) {
       assert.ok(adminScopeAllows(scope, action), `${scope} ${action}`);
     }

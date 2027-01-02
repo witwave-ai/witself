@@ -104,22 +104,35 @@ func WriteRecoveryArtifact(path string, artifact []byte) error {
 	if _, err := inspectLocalRecoveryArtifact(artifact); err != nil {
 		return err
 	}
+	return withRecoveryFolders(path, func(absPath, directory string, directoryInfo os.FileInfo) error {
+		return publishExplicitAgentVaultKeyRecoveryArtifact(directory, absPath, directoryInfo, artifact)
+	})
+}
+
+// withRecoveryFolders checks the path that the person named and calls use. On
+// Windows nobody can replace a folder of that path before use returns.
+func withRecoveryFolders(path string, use func(absPath, directory string, directoryInfo os.FileInfo) error) error {
 	absPath, directory, directoryInfo, err := explicitAgentVaultKeyRecoveryLocation(path)
 	if err != nil {
 		return err
 	}
-	return publishExplicitAgentVaultKeyRecoveryArtifact(directory, absPath, directoryInfo, artifact)
+	folders, err := pinRecoveryFolders(directory)
+	if err != nil {
+		return ErrAgentVaultKeyRecoveryUnsafe
+	}
+	defer func() { _ = folders.close() }()
+	return use(absPath, directory, directoryInfo)
 }
 
 // ReadRecoveryArtifact securely reads and validates a portable recovery
 // artifact from an explicit path. It never follows a final or parent symlink
 // and never performs passphrase derivation or decryption.
 func ReadRecoveryArtifact(path string) ([]byte, sealed.AVKRecoveryMetadata, error) {
-	absPath, directory, directoryInfo, err := explicitAgentVaultKeyRecoveryLocation(path)
-	if err != nil {
-		return nil, sealed.AVKRecoveryMetadata{}, err
-	}
-	raw, err := readExplicitAgentVaultKeyRecoveryArtifact(directory, absPath, directoryInfo)
+	var raw []byte
+	err := withRecoveryFolders(path, func(absPath, directory string, directoryInfo os.FileInfo) (err error) {
+		raw, err = readExplicitAgentVaultKeyRecoveryArtifact(directory, absPath, directoryInfo)
+		return err
+	})
 	if err != nil {
 		return nil, sealed.AVKRecoveryMetadata{}, err
 	}
@@ -197,16 +210,16 @@ func publishAgentVaultKeyRecoveryArtifact(home, directory, path string, artifact
 		return err
 	}
 	directoryBefore, err := os.Lstat(directory)
-	if err != nil || !privateAgentVaultKeyEnrollmentDirectory(directoryBefore) {
+	if err != nil || !privateStoreDirectory(directory, directoryBefore) {
 		return ErrAgentVaultKeyRecoveryUnsafe
 	}
 	if info, statErr := os.Lstat(path); statErr == nil {
-		return classifyAgentVaultKeyRecoveryCollision(info)
+		return classifyAgentVaultKeyRecoveryCollision(path, info)
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 
-	temporary, err := os.CreateTemp(directory, ".recovery-write-*.tmp")
+	temporary, err := createAccountProvisionPrivateTemp(directory, ".recovery-write-*.tmp")
 	if err != nil {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
@@ -222,7 +235,7 @@ func publishAgentVaultKeyRecoveryArtifact(home, directory, path string, artifact
 		return err
 	}
 	temporaryInfo, err := os.Lstat(temporaryPath)
-	if err != nil || !privateAgentVaultKeyEnrollmentFile(temporaryInfo) {
+	if err != nil || !privateStoreFile(temporaryPath, temporaryInfo) {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	if err := os.Link(temporaryPath, path); err != nil {
@@ -240,21 +253,21 @@ func publishAgentVaultKeyRecoveryArtifact(home, directory, path string, artifact
 	finalInfo, finalErr := os.Lstat(path)
 	directoryAfter, directoryErr := os.Lstat(directory)
 	if finalErr != nil || directoryErr != nil || !os.SameFile(temporaryInfo, finalInfo) ||
-		!privateAgentVaultKeyEnrollmentFile(finalInfo) || !os.SameFile(directoryBefore, directoryAfter) ||
-		!privateAgentVaultKeyEnrollmentDirectory(directoryAfter) {
+		!privateStoreFile(path, finalInfo) || !os.SameFile(directoryBefore, directoryAfter) ||
+		!privateStoreDirectory(directory, directoryAfter) {
 		return ErrAgentVaultKeyRecoveryUnsafe
 	}
 	if err := validateAgentVaultKeyRecoveryDirectories(home, directory); err != nil {
 		return err
 	}
-	if err := syncAgentVaultKeyEnrollmentDirectory(directory); err != nil {
+	if err := syncAccountProvisionJournalDirectory(directory); err != nil {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	if err := os.Remove(temporaryPath); err != nil {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	temporaryExists = false
-	if err := syncAgentVaultKeyEnrollmentDirectory(directory); err != nil {
+	if err := syncAccountProvisionJournalDirectory(directory); err != nil {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	published = false
@@ -263,11 +276,14 @@ func publishAgentVaultKeyRecoveryArtifact(home, directory, path string, artifact
 
 func publishExplicitAgentVaultKeyRecoveryArtifact(directory, path string, directoryBefore os.FileInfo, artifact []byte) error {
 	if info, err := os.Lstat(path); err == nil {
-		return classifyAgentVaultKeyRecoveryCollision(info)
+		return classifyAgentVaultKeyRecoveryCollision(path, info)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
-	temporary, err := os.CreateTemp(directory, ".recovery-write-*.tmp")
+	if err := checkPrivateStoreVolume(directory); err != nil {
+		return ErrAgentVaultKeyRecoveryStorage
+	}
+	temporary, err := createAccountProvisionPrivateTemp(directory, ".recovery-write-*.tmp")
 	if err != nil {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
@@ -283,7 +299,7 @@ func publishExplicitAgentVaultKeyRecoveryArtifact(directory, path string, direct
 		return err
 	}
 	temporaryInfo, err := os.Lstat(temporaryPath)
-	if err != nil || !privateAgentVaultKeyEnrollmentFile(temporaryInfo) {
+	if err != nil || !privateStoreFile(temporaryPath, temporaryInfo) {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	if err := validateExplicitAgentVaultKeyRecoveryDirectory(directory, directoryBefore); err != nil {
@@ -303,20 +319,20 @@ func publishExplicitAgentVaultKeyRecoveryArtifact(directory, path string, direct
 	}()
 	finalInfo, finalErr := os.Lstat(path)
 	if finalErr != nil || !os.SameFile(temporaryInfo, finalInfo) ||
-		!privateAgentVaultKeyEnrollmentFile(finalInfo) {
+		!privateStoreFile(path, finalInfo) {
 		return ErrAgentVaultKeyRecoveryUnsafe
 	}
 	if err := validateExplicitAgentVaultKeyRecoveryDirectory(directory, directoryBefore); err != nil {
 		return err
 	}
-	if err := syncAgentVaultKeyEnrollmentDirectory(directory); err != nil {
+	if err := syncAccountProvisionJournalDirectory(directory); err != nil {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	if err := os.Remove(temporaryPath); err != nil {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	temporaryExists = false
-	if err := syncAgentVaultKeyEnrollmentDirectory(directory); err != nil {
+	if err := syncAccountProvisionJournalDirectory(directory); err != nil {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	published = false
@@ -324,11 +340,11 @@ func publishExplicitAgentVaultKeyRecoveryArtifact(directory, path string, direct
 }
 
 func writeAndSyncRecoveryTemporary(file *os.File, artifact []byte) error {
-	if err := file.Chmod(0o600); err != nil {
+	if err := prepareAccountProvisionPrivateTemp(file); err != nil {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	info, err := file.Stat()
-	if err != nil || !privateAgentVaultKeyEnrollmentFile(info) {
+	if err != nil || !privateStoreFile(file.Name(), info) {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	written, err := io.Copy(file, bytes.NewReader(artifact))
@@ -339,7 +355,7 @@ func writeAndSyncRecoveryTemporary(file *os.File, artifact []byte) error {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	finalInfo, err := file.Stat()
-	if err != nil || !privateAgentVaultKeyEnrollmentFile(finalInfo) || finalInfo.Size() != int64(len(artifact)) {
+	if err != nil || !privateStoreFile(file.Name(), finalInfo) || finalInfo.Size() != int64(len(artifact)) {
 		return ErrAgentVaultKeyRecoveryStorage
 	}
 	if err := file.Close(); err != nil {
@@ -350,16 +366,16 @@ func writeAndSyncRecoveryTemporary(file *os.File, artifact []byte) error {
 
 func readAgentVaultKeyRecoveryArtifact(home, directory, path string) ([]byte, error) {
 	directoryBefore, err := os.Lstat(directory)
-	if err != nil || !privateAgentVaultKeyEnrollmentDirectory(directoryBefore) {
+	if err != nil || !privateStoreDirectory(directory, directoryBefore) {
 		return nil, ErrAgentVaultKeyRecoveryUnsafe
 	}
-	raw, err := readRecoveryArtifactFile(path)
+	raw, err := readRecoveryArtifactFile(path, privateStoreFile)
 	if err != nil {
 		return nil, err
 	}
 	directoryAfter, directoryErr := os.Lstat(directory)
 	if directoryErr != nil || !os.SameFile(directoryBefore, directoryAfter) ||
-		!privateAgentVaultKeyEnrollmentDirectory(directoryAfter) {
+		!privateStoreDirectory(directory, directoryAfter) {
 		clear(raw)
 		return nil, ErrAgentVaultKeyRecoveryUnsafe
 	}
@@ -371,7 +387,7 @@ func readAgentVaultKeyRecoveryArtifact(home, directory, path string) ([]byte, er
 }
 
 func readExplicitAgentVaultKeyRecoveryArtifact(directory, path string, directoryBefore os.FileInfo) ([]byte, error) {
-	raw, err := readRecoveryArtifactFile(path)
+	raw, err := readRecoveryArtifactFile(path, closedStoreFile)
 	if err != nil {
 		return nil, err
 	}
@@ -382,7 +398,9 @@ func readExplicitAgentVaultKeyRecoveryArtifact(directory, path string, directory
 	return raw, nil
 }
 
-func readRecoveryArtifactFile(path string) ([]byte, error) {
+// readRecoveryArtifactFile asks the managed store's own rule or, for a file
+// that the person named and perhaps copied, the weaker closedStoreFile.
+func readRecoveryArtifactFile(path string, private func(string, os.FileInfo) bool) ([]byte, error) {
 	before, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrAgentVaultKeyRecoveryUnavailable
@@ -390,10 +408,10 @@ func readRecoveryArtifactFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, ErrAgentVaultKeyRecoveryStorage
 	}
-	if !privateAgentVaultKeyEnrollmentFile(before) {
+	if !private(path, before) {
 		return nil, ErrAgentVaultKeyRecoveryUnsafe
 	}
-	file, err := os.Open(path)
+	file, err := openPrivateStoreFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrAgentVaultKeyRecoveryUnavailable
 	}
@@ -404,7 +422,7 @@ func readRecoveryArtifactFile(path string) ([]byte, error) {
 	after, statErr := file.Stat()
 	current, pathErr := os.Lstat(path)
 	if statErr != nil || pathErr != nil || !os.SameFile(before, after) || !os.SameFile(after, current) ||
-		!privateAgentVaultKeyEnrollmentFile(after) || !privateAgentVaultKeyEnrollmentFile(current) {
+		!private(path, after) || !private(path, current) {
 		return nil, ErrAgentVaultKeyRecoveryUnsafe
 	}
 	if after.Size() <= 0 || after.Size() > sealed.MaxAVKRecoveryPackageBytes {
@@ -421,8 +439,8 @@ func readRecoveryArtifactFile(path string) ([]byte, error) {
 	finalFile, fileErr := file.Stat()
 	finalPath, finalPathErr := os.Lstat(path)
 	if fileErr != nil || finalPathErr != nil || !os.SameFile(after, finalFile) ||
-		!os.SameFile(finalFile, finalPath) || !privateAgentVaultKeyEnrollmentFile(finalFile) ||
-		!privateAgentVaultKeyEnrollmentFile(finalPath) {
+		!os.SameFile(finalFile, finalPath) || !private(path, finalFile) ||
+		!private(path, finalPath) {
 		clear(raw)
 		return nil, ErrAgentVaultKeyRecoveryUnsafe
 	}
@@ -442,15 +460,15 @@ func explicitAgentVaultKeyRecoveryLocation(path string) (absolute, directory str
 	if directory == absolute {
 		return "", "", nil, ErrAgentVaultKeyRecoveryScope
 	}
-	resolved, err := filepath.EvalSymlinks(directory)
+	err = checkRecoveryFolders(directory)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", "", nil, ErrAgentVaultKeyRecoveryUnavailable
 	}
+	if errors.Is(err, ErrAccountProvisionJournalUnsafe) {
+		return "", "", nil, ErrAgentVaultKeyRecoveryUnsafe
+	}
 	if err != nil {
 		return "", "", nil, ErrAgentVaultKeyRecoveryStorage
-	}
-	if filepath.Clean(resolved) != directory {
-		return "", "", nil, ErrAgentVaultKeyRecoveryUnsafe
 	}
 	directoryInfo, err = os.Lstat(directory)
 	if errors.Is(err, os.ErrNotExist) {
@@ -459,27 +477,27 @@ func explicitAgentVaultKeyRecoveryLocation(path string) (absolute, directory str
 	if err != nil {
 		return "", "", nil, ErrAgentVaultKeyRecoveryStorage
 	}
-	if !directoryInfo.IsDir() || directoryInfo.Mode()&os.ModeSymlink != 0 {
+	// On Windows the first comparison fixes the identity behind an os.Lstat result.
+	if !directoryInfo.IsDir() || directoryInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(directoryInfo, directoryInfo) {
 		return "", "", nil, ErrAgentVaultKeyRecoveryUnsafe
 	}
 	return absolute, directory, directoryInfo, nil
 }
 
 func validateExplicitAgentVaultKeyRecoveryDirectory(directory string, before os.FileInfo) error {
-	resolved, err := filepath.EvalSymlinks(directory)
-	if err != nil {
+	if checkRecoveryFolders(directory) != nil {
 		return ErrAgentVaultKeyRecoveryUnsafe
 	}
 	current, err := os.Lstat(directory)
-	if err != nil || filepath.Clean(resolved) != directory || !current.IsDir() ||
+	if err != nil || !current.IsDir() ||
 		current.Mode()&os.ModeSymlink != 0 || !os.SameFile(before, current) {
 		return ErrAgentVaultKeyRecoveryUnsafe
 	}
 	return nil
 }
 
-func classifyAgentVaultKeyRecoveryCollision(info os.FileInfo) error {
-	if !privateAgentVaultKeyEnrollmentFile(info) {
+func classifyAgentVaultKeyRecoveryCollision(path string, info os.FileInfo) error {
+	if !privateStoreFile(path, info) {
 		return ErrAgentVaultKeyRecoveryUnsafe
 	}
 	return ErrAgentVaultKeyRecoveryExists
@@ -490,5 +508,5 @@ func classifyAgentVaultKeyRecoveryPathCollision(path string) error {
 	if err != nil {
 		return ErrAgentVaultKeyRecoveryUnsafe
 	}
-	return classifyAgentVaultKeyRecoveryCollision(info)
+	return classifyAgentVaultKeyRecoveryCollision(path, info)
 }

@@ -12,6 +12,7 @@ import (
 )
 
 func TestDarwinCleanupDeactivatesOwnedUnitBeforePurge(t *testing.T) {
+	skipRefusedCleanup(t)
 	cleaner := testCleaner(t, PlatformDarwin)
 	runtimeName := "claude-code"
 	result := cleaner.result(runtimeName)
@@ -58,6 +59,7 @@ func TestDarwinCleanupDeactivatesOwnedUnitBeforePurge(t *testing.T) {
 }
 
 func TestDarwinCleanupSkipsBootoutWhenUnitIsNotLoaded(t *testing.T) {
+	skipRefusedCleanup(t)
 	cleaner := testCleaner(t, PlatformDarwin)
 	runtimeName := "cursor"
 	result := cleaner.result(runtimeName)
@@ -91,6 +93,7 @@ func TestDarwinCleanupSkipsBootoutWhenUnitIsNotLoaded(t *testing.T) {
 }
 
 func TestLinuxCleanupUsesExactUnitAndReloadsBeforePurge(t *testing.T) {
+	skipRefusedCleanup(t)
 	cleaner := testCleaner(t, PlatformLinux)
 	runtimeName := "grok-build"
 	result := cleaner.result(runtimeName)
@@ -190,6 +193,7 @@ func TestCleanupIsIdempotentWithoutLegacyState(t *testing.T) {
 }
 
 func TestCleanupRetriesTransientStatePurgeRace(t *testing.T) {
+	skipRefusedCleanup(t)
 	cleaner := testCleaner(t, PlatformLinux)
 	result := cleaner.result("grok-build")
 	writeTestFile(t, filepath.Join(result.StatePath, "state.json"), stateDefinition())
@@ -240,6 +244,7 @@ func TestCleanupAllPreflightsBeforeAnyMutation(t *testing.T) {
 }
 
 func TestCleanupAllPurgesStateOnlyInstallWithoutUserSystemd(t *testing.T) {
+	skipRefusedCleanup(t)
 	cleaner := testCleaner(t, PlatformLinux)
 	result := cleaner.result("cursor")
 	writeTestFile(t, filepath.Join(result.StatePath, "state.json"), stateDefinition())
@@ -288,6 +293,7 @@ func TestCleanupKeepsOwnedDefinitionWhenServiceManagerIsUnavailable(t *testing.T
 }
 
 func TestCleanupRetiresServiceButPreservesPendingPointersWithoutForce(t *testing.T) {
+	skipRefusedCleanup(t)
 	cleaner := testCleaner(t, PlatformDarwin)
 	runtimeName := "claude-code"
 	result := cleaner.result(runtimeName)
@@ -316,6 +322,7 @@ func TestCleanupRetiresServiceButPreservesPendingPointersWithoutForce(t *testing
 }
 
 func TestCleanupForcePurgesPendingPointers(t *testing.T) {
+	skipRefusedCleanup(t)
 	cleaner := testCleaner(t, PlatformLinux)
 	cleaner.Force = true
 	result := cleaner.result("cursor")
@@ -359,6 +366,7 @@ func TestCleanupFailsClosedOnLoadedUnitWithoutOwnedDefinition(t *testing.T) {
 }
 
 func TestCleanupServeTombstoneRetiresLoadedUnitWithoutDefinition(t *testing.T) {
+	skipRefusedCleanup(t)
 	cleaner := testCleaner(t, PlatformLinux)
 	cleaner.AllowLoadedWithoutDefinition = true
 	result := cleaner.result("codex")
@@ -388,6 +396,7 @@ func TestCleanupServeTombstoneRetiresLoadedUnitWithoutDefinition(t *testing.T) {
 }
 
 func TestCleanupRetiresServiceAndPreservesMalformedState(t *testing.T) {
+	skipRefusedCleanup(t)
 	cleaner := testCleaner(t, PlatformDarwin)
 	runtimeName := "grok-build"
 	result := cleaner.result(runtimeName)
@@ -502,6 +511,40 @@ func TestCleanupCompletionMarkerIsPrivateAndIdempotent(t *testing.T) {
 	}
 	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Fatalf("marker mode = %o", info.Mode().Perm())
+	}
+}
+
+func TestCleanupIsRefusedOnWindows(t *testing.T) {
+	cleaner := testCleaner(t, "windows")
+	cleaner.Force = true
+	statePath := filepath.Join(cleaner.result("codex").StatePath, "state.json")
+	writeTestFile(t, statePath, stateDefinition())
+	cleaner.Run = func(context.Context, string, ...string) error {
+		t.Error("refused cleanup contacted a service manager")
+		return nil
+	}
+
+	const want = "legacy message runner cleanup is unsupported on windows"
+	if _, err := cleaner.Cleanup(context.Background(), "codex"); err == nil || err.Error() != want {
+		t.Errorf("cleanup error = %v, want %q", err, want)
+	}
+	if _, err := cleaner.CleanupAll(context.Background()); err == nil || err.Error() != want {
+		t.Errorf("cleanup of all runtimes error = %v, want %q", err, want)
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Errorf("refused cleanup changed the state: %v", err)
+	}
+}
+
+// skipRefusedCleanup skips a test of the state rules, which are Unix modes, where
+// the product refuses this cleanup on Windows.
+func skipRefusedCleanup(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return
+	}
+	if err := testCleaner(t, runtime.GOOS).validate(context.Background(), "codex"); err != nil {
+		t.Skip(err)
 	}
 }
 

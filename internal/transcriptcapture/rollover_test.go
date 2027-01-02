@@ -307,9 +307,13 @@ func TestEnqueueLatestFenceClosesGrokBuildWithoutNativeRehydration(t *testing.T)
 	if err := os.WriteFile(transcriptPath, []byte("{}\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	transcriptJSON, err := json.Marshal(transcriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
 	prompt := enqueueTestHook(t, RuntimeGrokBuild,
 		`{"sessionId":"session-1","hookEventName":"user_prompt_submit","promptId":"prompt-1",`+
-			`"prompt":"<user_query>\nhello\n</user_query>","transcriptPath":"`+transcriptPath+`"}`)
+			`"prompt":"<user_query>\nhello\n</user_query>","transcriptPath":`+string(transcriptJSON)+`}`)
 	events, err := EnqueueLatestFence(RuntimeGrokBuild, "session-1", "job-completed")
 	if err != nil || len(events) != 1 || events[0].TurnID != prompt.TurnID || events[0].RunID != prompt.RunID {
 		t.Fatalf("grok latest fence = %#v, %v", events, err)

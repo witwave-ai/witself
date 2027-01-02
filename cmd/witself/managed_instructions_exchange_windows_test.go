@@ -50,9 +50,11 @@ func TestWindowsManagedInstructionExchangePreservesOriginalNamesOnEarlyReplaceFa
 			}
 			t.Cleanup(func() { replaceManagedInstructionWindowsFileCall = originalCall })
 
-			if err := exchangeManagedInstructionFiles(first, second); err == nil {
-				t.Fatal("exchange accepted a ReplaceFileW failure that retained both original names")
+			exchangeErr := exchangeManagedInstructionFiles(first, second)
+			if !errors.Is(exchangeErr, tc.callErr) {
+				t.Fatalf("exchange error = %v, want %v", exchangeErr, tc.callErr)
 			}
+			assertNothingNamedAsPreserved(t, exchangeErr, first)
 			if !backupWasAbsent {
 				t.Fatal("random ReplaceFileW backup path existed before the kernel call")
 			}
@@ -110,6 +112,131 @@ func TestWindowsManagedInstructionExchangeReconcilesPartialReplaceFailure(t *tes
 		t.Fatalf("reconciled exchange = %q / %q", firstRaw, secondRaw)
 	}
 	assertNoWindowsManagedInstructionPreservationFiles(t, directory)
+}
+
+func TestWindowsManagedInstructionExchangeRestoresAfterPartialReplaceFailure(t *testing.T) {
+	directory := t.TempDir()
+	first := filepath.Join(directory, "staged")
+	second := filepath.Join(directory, "AGENTS.md")
+	if err := os.WriteFile(first, []byte("replacement\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(second, []byte("original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	originalCall := replaceManagedInstructionWindowsFileCall
+	replaceManagedInstructionWindowsFileCall = func(replaced, replacement, backup string) error {
+		if err := os.Rename(replaced, backup); err != nil {
+			return err
+		}
+		// This handle does not share deletion, so the replacement cannot be moved afterwards either.
+		held, err := windows.Open(replacement, windows.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		t.Cleanup(func() { _ = windows.Close(held) })
+		return windows.ERROR_UNABLE_TO_MOVE_REPLACEMENT_2
+	}
+	t.Cleanup(func() { replaceManagedInstructionWindowsFileCall = originalCall })
+
+	exchangeErr := exchangeManagedInstructionFiles(first, second)
+	if !errors.Is(exchangeErr, windows.ERROR_UNABLE_TO_MOVE_REPLACEMENT_2) {
+		t.Fatalf("exchange error = %v, want the replace failure", exchangeErr)
+	}
+	assertNothingNamedAsPreserved(t, exchangeErr, first)
+	if got, err := os.ReadFile(second); err != nil || string(got) != "original\n" {
+		t.Fatalf("shared instructions = %q, %v", got, err)
+	}
+	assertNoWindowsManagedInstructionPreservationFiles(t, directory)
+}
+
+func TestWindowsManagedInstructionsRefuseReadOnlyFile(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		installed bool
+		change    func(managedInstructionsSpec) (managedInstructionsSnapshot, error)
+	}{
+		{"add", false, installManagedInstructions},
+		{"remove", true, removeManagedInstructions},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			directory := t.TempDir()
+			path := filepath.Join(directory, "AGENTS.md")
+			if err := os.WriteFile(path, []byte("# My rules\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			spec := testManagedInstructionsSpec(path)
+			if tc.installed {
+				if _, err := installManagedInstructions(spec); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// On Windows a mode without the write bit sets the read-only attribute.
+			if err := os.Chmod(path, 0o400); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err = tc.change(spec)
+			if !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("error = %v, want a refusal for missing permission", err)
+			}
+			if !strings.Contains(err.Error(), path) ||
+				!strings.Contains(err.Error(), "the file is read-only; clear its read-only attribute and try again") {
+				t.Fatalf("error does not say what to do: %v", err)
+			}
+			assertNothingNamedAsPreserved(t, err, ".witself-")
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, before) {
+				t.Fatalf("read-only file = %q, %v", got, err)
+			}
+			if info, err := os.Stat(path); err != nil || info.Mode().Perm()&0o200 != 0 {
+				t.Fatalf("read-only attribute was cleared: %v, %v", info, err)
+			}
+			if entries, err := os.ReadDir(directory); err != nil || len(entries) != 1 {
+				t.Fatalf("files beside the instructions: %v, %v", entries, err)
+			}
+
+			if err := os.Chmod(path, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tc.change(spec); err != nil {
+				t.Fatalf("after clearing the attribute: %v", err)
+			}
+			if got, err := os.ReadFile(path); err != nil || bytes.Equal(got, before) {
+				t.Fatalf("instructions did not change: %q, %v", got, err)
+			}
+		})
+	}
+
+	// A file that holds nothing but the block is deleted, and that works for a read-only file too.
+	t.Run("remove-own-file", func(t *testing.T) {
+		directory := t.TempDir()
+		spec := testManagedInstructionsSpec(filepath.Join(directory, "witself.md"))
+		spec.removeEmpty = true
+		if _, err := installManagedInstructions(spec); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(spec.path, 0o400); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := removeManagedInstructions(spec); err != nil {
+			t.Fatal(err)
+		}
+		if entries, err := os.ReadDir(directory); err != nil || len(entries) != 0 {
+			t.Fatalf("files after removal: %v, %v", entries, err)
+		}
+	})
+}
+
+func assertNothingNamedAsPreserved(t *testing.T, err error, staged string) {
+	t.Helper()
+	if strings.Contains(err.Error(), "preserved") || strings.Contains(err.Error(), staged) {
+		t.Fatalf("error names a file that is not kept: %v", err)
+	}
 }
 
 func TestWindowsManagedInstructionExchangePreservesPostReplaceConcurrentEdit(t *testing.T) {

@@ -110,6 +110,76 @@ func TestSkippedSessionLockDoesNotStealLiveOwnerAndReleaseChecksPID(t *testing.T
 	}
 }
 
+func readForAWhile(t *testing.T, path string) {
+	t.Helper()
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	time.AfterFunc(100*time.Millisecond, func() { closed <- reader.Close() })
+	t.Cleanup(func() {
+		if err := <-closed; err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// "witself transcript status" reads the count while hooks add to it, and on
+// Windows an open file cannot be replaced.
+func TestSkippedSessionEventIsCountedWhileTheCountIsRead(t *testing.T) {
+	t.Setenv("WITSELF_HOME", filepath.Join(t.TempDir(), ".witself"))
+	dir, err := skippedDir(RuntimeCodex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for event := range 2 {
+		if event == 1 {
+			readForAWhile(t, filepath.Join(dir, sessionHash("read")+".json"))
+		}
+		if err := recordSkippedSession(RuntimeCodex, "read", "Stop", "0.149.0", "", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if markers, err := SkippedSessions(RuntimeCodex); err != nil || len(markers) != 1 || markers[0].Events != 2 {
+		t.Fatalf("markers = %#v, %v; want one with two events", markers, err)
+	}
+}
+
+// On Windows a lock file cannot be removed while somebody reads it.
+func TestSkippedSessionLockIsRemovedOnceItsReaderCloses(t *testing.T) {
+	t.Run("own", func(t *testing.T) {
+		markerPath := filepath.Join(t.TempDir(), "marker.json")
+		release, err := acquireSkippedSessionLock(markerPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readForAWhile(t, markerPath+".lock")
+		release()
+		if _, err := os.Lstat(markerPath + ".lock"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("lock after release: %v", err)
+		}
+	})
+	for name, owner := range map[string]string{"abandoned": "2147483647\n", "stale": "no process id\n"} {
+		t.Run(name, func(t *testing.T) {
+			markerPath := filepath.Join(t.TempDir(), "marker.json")
+			if err := os.WriteFile(markerPath+".lock", []byte(owner), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			old := time.Now().Add(-2 * skippedSessionLockStale)
+			if err := os.Chtimes(markerPath+".lock", old, old); err != nil {
+				t.Fatal(err)
+			}
+			readForAWhile(t, markerPath+".lock")
+			release, err := acquireSkippedSessionLock(markerPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			release()
+		})
+	}
+}
+
 func TestCopyThenRemoveCrashRecovery(t *testing.T) {
 	t.Run("identical destination", func(t *testing.T) {
 		dir := t.TempDir()
@@ -159,7 +229,7 @@ func TestCopyThenRemoveCrashRecovery(t *testing.T) {
 		if got, err := os.ReadFile(destination); err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("destination after temp recovery = %q / %v", got, err)
 		}
-		if info, err := os.Stat(destination); err != nil || info.Mode().Perm() != 0o600 {
+		if info, err := os.Stat(destination); err != nil || !fileModeIs(info, 0o600) {
 			t.Fatalf("destination permissions = %v / %v", info, err)
 		}
 	})

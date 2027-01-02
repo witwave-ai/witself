@@ -11,7 +11,6 @@ import (
 	"io"
 	"math/big"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -1146,7 +1145,7 @@ func validateCopilotPreviousSelection(runtimeCLI string, desired, previous trans
 func runCopilotCLICommand(runtimeCLI, configRoot string, timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, runtimeCLI, args...)
+	cmd := providerCommandContext(ctx, runtimeCLI, args...)
 	cleanup, err := isolateProviderCLIWorkingDirectory(cmd, "GitHub Copilot")
 	if err != nil {
 		return nil, err

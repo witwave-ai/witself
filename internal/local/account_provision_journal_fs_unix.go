@@ -35,6 +35,9 @@ func prepareAccountProvisionPrivateTemp(file *os.File) error { return file.Chmod
 func validateAccountProvisionPrivateFileHandle(_ *os.File, _ string, _ os.FileInfo) error {
 	return nil
 }
+func validateAccountProvisionClosedFileHandle(_ *os.File, _ string, _ os.FileInfo) error {
+	return nil
+}
 func validateAccountProvisionPrivatePath(_ string, _ os.FileInfo) error { return nil }
 func removeAccountProvisionPrivateFile(path string, _ os.FileInfo) error {
 	return os.Remove(path)

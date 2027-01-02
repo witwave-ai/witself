@@ -193,7 +193,15 @@ func recordSkippedSession(runtime, sessionID, hookEvent, runtimeVersion, model s
 	}
 	marker.Events++
 	marker.HookEvents[canonicalSkippedHookEvent(hookEvent)]++
-	if err := writeJSONAtomic(path, marker); err != nil {
+	// On Windows the file cannot be replaced while somebody reads it, so the
+	// write is repeated for as long as a waiter waits at most.
+	deadline := time.Now().Add(skippedSessionLockWait)
+	err = writeJSONAtomic(path, marker)
+	for lockFileBusy(err) && time.Now().Before(deadline) {
+		time.Sleep(skippedSessionLockPoll)
+		err = writeJSONAtomic(path, marker)
+	}
+	if err != nil {
 		return err
 	}
 	pruneSkippedSessions(dir, path, time.Now().UTC())
@@ -289,18 +297,20 @@ func acquireSkippedSessionLock(markerPath string) (func(), error) {
 			}
 			return func() { releaseSkippedSessionLock(lockPath, pid) }, nil
 		}
-		if !errors.Is(err, os.ErrExist) {
+		if !errors.Is(err, os.ErrExist) && !lockFileBusy(err) {
 			return nil, err
 		}
+		// If a reader blocks a removal, the next round reads the owner again
+		// first, because another waiter may hold a new lock by then.
 		running, known := flushLockOwnerRunning(lockPath)
 		switch {
 		case known && !running:
-			if removeErr := os.Remove(lockPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			if removeErr := os.Remove(lockPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && !lockFileBusy(removeErr) {
 				return nil, fmt.Errorf("remove abandoned skipped session marker lock: %w", removeErr)
 			}
 		case !known:
 			info, statErr := os.Lstat(lockPath)
-			if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			if statErr != nil && !errors.Is(statErr, os.ErrNotExist) && !lockFileBusy(statErr) {
 				return nil, fmt.Errorf("inspect skipped session marker lock: %w", statErr)
 			}
 			if statErr == nil {
@@ -308,14 +318,14 @@ func acquireSkippedSessionLock(markerPath string) (func(), error) {
 					return nil, errors.New("skipped session marker lock is not a regular file")
 				}
 				if time.Since(info.ModTime()) > skippedSessionLockStale {
-					if removeErr := os.Remove(lockPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					if removeErr := os.Remove(lockPath); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) && !lockFileBusy(removeErr) {
 						return nil, fmt.Errorf("remove stale skipped session marker lock: %w", removeErr)
 					}
 				}
 			}
 		}
 		if !time.Now().Before(deadline) {
-			return nil, errors.New("timed out acquiring skipped session marker lock")
+			return nil, fmt.Errorf("timed out acquiring skipped session marker lock: %w", err)
 		}
 		wait := min(skippedSessionLockPoll, time.Until(deadline))
 		if wait > 0 {
@@ -330,8 +340,14 @@ func releaseSkippedSessionLock(lockPath string, pid int) {
 		return
 	}
 	ownerPID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err == nil && ownerPID == pid {
-		_ = os.Remove(lockPath)
+	if err != nil || ownerPID != pid {
+		return
+	}
+	// On Windows the removal fails while a waiter reads the file, so it is
+	// repeated for as long as a waiter waits at most.
+	deadline := time.Now().Add(skippedSessionLockWait)
+	for lockFileBusy(os.Remove(lockPath)) && time.Now().Before(deadline) {
+		time.Sleep(skippedSessionLockPoll)
 	}
 }
 

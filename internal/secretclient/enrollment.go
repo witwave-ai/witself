@@ -139,14 +139,18 @@ func (s *Service) BeginVaultKeyEnrollment(ctx context.Context, in BeginVaultKeyE
 			RequestID: enrollmentID, RecipientKey: recipient, PairingSecret: pairing,
 		}
 		defer state.Clear()
-		if err := local.CreateAgentVaultKeyEnrollmentPreflight(
-			s.accountName, s.realmName, s.agentName, enrollmentID, recipient, pairing,
-		); err != nil {
-			return nil, ErrOperation
-		}
 	}
 	if state == nil || state.RecipientKey == nil || state.PairingSecret == nil {
 		return nil, ErrIntegrity
+	}
+	if state.Request == nil {
+		// A found record goes through the store as well: the run that left it may
+		// have failed to flush it.
+		if err := local.CreateAgentVaultKeyEnrollmentPreflight(
+			s.accountName, s.realmName, s.agentName, state.RequestID, state.RecipientKey, state.PairingSecret,
+		); err != nil && (!found || !errors.Is(err, local.ErrAgentVaultKeyEnrollmentExists)) {
+			return nil, ErrOperation
+		}
 	}
 	if request == (sealed.AVKEnrollmentRequest{}) {
 		request, err = sealed.NewAVKEnrollmentRequest(state.RecipientKey, state.PairingSecret, sealed.AVKEnrollmentRequestOptions{
@@ -627,12 +631,11 @@ func (s *Service) discoverVaultKeyEnrollment(ctx context.Context, identity clien
 					return fail(ErrIntegrity)
 				}
 			}
+			// Two clients that began at once may have left one each. The first is
+			// used, the other waits for a later enrollment.
 			if selected != nil {
 				state.Clear()
-				if selectedActive {
-					continue
-				}
-				return fail(ErrOperation)
+				continue
 			}
 			selected, selectedRequest = state, request
 			continue

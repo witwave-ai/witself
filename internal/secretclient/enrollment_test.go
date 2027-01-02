@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -219,6 +220,44 @@ func TestBeginVaultKeyEnrollmentDiscoversCrashWindowsWithoutRequestID(t *testing
 	}
 	if remote.createCalls != 1 {
 		t.Fatalf("recovered active request was posted again: %d", remote.createCalls)
+	}
+}
+
+// Two clients that began at once and failed before the POST left a record each.
+func TestBeginVaultKeyEnrollmentUsesFirstOfTwoUnknownRecords(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("WITSELF_HOME", t.TempDir())
+	remote := newEnrollmentRemote(t)
+	key := generateKey(t)
+	defer key.Clear()
+	remote.current = bindingFor(key, testIdentity)
+	service := enrollmentTestService(remote)
+	requestIDs := []string{"enr_dddddddddddddddd", "enr_eeeeeeeeeeeeeeee"}
+	for _, requestID := range requestIDs {
+		recipient, err := sealed.GenerateAVKEnrollmentRecipientKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		pairing, err := sealed.GenerateAVKEnrollmentPairingSecret()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := local.CreateAgentVaultKeyEnrollmentPreflight(
+			testAccountName, testRealmName, testAgentName, requestID, recipient, pairing,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The second call finds the first record active and the other still unknown.
+	for try := range 2 {
+		begin, err := service.BeginVaultKeyEnrollment(ctx, BeginVaultKeyEnrollmentInput{LocationName: "target"})
+		if err != nil || begin.Enrollment.ID != requestIDs[0] || remote.createCalls != 1 {
+			t.Fatalf("begin %d = %#v, %v after %d creates", try+1, begin, err, remote.createCalls)
+		}
+	}
+	left, err := local.ListAgentVaultKeyEnrollmentStateIDs(testAccountName, testRealmName, testAgentName)
+	if err != nil || !slices.Equal(left, requestIDs) {
+		t.Fatalf("records after begin = %v, %v, want %v", left, err, requestIDs)
 	}
 }
 

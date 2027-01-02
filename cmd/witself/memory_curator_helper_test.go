@@ -70,6 +70,9 @@ func curatorTestExecutable(t *testing.T, role string) string {
 }
 
 func TestMain(m *testing.M) {
+	if code, ran := runTestProgram(); ran {
+		os.Exit(code)
+	}
 	switch role := os.Getenv("CURATOR_TEST_PROCESS"); role {
 	case "continuation":
 		path := os.Getenv("AUTO_ARGS_FILE")

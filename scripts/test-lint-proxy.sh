@@ -58,7 +58,7 @@ lint_command="go run $lint_module@$version run ./..."
 read -r windows_exec <<'SH'
 go run -exec "sh -c 'GOOS=windows GOARCH=amd64 exec \"\$@\"' sh"
 SH
-windows_packages='./cmd/... ./internal/localcell/... ./internal/dashboard/... ./internal/listenerdiagnostic/... ./internal/memorycurator/... ./internal/memoryhydration/... ./internal/runtimeconfig/... ./internal/tools/capturemix/... ./internal/tools/localcellharness/...'
+windows_packages='./cmd/... ./internal/localcell/... ./internal/dashboard/... ./internal/listenerdiagnostic/... ./internal/local/... ./internal/memorycurator/... ./internal/memoryhydration/... ./internal/processtree/... ./internal/runtimeconfig/... ./internal/secretclient/... ./internal/tools/capturemix/... ./internal/tools/localcellharness/... ./internal/transcriptcapture/...'
 windows_command="$windows_exec $lint_module@$version run $windows_packages"
 proxy_prefix="GOPROXY=\"file://$scratch_cache/cache/download,$scratch_proxy\" "
 root_count=0

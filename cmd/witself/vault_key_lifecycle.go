@@ -25,8 +25,9 @@ const (
 // vaultTerminal is deliberately the controlling terminal, not stdin or
 // stdout. Pairing credentials and recovery passphrases must never be accepted
 // through argv, environment variables, pipes, JSON, or an AI tool transcript.
+// On Unix in and out are one file.
 type vaultTerminal struct {
-	file *os.File
+	in, out *os.File
 }
 
 type vaultKeyRotationFileRecoverySink struct {
@@ -58,31 +59,37 @@ func (sink vaultKeyRotationFileRecoverySink) ReadBack(ctx context.Context) ([]by
 }
 
 func openVaultTerminal() (*vaultTerminal, error) {
-	file, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil || !term.IsTerminal(file.Fd()) {
-		if file != nil {
-			_ = file.Close()
-		}
+	in, out, err := openTerminalFiles()
+	if err != nil {
 		return nil, errors.New("a controlling terminal is required for vault key credentials")
 	}
-	return &vaultTerminal{file: file}, nil
+	terminal := &vaultTerminal{in: in, out: out}
+	if !term.IsTerminal(in.Fd()) || !term.IsTerminal(out.Fd()) {
+		terminal.Close()
+		return nil, errors.New("a controlling terminal is required for vault key credentials")
+	}
+	return terminal, nil
 }
 
 func (terminal *vaultTerminal) Close() {
-	if terminal != nil && terminal.file != nil {
-		_ = terminal.file.Close()
+	if terminal == nil || terminal.in == nil {
+		return
+	}
+	_ = terminal.in.Close()
+	if terminal.out != terminal.in {
+		_ = terminal.out.Close()
 	}
 }
 
 func (terminal *vaultTerminal) readSecret(prompt string) ([]byte, error) {
-	if terminal == nil || terminal.file == nil {
+	if terminal == nil || terminal.in == nil {
 		return nil, errors.New("a controlling terminal is required for vault key credentials")
 	}
-	if _, err := fmt.Fprint(terminal.file, prompt); err != nil {
+	if _, err := fmt.Fprint(terminal.out, prompt); err != nil {
 		return nil, errors.New("write vault key credential prompt")
 	}
-	value, err := term.ReadPassword(terminal.file.Fd())
-	_, _ = fmt.Fprintln(terminal.file)
+	value, err := readHiddenLine(terminal.in)
+	_, _ = fmt.Fprintln(terminal.out)
 	if err != nil {
 		clear(value)
 		return nil, errors.New("read vault key credential from controlling terminal")
@@ -91,10 +98,10 @@ func (terminal *vaultTerminal) readSecret(prompt string) ([]byte, error) {
 }
 
 func (terminal *vaultTerminal) showPairingSecret(enrollmentID, pairingSecret, sas string) error {
-	if terminal == nil || terminal.file == nil {
+	if terminal == nil || terminal.out == nil {
 		return errors.New("a controlling terminal is required for vault key credentials")
 	}
-	_, err := fmt.Fprintf(terminal.file,
+	_, err := fmt.Fprintf(terminal.out,
 		"\nVault key enrollment %s\nPairing secret: %s\nVerification code: %s\n\n"+
 			"Enter the pairing secret only at the already-enrolled installation.\n",
 		enrollmentID, pairingSecret, sas)

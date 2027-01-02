@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -263,7 +264,7 @@ func TestHostedOperatorNameChangedDuringRequest(t *testing.T) {
 		kept        = "local account \"" + connectionRouteAccount + "\" changed meanwhile and "
 		unsaved     = "witself: saving recovered token: " + kept + "keeps its token\n" +
 			"    the old owner tokens are revoked; put this new one in a file and save it with\n" +
-			"    `witself account adopt --id " + connectionRouteID + " --token-file FILE --name NEW`:\n"
+			"    `witself account adopt --id " + connectionRouteID + " --token-file FILE --name NEW --endpoint URL`:\n"
 	)
 	recoverArgs := []string{"account", "recover", "--account", connectionRouteAccount, "--code", "123456"}
 	for _, tc := range []struct {
@@ -307,7 +308,7 @@ func TestHostedOperatorNameChangedDuringRequest(t *testing.T) {
 				}))
 				t.Cleanup(server.Close)
 				stdout, stderr, code := capturePlanCLI(t, func() int { return run(append(slices.Clone(tc.args), "--endpoint", server.URL)) })
-				if code != tc.code || stdout != tc.stdout || stderr != tc.stderr {
+				if code != tc.code || stdout != tc.stdout || stderr != strings.ReplaceAll(tc.stderr, "URL", server.URL) {
 					t.Errorf("command ended with %d and unexpected output", code)
 				}
 				if _, _, token, err := local.Resolve(connectionRouteAccount); err != nil || token != localServer {

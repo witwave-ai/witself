@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -129,18 +128,12 @@ func TestTranscriptFenceCommandRefusesUnknownAndInvalidArguments(t *testing.T) {
 }
 
 func TestTranscriptFenceCommandStartsNormalFlush(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell executable fixture requires Unix")
-	}
 	prompt := setupTranscriptFenceCLI(t, false)
 	t.Setenv("WITSELF_CAPTURE_NO_FLUSH", "")
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "flush-args")
-	executable := filepath.Join(dir, "witself")
 	t.Setenv("WITSELF_FENCE_TEST_MARKER", marker)
-	if err := os.WriteFile(executable, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$WITSELF_FENCE_TEST_MARKER\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	executable := writeTestProgram(t, filepath.Join(dir, "witself"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$WITSELF_FENCE_TEST_MARKER\"\n")
 	t.Setenv(witselfExecutableTestEnv, executable)
 	if code := transcriptFence([]string{"--runtime", "codex", "--session", "delegated", "--run", prompt.RunID, "--turn", prompt.TurnID}); code != 0 {
 		t.Fatalf("fence exit = %d", code)

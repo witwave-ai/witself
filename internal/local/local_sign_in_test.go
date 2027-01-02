@@ -83,7 +83,7 @@ func TestLocalSignInSave(t *testing.T) {
 		t.Run(rel, func(t *testing.T) {
 			path := filepath.Join(home, "tokens", "accounts", rel)
 			signInCheck(t, ensurePrivateProvisionDirectory(home, filepath.Dir(path)))
-			if runtime.GOOS != "windows" {
+			if linksWork(t) {
 				signInCheck(t, os.Symlink("missing", path))
 				if !errors.Is(LocalSignInFree("a"), ErrNameTaken) || !errors.Is(SaveLocalSignIn("a", account, signInOperator, signInAgent), ErrNameTaken) {
 					t.Fatal("dangling link counted as free")
@@ -355,12 +355,14 @@ func TestLocalSignInFree(t *testing.T) {
 	if LocalSignInFree("new") == nil {
 		t.Fatal("invalid route accepted")
 	}
-	if runtime.GOOS == "windows" {
-		return
-	}
 	for _, rel := range []string{".", "journal", "journal/account-provision", "tokens", "tokens/accounts", "tokens/accounts/new", "tokens/accounts/new/realms", "tokens/accounts/new/realms/default", "tokens/accounts/new/realms/default/agents"} {
 		for _, kind := range []string{"public", "link"} {
 			t.Run(rel+"/"+kind, func(t *testing.T) {
+				if kind == "link" {
+					needLinks(t)
+				} else if runtime.GOOS == "windows" {
+					t.Skip("modes make no folder public on Windows")
+				}
 				home := filepath.Join(t.TempDir(), ".witself")
 				t.Setenv("WITSELF_HOME", home)
 				path := filepath.Join(home, rel)
@@ -460,19 +462,15 @@ func TestDeleteTokenTempNames(t *testing.T) {
 			}
 		}
 	}
-	// Windows commands write config.json without the private access list that a
-	// local sign-in demands there.
-	if runtime.GOOS != "windows" {
-		signInCheck(t, LocalSignInFree("test"))
-	}
+	signInCheck(t, LocalSignInFree("test"))
 }
 
 func TestLocalSignInRechecksFiles(t *testing.T) {
 	for _, file := range []string{"owner.token", "realms/default/agents/default.token"} {
 		for _, change := range []string{"missing", "replaced", "linked"} {
 			t.Run(file+"/"+change, func(t *testing.T) {
-				if change == "linked" && runtime.GOOS == "windows" {
-					t.Skip("symbolic links require a privilege")
+				if change == "linked" {
+					needLinks(t)
 				}
 				home := configTestHome(t)
 				signInCheck(t, SaveLocalSignIn("other", signInTestAccount(), signInOperator, signInAgent))

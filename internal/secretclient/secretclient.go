@@ -221,10 +221,10 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*client.SecretMut
 		if err != nil {
 			return nil, err
 		}
-		request, err = s.publishCreateJournal(identity, journalHash, idempotencyKey, request)
-		if err != nil {
-			return nil, err
-		}
+	}
+	request, err = s.publishCreateJournal(identity, journalHash, idempotencyKey, request) // flushes a found one again
+	if err != nil {
+		return nil, err
 	}
 	return s.submitJournaledCreate(ctx, identity, journalHash, idempotencyKey, request)
 }
@@ -942,25 +942,26 @@ func (s *Service) revealField(ctx context.Context, secretID, fieldID, idempotenc
 	if err != nil {
 		return nil, err
 	}
-	var avk *sealed.AgentVaultKey
-	if existingOnly {
-		observation, observeErr := s.observeVaultKey(ctx, identity)
-		if observeErr != nil {
-			return nil, observeErr
-		}
-		if observation.status.State != VaultKeyStateMatch {
-			observation.local.Clear()
-			if observation.status.State == VaultKeyStateMismatch {
-				return nil, ErrKeyMismatch
-			}
-			return nil, ErrKeyUnavailable
-		}
-		avk = observation.local
-	} else {
-		avk, err = s.reconcileVaultKey(ctx, identity)
-	}
+	observation, err := s.observeVaultKey(ctx, identity)
 	if err != nil {
 		return nil, err
+	}
+	// A matching key is used as it is: reading a secret must not fail because the
+	// store cannot be written or flushed.
+	avk := observation.local
+	if observation.status.State != VaultKeyStateMatch {
+		observation.local.Clear()
+		switch {
+		case !existingOnly:
+			avk, err = s.reconcileVaultKey(ctx, identity)
+		case observation.status.State == VaultKeyStateMismatch:
+			err = ErrKeyMismatch
+		default:
+			err = ErrKeyUnavailable
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	defer avk.Clear()
 	material, err := s.remote.accessSecretField(ctx, secretID, fieldID, idempotencyKey)
@@ -1081,6 +1082,13 @@ func (s *Service) reconcileVaultKey(ctx context.Context, identity client.SelfIde
 		observation.local.Clear()
 		return nil, ErrKeyMismatch
 	case VaultKeyStateLocalOnly:
+		// The run that left the key here may have failed to flush it.
+		if err := local.CreateAgentVaultKey(
+			s.accountName, s.realmName, s.agentName, observation.local,
+		); !errors.Is(err, local.ErrAgentVaultKeyExists) {
+			observation.local.Clear()
+			return nil, ErrOperation
+		}
 		key, err := s.registerLocalVaultKey(ctx, identity, observation.local)
 		if err != nil {
 			observation.local.Clear()
@@ -1131,10 +1139,22 @@ func (s *Service) publishVaultKeyEpoch(key *sealed.AgentVaultKey) error {
 		return ErrOperation
 	}
 	err := local.CreateAgentVaultKeyEpoch(s.accountName, s.realmName, s.agentName, key)
-	if err == nil || errors.Is(err, local.ErrAgentVaultKeyExists) {
+	if err == nil {
 		return nil
 	}
-	return ErrOperation
+	if !errors.Is(err, local.ErrAgentVaultKeyExists) {
+		return ErrOperation
+	}
+	// Somebody may have put another key under the name of this epoch.
+	existing, err := local.ReadAgentVaultKeyEpoch(s.accountName, s.realmName, s.agentName, key.ID(), key.Version())
+	if err != nil {
+		return ErrOperation
+	}
+	defer existing.Clear()
+	if existing.Metadata() != key.Metadata() {
+		return ErrKeyMismatch
+	}
+	return nil
 }
 
 func (s *Service) registerLocalVaultKey(ctx context.Context, identity client.SelfIdentity, key *sealed.AgentVaultKey) (*sealed.AgentVaultKey, error) {

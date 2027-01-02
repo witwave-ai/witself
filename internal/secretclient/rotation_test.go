@@ -737,6 +737,28 @@ func TestCancelVaultKeyRotationConvergesLosingIntentWithoutSelfOrKeys(t *testing
 	}
 }
 
+func TestCancelVaultKeyRotationWithoutStartedRunHasNothingToCancel(t *testing.T) {
+	service, remote, source := newVaultKeyRotationTestService(t)
+	defer source.Clear()
+	target := generateVaultKeyVersion(t, 2)
+	defer target.Clear()
+	prepared := newOpenVaultKeyRotation(t, source, target, remote.identity, nil)
+	want := vaultKeyRotationIntentFromRotation(prepared, true, remote.current.RowVersion, mustRotationTestID(t, "op"))
+	if err := local.CreateAgentVaultKeyRotationIntent(testAccountName, testRealmName, testAgentName, *want); err != nil {
+		t.Fatal(err)
+	}
+	if rotation, err := service.CancelVaultKeyRotation(context.Background(), ""); err != nil || rotation != nil {
+		t.Fatalf("cancel of a run that never started = %+v, %v, want nothing to cancel", rotation, err)
+	}
+	if rotation, err := service.CancelVaultKeyRotation(context.Background(), want.RotationID); !errors.Is(err, ErrOperation) || rotation != nil {
+		t.Fatalf("cancel of an unknown id = %+v, %v, want ErrOperation", rotation, err)
+	}
+	intent, err := local.ReadAgentVaultKeyRotationIntent(testAccountName, testRealmName, testAgentName)
+	if err != nil || *intent != *want || remote.startCalls != 0 || remote.cancelCalls != 0 {
+		t.Fatalf("intent after cancel = %#v, %v, starts %d, cancels %d", intent, err, remote.startCalls, remote.cancelCalls)
+	}
+}
+
 func TestRotateVaultKeyRetiresExactPristineIntentAfterCanonicalAdvance(t *testing.T) {
 	service, remote, source := newVaultKeyRotationTestService(t)
 	defer source.Clear()

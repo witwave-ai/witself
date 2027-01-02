@@ -232,7 +232,7 @@ func openClawJSONErrorMessage(raw []byte) string {
 }
 
 func openClawCommandContext(ctx context.Context, runtimeCLI string, environment map[string]string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, runtimeCLI, args...)
+	cmd := providerCommandContext(ctx, runtimeCLI, args...)
 	cmd.WaitDelay = openClawCLIWaitDelay
 	if environment == nil {
 		return cmd

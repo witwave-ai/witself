@@ -11,9 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -418,88 +415,6 @@ func validateIdentity(identity Identity) error {
 		return errors.New("all identity fields are required")
 	}
 	return nil
-}
-
-// WritePrivateState atomically persists a mode-0600 manifest. Existing files
-// must already be private regular files; symlinks are refused.
-func WritePrivateState(path string, state RunState) error {
-	if err := state.Validate(); err != nil {
-		return err
-	}
-	path, err := filepath.Abs(path)
-	if err != nil {
-		return err
-	}
-	if info, err := os.Lstat(path); err == nil {
-		if !info.Mode().IsRegular() || info.Mode()&0o077 != 0 {
-			return fmt.Errorf("refuse non-private or non-regular state file %s", path)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".runtime-acceptance-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(append(raw, '\n')); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
-}
-
-// ReadPrivateState reads only a private regular state file and rejects unknown
-// fields or trailing JSON.
-func ReadPrivateState(path string) (RunState, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return RunState{}, err
-	}
-	if !info.Mode().IsRegular() || info.Mode()&0o077 != 0 {
-		return RunState{}, fmt.Errorf("acceptance state must be a private mode-0600 regular file: %s", path)
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return RunState{}, err
-	}
-	defer func() { _ = file.Close() }()
-	decoder := json.NewDecoder(io.LimitReader(file, 1024*1024))
-	decoder.DisallowUnknownFields()
-	var state RunState
-	if err := decoder.Decode(&state); err != nil {
-		return RunState{}, fmt.Errorf("decode acceptance state: %w", err)
-	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		if err == nil {
-			err = errors.New("multiple JSON values")
-		}
-		return RunState{}, fmt.Errorf("decode acceptance state: %w", err)
-	}
-	if err := state.Validate(); err != nil {
-		return RunState{}, err
-	}
-	return state, nil
 }
 
 // Evaluate reduces live observations to retained evidence without copying any

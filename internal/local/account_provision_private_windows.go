@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -128,7 +129,44 @@ func validAccountProvisionWindowsDescriptor(descriptor *windows.SECURITY_DESCRIP
 	return true
 }
 
+// closedAccountProvisionWindowsDescriptor is the weaker rule for an object that
+// this call did not make, such as a file in the user's profile. Its list may be
+// inherited and grant any right, but only to the user, SYSTEM and Administrators.
+func closedAccountProvisionWindowsDescriptor(descriptor *windows.SECURITY_DESCRIPTOR, user *windows.SID) bool {
+	defer runtime.KeepAlive(descriptor)
+	principals, err := accountProvisionWindowsPrincipals(user)
+	if err != nil || descriptor == nil || !descriptor.IsValid() {
+		return false
+	}
+	trusted := func(sid *windows.SID) bool {
+		return sid != nil && sid.IsValid() && slices.ContainsFunc(principals, sid.Equals)
+	}
+	owner, _, ownerErr := descriptor.Owner()
+	dacl, _, err := descriptor.DACL() // nil is a list that lets everybody in.
+	if ownerErr != nil || !trusted(owner) || err != nil || dacl == nil || dacl.AceCount == 0 {
+		return false
+	}
+	for i := range uint32(dacl.AceCount) {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil || ace == nil ||
+			ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Header.AceSize < 20 {
+			return false
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if !trusted(sid) || int(ace.Header.AceSize) != int(unsafe.Offsetof(ace.SidStart))+sid.Len() {
+			return false
+		}
+	}
+	return true
+}
+
 func validateAccountProvisionWindowsPrivateHandle(file *os.File, path string, expected os.FileInfo, directory bool) error {
+	return validateAccountProvisionWindowsHandle(file, path, expected, directory, validAccountProvisionWindowsDescriptor)
+}
+
+func validateAccountProvisionWindowsHandle(file *os.File, path string, expected os.FileInfo, directory bool,
+	allowed func(*windows.SECURITY_DESCRIPTOR, *windows.SID) bool,
+) error {
 	defer func() { runtime.KeepAlive(file) }()
 	if file == nil || expected == nil {
 		return ErrAccountProvisionJournalUnsafe
@@ -152,7 +190,7 @@ func validateAccountProvisionWindowsPrivateHandle(file *os.File, path string, ex
 	}
 	descriptor, err := windows.GetSecurityInfo(windows.Handle(file.Fd()), windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
-	if err != nil || !validAccountProvisionWindowsDescriptor(descriptor, user) {
+	if err != nil || !allowed(descriptor, user) {
 		return ErrAccountProvisionJournalUnsafe
 	}
 	final, err := os.Lstat(path)

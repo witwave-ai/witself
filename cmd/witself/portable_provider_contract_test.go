@@ -441,6 +441,13 @@ func TestProviderIntegrationContractDSH(t *testing.T) {
 	}
 
 	installArgs := fixture.installArgs(transcriptcapture.RuntimeDSH)
+	hooks := supportsTranscriptHooks(transcriptcapture.RuntimeDSH)
+	if !hooks {
+		if code := runGenericProviderContractCLI(t, fixture.witselfExecutable, "install", append(installArgs, "--user-hooks")...); code != 2 {
+			t.Fatalf("install with unsupported hooks code = %d, want 2", code)
+		}
+		assertIntegrationConfigAbsent(t, transcriptcapture.RuntimeDSH)
+	}
 	if code := runGenericProviderContractCLI(t, fixture.witselfExecutable, "install", installArgs...); code != 0 {
 		t.Fatalf("install code = %d", code)
 	}
@@ -457,13 +464,21 @@ func TestProviderIntegrationContractDSH(t *testing.T) {
 		t.Fatal(err)
 	}
 	hookPath := filepath.Join(dshHome, transcriptcapture.DSHDedicatedHooksFilename)
+	recordedHookPath := ""
+	if hooks {
+		recordedHookPath = hookPath
+	}
 	if cfg.RuntimeCLICommand != fixture.provider.Path || cfg.RuntimeConfigRoot != dshHome ||
-		cfg.RuntimeMCPConfigPath != patchPath || cfg.HookMode != transcriptcapture.HookModeUser ||
-		cfg.HookConfigPath != hookPath || cfg.RuntimeVersion != "0.1.5-rc.1" ||
+		cfg.RuntimeMCPConfigPath != patchPath || cfg.HookMode != hookModeOfInstall(transcriptcapture.RuntimeDSH) ||
+		cfg.HookConfigPath != recordedHookPath || cfg.RuntimeVersion != "0.1.5-rc.1" ||
 		cfg.MCPEnvironment["WITSELF_HOME"] != fixture.witselfHome {
 		t.Fatalf("persisted dsh binding = %#v", cfg)
 	}
-	assertDSHOwnedHookSet(t, hookPath)
+	if hooks {
+		assertDSHOwnedHookSet(t, hookPath)
+	} else if _, err := os.Lstat(hookPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("install wrote unsupported hooks: %v", err)
+	}
 	if cfg.DSHLegacyHookBridge {
 		t.Fatal("fresh install mounted unrelated legacy hooks")
 	}

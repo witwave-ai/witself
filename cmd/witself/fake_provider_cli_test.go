@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/pelletier/go-toml/v2"
@@ -68,8 +69,13 @@ type fakeProviderCLI struct {
 	StatePath string
 }
 
+// copyGenericProviderFixture copies the stand-in program and returns the path to
+// start: Windows starts only names that end in .exe.
 func copyGenericProviderFixture(t *testing.T, destination string) string {
 	t.Helper()
+	if runtime.GOOS == "windows" && !strings.EqualFold(filepath.Ext(destination), ".exe") {
+		destination += ".exe"
+	}
 	raw, err := os.ReadFile(genericProviderFixtureExecutable(t))
 	if err != nil {
 		t.Fatal(err)

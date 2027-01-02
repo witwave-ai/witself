@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {checkGoTestJSON} from './ci-go-test-json-check.mjs';
+import {checkGoTestJSON, checkWholePackagesJSON} from './ci-go-test-json-check.mjs';
 
 const script = fileURLToPath(new URL('./ci-go-test-json-check.mjs', import.meta.url));
 // Independent of the implementation: dropping a required package must fail.
@@ -2538,6 +2538,82 @@ test('restricted server diagnostics remain fixed', async () => {
   });
   assert.deepEqual(restrictedCLI(input, ['--diagnose', '--require', `${restrictedRows.join(',')},Test${inert}`]),
     {status: 1, stdout: '', stderr: 'FAIL: invalid Go test checker arguments\n'});
+});
+
+const wholePaths = ['./cmd/witself', './internal/local'];
+const [wholeCommand, wholeLocal] = wholePaths.map(path => path.replace('.', 'github.com/witwave-ai/witself'));
+const freeName = 'TestPaths/C:\\Program_Files/"a|b"';
+const wholeEvents = [
+  event('start', wholeCommand), event('run', wholeCommand, 'TestPaths'), event('run', wholeCommand, freeName),
+  event('output', wholeCommand, freeName, {Output: 'not shown\n'}),
+  event('pass', wholeCommand, freeName), event('pass', wholeCommand, 'TestPaths'), event('pass', wholeCommand, undefined, {Elapsed: 61.4}),
+  event('start', wholeLocal), event('run', wholeLocal, 'TestRequired'), event('pass', wholeLocal, 'TestRequired'),
+  event('run', wholeLocal, 'TestOther'), event('skip', wholeLocal, 'TestOther'),
+  event('run', wholeLocal, 'TestMore'), event('pass', wholeLocal, 'TestMore'), event('pass', wholeLocal, undefined, {Elapsed: 2}),
+];
+const wholeFailure = 'FAIL: a package or a required test did not pass';
+
+test('whole packages pass with free test names, and skipped tests are listed', async () => {
+  const input = stream(wholeEvents);
+  const lines = [
+    `ok ${wholeCommand} pass pass=2 skip=0 fail=0 61s`,
+    `ok ${wholeLocal} pass pass=2 skip=1 fail=0 2s`,
+    `skip ${wholeLocal} TestOther`,
+    'required TestRequired pass',
+  ];
+  assert.deepEqual(await checkWholePackagesJSON([input.slice(0, 99), input.slice(99)], wholePaths, ['TestRequired']),
+    {valid: true, lines, reason: null});
+  const run = (args, text = input) => {
+    const {status, stdout, stderr} = spawnSync(process.execPath, [script, ...args], {input: text, encoding: 'utf8', timeout: 10_000});
+    return {status, stdout, stderr};
+  };
+  const whole = ['--whole', wholePaths.join(','), '--require', 'TestRequired'];
+  assert.deepEqual(run(whole), {status: 0, stdout: `${lines.join('\n')}\n`, stderr: ''});
+  const cut = run(whole, stream(wholeEvents.slice(0, -1)));
+  assert.deepEqual([cut.status, cut.stderr], [1, `${wholeFailure}\n`]);
+  assert.deepEqual(run([...whole, '--diagnose']), {status: 1, stdout: '', stderr: 'FAIL: invalid Go test checker arguments\n'});
+  assert.equal((await checkGoTestJSON([input], ['TestPaths'], {packageName: wholeCommand})).valid, false, 'the other modes keep their rules');
+});
+
+const wholeWithout = (...gone) => wholeEvents.filter(row => !gone.includes(row));
+const wholeChanged = (index, change) => wholeEvents.map((row, at) => at === index ? {...row, ...change} : row);
+for (const [name, input, expected] of [
+  ['a package that is missing', stream(wholeEvents.slice(0, 7)), `FAIL ${wholeLocal} missing pass=0 skip=0 fail=0 0s`],
+  ['a package that did not end', stream(wholeEvents.slice(0, -1)), `FAIL ${wholeLocal} missing pass=2 skip=1 fail=0 0s`],
+  ['a package that failed', stream(wholeChanged(6, {Action: 'fail'})), `FAIL ${wholeCommand} fail pass=2 skip=0 fail=0 61s`],
+  ['a package without test files', stream([...wholeEvents.slice(7), event('start', wholeCommand), event('skip', wholeCommand, undefined, {Elapsed: 0})]),
+    `FAIL ${wholeCommand} skip pass=0 skip=0 fail=0 0s`],
+  ['a package that ran no test', stream([...wholeEvents.slice(7), event('start', wholeCommand), event('pass', wholeCommand, undefined, {Elapsed: 0})]),
+    `FAIL ${wholeCommand} pass pass=0 skip=0 fail=0 0s`],
+  ['a package that nobody named', stream([...wholeEvents, event('pass', 'example.com/other', undefined, {Elapsed: 0})]),
+    '| {"Action":"pass","Package":"example.com/other","Elapsed":0}'],
+  ['a line that is no event', `${stream(wholeEvents)}::error::broken\n`, '| ::error::broken'],
+  ['a last line that is cut off', `${stream(wholeEvents)}{"Action":`, '| {"Action":'],
+  ['a required test that is missing', stream(wholeWithout(wholeEvents[8], wholeEvents[9])), 'required TestRequired missing'],
+  ['a required test that was skipped', stream(wholeChanged(9, {Action: 'skip'})), 'required TestRequired skip'],
+  ['a required test that failed', stream(wholeChanged(9, {Action: 'fail'})), 'required TestRequired fail'],
+  ['a required test that did not end', stream(wholeWithout(wholeEvents[9])), 'required TestRequired unfinished'],
+]) test(`whole packages refuse ${name}`, async () => {
+  const result = await checkWholePackagesJSON([input], wholePaths, ['TestRequired']);
+  assert.deepEqual([result.valid, result.reason], [false, wholeFailure]);
+  assert(result.lines.includes(expected), result.lines.join('\n'));
+});
+
+test('whole packages show what failed tests, stopped tests, packages and builds printed', async () => {
+  const printed = (test, Output) => event('output', wholeLocal, test, {Output});
+  const {lines} = await checkWholePackagesJSON([stream([
+    event('build-output', undefined, undefined, {ImportPath: wholeCommand, Output: 'main.go:1:1: does not build\n'}),
+    event('start', wholeLocal), event('run', wholeLocal, 'TestRed'), printed('TestRed', '::add-mask::'), printed('TestRed', 'x\r\n::error::y\n'),
+    event('fail', wholeLocal, 'TestRed'), event('run', wholeLocal, 'TestHangs'), printed('TestHangs', 'panic: test timed out after 20m0s\n'),
+    printed(undefined, 'exit status 2\n'), event('fail', wholeLocal, undefined, {Elapsed: 1200}),
+  ])], wholePaths);
+  assert.deepEqual(lines, [
+    `FAIL ${wholeCommand} missing pass=0 skip=0 fail=0 0s`,
+    `FAIL ${wholeLocal} fail pass=0 skip=0 fail=1 1200s`,
+    `fail ${wholeLocal} TestRed`, '| ::add-mask::x\n| ::error::y',
+    `unfinished ${wholeLocal} TestHangs`, '| panic: test timed out after 20m0s',
+    '| exit status 2', '| main.go:1:1: does not build',
+  ]);
 });
 
 const restartPackage = 'github.com/witwave-ai/witself/cmd/witself-server';

@@ -230,8 +230,11 @@ func installRuntimeHooksOwned(cfg *transcriptcapture.Config, previous *transcrip
 }
 
 func recoverRuntimeHooksOwned(desired *transcriptcapture.Config, previous *transcriptcapture.Config) error {
-	if desired == nil || !supportsTranscriptHooks(desired.Runtime) {
+	if desired == nil {
 		return nil
+	}
+	if !supportsTranscriptHooks(desired.Runtime) {
+		return removeReplacedUserHooks(*desired, previous)
 	}
 	if desired.Runtime == transcriptcapture.RuntimeDSH {
 		_, _, err := installDSHHooksOwned(desired, previous, true)
@@ -243,6 +246,27 @@ func recoverRuntimeHooksOwned(desired *transcriptcapture.Config, previous *trans
 		return nil
 	}
 	_, _, err := installRuntimeHooksOwned(desired, previous)
+	return err
+}
+
+// removeReplacedUserHooks removes the user hooks of the replaced record on a
+// platform that has none now. On Windows no published release made them, only a
+// program built from source older than v0.0.203.
+func removeReplacedUserHooks(desired transcriptcapture.Config, previous *transcriptcapture.Config) error {
+	if previous == nil || previous.HookMode != transcriptcapture.HookModeUser {
+		return nil
+	}
+	if desired.HookMode == transcriptcapture.HookModeUser {
+		// The older program was replacing its own hooks, and the new ones can be in place already.
+		opts, err := userHooksOptionsFromConfig(desired, desired.MCPCommand)
+		if err != nil {
+			return err
+		}
+		if transcriptcapture.VerifyOwnedHooks(opts) == nil {
+			return nil
+		}
+	}
+	_, err := removeRuntimeHooksOwned(*previous)
 	return err
 }
 

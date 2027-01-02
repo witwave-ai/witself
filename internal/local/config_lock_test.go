@@ -52,6 +52,20 @@ func configTestHome(t *testing.T) string {
 	return home
 }
 
+// linksWork reports whether this login can make symbolic links. On Windows an
+// administrator can, and everybody can in developer mode.
+func linksWork(t testing.TB) bool {
+	t.Helper()
+	return runtime.GOOS != "windows" || os.Symlink("missing", filepath.Join(t.TempDir(), "link")) == nil
+}
+
+func needLinks(t testing.TB) {
+	t.Helper()
+	if !linksWork(t) {
+		t.Skip("this login cannot make symbolic links")
+	}
+}
+
 func (w configWriter) prepare(t *testing.T, home, name string, cfg *Config) {
 	t.Helper()
 	if w.before.ID != "" {
@@ -123,15 +137,6 @@ func TestConfigLockPairs(t *testing.T) {
 	for i, a := range writers {
 		for _, b := range writers[i:] {
 			t.Run(a.name+"-"+b.name, func(t *testing.T) {
-				if runtime.GOOS == "windows" && a.journaled() != b.journaled() && b.name != "RefreshHostedToken" {
-					// Some Windows configurations cannot mix ordinary temp-file ACLs
-					// and protected journal ACLs even with sequential writes.
-					home := configTestHome(t)
-					signInCheck(t, write(&Config{Accounts: map[string]Account{}}))
-					if _, _, err := readProvisionConfig(home); errors.Is(err, ErrAccountProvisionJournalUnsafe) {
-						t.Skip("journal refuses the ordinary config ACL even without contention")
-					}
-				}
 				for round := range configLockRounds {
 					home := configTestHome(t)
 					cfg := &Config{Accounts: map[string]Account{}}

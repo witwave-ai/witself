@@ -18,9 +18,7 @@ import (
 )
 
 func TestAccountCloseLocalChecks(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symbolic links require a privilege")
-	}
+	needLinks(t)
 	for _, mode := range []string{"shared", "loop", "after-close"} {
 		t.Run(mode, func(t *testing.T) {
 			f := liSetup(t)
@@ -75,15 +73,14 @@ func TestAccountCloseLocalChecks(t *testing.T) {
 }
 
 func TestAccountForgetFixedPaths(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("links require a privilege, and no local sign-in is saved there")
-	}
 	for _, rel := range []string{"test.token", "test/owner.token", "test/realms/default/agents/default.token", "directory"} {
 		t.Run(rel, func(t *testing.T) {
 			f := liSetup(t)
 			path := rel
 			if rel == "directory" {
 				path = "test/realms/default/agents/default.token"
+			} else {
+				needLinks(t)
 			}
 			file := liPrivateParents(t, f.parent, ".witself/tokens/accounts/"+path)
 			if rel == "directory" {
@@ -149,9 +146,7 @@ func TestLocalInstallSignInChanged(t *testing.T) {
 }
 
 func TestAccountForgetCopyFirst(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symbolic links require a privilege")
-	}
+	needLinks(t)
 	f := liSetup(t)
 	liSave(t, "test")
 	liSave(t, "other")
@@ -196,9 +191,7 @@ func TestAccountForgetFile(t *testing.T) {
 			liMust(t, os.MkdirAll(filepath.Dir(dir), 0700))
 			want := dir + " is a file, not a directory; nothing was deleted"
 			if kind == "linked" {
-				if runtime.GOOS == "windows" {
-					t.Skip("symbolic links require a privilege")
-				}
+				needLinks(t)
 				liMust(t, os.WriteFile(dir+"-file", []byte("unrelated"), 0600))
 				liMust(t, os.Symlink("test-file", dir))
 				want = local.ErrTokenFolderUnsafe.Error()
@@ -330,9 +323,7 @@ func TestAccountCleanupJournal(t *testing.T) {
 					}
 					liMust(t, os.Chmod(home, 0755))
 				case "shared":
-					if runtime.GOOS == "windows" {
-						t.Skip("symbolic links require a privilege")
-					}
+					needLinks(t)
 					ops := filepath.Join(filepath.Dir(dir), "other", "operators")
 					liMust(t, os.MkdirAll(ops, 0700))
 					liMust(t, os.Symlink("../../test/owner.token", filepath.Join(ops, "ci.token")))
@@ -366,7 +357,7 @@ func TestAccountCleanupJournal(t *testing.T) {
 				after := lcaTree(t, home)
 				if variant == "shared" {
 					target, err := os.Readlink(filepath.Join(filepath.Dir(dir), "other", "operators", "ci.token"))
-					if code != 1 || !strings.Contains(msg, `token folder entry "other"`) || !maps.Equal(before, after) || err != nil || target != "../../test/owner.token" {
+					if code != 1 || !strings.Contains(msg, `token folder entry "other"`) || !maps.Equal(before, after) || err != nil || filepath.ToSlash(target) != "../../test/owner.token" {
 						t.Fatal("shared operator refusal did not preserve the home")
 					}
 					return

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -27,6 +28,15 @@ type rollbackIntegrationFixture struct {
 	genericState  string
 }
 
+// captureFlag selects raw transcripts for an install. Where a program has no
+// transcript hooks, the product refuses the flag.
+func captureFlag(runtimeName string) []string {
+	if !supportsTranscriptHooks(runtimeName) {
+		return nil
+	}
+	return []string{"--capture", "raw"}
+}
+
 func setupRollbackIntegrationFixture(t *testing.T, authenticatedAgent string) rollbackIntegrationFixture {
 	t.Helper()
 
@@ -36,17 +46,15 @@ func setupRollbackIntegrationFixture(t *testing.T, authenticatedAgent string) ro
 		codexHome:     filepath.Join(home, ".codex"),
 		witselfHome:   filepath.Join(home, ".witself"),
 		tokenPath:     filepath.Join(home, "agent.token"),
-		runtimeCLI:    filepath.Join(home, "codex"),
 		mcpStatePath:  filepath.Join(home, "mcp-state"),
 		mcpLogPath:    filepath.Join(home, "mcp-args.log"),
 		removeFailLog: filepath.Join(home, "remove-failed-once"),
 		genericLog:    filepath.Join(home, "provider-invocations.jsonl"),
 		genericState:  filepath.Join(home, "provider-effective-state.json"),
 	}
-	t.Setenv("HOME", fixture.home)
+	setTestHome(t, fixture.home)
 	t.Setenv("WITSELF_HOME", fixture.witselfHome)
 	t.Setenv("CODEX_HOME", fixture.codexHome)
-	t.Setenv("CODEX_CLI_PATH", fixture.runtimeCLI)
 	t.Setenv(managedHooksTestRootEnv, filepath.Join(home, "managed"))
 	t.Setenv("FAKE_MCP_STATE", fixture.mcpStatePath)
 	t.Setenv("FAKE_MCP_LOG", fixture.mcpLogPath)
@@ -63,7 +71,8 @@ func setupRollbackIntegrationFixture(t *testing.T, authenticatedAgent string) ro
 	t.Setenv(fakeGenericLargeOutputEnv, "")
 	t.Setenv("WITSELF_FAKE_GENERIC_EMPTY_MCP_LIST", "")
 	setInstallExecutableForTest(t)
-	copyGenericProviderFixture(t, fixture.runtimeCLI)
+	fixture.runtimeCLI = copyGenericProviderFixture(t, filepath.Join(home, "codex"))
+	t.Setenv("CODEX_CLI_PATH", fixture.runtimeCLI)
 	if err := os.WriteFile(fixture.tokenPath, []byte("agent-token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +139,6 @@ func setupCursorRollbackCLI(t *testing.T, fixture rollbackIntegrationFixture, cu
 	t.Helper()
 	enabledPath := filepath.Join(fixture.home, "cursor-mcp-enabled")
 	t.Setenv("CURSOR_CONFIG_DIR", "")
-	t.Setenv("CURSOR_CLI_PATH", fixture.runtimeCLI)
 	t.Setenv("FAKE_CURSOR_MCP_PATH", filepath.Join(cursorHome, "mcp.json"))
 	t.Setenv("FAKE_CURSOR_ENABLED", enabledPath)
 	t.Setenv("FAKE_CURSOR_FAIL_ENABLE_AGENT", "")
@@ -158,13 +166,37 @@ if [ "$1 $2 $3" = "mcp disable witself" ]; then
 fi
 exit 0
 `
-	if err := os.WriteFile(fixture.runtimeCLI, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("CURSOR_CLI_PATH", writeTestProgram(t, fixture.runtimeCLI, script))
 	return enabledPath
 }
 
+// Where Cursor is not supported, the install is refused and changes nothing.
+func TestCursorInstallOnlyWhereSupported(t *testing.T) {
+	fixture := setupRollbackIntegrationFixture(t, "cursor-test-bot")
+	fixture.runtimeCLI = filepath.Join(t.TempDir(), "cursor-agent")
+	setupCursorRollbackCLI(t, fixture, filepath.Join(fixture.home, ".cursor"))
+	unchanged := assertHomeUnchanged(t, fixture.home)
+	_, stderr, code := captureIntegrationsCLI(t, func() int {
+		return installCmd([]string{
+			"cursor", "--account", "default", "--realm", "default", "--agent", "cursor-test-bot",
+			"--location", "home", "--endpoint", fixture.serverURL, "--token-file", fixture.tokenPath,
+		})
+	})
+	refusal := validateIntegrationInstallPlatform(transcriptcapture.RuntimeCursor, runtime.GOOS)
+	if refusal == nil {
+		if code != 0 {
+			t.Fatalf("supported install = %d: %s", code, stderr)
+		}
+		return
+	}
+	if code != 2 || !strings.Contains(stderr, refusal.Error()) {
+		t.Fatalf("install = %d, want 2 and %q: %s", code, refusal, stderr)
+	}
+	unchanged()
+}
+
 func TestCursorInstallAndUninstallManageRequiredMCPPermission(t *testing.T) {
+	skipRefusedRuntime(t, transcriptcapture.RuntimeCursor)
 	fixture := setupRollbackIntegrationFixture(t, "cursor-test-bot")
 	cursorHome := filepath.Join(fixture.home, ".cursor")
 	setupCursorRollbackCLI(t, fixture, cursorHome)
@@ -215,6 +247,7 @@ func TestCursorInstallAndUninstallManageRequiredMCPPermission(t *testing.T) {
 }
 
 func TestCursorInstallPreservesPreexistingUserOwnedMCPPermission(t *testing.T) {
+	skipRefusedRuntime(t, transcriptcapture.RuntimeCursor)
 	fixture := setupRollbackIntegrationFixture(t, "cursor-test-bot")
 	cursorHome := filepath.Join(fixture.home, ".cursor")
 	setupCursorRollbackCLI(t, fixture, cursorHome)
@@ -408,11 +441,11 @@ func TestGrokFailedReinstallRestoresUserScopedMCPBindingAndAgentsFile(t *testing
 	}
 	t.Setenv("FAKE_FAIL_ADD_AGENT", "new-agent")
 
-	if code := installCmd([]string{
+	if code := installCmd(append([]string{
 		"grok", "--account", "default", "--realm", "default", "--agent", "new-agent",
-		"--location", "home", "--capture", "raw", "--endpoint", fixture.serverURL,
+		"--location", "home", "--endpoint", fixture.serverURL,
 		"--token-file", fixture.tokenPath,
-	}); code != 1 {
+	}, captureFlag(transcriptcapture.RuntimeGrokBuild)...)); code != 1 {
 		t.Fatalf("install code = %d, want 1", code)
 	}
 
@@ -448,7 +481,7 @@ func TestGrokFailedReinstallRestoresUserScopedMCPBindingAndAgentsFile(t *testing
 	if !bytes.Equal(gotRouting, originalRouting) {
 		t.Fatalf("restored Grok AGENTS.md = %q, want %q", gotRouting, originalRouting)
 	}
-	if info, err := os.Stat(routingPath); err != nil || info.Mode().Perm() != 0o640 {
+	if info, err := os.Stat(routingPath); err != nil || !integrationFileModeMatches(info.Mode(), 0o640) {
 		t.Fatalf("Grok AGENTS.md mode after rollback: info=%v err=%v", info, err)
 	}
 	restoredConfig, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeGrokBuild)
@@ -474,7 +507,6 @@ func TestGrokInstallFailsClosedOnEmptyInspectionBeforeMutation(t *testing.T) {
 	fixture := setupRollbackIntegrationFixture(t, "grok-test-bot")
 	grokHome := filepath.Join(fixture.home, ".grok")
 	t.Setenv("GROK_HOME", grokHome)
-	t.Setenv("GROK_CLI_PATH", fixture.runtimeCLI)
 	script := `#!/bin/sh
 if [ "$1 $2 $3" = "mcp add --help" ]; then
   exit 0
@@ -485,15 +517,13 @@ if [ "$1" = "--version" ]; then
 fi
 exit 0
 `
-	if err := os.WriteFile(fixture.runtimeCLI, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("GROK_CLI_PATH", writeTestProgram(t, fixture.runtimeCLI, script))
 
-	if code := installCmd([]string{
+	if code := installCmd(append([]string{
 		"grok", "--account", "default", "--realm", "default", "--agent", "grok-test-bot",
-		"--location", "home", "--capture", "raw", "--endpoint", fixture.serverURL,
+		"--location", "home", "--endpoint", fixture.serverURL,
 		"--token-file", fixture.tokenPath,
-	}); code != 1 {
+	}, captureFlag(transcriptcapture.RuntimeGrokBuild)...)); code != 1 {
 		t.Fatalf("install code = %d, want 1", code)
 	}
 	configPath, err := transcriptcapture.ConfigPath(transcriptcapture.RuntimeGrokBuild)
@@ -527,11 +557,11 @@ func TestGrokInstallRollsBackOnEmptyMCPList(t *testing.T) {
 	t.Setenv(fakeGenericRuntimeEnv, transcriptcapture.RuntimeGrokBuild)
 	t.Setenv("WITSELF_FAKE_GENERIC_EMPTY_MCP_LIST", "1")
 
-	if code := installCmd([]string{
+	if code := installCmd(append([]string{
 		"grok", "--account", "default", "--realm", "default", "--agent", "grok-test-bot",
-		"--location", "home", "--capture", "raw", "--endpoint", fixture.serverURL,
+		"--location", "home", "--endpoint", fixture.serverURL,
 		"--token-file", fixture.tokenPath,
-	}); code != 1 {
+	}, captureFlag(transcriptcapture.RuntimeGrokBuild)...)); code != 1 {
 		t.Fatalf("install code = %d, want 1", code)
 	}
 	configPath, err := transcriptcapture.ConfigPath(transcriptcapture.RuntimeGrokBuild)
@@ -562,6 +592,7 @@ func TestGrokInstallRollsBackOnEmptyMCPList(t *testing.T) {
 }
 
 func TestCursorFailedReinstallRestoresPriorBindingHooksMCPAndRule(t *testing.T) {
+	skipRefusedRuntime(t, transcriptcapture.RuntimeCursor)
 	fixture := setupRollbackIntegrationFixture(t, "new-agent")
 	cursorHome := filepath.Join(fixture.home, ".cursor")
 	enabledPath := setupCursorRollbackCLI(t, fixture, cursorHome)
@@ -717,6 +748,7 @@ func TestCursorFailedReinstallRestoresPriorBindingHooksMCPAndRule(t *testing.T) 
 }
 
 func TestCursorUnownedRoutingRuleBlocksInstallBeforeMCPOrHooks(t *testing.T) {
+	skipRefusedRuntime(t, transcriptcapture.RuntimeCursor)
 	fixture := setupRollbackIntegrationFixture(t, "new-agent")
 	cursorHome := filepath.Join(fixture.home, ".cursor")
 	enabledPath := setupCursorRollbackCLI(t, fixture, cursorHome)
@@ -892,7 +924,7 @@ func TestHookInstallFailureRollsBackMCPConfigAndRouting(t *testing.T) {
 	if !bytes.Equal(gotRouting, originalRouting) {
 		t.Fatalf("routing rollback = %q, want %q", gotRouting, originalRouting)
 	}
-	if info, err := os.Stat(routingPath); err != nil || info.Mode().Perm() != 0o640 {
+	if info, err := os.Stat(routingPath); err != nil || !integrationFileModeMatches(info.Mode(), 0o640) {
 		t.Fatalf("routing mode after rollback: info=%v err=%v", info, err)
 	}
 	gotHooks, err := os.ReadFile(hooksPath)
@@ -912,6 +944,7 @@ func TestHookInstallFailureRollsBackMCPConfigAndRouting(t *testing.T) {
 }
 
 func TestCursorHookInstallFailureRollsBackMCPConfigAndRouting(t *testing.T) {
+	skipRefusedRuntime(t, transcriptcapture.RuntimeCursor)
 	fixture := setupRollbackIntegrationFixture(t, "scott")
 	cursorHome := filepath.Join(fixture.home, ".cursor")
 	t.Setenv("CURSOR_CONFIG_DIR", "")
@@ -969,21 +1002,15 @@ func TestCursorHookInstallFailureRollsBackMCPConfigAndRouting(t *testing.T) {
 func TestCursorMalformedRoutingPreflightPreservesIntegration(t *testing.T) {
 	home := t.TempDir()
 	witselfHome := filepath.Join(home, ".witself")
-	runtimeCLI := filepath.Join(home, "cursor")
 	cliLog := filepath.Join(home, "cursor-args.log")
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", witselfHome)
 	t.Setenv("CURSOR_CONFIG_DIR", "")
-	t.Setenv("CURSOR_CLI_PATH", runtimeCLI)
 	t.Setenv("FAKE_CURSOR_LOG", cliLog)
 	setInstallExecutableForTest(t)
-	if err := os.WriteFile(runtimeCLI, []byte(
-		"#!/bin/sh\n"+
-			"if [ \"$1 $2\" = \"mcp --help\" ]; then printf '%s\\n' 'Manage MCP servers'; exit 0; fi\n"+
-			"printf '%s\\n' \"$*\" >> \"$FAKE_CURSOR_LOG\"\nexit 0\n",
-	), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("CURSOR_CLI_PATH", writeTestProgram(t, filepath.Join(home, "cursor"), "#!/bin/sh\n"+
+		"if [ \"$1 $2\" = \"mcp --help\" ]; then printf '%s\\n' 'Manage MCP servers'; exit 0; fi\n"+
+		"printf '%s\\n' \"$*\" >> \"$FAKE_CURSOR_LOG\"\nexit 0\n"))
 	location, err := transcriptcapture.EnsureLocation("home")
 	if err != nil {
 		t.Fatal(err)
@@ -1071,6 +1098,7 @@ func TestCursorMalformedRoutingPreflightPreservesIntegration(t *testing.T) {
 }
 
 func TestCursorFailedUninstallRestoresRuleHooksMCPAndBinding(t *testing.T) {
+	skipRefusedRuntime(t, transcriptcapture.RuntimeCursor)
 	fixture := setupRollbackIntegrationFixture(t, "scott")
 	cursorHome := filepath.Join(fixture.home, ".cursor")
 	enabledPath := setupCursorRollbackCLI(t, fixture, cursorHome)
@@ -1279,54 +1307,68 @@ func TestFailedUninstallRestoresPreexistingUserAndManagedHookTiers(t *testing.T)
 		"scott",
 		"home",
 	)
-	if err != nil {
-		t.Fatal(err)
+	// Without managed hooks on this system there is only the user tier, and the
+	// uninstall refuses the flag before it starts.
+	managed := supportsManagedHooks(transcriptcapture.RuntimeCodex)
+	uninstall := []string{"codex", "--managed-hooks"}
+	paths := map[string]string{"user hooks": filepath.Join(fixture.codexHome, "hooks.json")}
+	if managed {
+		if err != nil {
+			t.Fatal(err)
+		}
+		paths["managed hooks"] = managedPath
+	} else {
+		requireManagedHooksRefusal(t, err)
+		if code := uninstallCmd(uninstall); code != 2 {
+			t.Fatalf("uninstall with managed hooks = %d, want 2", code)
+		}
+		uninstall = uninstall[:1]
 	}
-	userPath := filepath.Join(fixture.codexHome, "hooks.json")
-	wantUser, err := os.ReadFile(userPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantManaged, err := os.ReadFile(managedPath)
-	if err != nil {
-		t.Fatal(err)
+	want := map[string][]byte{}
+	for name, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read initial %s: %v", name, err)
+		}
+		want[name] = raw
 	}
 	state, err := snapshotRuntimeHooks(transcriptcapture.RuntimeCodex)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !state.userPresent || !state.managedPresent {
-		t.Fatalf("pre-mutation hook snapshot = %#v, want both tiers", state)
+	if !state.userPresent || state.managedPresent != managed {
+		t.Fatalf("pre-mutation hook snapshot = %#v, want user hooks and managed hooks %t", state, managed)
 	}
 	if err := os.WriteFile(fixture.mcpLogPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("FAKE_FAIL_REMOVE_ONCE", "1")
 
-	if code := uninstallCmd([]string{"codex", "--managed-hooks"}); code != 1 {
+	if code := uninstallCmd(uninstall); code != 1 {
 		t.Fatalf("uninstall code = %d, want 1", code)
 	}
-	for name, tc := range map[string]struct {
-		path string
-		want []byte
-	}{
-		"user hooks":    {path: userPath, want: wantUser},
-		"managed hooks": {path: managedPath, want: wantManaged},
-	} {
-		got, err := os.ReadFile(tc.path)
+	for name, path := range paths {
+		got, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("read restored %s: %v", name, err)
 		}
-		if !bytes.Equal(got, tc.want) {
-			t.Fatalf("restored %s = %q, want %q", name, got, tc.want)
+		if !bytes.Equal(got, want[name]) {
+			t.Fatalf("restored %s = %q, want %q", name, got, want[name])
 		}
 	}
 	state, err = snapshotRuntimeHooks(transcriptcapture.RuntimeCodex)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !state.userPresent || !state.managedPresent {
-		t.Fatalf("restored hook snapshot = %#v, want both tiers", state)
+	if !state.userPresent || state.managedPresent != managed {
+		t.Fatalf("restored hook snapshot = %#v, want user hooks and managed hooks %t", state, managed)
+	}
+}
+
+func requireManagedHooksRefusal(t *testing.T, err error) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "managed hooks are not supported on "+runtime.GOOS) {
+		t.Fatalf("managed hooks were not refused on %s: %v", runtime.GOOS, err)
 	}
 }
 
@@ -1340,7 +1382,7 @@ func setupClaudeUninstallFixture(t *testing.T, runtimeCLI string) claudeUninstal
 	t.Helper()
 	home := t.TempDir()
 	claudeHome := filepath.Join(home, ".claude")
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
 	t.Setenv("CLAUDE_CONFIG_DIR", claudeHome)
 	t.Setenv("CLAUDE_CLI_PATH", runtimeCLI)
@@ -1425,7 +1467,6 @@ func TestUninstallMissingRuntimeCLIPreservesLocalIntegration(t *testing.T) {
 func TestUninstallAlreadyMissingMCPPreservesLocalState(t *testing.T) {
 	home := t.TempDir()
 	logPath := filepath.Join(home, "claude-args.log")
-	runtimeCLI := filepath.Join(home, "claude")
 	script := `#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_CLAUDE_LOG"
 if [ "$1" = "mcp" ] && [ "$2" = "add-json" ] && [ "$3" = "--help" ]; then
@@ -1437,9 +1478,7 @@ if [ "$1" = "mcp" ] && [ "$2" = "remove" ]; then
 fi
 exit 1
 `
-	if err := os.WriteFile(runtimeCLI, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	runtimeCLI := writeTestProgram(t, filepath.Join(home, "claude"), script)
 	t.Setenv("FAKE_CLAUDE_LOG", logPath)
 	t.Setenv("PATH", filepath.Join(home, "empty-path"))
 	fixture := setupClaudeUninstallFixture(t, runtimeCLI)
@@ -1506,7 +1545,6 @@ func TestMCPRegistrationAlreadyMissingIsNarrow(t *testing.T) {
 func TestUninstallWithoutConfigRefusesUnsafeCleanup(t *testing.T) {
 	home := t.TempDir()
 	claudeHome := filepath.Join(home, ".claude")
-	runtimeCLI := filepath.Join(home, "claude")
 	script := `#!/bin/sh
 if [ "$1" = "mcp" ] && [ "$2" = "add" ] && [ "$3" = "--help" ]; then
   exit 0
@@ -1517,13 +1555,10 @@ if [ "$1" = "mcp" ] && [ "$2" = "remove" ]; then
 fi
 exit 1
 `
-	if err := os.WriteFile(runtimeCLI, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
 	t.Setenv("CLAUDE_CONFIG_DIR", claudeHome)
-	t.Setenv("CLAUDE_CLI_PATH", runtimeCLI)
+	t.Setenv("CLAUDE_CLI_PATH", writeTestProgram(t, filepath.Join(home, "claude"), script))
 	t.Setenv("PATH", filepath.Join(home, "empty-path"))
 	setInstallExecutableForTest(t)
 	executable := rollbackTestExecutable(t)
@@ -1576,7 +1611,7 @@ func TestRestoreUserHooksRemovesManagedHooksWhenUserRestoreFails(t *testing.T) {
 	home := t.TempDir()
 	codexHome := filepath.Join(home, ".codex")
 	managedRoot := filepath.Join(home, "managed")
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
 	t.Setenv("CODEX_HOME", codexHome)
 	t.Setenv(managedHooksTestRootEnv, managedRoot)
@@ -1598,10 +1633,12 @@ func TestRestoreUserHooksRemovesManagedHooksWhenUserRestoreFails(t *testing.T) {
 		"scott",
 		"home",
 	)
-	if err != nil {
+	managed := supportsManagedHooks(transcriptcapture.RuntimeCodex)
+	if !managed {
+		requireManagedHooksRefusal(t, err)
+	} else if err != nil {
 		t.Fatal(err)
-	}
-	if _, err := os.Stat(policyPath); err != nil {
+	} else if _, err := os.Stat(policyPath); err != nil {
 		t.Fatal(err)
 	}
 	previous := &transcriptcapture.Config{
@@ -1612,7 +1649,9 @@ func TestRestoreUserHooksRemovesManagedHooksWhenUserRestoreFails(t *testing.T) {
 	if err := restoreRuntimeHooksBinding(transcriptcapture.RuntimeCodex, executable, previous); err == nil {
 		t.Fatal("hook restoration unexpectedly accepted malformed user hooks")
 	}
-	if _, err := os.Stat(policyPath); !os.IsNotExist(err) {
-		t.Fatalf("managed hook policy remained after rollback: %v", err)
+	if managed {
+		if _, err := os.Stat(policyPath); !os.IsNotExist(err) {
+			t.Fatalf("managed hook policy remained after rollback: %v", err)
+		}
 	}
 }

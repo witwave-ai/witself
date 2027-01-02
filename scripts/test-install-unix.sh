@@ -566,9 +566,9 @@ grep -F "another Witself installation is in progress" "$work_dir/lock-contention
 rm -f -- "$lock_dir/owner"
 rmdir -- "$lock_dir"
 
-if find "$install_dir" -maxdepth 1 \
+if [[ -n $(find "$install_dir" -maxdepth 1 \
   \( -name '.witself-install.*' -o -name '.witself-install.lock' \) \
-  -print -quit | grep -q .; then
+  -print -quit) ]]; then
   fail "installer left a transaction or lock artifact behind"
 fi
 
@@ -615,8 +615,7 @@ grep -F "Transaction recovery artifacts remain" \
   || fail "concurrent alias replacement prevented safe primary rollback"
 [[ $("$primary" version) == "$primary_version" ]] \
   || fail "primary no longer runs after concurrent alias rollback refusal"
-find "$install_dir" -maxdepth 1 -type d -name '.witself-install.*' -print -quit \
-  | grep -q . \
+[[ -n $(find "$install_dir" -maxdepth 1 -type d -name '.witself-install.*' -print -quit) ]] \
   || fail "installer removed recovery artifacts after an unsafe rollback refusal"
 
 bootstrap_test_start=$SECONDS

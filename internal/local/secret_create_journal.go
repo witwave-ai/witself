@@ -79,7 +79,7 @@ func ReadSecretCreateJournal(account, realm, agent, scopedHash string) ([]byte, 
 		return nil, ErrSecretCreateJournalStorage
 	}
 	directoryBefore, err := os.Lstat(directory)
-	if err != nil || !privateSecretCreateJournalDirectory(directoryBefore) {
+	if err != nil || !privateStoreDirectory(directory, directoryBefore) {
 		return nil, ErrSecretCreateJournalUnsafe
 	}
 
@@ -90,11 +90,11 @@ func ReadSecretCreateJournal(account, realm, agent, scopedHash string) ([]byte, 
 	if err != nil {
 		return nil, ErrSecretCreateJournalStorage
 	}
-	if !privateRegularSecretCreateJournalFile(before) {
+	if !privateStoreFile(path, before) {
 		return nil, ErrSecretCreateJournalUnsafe
 	}
 
-	file, err := os.Open(path)
+	file, err := openPrivateStoreFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrSecretCreateJournalUnavailable
 	}
@@ -109,7 +109,7 @@ func ReadSecretCreateJournal(account, realm, agent, scopedHash string) ([]byte, 
 	}
 	current, err := os.Lstat(path)
 	if err != nil || !os.SameFile(before, after) || !os.SameFile(after, current) ||
-		!privateRegularSecretCreateJournalFile(after) || !privateRegularSecretCreateJournalFile(current) {
+		!privateStoreFile(path, after) || !privateStoreFile(path, current) {
 		return nil, ErrSecretCreateJournalUnsafe
 	}
 	if after.Size() <= 0 || after.Size() > MaxSecretCreateJournalBytes {
@@ -129,8 +129,8 @@ func ReadSecretCreateJournal(account, realm, agent, scopedHash string) ([]byte, 
 	finalPath, pathErr := os.Lstat(path)
 	finalDirectory, directoryErr := os.Lstat(directory)
 	if fileErr != nil || pathErr != nil || !os.SameFile(after, finalFile) || !os.SameFile(finalFile, finalPath) ||
-		!privateRegularSecretCreateJournalFile(finalFile) || !privateRegularSecretCreateJournalFile(finalPath) ||
-		directoryErr != nil || !os.SameFile(directoryBefore, finalDirectory) || !privateSecretCreateJournalDirectory(finalDirectory) {
+		!privateStoreFile(path, finalFile) || !privateStoreFile(path, finalPath) ||
+		directoryErr != nil || !os.SameFile(directoryBefore, finalDirectory) || !privateStoreDirectory(directory, finalDirectory) {
 		clear(raw)
 		return nil, ErrSecretCreateJournalUnsafe
 	}
@@ -161,19 +161,16 @@ func CreateSecretCreateJournal(account, realm, agent, scopedHash string, raw []b
 		return err
 	}
 	directoryBefore, err := os.Lstat(directory)
-	if err != nil || !privateSecretCreateJournalDirectory(directoryBefore) {
+	if err != nil || !privateStoreDirectory(directory, directoryBefore) {
 		return ErrSecretCreateJournalUnsafe
 	}
-	if info, err := os.Lstat(path); err == nil {
-		if !privateRegularSecretCreateJournalFile(info) {
-			return ErrSecretCreateJournalUnsafe
-		}
-		return ErrSecretCreateJournalExists
+	if _, err := os.Lstat(path); err == nil {
+		return classifySecretCreateJournalCollision(path)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return ErrSecretCreateJournalStorage
 	}
 
-	file, err := os.CreateTemp(directory, ".secret-create-*.tmp")
+	file, err := createAccountProvisionPrivateTemp(directory, ".secret-create-*.tmp")
 	if err != nil {
 		return ErrSecretCreateJournalStorage
 	}
@@ -186,11 +183,11 @@ func CreateSecretCreateJournal(account, realm, agent, scopedHash string, raw []b
 		}
 	}()
 
-	if err := file.Chmod(0o600); err != nil {
+	if err := prepareAccountProvisionPrivateTemp(file); err != nil {
 		return ErrSecretCreateJournalStorage
 	}
 	info, err := file.Stat()
-	if err != nil || !privateRegularSecretCreateJournalFile(info) {
+	if err != nil || !privateStoreFile(temporaryPath, info) {
 		return ErrSecretCreateJournalStorage
 	}
 	written, err := io.Copy(file, bytes.NewReader(raw))
@@ -220,8 +217,8 @@ func CreateSecretCreateJournal(account, realm, agent, scopedHash string, raw []b
 	publishedInfo, err := os.Lstat(path)
 	currentDirectory, directoryErr := os.Lstat(directory)
 	if err != nil || directoryErr != nil || !os.SameFile(info, publishedInfo) ||
-		!privateRegularSecretCreateJournalFile(publishedInfo) ||
-		!os.SameFile(directoryBefore, currentDirectory) || !privateSecretCreateJournalDirectory(currentDirectory) {
+		!privateStoreFile(path, publishedInfo) ||
+		!os.SameFile(directoryBefore, currentDirectory) || !privateStoreDirectory(directory, currentDirectory) {
 		return ErrSecretCreateJournalUnsafe
 	}
 	if err := validateSecretCreateJournalDirectories(home, directory); err != nil {
@@ -230,14 +227,15 @@ func CreateSecretCreateJournal(account, realm, agent, scopedHash string, raw []b
 		}
 		return ErrSecretCreateJournalStorage
 	}
+	// From here on the record stays: another client may have read and sent it.
+	published = false
 	if err := os.Remove(temporaryPath); err != nil {
 		return ErrSecretCreateJournalStorage
 	}
 	temporaryExists = false
-	if err := syncSecretCreateJournalDirectory(directory); err != nil {
+	if err := syncPrivateStoreDirectory(directory); err != nil {
 		return ErrSecretCreateJournalStorage
 	}
-	published = false
 	return nil
 }
 
@@ -276,10 +274,10 @@ func ReplaceSecretCreateJournalAfterVaultKeyAdvance(account, realm, agent, scope
 	}
 
 	directoryBefore, err := os.Lstat(directory)
-	if err != nil || !privateSecretCreateJournalDirectory(directoryBefore) {
+	if err != nil || !privateStoreDirectory(directory, directoryBefore) {
 		return ErrSecretCreateJournalUnsafe
 	}
-	file, err := os.CreateTemp(directory, ".secret-create-replace-*.tmp")
+	file, err := createAccountProvisionPrivateTemp(directory, ".secret-create-replace-*.tmp")
 	if err != nil {
 		return ErrSecretCreateJournalStorage
 	}
@@ -291,11 +289,11 @@ func ReplaceSecretCreateJournalAfterVaultKeyAdvance(account, realm, agent, scope
 			_ = os.Remove(temporaryPath)
 		}
 	}()
-	if err := file.Chmod(0o600); err != nil {
+	if err := prepareAccountProvisionPrivateTemp(file); err != nil {
 		return ErrSecretCreateJournalStorage
 	}
 	temporaryInfo, err := file.Stat()
-	if err != nil || !privateRegularSecretCreateJournalFile(temporaryInfo) {
+	if err != nil || !privateStoreFile(temporaryPath, temporaryInfo) {
 		return ErrSecretCreateJournalUnsafe
 	}
 	written, err := io.Copy(file, bytes.NewReader(replacementRaw))
@@ -321,7 +319,7 @@ func ReplaceSecretCreateJournalAfterVaultKeyAdvance(account, realm, agent, scope
 	if !match {
 		return ErrSecretCreateJournalConflict
 	}
-	if err := os.Rename(temporaryPath, path); err != nil {
+	if err := replacePrivateStoreFile(temporaryPath, path); err != nil {
 		return ErrSecretCreateJournalStorage
 	}
 	temporaryExists = false
@@ -329,14 +327,14 @@ func ReplaceSecretCreateJournalAfterVaultKeyAdvance(account, realm, agent, scope
 	finalInfo, finalErr := os.Lstat(path)
 	directoryAfter, directoryErr := os.Lstat(directory)
 	if finalErr != nil || directoryErr != nil || !os.SameFile(temporaryInfo, finalInfo) ||
-		!privateRegularSecretCreateJournalFile(finalInfo) || !os.SameFile(directoryBefore, directoryAfter) ||
-		!privateSecretCreateJournalDirectory(directoryAfter) {
+		!privateStoreFile(path, finalInfo) || !os.SameFile(directoryBefore, directoryAfter) ||
+		!privateStoreDirectory(directory, directoryAfter) {
 		return ErrSecretCreateJournalUnsafe
 	}
 	if err := validateSecretCreateJournalDirectories(home, directory); err != nil {
 		return classifySecretCreateJournalDirectoryError(err)
 	}
-	if err := syncSecretCreateJournalDirectory(directory); err != nil {
+	if err := syncPrivateStoreDirectory(directory); err != nil {
 		return ErrSecretCreateJournalStorage
 	}
 	return nil
@@ -351,7 +349,7 @@ func acquireSecretCreateJournalLock(home, directory string) (*secretCreateJourna
 		return nil, classifySecretCreateJournalDirectoryError(err)
 	}
 	path := filepath.Join(directory, secretCreateJournalLockFile)
-	file, created, err := openLocalLockFileNoFollow(path, true)
+	file, created, err := openAccountProvisionPrivateFile(path, true)
 	if err != nil {
 		if errors.Is(err, errLocalLockFileStorage) {
 			return nil, ErrSecretCreateJournalStorage
@@ -367,14 +365,14 @@ func acquireSecretCreateJournalLock(home, directory string) (*secretCreateJourna
 	opened, statErr := file.Stat()
 	linked, linkErr := os.Lstat(path)
 	if statErr != nil || linkErr != nil || !os.SameFile(opened, linked) ||
-		!privateRegularSecretCreateJournalFile(opened) || !privateRegularSecretCreateJournalFile(linked) {
+		!privateStoreFile(path, opened) || !privateStoreFile(path, linked) {
 		return nil, ErrSecretCreateJournalUnsafe
 	}
 	if created {
 		if err := file.Sync(); err != nil {
 			return nil, ErrSecretCreateJournalStorage
 		}
-		if err := syncSecretCreateJournalDirectory(directory); err != nil {
+		if err := syncPrivateStoreDirectory(directory); err != nil {
 			return nil, ErrSecretCreateJournalStorage
 		}
 	}
@@ -382,7 +380,7 @@ func acquireSecretCreateJournalLock(home, directory string) (*secretCreateJourna
 		return nil, ErrSecretCreateJournalStorage
 	}
 	linked, linkErr = os.Lstat(path)
-	if linkErr != nil || !os.SameFile(opened, linked) || !privateRegularSecretCreateJournalFile(linked) {
+	if linkErr != nil || !os.SameFile(opened, linked) || !privateStoreFile(path, linked) {
 		_ = unlockLocalFile(file)
 		return nil, ErrSecretCreateJournalUnsafe
 	}
@@ -436,10 +434,11 @@ func validSecretCreateJournalRaw(raw []byte) bool {
 }
 
 func ensureSecretCreateJournalDirectories(home, directory string) error {
-	if err := os.MkdirAll(directory, 0o700); err != nil {
+	paths := secretCreateJournalDirectories(home, directory)
+	if err := makePrivateStoreDirectories(home, paths); err != nil {
 		return ErrSecretCreateJournalStorage
 	}
-	for _, path := range secretCreateJournalDirectories(home, directory) {
+	for _, path := range paths {
 		info, err := os.Lstat(path)
 		if err != nil {
 			return ErrSecretCreateJournalStorage
@@ -447,11 +446,11 @@ func ensureSecretCreateJournalDirectories(home, directory string) error {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return ErrSecretCreateJournalUnsafe
 		}
-		if err := os.Chmod(path, 0o700); err != nil {
+		if err := restrictPrivateStoreDirectory(path); err != nil {
 			return ErrSecretCreateJournalStorage
 		}
 		info, err = os.Lstat(path)
-		if err != nil || !privateSecretCreateJournalDirectory(info) {
+		if err != nil || !privateStoreDirectory(path, info) {
 			return ErrSecretCreateJournalUnsafe
 		}
 	}
@@ -464,7 +463,10 @@ func validateSecretCreateJournalDirectories(home, directory string) error {
 		if err != nil {
 			return err
 		}
-		if !privateSecretCreateJournalDirectory(info) {
+		if !privateStoreDirectory(path, info) {
+			if leftoverStoreDirectory(path) {
+				return os.ErrNotExist
+			}
 			return ErrSecretCreateJournalUnsafe
 		}
 	}
@@ -486,18 +488,15 @@ func secretCreateJournalDirectories(home, directory string) []string {
 	return paths
 }
 
-func privateSecretCreateJournalDirectory(info os.FileInfo) bool {
-	return info.IsDir() && info.Mode()&os.ModeSymlink == 0 && info.Mode().Perm() == 0o700
-}
-
-func privateRegularSecretCreateJournalFile(info os.FileInfo) bool {
-	return info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 && info.Mode().Perm() == 0o600
-}
-
+// classifySecretCreateJournalCollision flushes the folder before it says
+// "exists", as for a key.
 func classifySecretCreateJournalCollision(path string) error {
 	info, err := os.Lstat(path)
-	if err != nil || !privateRegularSecretCreateJournalFile(info) {
+	if err != nil || !privateStoreFile(path, info) {
 		return ErrSecretCreateJournalUnsafe
+	}
+	if err := syncPrivateStoreDirectory(filepath.Dir(path)); err != nil {
+		return ErrSecretCreateJournalStorage
 	}
 	return ErrSecretCreateJournalExists
 }
@@ -507,16 +506,4 @@ func removeSecretCreateJournalIfSame(path string, published os.FileInfo) {
 	if err == nil && os.SameFile(published, current) {
 		_ = os.Remove(path)
 	}
-}
-
-func syncSecretCreateJournalDirectory(directory string) error {
-	dir, err := os.Open(directory)
-	if err != nil {
-		return err
-	}
-	if err := dir.Sync(); err != nil {
-		_ = dir.Close()
-		return err
-	}
-	return dir.Close()
 }

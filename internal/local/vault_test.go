@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -84,13 +85,7 @@ func TestCreateAndReadAgentVaultKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		t.Fatalf("key file mode = %v, want regular 0600", info.Mode())
-	}
+	assertAccountProvisionPrivateTestPath(t, path, false)
 	assertAgentVaultKeyDirectoriesPrivate(t, home, filepath.Dir(path))
 
 	got, err := ReadAgentVaultKey("default", "default", "scott")
@@ -126,13 +121,7 @@ func TestCreateAndReadAgentVaultKeyEpoch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		t.Fatalf("epoch file mode = %v, want regular 0600", info.Mode())
-	}
+	assertAccountProvisionPrivateTestPath(t, path, false)
 	assertAgentVaultKeyDirectoriesPrivate(t, home, filepath.Dir(path))
 
 	got, err := ReadAgentVaultKeyEpoch("default", "default", "scott", key.ID(), key.Version())
@@ -251,14 +240,12 @@ func TestReadAgentVaultKeyEpochNeverFallsBackPastInvalidCanonicalRecord(t *testi
 		t.Fatal(err)
 	}
 	epochPath, _ := AgentVaultKeyEpochPath("default", "default", "scott", legacy.ID(), legacy.Version())
-	if err := os.MkdirAll(filepath.Dir(epochPath), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	makeStoreTestDirectories(t, home, agentVaultKeyDirectories(home, filepath.Dir(epochPath)))
 	wrongRaw, err := sealed.EncodeAgentVaultKey(wrong)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(epochPath, wrongRaw, 0o600); err != nil {
+	if err := writeAccountProvisionPrivateTestFile(epochPath, wrongRaw); err != nil {
 		t.Fatal(err)
 	}
 
@@ -385,9 +372,7 @@ func TestReadAgentVaultKeyRejectsUnsafePermissionsAndTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 		path, _ := AgentVaultKeyPath("default", "default", "scott")
-		if err := os.Chmod(path, 0o640); err != nil {
-			t.Fatal(err)
-		}
+		makeAccountProvisionTestPathReadable(t, path)
 		if _, err := ReadAgentVaultKey("default", "default", "scott"); !errors.Is(err, ErrAgentVaultKeyUnsafe) {
 			t.Fatalf("read error = %v, want ErrAgentVaultKeyUnsafe", err)
 		}
@@ -403,9 +388,7 @@ func TestReadAgentVaultKeyRejectsUnsafePermissionsAndTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 		path, _ := AgentVaultKeyPath("default", "default", "scott")
-		if err := os.Chmod(filepath.Dir(path), 0o750); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectoryReadable(t, filepath.Dir(path))
 		if _, err := ReadAgentVaultKey("default", "default", "scott"); !errors.Is(err, ErrAgentVaultKeyUnsafe) {
 			t.Fatalf("read error = %v, want ErrAgentVaultKeyUnsafe", err)
 		}
@@ -415,9 +398,7 @@ func TestReadAgentVaultKeyRejectsUnsafePermissionsAndTypes(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("WITSELF_HOME", home)
 		path, _ := AgentVaultKeyPath("default", "default", "scott")
-		if err := os.MkdirAll(path, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectories(t, home, agentVaultKeyDirectories(home, path))
 		if _, err := ReadAgentVaultKey("default", "default", "scott"); !errors.Is(err, ErrAgentVaultKeyUnsafe) {
 			t.Fatalf("read error = %v, want ErrAgentVaultKeyUnsafe", err)
 		}
@@ -439,9 +420,8 @@ func TestCreateAgentVaultKeyRejectsSymlinkedKeyDirectory(t *testing.T) {
 	if err := CreateAgentVaultKey("default", "default", "scott", newTestAgentVaultKey(t)); !errors.Is(err, ErrAgentVaultKeyUnsafe) {
 		t.Fatalf("create through symlinked directory error = %v, want ErrAgentVaultKeyUnsafe", err)
 	}
-	written := filepath.Join(target, "accounts", "default", "realms", "default", "agents", "scott.key")
-	if _, err := os.Lstat(written); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("key file created through symlinked directory: %v", err)
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Fatalf("the target of the symlinked directory holds %v, %v", entries, err)
 	}
 }
 
@@ -453,9 +433,7 @@ func TestAgentVaultKeyEpochRejectsUnsafePermissionsAndSymlinks(t *testing.T) {
 			t.Fatal(err)
 		}
 		path, _ := AgentVaultKeyEpochPath("default", "default", "scott", key.ID(), key.Version())
-		if err := os.Chmod(path, 0o640); err != nil {
-			t.Fatal(err)
-		}
+		makeAccountProvisionTestPathReadable(t, path)
 		if _, err := ReadAgentVaultKeyEpoch("default", "default", "scott", key.ID(), key.Version()); !errors.Is(err, ErrAgentVaultKeyUnsafe) {
 			t.Fatalf("read error = %v, want ErrAgentVaultKeyUnsafe", err)
 		}
@@ -471,9 +449,7 @@ func TestAgentVaultKeyEpochRejectsUnsafePermissionsAndSymlinks(t *testing.T) {
 			t.Fatal(err)
 		}
 		path, _ := AgentVaultKeyEpochPath("default", "default", "scott", key.ID(), key.Version())
-		if err := os.Chmod(filepath.Dir(path), 0o750); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectoryReadable(t, filepath.Dir(path))
 		if _, err := ReadAgentVaultKeyEpoch("default", "default", "scott", key.ID(), key.Version()); !errors.Is(err, ErrAgentVaultKeyUnsafe) {
 			t.Fatalf("read error = %v, want ErrAgentVaultKeyUnsafe", err)
 		}
@@ -488,13 +464,11 @@ func TestAgentVaultKeyEpochRejectsUnsafePermissionsAndSymlinks(t *testing.T) {
 			t.Fatal(err)
 		}
 		target := filepath.Join(home, "target.key")
-		if err := os.WriteFile(target, raw, 0o600); err != nil {
+		if err := writeAccountProvisionPrivateTestFile(target, raw); err != nil {
 			t.Fatal(err)
 		}
 		path, _ := AgentVaultKeyEpochPath("default", "default", "scott", key.ID(), key.Version())
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectories(t, home, agentVaultKeyDirectories(home, filepath.Dir(path)))
 		if err := os.Symlink(target, path); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
 		}
@@ -519,9 +493,7 @@ func TestAgentVaultKeyEpochRejectsUnsafePermissionsAndSymlinks(t *testing.T) {
 		key := newTestAgentVaultKeyVersion(t, 2)
 		path, _ := AgentVaultKeyEpochPath("default", "default", "scott", key.ID(), key.Version())
 		epochs := filepath.Dir(path)
-		if err := os.MkdirAll(filepath.Dir(epochs), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectories(t, home, agentVaultKeyDirectories(home, filepath.Dir(epochs)))
 		target := t.TempDir()
 		if err := os.Symlink(target, epochs); err != nil {
 			t.Skipf("symlinks unavailable: %v", err)
@@ -541,9 +513,7 @@ func TestAgentVaultKeyEpochRejectsUnsafePermissionsAndSymlinks(t *testing.T) {
 			t.Fatal(err)
 		}
 		legacyPath, _ := AgentVaultKeyPath("default", "default", "scott")
-		if err := os.Chmod(legacyPath, 0o640); err != nil {
-			t.Fatal(err)
-		}
+		makeAccountProvisionTestPathReadable(t, legacyPath)
 		key := newTestAgentVaultKeyVersion(t, 2)
 		if err := CreateAgentVaultKeyEpoch("default", "default", "scott", key); !errors.Is(err, ErrAgentVaultKeyUnsafe) {
 			t.Fatalf("canonical create beside unsafe legacy = %v, want unsafe", err)
@@ -561,14 +531,12 @@ func TestCreateAgentVaultKeyEpochAtomicallyPublishesCompleteRecord(t *testing.T)
 	key := newTestAgentVaultKeyVersion(t, 2)
 	path, _ := AgentVaultKeyEpochPath("default", "default", "scott", key.ID(), key.Version())
 	directory := filepath.Dir(path)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	makeStoreTestDirectories(t, home, agentVaultKeyDirectories(home, directory))
 	// Model a process that died before publishing its temporary record. A stale
 	// private temporary file is not a key epoch and cannot block or contaminate
 	// publication of the canonical name.
 	interrupted := filepath.Join(directory, ".avk-write-interrupted.tmp")
-	if err := os.WriteFile(interrupted, []byte("partial-private-record"), 0o600); err != nil {
+	if err := writeAccountProvisionPrivateTestFile(interrupted, []byte("partial-private-record")); err != nil {
 		t.Fatal(err)
 	}
 	if err := CreateAgentVaultKeyEpoch("default", "default", "scott", key); err != nil {
@@ -610,13 +578,11 @@ func TestAgentVaultKeyFinalPathSymlinkIsNeverFollowed(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := filepath.Join(home, "target.key")
-	if err := os.WriteFile(target, raw, 0o600); err != nil {
+	if err := writeAccountProvisionPrivateTestFile(target, raw); err != nil {
 		t.Fatal(err)
 	}
 	path, _ := AgentVaultKeyPath("default", "default", "scott")
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	makeStoreTestDirectories(t, home, agentVaultKeyDirectories(home, filepath.Dir(path)))
 	if err := os.Symlink(target, path); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
@@ -655,10 +621,8 @@ func TestReadAgentVaultKeyRejectsMalformedAndOversizedRecords(t *testing.T) {
 			home := t.TempDir()
 			t.Setenv("WITSELF_HOME", home)
 			path, _ := AgentVaultKeyPath("default", "default", "scott")
-			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, raw, 0o600); err != nil {
+			makeStoreTestDirectories(t, home, agentVaultKeyDirectories(home, filepath.Dir(path)))
+			if err := writeAccountProvisionPrivateTestFile(path, raw); err != nil {
 				t.Fatal(err)
 			}
 			_, err := ReadAgentVaultKey("default", "default", "scott")
@@ -710,12 +674,29 @@ func newTestAgentVaultKeyVersion(t *testing.T, version uint64) *sealed.AgentVaul
 func assertAgentVaultKeyDirectoriesPrivate(t *testing.T, home, directory string) {
 	t.Helper()
 	for _, path := range agentVaultKeyDirectories(home, directory) {
-		info, err := os.Lstat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !info.IsDir() || info.Mode().Perm() != 0o700 {
-			t.Fatalf("directory %q mode = %v, want directory 0700", path, info.Mode())
-		}
+		assertAccountProvisionPrivateTestPath(t, path, true)
+	}
+}
+
+// makeStoreTestDirectories makes the folders of a record as the store does.
+// On Windows folders of os.MkdirAll have inherited rights, and the store takes
+// empty ones for the remains of an earlier release.
+func makeStoreTestDirectories(t testing.TB, home string, paths []string) {
+	t.Helper()
+	if err := makePrivateStoreDirectories(home, paths); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// makeStoreTestDirectoryReadable keeps the right to enter the folder on Unix,
+// which makeAccountProvisionTestPathReadable takes away.
+func makeStoreTestDirectoryReadable(t *testing.T, path string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		makeAccountProvisionTestPathReadable(t, path)
+		return
+	}
+	if err := os.Chmod(path, 0o750); err != nil {
+		t.Fatal(err)
 	}
 }

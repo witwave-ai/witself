@@ -75,7 +75,9 @@ func TestManagedHooksPinWitselfHome(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(string(raw), "--witself-home") || !strings.Contains(string(raw), opts.WitselfHome) {
+			// Both policy formats write a backslash of a Windows path twice.
+			home := strings.ReplaceAll(opts.WitselfHome, `\`, `\\`)
+			if !strings.Contains(string(raw), "--witself-home") || !strings.Contains(string(raw), home) {
 				t.Fatalf("managed hook does not pin WITSELF_HOME:\n%s", raw)
 			}
 		})

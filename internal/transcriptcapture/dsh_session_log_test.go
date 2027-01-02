@@ -511,7 +511,7 @@ func TestDSHSessionLogRefusesUntrustedArtifacts(t *testing.T) {
 	t.Run("world-writable project directory", func(t *testing.T) {
 		t.Setenv("DSH_HOME", filepath.Join(t.TempDir(), "dsh"))
 		path := writeDSHSessionLog(t, "/tmp/project", "session-log-1", "session.v3.jsonl", fixture)
-		if err := os.Chmod(filepath.Dir(filepath.Dir(path)), 0o777); err != nil {
+		if err := chmodForEveryone(filepath.Dir(filepath.Dir(path)), 0o777); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := readDSHSessionTurn("session-log-1", "/tmp/project", 1); err == nil ||

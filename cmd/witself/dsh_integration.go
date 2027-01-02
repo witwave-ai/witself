@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -1311,7 +1310,7 @@ func dshUnquoteYAMLScalar(value string) string {
 func runDSHDumpConfigCommand(runtimeCLI, configRoot string, timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, runtimeCLI, args...)
+	cmd := providerCommandContext(ctx, runtimeCLI, args...)
 	cleanup, err := isolateProviderCLIWorkingDirectory(cmd, "DeepSeek Harness")
 	if err != nil {
 		return nil, err

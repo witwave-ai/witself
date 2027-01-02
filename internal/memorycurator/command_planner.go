@@ -7,10 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 
 	"github.com/witwave-ai/witself/internal/client"
+	"github.com/witwave-ai/witself/internal/processtree"
 )
 
 // ErrPlannerOutputLimit and ErrPlannerStderrLimit report bounded child-stream
@@ -21,8 +21,9 @@ var (
 )
 
 // CommandPlanner invokes a trusted local planner with an argv vector. It never
-// invokes a shell and never expands planner arguments. The child receives only
-// PlannerEnvelope on stdin; credentials remain in the parent runner.
+// invokes a shell, except the cmd.exe that a .cmd file needs on Windows, and
+// never expands planner arguments. The child receives only PlannerEnvelope on
+// stdin; credentials remain in the parent runner.
 type CommandPlanner struct {
 	Path string
 	Args []string
@@ -61,7 +62,7 @@ func (p CommandPlanner) Plan(ctx context.Context, envelope PlannerEnvelope) (jso
 		return nil, errors.New("curator planner stream limits are invalid")
 	}
 
-	command := exec.CommandContext(ctx, p.Path, p.Args...)
+	command := processtree.CommandContext(ctx, p.Path, p.Args...)
 	command.Stdin = bytes.NewReader(payload)
 	command.Dir = p.Dir
 	// Provider credentials, HOME, PATH, and other runtime settings survive, but

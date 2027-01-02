@@ -111,8 +111,12 @@ the exchange. See the pinned [API authentication contract](api-contract.md#authe
 `auth login` accepts only `--endpoint`, `--bootstrap-token-file`, and `--out`;
 it writes the returned token to the requested file or prints it to stdout. It
 does not create a named local account binding, realm, or agent. The CLI requests
-mode `0600` when creating token output files. It does not provide an OS
-credential-store login or `auth status --show-source` command.
+mode `0600` when creating token output files. An existing file is written in
+place and keeps its mode and owner. `auth login` refuses an `--out` path that is
+inside saved accounts or cannot be written before it sends the bootstrap token.
+If the write fails after that, the token is printed once on stdout and the
+command exits 1. The CLI does not provide an OS credential-store login or
+`auth status --show-source` command.
 
 Sources: `cmd/witself/main.go` (`genBootstrapToken`, `authLogin`, `realmCreate`);
 `internal/store/seed.go`; `internal/store/auth.go` (`AdoptBootstrapToken`,

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -430,7 +429,7 @@ func runGrokJSONCLI(runtimeCLI string, timeout time.Duration, args ...string) ([
 func runGrokJSONCLIWithEnvironment(runtimeCLI string, environment []string, timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, runtimeCLI, args...)
+	cmd := providerCommandContext(ctx, runtimeCLI, args...)
 	cmd.Env = environment
 	cleanup, err := isolateProviderCLIWorkingDirectory(cmd, "Grok")
 	if err != nil {

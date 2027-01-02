@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -318,14 +317,8 @@ func TestSaveProvisionedAccountDurableRoute(t *testing.T) {
 	if err := SetRoute("default", &Route{Kind: "local", Endpoint: "http://127.0.0.1:1"}); err != nil {
 		t.Fatal(err)
 	}
-	// On Windows SetRoute leaves config.json without the private access list
-	// that the sign-up demands, so the sign-up refuses before it sees the route.
-	want := ErrNameTaken
-	if runtime.GOOS == "windows" {
-		want = ErrAccountProvisionJournalUnsafe
-	}
-	if err := SaveProvisionedAccountDurable("default", account, testProvisionOperatorToken); !errors.Is(err, want) {
-		t.Errorf("error = %v, want %v", err, want)
+	if err := SaveProvisionedAccountDurable("default", account, testProvisionOperatorToken); !errors.Is(err, ErrNameTaken) {
+		t.Errorf("error = %v, want %v", err, ErrNameTaken)
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Error("the hosted token was stored under a name with a route")

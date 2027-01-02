@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -34,7 +35,7 @@ func missingAccountProvisionTestHome(t *testing.T) string {
 	return filepath.Join(parent, ".witself")
 }
 
-func assertAccountProvisionPrivateTestPath(t *testing.T, path string, directory bool) {
+func assertAccountProvisionPrivateTestPath(t testing.TB, path string, directory bool) {
 	t.Helper()
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -55,11 +56,45 @@ func assertAccountProvisionPrivateTestPath(t *testing.T, path string, directory 
 		_ = windows.CloseHandle(handle)
 		t.Fatal("native private fixture handle unavailable")
 	}
-	defer closeAccountProvisionWindowsTestFile(t, file)
+	defer func() {
+		if err := file.Close(); err != nil {
+			t.Errorf("native private fixture handle close failed: %v", err)
+		}
+	}()
 	if err := validateAccountProvisionWindowsPrivateHandle(file, path, info, directory); err != nil {
 		t.Fatalf("private fixture path validation failed: %v", err)
 	}
 }
+
+// accountProvisionTestPathRights returns the owner and the list that the object
+// itself holds. GetNamedSecurityInfo works the inherited marks of a plain list
+// out from the folder above, so a new list of the folder would look like a new
+// one of the file.
+func accountProvisionTestPathRights(t testing.TB, path string) string {
+	t.Helper()
+	file, err := openPrivateStoreObject(path, windows.READ_CONTROL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor := make([]byte, 64*1024)
+	var needed uint32
+	read, _, readErr := accountProvisionTestGetObjectSecurity.Call(file.Fd(),
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+		uintptr(unsafe.Pointer(&descriptor[0])), uintptr(len(descriptor)), uintptr(unsafe.Pointer(&needed)))
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if read == 0 {
+		t.Fatalf("read the rights of %s: %v", path, readErr)
+	}
+	rights := (*windows.SECURITY_DESCRIPTOR)(unsafe.Pointer(&descriptor[0])).String()
+	if rights == "" { // String hides its error, and two of them would compare equal.
+		t.Fatalf("the rights of %s have no text form", path)
+	}
+	return rights
+}
+
+var accountProvisionTestGetObjectSecurity = windows.NewLazySystemDLL("advapi32.dll").NewProc("GetKernelObjectSecurity")
 
 func makeAccountProvisionTestPathReadable(t *testing.T, path string) {
 	t.Helper()
@@ -71,8 +106,9 @@ func makeAccountProvisionTestPathReadable(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Actual broad read access replaces the POSIX group-read attack. Only this
-	// adversarial test fixture changes an ACL; production never repairs one.
+	// Actual broad read access replaces the POSIX group-read attack. Only test
+	// fixtures widen an ACL. Production changes one only to make a folder of the
+	// key store or the secret journal private (restrictPrivateStoreDirectory).
 	descriptor := accountProvisionWindowsTestDescriptor(t,
 		"O:"+user.String()+"D:P"+accountProvisionWindowsTestGrants(principals)+"(A;;GR;;;WD)")
 	defer func() { runtime.KeepAlive(descriptor) }()

@@ -350,10 +350,10 @@ func TestLocalInstallNameFirst(t *testing.T) {
 	}
 	for _, rel := range []string{"test.token", "test/owner.token", "test/agents/a.token", "test/realms/default/agents/default.token", "test/realms/another/agents/a.token", "test/realms/x/agents/.account-token-1.tmp"} {
 		for _, kind := range []string{"file", "link"} {
-			if kind == "link" && runtime.GOOS == "windows" {
-				continue
-			}
 			t.Run(rel+"/"+kind, func(t *testing.T) {
+				if kind == "link" {
+					needLinks(t)
+				}
 				f := liSetup(t)
 				path := liPrivateParents(t, f.parent, ".witself/tokens/accounts/"+rel)
 				if kind == "file" {
@@ -365,12 +365,14 @@ func TestLocalInstallNameFirst(t *testing.T) {
 			})
 		}
 	}
-	if runtime.GOOS == "windows" {
-		return
-	}
 	for _, rel := range []string{"", "journal", "journal/account-provision", "tokens", "tokens/accounts", "tokens/accounts/test", "tokens/accounts/test/realms", "tokens/accounts/test/realms/default", "tokens/accounts/test/realms/default/agents"} {
 		for _, kind := range []string{"public", "link"} {
 			t.Run(kind+"/"+rel, func(t *testing.T) {
+				if kind == "link" {
+					needLinks(t)
+				} else if runtime.GOOS == "windows" {
+					t.Skip("modes make no folder public on Windows")
+				}
 				f := liSetup(t)
 				path := filepath.Join(f.home, rel)
 				liMust(t, os.MkdirAll(filepath.Dir(path), 0700))
@@ -1388,7 +1390,8 @@ func TestAccountForgetAgentTokens(t *testing.T) {
 		external := t.TempDir()
 		write(filepath.Join(external, "keep.token"))
 		write(filepath.Join(external, "agents", "keep.token"))
-		if runtime.GOOS != "windows" {
+		links := linksWork(t)
+		if links {
 			liMust(t, os.Symlink(external, filepath.Join(dir, "realms", "link")))
 			liMust(t, os.Mkdir(filepath.Join(dir, "realms", "third"), 0700))
 			liMust(t, os.Symlink(external, filepath.Join(dir, "realms", "third", "agents")))
@@ -1400,7 +1403,7 @@ func TestAccountForgetAgentTokens(t *testing.T) {
 		if code != 2 || !strings.Contains(msg, "removes this machine's binding, operator token and agent tokens only") || !maps.Equal(before, lcaTree(t, f.parent)) {
 			t.Fatal("forget confirmation changed files or omitted tokens")
 		}
-		if runtime.GOOS != "windows" {
+		if links {
 			_, msg, code = capturePlanCLI(t, func() int { return run(append(args, "--yes")) })
 			after := lcaTree(t, f.parent)
 			lock := filepath.Join(f.home, "config.lock")
@@ -1444,9 +1447,7 @@ func TestAccountForgetAgentTokens(t *testing.T) {
 // The folder may have been moved to another disk behind a link. Forget must
 // delete the tokens that every other command uses through that link.
 func TestAccountForgetThroughLinks(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("links need a privilege")
-	}
+	needLinks(t)
 	for _, link := range []string{"", "tokens", "tokens/accounts", "tokens/accounts/test"} {
 		t.Run("home/"+link, func(t *testing.T) {
 			f := liSetup(t)
@@ -1480,9 +1481,7 @@ func TestAccountForgetThroughLinks(t *testing.T) {
 }
 
 func TestAccountForgetLinkedFolders(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("links need a privilege")
-	}
+	needLinks(t)
 	for _, name := range []string{"direct", "relative", "outside", "unbound-alias", "realms", "realms/default", "realms/default/agents", "agents", "loop", "file", "dangling"} {
 		t.Run(name, func(t *testing.T) {
 			f := liSetup(t)

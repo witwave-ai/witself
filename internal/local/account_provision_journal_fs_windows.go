@@ -20,6 +20,7 @@ type accountProvisionDirectoryPin struct {
 	file    *os.File
 	info    os.FileInfo
 	private bool
+	made    bool // by this call, so the exact rule holds
 }
 
 type accountProvisionDirectoryPins struct {
@@ -94,6 +95,12 @@ func validateAccountProvisionPrivateFileHandle(file *os.File, path string, expec
 	return validateAccountProvisionWindowsPrivateHandle(file, path, expected, false)
 }
 
+// validateAccountProvisionClosedFileHandle is for config.json and a saved token.
+// An earlier release can have made them with inherited rights.
+func validateAccountProvisionClosedFileHandle(file *os.File, path string, expected os.FileInfo) error {
+	return validateAccountProvisionWindowsHandle(file, path, expected, false, closedAccountProvisionWindowsDescriptor)
+}
+
 func validateAccountProvisionPrivatePath(path string, expected os.FileInfo) error {
 	file, _, err := openAccountProvisionPrivateFile(path, false)
 	if err != nil {
@@ -111,15 +118,24 @@ func validateAccountProvisionPrivatePath(path string, expected os.FileInfo) erro
 }
 
 func createAccountProvisionPrivateTemp(directory, pattern string) (*os.File, error) {
+	return createAccountProvisionPrivateTempWith(directory, pattern, createAccountProvisionWindowsPrivateFile)
+}
+
+// createAccountProvisionPrivateTempWith lets a test stand in for a drive without
+// access lists, where the file is made and then refused.
+func createAccountProvisionPrivateTempWith(directory, pattern string, create func(string) (*os.File, error)) (*os.File, error) {
 	star := strings.LastIndexByte(pattern, '*')
 	if star < 0 || strings.ContainsAny(pattern, `/\`) {
 		return nil, ErrAccountProvisionJournalUnsafe
 	}
 	for range 100 {
 		path := filepath.Join(directory, pattern[:star]+rand.Text()+pattern[star+1:])
-		file, err := createAccountProvisionWindowsPrivateFile(path)
+		file, err := create(path)
 		if errors.Is(err, os.ErrExist) {
 			continue
+		}
+		if err != nil {
+			_ = os.Remove(path) // Only this call knows the random name.
 		}
 		return file, err
 	}
@@ -210,8 +226,11 @@ func validateAccountProvisionDirectoryPin(pin accountProvisionDirectoryPin) erro
 		information.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 || information.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return ErrAccountProvisionJournalUnsafe
 	}
-	if pin.private {
+	if pin.made {
 		return validateAccountProvisionWindowsPrivateHandle(pin.file, pin.path, pin.info, true)
+	}
+	if pin.private {
+		return validateAccountProvisionWindowsHandle(pin.file, pin.path, pin.info, true, closedAccountProvisionWindowsDescriptor)
 	}
 	return nil
 }
@@ -267,7 +286,8 @@ func syncAccountProvisionDirectoryPin(pin accountProvisionDirectoryPin) error {
 		_ = windows.CloseHandle(handle)
 		return ErrAccountProvisionJournalStorage
 	}
-	flushPin := accountProvisionDirectoryPin{path: pin.path, file: file, info: pin.info, private: pin.private}
+	flushPin := pin
+	flushPin.file = file
 	err = validateAccountProvisionDirectoryPin(flushPin)
 	if err == nil {
 		_, err = accountProvisionNTFSVolume(file)
@@ -372,7 +392,7 @@ func pinAccountProvisionDirectoriesWithSync(home, directory string, create bool,
 				return nil, createErr
 			} else {
 				info, statErr := file.Stat()
-				pin = accountProvisionDirectoryPin{path: path, file: file, info: info, private: true}
+				pin = accountProvisionDirectoryPin{path: path, file: file, info: info, private: true, made: true}
 				openErr = statErr
 				created = true
 				if openErr == nil {

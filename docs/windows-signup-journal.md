@@ -3,12 +3,22 @@
 Native Windows checks are required for this implementation. Cross-compilation
 and source checks alone do not establish supported Windows recovery.
 
-The managed signup journal uses protected owner/DACL checks for its home,
-journal, lock, temporary files, account token directories, token and config.
-Existing objects must already satisfy that private-storage policy. The signup
-path does not change their permissions, repair ACLs or migrate an unsafe home.
-Other local account commands and an explicit `account create --out` destination
-are outside this managed-storage change.
+Whatever signup makes itself gets a protected access list that names exactly the
+user, SYSTEM and Administrators: the home, the journal and its lock, temporary
+files, account token directories, the token and the config.
+
+What already exists can come from an earlier release or from another command and
+can have inherited rights. The home, the folders below it, `config.json` and
+`owner.token` are accepted if their owner is one of those three and only those
+three have any right. A further name in the list, an entry that denies, or a
+missing list stops the signup. The signup record and its lock must have the exact
+protected list also when they exist. The signup path does not change the
+permissions of an existing object, repair ACLs or migrate an unsafe home.
+
+Other local account commands also write `config.json` and a new `owner.token`
+with the protected list, and make missing token folders with it, if the home is a
+real folder on a local NTFS drive. An explicit `account create --out` destination
+is outside this managed-storage change.
 
 On Windows, the immediate parent of the selected `WITSELF_HOME` must already
 exist. Signup can create the home and its descendants, but will reject missing

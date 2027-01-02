@@ -40,6 +40,9 @@ var (
 	ErrAgentVaultKeyScope = errors.New("agent vault key scope is invalid")
 )
 
+// syncPrivateStoreDirectory makes the names in a folder durable.
+var syncPrivateStoreDirectory = syncAccountProvisionJournalDirectory
+
 // AgentVaultKeyPath returns the canonical client-custody path for one named
 // agent. Scope components are local selectors, not authenticated identities.
 func AgentVaultKeyPath(account, realm, agent string) (string, error) {
@@ -129,11 +132,11 @@ func readAgentVaultKeyFile(home, path string) (*sealed.AgentVaultKey, error) {
 	if err != nil {
 		return nil, ErrAgentVaultKeyStorage
 	}
-	if !privateRegularAgentVaultKeyFile(before) {
+	if !privateStoreFile(path, before) {
 		return nil, ErrAgentVaultKeyUnsafe
 	}
 
-	file, err := os.Open(path)
+	file, err := openPrivateStoreFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrAgentVaultKeyUnavailable
 	}
@@ -153,7 +156,7 @@ func readAgentVaultKeyFile(home, path string) (*sealed.AgentVaultKey, error) {
 	// Lstat followed by fstat prevents a final-path symlink or replacement race
 	// from being read after validation.
 	if !os.SameFile(before, after) || !os.SameFile(after, current) ||
-		!privateRegularAgentVaultKeyFile(after) || !privateRegularAgentVaultKeyFile(current) {
+		!privateStoreFile(path, after) || !privateStoreFile(path, current) {
 		return nil, ErrAgentVaultKeyUnsafe
 	}
 	if after.Size() <= 0 || after.Size() > maxAgentVaultKeyFileBytes {
@@ -171,7 +174,7 @@ func readAgentVaultKeyFile(home, path string) (*sealed.AgentVaultKey, error) {
 	finalFile, fileErr := file.Stat()
 	finalPath, pathErr := os.Lstat(path)
 	if fileErr != nil || pathErr != nil || !os.SameFile(after, finalFile) || !os.SameFile(finalFile, finalPath) ||
-		!privateRegularAgentVaultKeyFile(finalFile) || !privateRegularAgentVaultKeyFile(finalPath) {
+		!privateStoreFile(path, finalFile) || !privateStoreFile(path, finalPath) {
 		return nil, ErrAgentVaultKeyUnsafe
 	}
 	key, err := sealed.ParseAgentVaultKey(raw)
@@ -235,11 +238,8 @@ func createAgentVaultKeyFile(home, path string, key *sealed.AgentVaultKey) error
 	if err := ensureAgentVaultKeyDirectories(home, directory); err != nil {
 		return err
 	}
-	if info, err := os.Lstat(path); err == nil {
-		if !privateRegularAgentVaultKeyFile(info) {
-			return ErrAgentVaultKeyUnsafe
-		}
-		return ErrAgentVaultKeyExists
+	if _, err := os.Lstat(path); err == nil {
+		return classifyAgentVaultKeyCollision(path)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return ErrAgentVaultKeyStorage
 	}
@@ -248,7 +248,7 @@ func createAgentVaultKeyFile(home, path string, key *sealed.AgentVaultKey) error
 	// then publish it with a same-directory hard link. Link is an atomic,
 	// no-replace operation: the canonical name is never visible with a partial
 	// record, and concurrent creators cannot replace one another.
-	file, err := os.CreateTemp(directory, ".avk-write-*.tmp")
+	file, err := createAccountProvisionPrivateTemp(directory, ".avk-write-*.tmp")
 	if err != nil {
 		return ErrAgentVaultKeyStorage
 	}
@@ -258,11 +258,11 @@ func createAgentVaultKeyFile(home, path string, key *sealed.AgentVaultKey) error
 		_ = os.Remove(temporaryPath)
 	}()
 
-	if err := file.Chmod(0o600); err != nil {
+	if err := prepareAccountProvisionPrivateTemp(file); err != nil {
 		return ErrAgentVaultKeyStorage
 	}
 	info, err := file.Stat()
-	if err != nil || !privateRegularAgentVaultKeyFile(info) {
+	if err != nil || !privateStoreFile(temporaryPath, info) {
 		return ErrAgentVaultKeyStorage
 	}
 	written, err := io.Copy(file, bytes.NewReader(raw))
@@ -284,19 +284,19 @@ func createAgentVaultKeyFile(home, path string, key *sealed.AgentVaultKey) error
 	temporaryInfo, temporaryErr := os.Lstat(temporaryPath)
 	finalInfo, finalErr := os.Lstat(path)
 	if temporaryErr != nil || finalErr != nil || !os.SameFile(temporaryInfo, finalInfo) ||
-		!privateRegularAgentVaultKeyFile(temporaryInfo) || !privateRegularAgentVaultKeyFile(finalInfo) {
+		!privateStoreFile(temporaryPath, temporaryInfo) || !privateStoreFile(path, finalInfo) {
 		return ErrAgentVaultKeyStorage
 	}
 	// First make the completed canonical link durable. Only then remove the
 	// temporary link and sync that directory change. A crash at any point leaves
 	// either no canonical file or one complete, parseable record.
-	if err := syncAgentVaultKeyDirectory(directory); err != nil {
+	if err := syncPrivateStoreDirectory(directory); err != nil {
 		return ErrAgentVaultKeyStorage
 	}
 	if err := os.Remove(temporaryPath); err != nil {
 		return ErrAgentVaultKeyStorage
 	}
-	if err := syncAgentVaultKeyDirectory(directory); err != nil {
+	if err := syncPrivateStoreDirectory(directory); err != nil {
 		return ErrAgentVaultKeyStorage
 	}
 	return nil
@@ -327,11 +327,34 @@ func validAgentVaultKeyEpoch(keyID string, keyVersion uint64) bool {
 	return true
 }
 
+// makePrivateStoreDirectories makes the missing folders of paths, from the top
+// down, and flushes the parent of each. It does so for a folder that exists as
+// well, because an earlier try may have failed to flush it. At a link or a plain
+// file it stops, and the check of the caller refuses what stands there.
+func makePrivateStoreDirectories(home string, paths []string) error {
+	if err := makePrivateStoreHome(home); err != nil {
+		return err
+	}
+	for _, path := range paths {
+		if err := makePrivateStoreDirectory(path); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if info, err := os.Lstat(path); err != nil || !info.IsDir() {
+			return err
+		}
+		if err := syncPrivateStoreDirectory(filepath.Dir(path)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func ensureAgentVaultKeyDirectories(home, directory string) error {
-	if err := os.MkdirAll(directory, 0o700); err != nil {
+	paths := agentVaultKeyDirectories(home, directory)
+	if err := makePrivateStoreDirectories(home, paths); err != nil {
 		return ErrAgentVaultKeyStorage
 	}
-	for _, path := range agentVaultKeyDirectories(home, directory) {
+	for _, path := range paths {
 		info, err := os.Lstat(path)
 		if err != nil {
 			return ErrAgentVaultKeyStorage
@@ -339,11 +362,11 @@ func ensureAgentVaultKeyDirectories(home, directory string) error {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return ErrAgentVaultKeyUnsafe
 		}
-		if err := os.Chmod(path, 0o700); err != nil {
+		if err := restrictPrivateStoreDirectory(path); err != nil {
 			return ErrAgentVaultKeyStorage
 		}
 		info, err = os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o700 {
+		if err != nil || !privateStoreDirectory(path, info) {
 			return ErrAgentVaultKeyUnsafe
 		}
 	}
@@ -356,7 +379,10 @@ func validateAgentVaultKeyDirectories(home, directory string) error {
 		if err != nil {
 			return err
 		}
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o700 {
+		if !privateStoreDirectory(path, info) {
+			if leftoverStoreDirectory(path) {
+				return os.ErrNotExist
+			}
 			return ErrAgentVaultKeyUnsafe
 		}
 	}
@@ -378,26 +404,15 @@ func agentVaultKeyDirectories(home, directory string) []string {
 	return paths
 }
 
-func privateRegularAgentVaultKeyFile(info os.FileInfo) bool {
-	return info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 && info.Mode().Perm() == 0o600
-}
-
+// classifyAgentVaultKeyCollision flushes the folder before it says "exists": the
+// try that published the key may have failed to do so.
 func classifyAgentVaultKeyCollision(path string) error {
 	info, err := os.Lstat(path)
-	if err != nil || !privateRegularAgentVaultKeyFile(info) {
+	if err != nil || !privateStoreFile(path, info) {
 		return ErrAgentVaultKeyUnsafe
 	}
+	if err := syncPrivateStoreDirectory(filepath.Dir(path)); err != nil {
+		return ErrAgentVaultKeyStorage
+	}
 	return ErrAgentVaultKeyExists
-}
-
-func syncAgentVaultKeyDirectory(directory string) error {
-	dir, err := os.Open(directory)
-	if err != nil {
-		return err
-	}
-	if err := dir.Sync(); err != nil {
-		_ = dir.Close()
-		return err
-	}
-	return dir.Close()
 }

@@ -823,7 +823,7 @@ for script in "$DEPLOY" "$DRILL"; do
     contains "$OUT/stderr" "$name: FAIL xtrace must be disabled"
     no_action
     # Only the explicit env launcher is allowed; no token reader or root helper.
-    if grep -v '^env ' "$OUT/calls" | grep -q .; then fail "$CASE started a child before refusing tracing"; fi
+    if grep -Eqv '^(env |$)' "$OUT/calls"; then fail "$CASE started a child before refusing tracing"; fi
     secret_audit
   done
 done
@@ -1456,7 +1456,7 @@ for script in "$MERGE" "$TAG" "$SCHEMA" "$CHAIN"; do
     expect_rc 2
     name=${script##*/}; name=${name%.sh}
     last_line "$name: FAIL xtrace must be disabled"
-    if grep -v '^env ' "$OUT/calls" | grep -q .; then fail "$CASE started a child before refusing tracing"; fi
+    if grep -Eqv '^(env |$)' "$OUT/calls"; then fail "$CASE started a child before refusing tracing"; fi
     # The explicit test launcher precedes the script; it is not its child.
     if [ "$trace" = shellopts ]; then
       sed '/^env /d' "$OUT/calls" > "$OUT/calls.audit"
@@ -1589,7 +1589,7 @@ for age in 1m 1h 1439m 72h 4320m; do
   line=$(grep '^child-train ' "$OUT/calls")
   [[ "$line" == *"<--backup-evidence> <$TEST_ROOT/evidence-backup> <--backup-evidence> <$TEST_ROOT/evidence-serving> <--evidence-max-age> <$age>"* ]] \
     || fail 'T22 chain did not forward the evidence age spelling unchanged'
-  if grep '^child-' "$OUT/calls" | grep -v '^child-train ' | grep -Fq -- '<--evidence-max-age>'; then
+  if grep -Fq -- '<--evidence-max-age>' <<<"$(grep '^child-' "$OUT/calls" | grep -v '^child-train ')"; then
     fail 'T22 chain forwarded age outside the evidence train route'
   fi
 done

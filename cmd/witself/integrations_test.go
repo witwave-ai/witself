@@ -579,7 +579,6 @@ func TestProbeIntegrationRuntimeEnforcesCopilotMinimumVersion(t *testing.T) {
 	home := t.TempDir()
 	cli := filepath.Join(home, "copilot")
 	t.Setenv("COPILOT_HOME", filepath.Join(home, ".copilot"))
-	t.Setenv("COPILOT_CLI_PATH", cli)
 
 	writeCLI := func(version string) {
 		t.Helper()
@@ -587,9 +586,8 @@ func TestProbeIntegrationRuntimeEnforcesCopilotMinimumVersion(t *testing.T) {
 			"if [ \"$1\" = \"--version\" ]; then printf '%s\\n' 'GitHub Copilot CLI " + version + "'; exit 0; fi\n" +
 			"if [ \"$1 $2 $3\" = \"mcp add --help\" ]; then exit 0; fi\n" +
 			"exit 2\n"
-		if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		cli = writeTestProgram(t, cli, script)
+		t.Setenv("COPILOT_CLI_PATH", cli)
 	}
 
 	writeCLI("1.0.72")

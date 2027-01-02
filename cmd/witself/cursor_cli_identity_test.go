@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -40,13 +39,6 @@ func TestCursorCLIIdentityFromHelp(t *testing.T) {
 	}
 }
 
-func skipWithoutShellFakes(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("the fake commands are POSIX shell scripts")
-	}
-}
-
 // writeFakeAgent writes a command that answers only `mcp --help`.
 func writeFakeAgent(t *testing.T, path, help string) {
 	t.Helper()
@@ -54,13 +46,11 @@ func writeFakeAgent(t *testing.T, path, help string) {
 		t.Fatal(err)
 	}
 	script := "#!/bin/sh\n[ \"$1 $2\" = 'mcp --help' ] || exit 9\ncat <<'HELP'\n" + help + "HELP\n"
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	writeTestProgram(t, path, script)
 }
 
 func TestCursorDetectionReportsGrokAsNotFound(t *testing.T) {
-	skipWithoutShellFakes(t)
+	skipRefusedRuntime(t, transcriptcapture.RuntimeCursor)
 	for _, tc := range []struct {
 		name  string
 		files map[string]string // path below HOME: help output
@@ -81,7 +71,7 @@ func TestCursorDetectionReportsGrokAsNotFound(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("HOME", home)
+			setTestHome(t, home)
 			t.Setenv("PATH", filepath.Join(home, "path")+string(os.PathListSeparator)+"/usr/bin"+string(os.PathListSeparator)+"/bin")
 			t.Setenv("CURSOR_CLI_PATH", "")
 			for name, help := range tc.files {
@@ -106,10 +96,10 @@ func TestCursorDetectionReportsGrokAsNotFound(t *testing.T) {
 }
 
 func TestCursorCommandsExplainThatCursorAgentIsGrok(t *testing.T) {
-	skipWithoutShellFakes(t)
+	skipRefusedRuntime(t, transcriptcapture.RuntimeCursor)
 	restoreIntegrationCatalogHooks(t)
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
 	t.Setenv("PATH", "/usr/bin"+string(os.PathListSeparator)+"/bin")
 	t.Setenv("CURSOR_CLI_PATH", "")
@@ -176,7 +166,7 @@ func TestCursorCommandsExplainThatCursorAgentIsGrok(t *testing.T) {
 // An installed Cursor integration that cannot be refreshed must not look like
 // one that was, and the command its detail names must work.
 func TestInstallAllReportsInstalledCursorThatIsNowGrok(t *testing.T) {
-	skipWithoutShellFakes(t)
+	skipRefusedRuntime(t, transcriptcapture.RuntimeCursor)
 	restoreIntegrationCatalogHooks(t)
 	fixture := setupRollbackIntegrationFixture(t, "scott")
 	fixture.runtimeCLI = filepath.Join(fixture.home, "bin", "cursor-agent")
@@ -243,7 +233,7 @@ func TestInstallAllReportsInstalledCursorThatIsNowGrok(t *testing.T) {
 // After an upgrade the installed rule is older than the program, and --verify
 // must name the command that ends its failure.
 func TestIntegrationsVerifyNamesTheCursorRuleRefresh(t *testing.T) {
-	skipWithoutShellFakes(t)
+	skipRefusedRuntime(t, transcriptcapture.RuntimeCursor)
 	restoreIntegrationCatalogHooks(t)
 	fixture := setupRollbackIntegrationFixture(t, "scott")
 	fixture.runtimeCLI = filepath.Join(fixture.home, "cursor-agent")
@@ -323,7 +313,6 @@ func TestIntegrationsLeavesOutTheGrokNoteWhenGrokIsConnected(t *testing.T) {
 }
 
 func TestCursorUninstallOfAnOldRecordSaysThatItNeedsTheCLI(t *testing.T) {
-	skipWithoutShellFakes(t)
 	for _, tc := range []struct {
 		name, help, cause string
 	}{
@@ -333,12 +322,13 @@ func TestCursorUninstallOfAnOldRecordSaysThatItNeedsTheCLI(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := setupRollbackIntegrationFixture(t, "scott")
-			t.Setenv("PATH", "/usr/bin"+string(os.PathListSeparator)+"/bin")
+			bin := filepath.Join(fixture.home, ".local", "bin")
+			t.Setenv("PATH", strings.Join([]string{bin, "/usr/bin", "/bin"}, string(os.PathListSeparator)))
 			t.Setenv("CURSOR_CLI_PATH", "")
 			t.Setenv("CURSOR_CONFIG_DIR", "")
 			saveCursorRollbackBinding(t, fixture, "scott")
 			if tc.help != "" {
-				writeFakeAgent(t, filepath.Join(fixture.home, ".local", "bin", "cursor-agent"), tc.help)
+				writeFakeAgent(t, filepath.Join(bin, "cursor-agent"), tc.help)
 			}
 			_, stderr, code := captureIntegrationsCLI(t, func() int { return uninstallCmd([]string{"cursor"}) })
 			for _, want := range []string{
@@ -428,6 +418,7 @@ func TestCursorNeverChangesApprovalThroughGrok(t *testing.T) {
 			return restoreGenericProviderTransactionPreimage(journal)
 		}},
 		{name: "recover an interrupted install", wantBinding: true, run: func(t *testing.T, fixture genericProviderTestFixture, cfg transcriptcapture.Config) error {
+			skipRefusedRuntime(t, transcriptcapture.RuntimeCursor) // the recovery also checks Cursor's hooks
 			before, err := prepareGenericMCPInstallSnapshot(fixture.cli, cfg, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -526,6 +517,7 @@ func TestCursorRecoveryNamesTheMissingApproval(t *testing.T) {
 			return registerGenericMCP(cfg.RuntimeCLICommand, next, &cfg)
 		}},
 		{name: "recovered uninstall", wantBinding: true, prepare: func(t *testing.T, cfg transcriptcapture.Config) {
+			skipRefusedRuntime(t, transcriptcapture.RuntimeCursor) // the recovery also checks Cursor's hooks
 			register(t, cfg)
 			if err := transcriptcapture.SaveConfig(cfg); err != nil {
 				t.Fatal(err)
@@ -542,6 +534,7 @@ func TestCursorRecoveryNamesTheMissingApproval(t *testing.T) {
 			}
 		}, run: func(cfg transcriptcapture.Config) error { return recoverGenericProviderTransaction(cfg.Runtime) }},
 		{name: "recovered install", wantBinding: true, prepare: func(t *testing.T, cfg transcriptcapture.Config) {
+			skipRefusedRuntime(t, transcriptcapture.RuntimeCursor) // the recovery also checks Cursor's hooks
 			if _, err := beginGenericProviderInstallTransaction(nil, nil, cfg, cfg, snapshot(t, cfg)); err != nil {
 				t.Fatal(err)
 			}
@@ -591,7 +584,7 @@ func TestCursorRecoveryNamesTheMissingApproval(t *testing.T) {
 }
 
 func TestCursorUninstallWorksWithoutTheRecordedCLI(t *testing.T) {
-	skipWithoutShellFakes(t)
+	skipRefusedRuntime(t, transcriptcapture.RuntimeCursor)
 	must := func(t *testing.T, err error) {
 		t.Helper()
 		if err != nil {

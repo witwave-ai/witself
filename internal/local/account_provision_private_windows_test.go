@@ -201,6 +201,57 @@ func TestAccountProvisionWindowsPrivateDescriptorPolicy(t *testing.T) {
 	}
 }
 
+func TestAccountProvisionWindowsClosedDescriptor(t *testing.T) {
+	user, err := accountProvisionWindowsUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	principals, err := accountProvisionWindowsPrincipals(user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := accountProvisionWindowsTestGrants(principals)
+	owner := "O:" + user.String()
+	for _, test := range []struct {
+		name, sddl string
+		want       bool
+	}{
+		{"exact", owner + "D:P" + good, true},
+		{"inherited", owner + "D:AI" + strings.ReplaceAll(good, "(A;;", "(A;ID;"), true},
+		{"passed_on", owner + "D:P" + strings.ReplaceAll(good, "(A;;", "(A;OICI;"), true},
+		{"other_masks", owner + "D:P" + strings.ReplaceAll(good, ";FA;", ";FR;"), true},
+		{"fewer_names", owner + "D:P" + accountProvisionWindowsTestGrants(principals[:1]), true},
+		{"owner_system", "O:SYD:P" + good, true},
+		{"owner_administrators", "O:BAD:P" + good, true},
+		{"owner_everyone", "O:WDD:P" + good, false},
+		{"owner_unknown", "O:S-1-5-21-111-222-333-444D:P" + good, false},
+		{"no_owner", "D:P" + good, false},
+		{"missing_list", owner, false},
+		{"list_for_everybody", owner + "D:NO_ACCESS_CONTROL", false},
+		{"empty_list", owner + "D:P", false},
+		{"everyone", owner + "D:P" + good + "(A;;FR;;;WD)", false},
+		{"everyone_first", owner + "D:P(A;;FR;;;WD)" + good, false},
+		{"everyone_passed_on", owner + "D:P" + good + "(A;OICIIO;FR;;;WD)", false},
+		{"users", owner + "D:AI" + good + "(A;ID;FR;;;BU)", false},
+		{"authenticated_users", owner + "D:P" + good + "(A;;FR;;;AU)", false},
+		{"creator_owner", owner + "D:P" + good + "(A;OICIIO;FA;;;CO)", false},
+		{"logon_session", owner + "D:P" + good + "(A;;FR;;;S-1-5-5-0-4711)", false},
+		{"unknown_name", owner + "D:P" + good + "(A;;FR;;;S-1-5-21-111-222-333-444)", false},
+		{"deny", owner + "D:P(D;;FW;;;" + user.String() + ")" + good, false},
+		{"object_entry", owner + "D:P" + strings.Replace(good, "(A;;FA;;;", "(OA;;FA;00000000-0000-0000-0000-000000000001;;", 1), false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := closedAccountProvisionWindowsDescriptor(accountProvisionWindowsTestDescriptor(t, test.sddl), user); got != test.want {
+				t.Fatalf("accepted = %t, want %t", got, test.want)
+			}
+		})
+	}
+	descriptor := accountProvisionWindowsTestDescriptor(t, owner+"D:P"+good)
+	if closedAccountProvisionWindowsDescriptor(nil, user) || closedAccountProvisionWindowsDescriptor(descriptor, nil) {
+		t.Fatal("accepted without a descriptor or a user")
+	}
+}
+
 func TestAccountProvisionWindowsPrivateHandleRejectsUnsafeACLWithoutRepair(t *testing.T) {
 	user, err := accountProvisionWindowsUser()
 	if err != nil {

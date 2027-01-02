@@ -4,6 +4,7 @@ package local
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -321,6 +322,142 @@ func TestWindowsAccountProvisionAvailabilityRejectsUnsafeConfigWithoutRepair(t *
 	if _, err := os.Lstat(filepath.Join(home, "journal")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("availability created journal state: %v", err)
 	}
+}
+
+// An earlier release, and every command but signup, made the state folder with
+// the rights that the profile of the user hands on.
+func TestWindowsAccountProvisionAcceptsClosedHome(t *testing.T) {
+	account := Account{ID: testProvisionAccountID}
+	makeHome := func(t *testing.T, settings string) string {
+		t.Helper()
+		home := filepath.Join(closedTestFolder(t), ".witself")
+		t.Setenv("WITSELF_HOME", home)
+		signInCheck(t, os.MkdirAll(filepath.Join(home, "tokens", "accounts", "first"), 0o700))
+		writeInheritedTestFile(t, filepath.Join(home, "tokens", "accounts", "first", "owner.token"), []byte("first token\n"))
+		writeInheritedTestFile(t, filepath.Join(home, "config.json"), []byte(settings))
+		return home
+	}
+	begin := func(t *testing.T) AccountProvisionJournal {
+		t.Helper()
+		record, _, err := BeginAccountProvisionJournal("second", testAccountProvisionFingerprint)
+		if err != nil {
+			t.Fatalf("begin the signup = %v", err)
+		}
+		if err := SaveAccountProvisionCredential("second", testAccountProvisionFingerprint,
+			record.ProvisionID, testProvisionAccountID, testProvisionOperatorToken); err != nil {
+			t.Fatalf("save the credential = %v", err)
+		}
+		return record
+	}
+	const first = `{"accounts":{"first":{"id":"acc_first"}}}`
+	t.Run("signup", func(t *testing.T) {
+		home := makeHome(t, first)
+		old := []string{home, filepath.Join(home, "tokens"), filepath.Join(home, "tokens", "accounts"),
+			filepath.Join(home, "tokens", "accounts", "first"), filepath.Join(home, "tokens", "accounts", "first", "owner.token")}
+		rights := privateStoreTestRights(t, old)
+		if err := AvailableAccountProvisionName("second"); err != nil {
+			t.Fatalf("check the name = %v", err)
+		}
+		begin(t)
+		reader, err := openSettingsFile(filepath.Join(home, "config.json"))
+		signInCheck(t, err)
+		err = SaveProvisionedAccountDurable("second", account, testProvisionOperatorToken)
+		raw, readErr := io.ReadAll(reader)
+		closeAccountProvisionWindowsTestFile(t, reader)
+		if err != nil || readErr != nil || string(raw) != first {
+			t.Fatalf("save the account while another command reads the settings = %v", errors.Join(err, readErr))
+		}
+		cfg, err := Load()
+		if err != nil || cfg.Accounts["first"].ID != "acc_first" || cfg.Accounts["second"].ID != account.ID {
+			t.Fatalf("the settings do not hold both accounts: %v", err)
+		}
+		assertPrivateStoreTestRights(t, old, rights)
+		for _, made := range []string{"journal", "journal/account-provision", "tokens/accounts/second"} {
+			assertAccountProvisionPrivateTestPath(t, filepath.Join(home, filepath.FromSlash(made)), true)
+		}
+		for _, made := range []string{"config.json", "journal/account-provision/.lock", "journal/account-provision/second.json", "tokens/accounts/second/owner.token"} {
+			assertAccountProvisionPrivateTestPath(t, filepath.Join(home, filepath.FromSlash(made)), false)
+		}
+	})
+	t.Run("already_saved", func(t *testing.T) {
+		home := makeHome(t, `{"accounts":{"second":{"id":"`+testProvisionAccountID+`"}}}`)
+		begin(t)
+		signInCheck(t, os.Mkdir(filepath.Join(home, "tokens", "accounts", "second"), 0o700))
+		files := []string{filepath.Join(home, "config.json"), filepath.Join(home, "tokens", "accounts", "second", "owner.token")}
+		writeInheritedTestFile(t, files[1], []byte(testProvisionOperatorToken+"\n"))
+		rights := privateStoreTestRights(t, files)
+		if err := SaveProvisionedAccountDurable("second", account, testProvisionOperatorToken); err != nil {
+			t.Fatalf("save the account again = %v", err)
+		}
+		assertPrivateStoreTestRights(t, files, rights)
+	})
+	t.Run("token_of_another_account", func(t *testing.T) {
+		home := makeHome(t, first)
+		begin(t)
+		signInCheck(t, os.Mkdir(filepath.Join(home, "tokens", "accounts", "second"), 0o700))
+		writeInheritedTestFile(t, filepath.Join(home, "tokens", "accounts", "second", "owner.token"), []byte("another token\n"))
+		if err := SaveProvisionedAccountDurable("second", account, testProvisionOperatorToken); !errors.Is(err, ErrNameTaken) {
+			t.Fatalf("save over the token of another account = %v, want taken", err)
+		}
+	})
+	t.Run("record", func(t *testing.T) {
+		home := makeHome(t, first)
+		begin(t)
+		path := filepath.Join(home, "journal", "account-provision", "second.json")
+		raw, err := os.ReadFile(path)
+		signInCheck(t, err)
+		signInCheck(t, os.Remove(path))
+		signInCheck(t, os.Rename(copyInheritedTestFile(t, raw), path))
+		if _, err := ReadAccountProvisionJournal("second"); !errors.Is(err, ErrAccountProvisionJournalUnsafe) {
+			t.Fatalf("read a record with inherited rights = %v, want unsafe", err)
+		}
+		if err := SaveProvisionedAccountDurable("second", account, testProvisionOperatorToken); !errors.Is(err, ErrAccountProvisionJournalUnsafe) {
+			t.Fatalf("save after a record with inherited rights = %v, want unsafe", err)
+		}
+	})
+	t.Run("lock", func(t *testing.T) {
+		home := makeHome(t, first)
+		directory := filepath.Join(home, "journal", "account-provision")
+		signInCheck(t, os.MkdirAll(directory, 0o700))
+		rights := writeInheritedTestFile(t, filepath.Join(directory, accountProvisionJournalLockFile), nil)
+		if _, _, err := BeginAccountProvisionJournal("second", testAccountProvisionFingerprint); !errors.Is(err, ErrAccountProvisionJournalUnsafe) {
+			t.Fatalf("signup with a lock that has inherited rights = %v, want unsafe", err)
+		}
+		if accountProvisionTestPathRights(t, filepath.Join(directory, accountProvisionJournalLockFile)) != rights {
+			t.Fatal("the refusal changed the rights of the lock")
+		}
+	})
+	t.Run("made_by_this_call", func(t *testing.T) {
+		home := filepath.Join(closedTestFolder(t), ".witself")
+		other := accountProvisionTestPathRights(t, filepath.Dir(home))
+		pins, err := pinAccountProvisionDirectoriesWithSync(home, home, true, func(pin accountProvisionDirectoryPin) error {
+			if pin.path == home {
+				makeClosedTestFolder(t, home)
+			}
+			return nil
+		})
+		if pins != nil || !errors.Is(err, ErrAccountProvisionJournalUnsafe) {
+			t.Fatalf("a new home with another list than the one it was made with = %v, want unsafe", err)
+		}
+		if accountProvisionTestPathRights(t, home) != other {
+			t.Fatal("the fixture did not change the list of the new home")
+		}
+		pins, err = pinAccountProvisionDirectories(home, home, false)
+		if err != nil {
+			t.Fatalf("the same home when it was there before = %v", err)
+		}
+		signInCheck(t, pins.close())
+	})
+	t.Run("readable_folder", func(t *testing.T) {
+		home := makeHome(t, first)
+		folder := filepath.Join(home, "tokens", "accounts", "second")
+		signInCheck(t, os.Mkdir(folder, 0o700))
+		makeAccountProvisionTestPathReadable(t, folder)
+		begin(t)
+		if err := SaveProvisionedAccountDurable("second", account, testProvisionOperatorToken); !errors.Is(err, ErrAccountProvisionJournalUnsafe) {
+			t.Fatalf("save in a folder that everybody can read = %v, want unsafe", err)
+		}
+	})
 }
 
 func TestWindowsAccountProvisionTemporaryCreationIsPrivateBeforeWrite(t *testing.T) {

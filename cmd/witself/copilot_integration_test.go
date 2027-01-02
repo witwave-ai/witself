@@ -215,12 +215,13 @@ func TestCopilotMCPServerNameUsesStableBindingIDs(t *testing.T) {
 }
 
 func TestParseCopilotMCPBindingAcceptsLocalAndDocumentedStdio(t *testing.T) {
+	root := t.TempDir() // an absolute path of this system
 	for _, transport := range []string{"local", "stdio"} {
 		t.Run(transport, func(t *testing.T) {
 			enabled := true
 			raw, err := json.Marshal(copilotMCPBinding{
-				Tools: []string{"*"}, Type: transport, Command: "/opt/witself",
-				Args: []string{"mcp", "serve"}, Env: map[string]string{"WITSELF_HOME": "/tmp/witself"},
+				Tools: []string{"*"}, Type: transport, Command: filepath.Join(root, "witself"),
+				Args: []string{"mcp", "serve"}, Env: map[string]string{"WITSELF_HOME": filepath.Join(root, "home")},
 				Source: "user", Enabled: &enabled,
 			})
 			if err != nil {
@@ -387,7 +388,6 @@ func TestRunCopilotCLIIsolatesCallerWorkspace(t *testing.T) {
 	}
 	logPath := filepath.Join(t.TempDir(), "cwd.log")
 	t.Setenv("FAKE_COPILOT_CWD_LOG", logPath)
-	cli := filepath.Join(t.TempDir(), "copilot")
 	script := `#!/bin/sh
 printf '%s\n' "$PWD" > "$FAKE_COPILOT_CWD_LOG"
 if [ -e .mcp.json ] || [ -e .github/mcp.json ]; then
@@ -396,9 +396,7 @@ else
   printf '%s\n' '{"mcpServers":{}}'
 fi
 `
-	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	cli := writeTestProgram(t, filepath.Join(t.TempDir(), "copilot"), script)
 	original, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -975,12 +973,11 @@ func TestCopilotInstallAndUninstallLifecycle(t *testing.T) {
 	home := t.TempDir()
 	witselfHome := filepath.Join(home, ".witself")
 	copilotHome := filepath.Join(home, ".copilot")
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", witselfHome)
 	t.Setenv("COPILOT_HOME", copilotHome)
 	setInstallExecutableForTest(t)
 
-	cli := filepath.Join(home, "copilot")
 	script := `#!/bin/sh
 if [ "$1" = "--version" ]; then
   printf '%s\n' 'GitHub Copilot CLI 1.0.73'
@@ -991,9 +988,7 @@ if [ "$1 $2 $3" = "mcp add --help" ]; then
 fi
 exit 2
 `
-	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	cli := writeTestProgram(t, filepath.Join(home, "copilot"), script)
 	t.Setenv("COPILOT_CLI_PATH", cli)
 	fixture := installCopilotCLIFixture(t)
 	sibling := json.RawMessage(`{"type":"http","url":"https://example.test/mcp"}`)
@@ -1051,7 +1046,7 @@ exit 2
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !persisted.targetExists || persisted.mode.Perm() != 0o600 ||
+	if !persisted.targetExists || !integrationFileModeMatches(persisted.mode, 0o600) ||
 		persisted.siblings["sibling"] == "" || persisted.rootFields["registryMetadata"] == "" {
 		t.Fatalf("persisted MCP registry projection = %#v", persisted)
 	}

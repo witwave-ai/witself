@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -74,7 +75,7 @@ func TestManagedInstructionsLifecyclePreservesArbitraryFile(t *testing.T) {
 	if !bytes.Equal(installed, wantInstalled) {
 		t.Fatalf("installed bytes = %q, want %q", installed, wantInstalled)
 	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o640 {
+	if info, err := os.Stat(path); err != nil || !integrationFileModeMatches(info.Mode(), 0o640) {
 		t.Fatalf("installed mode: info=%v err=%v", info, err)
 	}
 	if matches, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".runtime-rules.witself-*")); err != nil || len(matches) != 0 {
@@ -176,7 +177,7 @@ func TestManagedInstructionsRemoveEmptyAndSnapshotRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(path); err != nil || !integrationFileModeMatches(info.Mode(), 0o600) {
 		t.Fatalf("created mode: info=%v err=%v", info, err)
 	}
 	if err := createdSnapshot.restore(); err != nil {
@@ -326,7 +327,7 @@ func TestManagedInstructionsExclusiveFileRejectsUnmanagedOrExtraContent(t *testi
 			if !bytes.Equal(got, original) {
 				t.Fatalf("rejected exclusive install modified file: %q", got)
 			}
-			if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o640 {
+			if info, err := os.Stat(path); err != nil || !integrationFileModeMatches(info.Mode(), 0o640) {
 				t.Fatalf("rejected exclusive install changed mode: info=%v err=%v", info, err)
 			}
 		})
@@ -678,33 +679,50 @@ func TestManagedInstructionsCreateDoesNotOverwriteBoundaryRace(t *testing.T) {
 }
 
 func TestManagedInstructionsDetectsModeChangeAtMutationBoundary(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "RUNTIME-RULES.md")
-	if err := os.WriteFile(path, []byte("# Original\n"), 0o600); err != nil {
-		t.Fatal(err)
+	changedMode := os.FileMode(0o640)
+	if runtime.GOOS == "windows" {
+		// The read-only attribute is the only change of a file mode that Windows knows.
+		changedMode = 0o444
 	}
-	snapshot, err := installManagedInstructions(testManagedInstructionsSpec(path))
-	if err != nil {
-		t.Fatal(err)
-	}
-	installed, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	managedInstructionsBeforeMutationForTest = func() {
-		managedInstructionsBeforeMutationForTest = nil
-		if err := os.Chmod(path, 0o640); err != nil {
-			t.Fatal(err)
-		}
-	}
-	t.Cleanup(func() { managedInstructionsBeforeMutationForTest = nil })
-	if err := snapshot.restore(); err == nil || !strings.Contains(err.Error(), "changed during update") {
-		t.Fatalf("rollback error = %v", err)
-	}
-	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, installed) {
-		t.Fatalf("rollback changed boundary file: got=%q err=%v", got, err)
-	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o640 {
-		t.Fatalf("rollback changed boundary mode: info=%v err=%v", info, err)
+	for _, name := range []string{"replace", "remove"} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "RUNTIME-RULES.md")
+			if name == "replace" {
+				if err := os.WriteFile(path, []byte("# Original\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			snapshot, err := installManagedInstructions(testManagedInstructionsSpec(path))
+			if err != nil {
+				t.Fatal(err)
+			}
+			installed, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			managedInstructionsBeforeMutationForTest = func() {
+				managedInstructionsBeforeMutationForTest = nil
+				if err := os.Chmod(path, changedMode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Cleanup(func() { managedInstructionsBeforeMutationForTest = nil })
+			err = snapshot.restore()
+			if runtime.GOOS == "windows" && name == "replace" {
+				// Windows itself refuses to replace a read-only file, before the modes are compared.
+				if !errors.Is(err, os.ErrPermission) {
+					t.Fatalf("rollback error = %v, want access denied", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "changed during update") {
+				t.Fatalf("rollback error = %v", err)
+			}
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, installed) {
+				t.Fatalf("rollback changed boundary file: got=%q err=%v", got, err)
+			}
+			if info, err := os.Stat(path); err != nil || info.Mode().Perm() != changedMode {
+				t.Fatalf("rollback changed boundary mode: info=%v err=%v", info, err)
+			}
+		})
 	}
 }
 

@@ -111,7 +111,7 @@ func CreateAgentVaultKeyRotationIntent(account, realm, agent string, intent Agen
 	if err := publishAgentVaultKeyEnrollmentFile(home, directory, path, raw); err != nil {
 		if errors.Is(err, errAgentVaultKeyEnrollmentCollision) {
 			info, statErr := os.Lstat(path)
-			if statErr != nil || !privateAgentVaultKeyEnrollmentFile(info) {
+			if statErr != nil || !privateStoreFile(path, info) {
 				return ErrAgentVaultKeyRotationIntentUnsafe
 			}
 			return ErrAgentVaultKeyRotationIntentExists
@@ -176,7 +176,7 @@ func DeleteAgentVaultKeyRotationIntentAfterAcknowledge(account, realm, agent, ro
 	if err := removeAgentVaultKeyEnrollmentFile(path); err != nil {
 		return mapAgentVaultKeyRotationIntentStorageError(err)
 	}
-	if err := syncAgentVaultKeyEnrollmentDirectory(directory); err != nil {
+	if err := syncPrivateStoreDirectory(directory); err != nil {
 		return ErrAgentVaultKeyRotationIntentStorage
 	}
 	return nil
@@ -211,7 +211,7 @@ func RetireAgentVaultKeyRotationIntentAfterCanonicalAdvance(account, realm, agen
 	if err := removeAgentVaultKeyEnrollmentFile(path); err != nil {
 		return mapAgentVaultKeyRotationIntentStorageError(err)
 	}
-	if err := syncAgentVaultKeyEnrollmentDirectory(directory); err != nil {
+	if err := syncPrivateStoreDirectory(directory); err != nil {
 		return ErrAgentVaultKeyRotationIntentStorage
 	}
 	return nil
@@ -281,11 +281,11 @@ func acquireAgentVaultKeyRotationIntentLock(home, directory string) (*agentVault
 			return nil, err
 		}
 		info, statErr := os.Lstat(path)
-		if statErr != nil || !privateAgentVaultKeyEnrollmentFile(info) {
+		if statErr != nil || !privateStoreFile(path, info) {
 			return nil, ErrAgentVaultKeyRotationIntentUnsafe
 		}
 	}
-	file, _, err := openLocalLockFileNoFollow(path, false)
+	file, err := openPrivateStoreLock(path)
 	if err != nil {
 		if errors.Is(err, errLocalLockFileStorage) {
 			return nil, ErrAgentVaultKeyRotationIntentStorage
@@ -301,7 +301,7 @@ func acquireAgentVaultKeyRotationIntentLock(home, directory string) (*agentVault
 	opened, statErr := file.Stat()
 	linked, linkErr := os.Lstat(path)
 	if statErr != nil || linkErr != nil || !os.SameFile(opened, linked) ||
-		!privateAgentVaultKeyEnrollmentFile(opened) || !privateAgentVaultKeyEnrollmentFile(linked) {
+		!privateStoreFile(path, opened) || !privateStoreFile(path, linked) {
 		return nil, ErrAgentVaultKeyRotationIntentUnsafe
 	}
 	if err := lockLocalFile(file); err != nil {
@@ -311,7 +311,7 @@ func acquireAgentVaultKeyRotationIntentLock(home, directory string) (*agentVault
 	// blocking lock acquisition. A lock-path replacement cannot silently split
 	// cooperating CLI processes across different lock inodes.
 	linked, linkErr = os.Lstat(path)
-	if linkErr != nil || !os.SameFile(opened, linked) || !privateAgentVaultKeyEnrollmentFile(linked) {
+	if linkErr != nil || !os.SameFile(opened, linked) || !privateStoreFile(path, linked) {
 		_ = unlockLocalFile(file)
 		return nil, ErrAgentVaultKeyRotationIntentUnsafe
 	}
@@ -340,10 +340,10 @@ func replaceAgentVaultKeyRotationIntentFile(home, directory, path string, expect
 		return err
 	}
 	directoryBefore, err := os.Lstat(directory)
-	if err != nil || !privateAgentVaultKeyEnrollmentDirectory(directoryBefore) {
+	if err != nil || !privateStoreDirectory(directory, directoryBefore) {
 		return ErrAgentVaultKeyRotationIntentUnsafe
 	}
-	file, err := os.CreateTemp(directory, ".rotation-reconcile-*.tmp")
+	file, err := createAccountProvisionPrivateTemp(directory, ".rotation-reconcile-*.tmp")
 	if err != nil {
 		return ErrAgentVaultKeyRotationIntentStorage
 	}
@@ -355,11 +355,11 @@ func replaceAgentVaultKeyRotationIntentFile(home, directory, path string, expect
 			_ = os.Remove(temporaryPath)
 		}
 	}()
-	if err := file.Chmod(0o600); err != nil {
+	if err := prepareAccountProvisionPrivateTemp(file); err != nil {
 		return ErrAgentVaultKeyRotationIntentStorage
 	}
 	temporaryInfo, err := file.Stat()
-	if err != nil || !privateAgentVaultKeyEnrollmentFile(temporaryInfo) {
+	if err != nil || !privateStoreFile(temporaryPath, temporaryInfo) {
 		return ErrAgentVaultKeyRotationIntentUnsafe
 	}
 	written, err := io.Copy(file, bytes.NewReader(raw))
@@ -379,21 +379,21 @@ func replaceAgentVaultKeyRotationIntentFile(home, directory, path string, expect
 	if err != nil || *current != expected {
 		return ErrAgentVaultKeyRotationIntentConflict
 	}
-	if err := os.Rename(temporaryPath, path); err != nil {
+	if err := replacePrivateStoreFile(temporaryPath, path); err != nil {
 		return ErrAgentVaultKeyRotationIntentStorage
 	}
 	temporaryExists = false
 	finalInfo, finalErr := os.Lstat(path)
 	directoryAfter, directoryErr := os.Lstat(directory)
 	if finalErr != nil || directoryErr != nil || !os.SameFile(temporaryInfo, finalInfo) ||
-		!privateAgentVaultKeyEnrollmentFile(finalInfo) || !os.SameFile(directoryBefore, directoryAfter) ||
-		!privateAgentVaultKeyEnrollmentDirectory(directoryAfter) {
+		!privateStoreFile(path, finalInfo) || !os.SameFile(directoryBefore, directoryAfter) ||
+		!privateStoreDirectory(directory, directoryAfter) {
 		return ErrAgentVaultKeyRotationIntentUnsafe
 	}
 	if err := validateAgentVaultKeyEnrollmentDirectories(home, directory); err != nil {
 		return err
 	}
-	if err := syncAgentVaultKeyEnrollmentDirectory(directory); err != nil {
+	if err := syncPrivateStoreDirectory(directory); err != nil {
 		return ErrAgentVaultKeyRotationIntentStorage
 	}
 	return nil

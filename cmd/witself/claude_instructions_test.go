@@ -143,7 +143,7 @@ func TestClaudeMemoryRoutingPathUsesConfigDirectory(t *testing.T) {
 
 func TestClaudeMemoryRoutingPathDefaultsToUserClaudeDirectory(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("CLAUDE_CONFIG_DIR", "  ")
 
 	got, err := claudeMemoryRoutingPath()
