@@ -15,7 +15,7 @@ import release
 from release import HQ, WITSELF
 
 
-TAG = "witself-ios-0.1.0-beta.3"
+TAG = "witself-ios-companion-0.1.0-beta.9"
 HQ_TAG = "witself-ios-hq-0.1.0-beta.1"
 SHA = "a" * 40
 SETTINGS = {"MARKETING_VERSION": "0.1.0", "PRODUCT_BUNDLE_IDENTIFIER": "ai.witwave.witself",
@@ -44,8 +44,10 @@ class ReleaseTests(unittest.TestCase):
         for app, tag in ((WITSELF, TAG), (HQ, HQ_TAG)):
             self.assertIs(release.app_of(tag), app)
             self.assertEqual(release.check_tag(app, tag, {**SETTINGS, "PRODUCT_BUNDLE_IDENTIFIER": app.bundle}), "0.1.0")
+            # WitSelf's first betas were named like witself-ios-0.1.0-beta.8. No new one is.
             for wrong in ("", "v0.1.0", "main", "x" + tag, tag + "-other", tag[:-1] + "0", tag[:-1] + "03",
-                          app.tags, app.tags + "hq-0.1.0-beta.1" * 2, app.tags + "x-0.1.0-beta.1", tag + "\n"):
+                          app.tags, app.tags + "hq-0.1.0-beta.1", app.tags + "x-0.1.0-beta.1", tag + "\n",
+                          "witself-ios-0.1.0-beta.8", "witself-ios-0.1.0-beta.9", "witself-ios-other-0.1.0-beta.1"):
                 with self.subTest(tag=wrong), self.assertRaisesRegex(ValueError, "expected witself-ios"):
                     release.app_of(wrong)
         for field, value, reason in [
@@ -57,6 +59,13 @@ class ReleaseTests(unittest.TestCase):
                 release.check_tag(WITSELF, TAG, {**SETTINGS, field: value})
         with self.assertRaisesRegex(ValueError, "bundle"):
             release.check_tag(HQ, HQ_TAG, SETTINGS)
+        # The new name goes on from beta.8, the last one with the old name. 1.0.0 starts at 1 again.
+        for used in ("1", "8"):
+            with self.subTest(used=used), self.assertRaisesRegex(ValueError, "above 8"):
+                release.check_tag(WITSELF, f"witself-ios-companion-0.1.0-beta.{used}", SETTINGS)
+        for free in ("9", "10"):
+            release.check_tag(WITSELF, f"witself-ios-companion-0.1.0-beta.{free}", SETTINGS)
+        release.check_tag(WITSELF, "witself-ios-companion-1.0.0-beta.1", {**SETTINGS, "MARKETING_VERSION": "1.0.0"})
 
     def test_cloud_identity_and_build_counter(self):
         # 0.1.0 (2) of WitSelf was uploaded by hand, and HQ's first Cloud build is not a beta.
@@ -271,9 +280,10 @@ class CandidateTests(unittest.TestCase):
 
     Upstream main's own line of commits is c1, c2, c3, m4, c5, where m4 merges the commit side.
     The first beta's tag is on c2 and is a plain tag. The second is on c3 and is annotated.
+    Both have the name that WitSelf's tags had at first, as its real first betas do.
     """
 
-    NEXT = "witself-ios-0.1.0-beta.5"
+    NEXT = "witself-ios-companion-0.1.0-beta.5"
 
     def git(self, where, *args):
         return subprocess.run(["git", "-C", str(where), *args], check=True, capture_output=True, text=True).stdout.strip()
@@ -337,7 +347,8 @@ class CandidateTests(unittest.TestCase):
         self.commit(decoy, "elsewhere")
         self.git(self.checkout, "remote", "set-url", "origin", str(decoy))
         self.check(self.c5)
-        self.refused("already exists", self.c5, "witself-ios-0.1.0-beta.4")
+        self.git(self.upstream, "tag", self.NEXT, self.c5)
+        self.refused("already exists", self.c5)
 
     def test_a_commit_of_main_that_holds_every_earlier_beta(self):
         self.assertEqual(self.git(self.upstream, "rev-list", "--first-parent", "main").split(),
@@ -358,8 +369,11 @@ class CandidateTests(unittest.TestCase):
         self.refused("not a commit of upstream main", local)
 
     def test_an_issued_tag_is_never_used_again(self):
-        self.refused("already exists", self.c5, "witself-ios-0.1.0-beta.3")
-        self.refused("already exists", self.c5, "witself-ios-0.1.0-beta.4")
+        self.git(self.upstream, "tag", self.NEXT, self.c5)
+        self.git(self.upstream, "tag", "-a", "-m", "the fourth beta", "witself-ios-companion-0.1.0-beta.6", self.c5)
+        self.refused("already exists", self.c5)
+        self.refused("already exists", self.c5, "witself-ios-companion-0.1.0-beta.6")
+        self.check(self.c5, "witself-ios-companion-0.1.0-beta.50")
 
     def test_a_clean_checkout(self):
         self.check(self.c5)
@@ -380,23 +394,24 @@ class CandidateTests(unittest.TestCase):
         self.check(c6)
         # A beta that upstream issued after this checkout was made counts as well. Its tag is
         # annotated and was not fetched: the commit it names is what has to be here.
-        self.git(self.upstream, "tag", "-a", "-m", "the third beta", "witself-ios-0.1.0-beta.5", c6)
-        self.assertNotIn("witself-ios-0.1.0-beta.5", self.git(self.checkout, "tag", "--list"))
-        self.refused("does not contain witself-ios-0.1.0-beta.5", self.c5, "witself-ios-0.1.0-beta.6")
-        self.check(c6, "witself-ios-0.1.0-beta.6")
+        self.git(self.upstream, "tag", "-a", "-m", "the third beta", self.NEXT, c6)
+        self.assertNotIn(self.NEXT, self.git(self.checkout, "tag", "--list"))
+        self.refused(f"does not contain {self.NEXT}", self.c5, "witself-ios-companion-0.1.0-beta.6")
+        self.check(c6, "witself-ios-companion-0.1.0-beta.6")
         # So does one on a commit this checkout cannot see: nothing proves HEAD holds it.
         self.git(self.upstream, "switch", "--quiet", "-c", "elsewhere", self.c1)
         elsewhere = self.commit(self.upstream, "elsewhere")
-        self.git(self.upstream, "tag", "-a", "-m", "off main", "witself-ios-0.1.0-beta.7", elsewhere)
+        self.git(self.upstream, "tag", "-a", "-m", "off main", "witself-ios-companion-0.1.0-beta.7", elsewhere)
         self.git(self.upstream, "switch", "--quiet", "main")
         self.git(self.checkout, "fetch", "--quiet", "--no-tags", "origin", "main")
-        self.refused("witself-ios-0.1.0-beta.7 is not in this checkout", c6, "witself-ios-0.1.0-beta.8")
+        self.refused("witself-ios-companion-0.1.0-beta.7 is not in this checkout", c6, "witself-ios-companion-0.1.0-beta.8")
 
     def test_only_app_tags_and_main_are_read(self):
         # Names that end like main or like an app tag, and the product's own tags, are not betas.
         self.git(self.upstream, "switch", "--quiet", "-c", "other/refs/heads/main", self.c1)
         self.commit(self.upstream, "other")
         self.git(self.upstream, "tag", "other/refs/tags/witself-ios-0.1.0-beta.9")
+        self.git(self.upstream, "tag", "other/refs/tags/witself-ios-companion-0.1.0-beta.9")
         self.git(self.upstream, "tag", "v9.9.9")
         self.git(self.upstream, "tag", "witself-android-0.1.0-beta.1")
         self.git(self.upstream, "switch", "--quiet", "main")
@@ -404,7 +419,7 @@ class CandidateTests(unittest.TestCase):
         self.check(self.m4)
 
     def test_each_app_counts_its_own_betas(self):
-        # HQ's tags begin like WitSelf's. Neither app's beta holds the other app back.
+        # Neither app's beta holds the other app back, nor takes a sequence number from it.
         first, second = "witself-ios-hq-0.1.0-beta.1", "witself-ios-hq-0.1.0-beta.2"
         self.check(self.c1, first)  # although WitSelf has betas on later commits
         self.git(self.upstream, "tag", first, self.c5)

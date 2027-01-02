@@ -1,6 +1,6 @@
 # WitSelf mobile releases
 
-One approved `witself-ios-X.Y.Z-beta.N` tag on a reviewed, green `main`
+One approved `witself-ios-companion-X.Y.Z-beta.N` tag on a reviewed, green `main`
 commit requests one iPhone and iPad candidate. The tag has its own sequence.
 The number shown in the app comes from Xcode Cloud. A beta never requests a
 public release. The [main product workflow](../../.github/workflows/release.yml)
@@ -38,7 +38,7 @@ are on green `main` and the mobile tag rules are verified.
 | --- | --- |
 | Name and platform | `WitSelf TestFlight`, iOS |
 | General | Restrict Editing, Clean, a supported Xcode with `xcresulttool get test-results` |
-| Only start condition | Tag Changes with two custom tags: **Tags beginning with** `witself-ios-0` and `witself-ios-1`. WitSelf HQ's tags begin with `witself-ios-hq-`, so the shorter `witself-ios-` would start this workflow for them too, only for its hook to stop it. Add the next digit before version 2.0. Remove default branch, PR and schedule triggers. |
+| Only start condition | Tag Changes, **Tags beginning with** `witself-ios-companion-`. The shorter `witself-ios-` would start this workflow for WitSelf HQ's tags too, only for its hook to stop it. Remove default branch, PR and schedule triggers. |
 | Test | Two **Required to Pass** actions with scheme settings. Use one simulator per action, iPhone 17 and iPad Air 11-inch (M4). Keep the launch test free of retries. |
 | Archive | iOS, Release, **App Store Connect** (called **TestFlight and App Store** in earlier versions). Use Apple's managed signing. |
 | Successful build post-action | TestFlight Internal Testing → **WitSelf Internal** only. No external group or App Store submission. |
@@ -56,10 +56,12 @@ Run the [app's check](README.md#checks) at the reviewed revision. Run the
 commands below from `apps/apple` on a clean Mac checkout of the reviewed
 upstream `main` commit, after fetching upstream `main`. Substitute the next
 unused sequence for the example. These commands make no Git or Apple changes.
+WitSelf is the companion app. Its betas up to `witself-ios-0.1.0-beta.8` were
+tagged without that name. They keep their tags, and the sequence goes on at 9.
 
 ```sh
 (cd ci_scripts && /usr/bin/python3 -B -m unittest -v)
-/usr/bin/python3 -B ci_scripts/release.py preflight witself-ios-0.1.0-beta.3
+/usr/bin/python3 -B ci_scripts/release.py preflight witself-ios-companion-0.1.0-beta.9
 ```
 
 Preflight checks the Release settings, the commit's place on upstream
@@ -120,7 +122,7 @@ the apps apart by the tag. Keep them there: without its hooks a workflow would
 hand testers a build that nothing checked. The log of each Cloud action shows
 the hook's own line, such as `Checked witself-ios-hq-0.1.0-beta.1`.
 
-HQ's tags begin with `witself-ios-` on purpose. The tag rules on GitHub and the
+Both apps' tags begin with `witself-ios-` on purpose. The tag rules on GitHub and the
 product's release tooling already treat every such tag as an app's.
 
 HQ reads one public file over HTTPS with the system's own networking and has no
