@@ -42,6 +42,15 @@ func newCommandUpdateTestFixture(t *testing.T, id string) (*Cell, *trust.Install
 	return c, marker, pair
 }
 
+// needManagedInstallation skips a test whose rows need a whole managed
+// generation: the product refuses one on every other processor.
+func needManagedInstallation(t *testing.T) {
+	t.Helper()
+	if runtime.GOARCH != "amd64" {
+		t.Skip("a managed installation exists on Linux amd64 only")
+	}
+}
+
 func newCommandUpdateTestCell(t *testing.T, id string) *Cell {
 	t.Helper()
 	if os.Geteuid() == 0 {
@@ -480,6 +489,7 @@ func stageUpdateReleases(t *testing.T, root string, clock trust.Clock, input sig
 // TestCommandUpdateRoomWithLeftovers joins the real session, port and stage
 // measurement. An aborted update left a whole tree without a row.
 func TestCommandUpdateRoomWithLeftovers(t *testing.T) {
+	needManagedInstallation(t)
 	const leftoverOperation = "update_cccccccccccccccc"
 	clock := trust.Clock{Now: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC), Trusted: true}
 	for _, row := range []struct {

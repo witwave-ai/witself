@@ -770,6 +770,7 @@ func TestRealStageTargetResumesCuts(t *testing.T) {
 }
 
 func TestCopyAndStageCandidate(t *testing.T) {
+	needManagedInstallation(t)
 	for _, name := range []string{"new-sealed", "new-unsealed", "standing", "unexplained-name", "room", "existing-room", "proved-with-error"} {
 		t.Run(name, func(t *testing.T) {
 			standing := name == "standing"
@@ -913,6 +914,7 @@ func TestCopyAndStageCandidate(t *testing.T) {
 // The programs of the target may run only behind a staging without an error,
 // even when the error stands beside a proved S.
 func TestMigrateTargetBehindStaging(t *testing.T) {
+	needManagedInstallation(t)
 	marked := errors.New("composed stage refusal")
 	for _, row := range []struct {
 		name     string
@@ -1205,6 +1207,7 @@ func assertCopyStageEvent(work context.Context, t *testing.T, c *Cell, copied co
 }
 
 func TestCommitTargetWithCommandSwitch(t *testing.T) {
+	needManagedInstallation(t)
 	for _, cut := range []string{"good", "changed_source", "lost_lock", "intent_deadline", "commit_deadline", "work_ends", "settle_fails", "append_error", "shortage", "escaped_round"} {
 		t.Run(cut, func(t *testing.T) { testCommitTargetWithCommandSwitch(t, cut, -1) })
 	}
