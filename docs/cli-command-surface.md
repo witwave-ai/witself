@@ -6924,8 +6924,9 @@ tree; the witness's access list is not re-checked at removal.
 Prepare a stopped cell on Linux amd64 and save its sign-in under a new local
 account name. The program accepts only a component set whose signatures lead to
 the production trust root compiled into it, and refuses any other set with
-`set_refused`. **No such set is published yet.** A build without a root refuses
-with `set_reason` of `no_trust_root`. There is no flag to supply a trust root.
+`set_refused`. Release `v0.0.349` is the first one that has such a set. A build
+without a root refuses with `set_reason` of `no_trust_root`. There is no flag to
+supply a trust root.
 
 The program also accepts only the set of its own release. `witself version`
 names that release, without the `v` of its tag. A set that passes the earlier
@@ -7559,7 +7560,7 @@ they are empty or false.
 |---|---|
 | `repaired` | The fault is cleared. |
 | `none` | The service records had no fault when the command read them last, and the command did not clear one. The message reports any observed or possible effects. |
-| `host_running` | An authenticated service host answers the observation or defers it. A live host is never repaired. |
+| `host_running` | The service records hold a fault, and an authenticated service host answers the observation or defers it. A live host is never repaired. Beside a running host without a recorded fault the answer is `none`. |
 | `busy` | A lock is held by another command or by a service host whose observation is silent or refused. |
 | `maintenance` | The cell is under maintenance. |
 | `operation_open` | The installation is incomplete, an operation did not finish, or ownership or the records changed. The message states the evidence for the refusal and whether earlier steps could have changed the cell. |

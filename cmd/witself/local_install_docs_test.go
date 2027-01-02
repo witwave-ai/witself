@@ -231,7 +231,7 @@ func TestLocalInstallGuide(t *testing.T) {
 		}},
 		{"### `witself local repair`", "## First Implementation Slice", []string{
 			"starts nothing, deletes no user data", "never changes the requested state",
-			"| `host_running` | An authenticated service host answers the observation or defers it. A live host is never repaired. |",
+			"| `host_running` | The service records hold a fault, and an authenticated service host answers the observation or defers it. A live host is never repaired. Beside a running host without a recorded fault the answer is `none`. |",
 			"| `busy` | A lock is held by another command or by a service host whose observation is silent or refused. |",
 			"Press Ctrl-C in the terminal of a foreground host, even if the cell has a recorded unit.",
 			"`repair` does not stop it: you end it yourself. Before you act, find out how this host was started.",

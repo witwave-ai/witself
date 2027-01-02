@@ -12,13 +12,15 @@ A compromised script fetched and executed directly can replace its own key; no
 downstream signature authenticates an already-compromised script. Existing
 Sigstore release evidence remains independent evidence, not replaced by this
 format. Root custody and production signing require S7-F2 approval. The owner
-gave the root-custody part and made the root keys on 2026-12-29 UTC.
+gave the root-custody part and made the root keys on 2026-12-29 UTC. The first
+root delegated the release key that signs the sets; release `v0.0.349` has the
+first published set.
 
-The following **do not exist yet**: a release key, a published component
-manifest, an LC-S7D update/restore flow or supervisor launch-check
-wiring, and a Windows MSI build. B2 bootstrap verification and B3 channel
-ownership/private payload handoff exist only through their explicit dark paths.
-Windows production packaging remains gated by the S7-F1 follow-up.
+The following **do not exist yet**: a command that runs the LC-S7D
+update/restore flow (its parts are in the code and switched off), supervisor
+launch-check wiring, and a Windows MSI build. B2 bootstrap verification and B3
+channel ownership/private payload handoff exist only through their explicit dark
+paths. Windows production packaging remains gated by the S7-F1 follow-up.
 `ProductionRoots()` returns the one production root in
 `internal/localcell/trust/production_root.txt`. Its key ID is
 `1d208e3ccc1c25118e645abfc59b622b87e85b095171f70e5a04f85f70ca6a22`, and a test
@@ -497,8 +499,8 @@ Extraction reasons:
 LC-S7B2 adds an off-by-default bootstrap path to `install.sh` and `install.ps1`
 and a dormant helper for an explicitly opted-in Homebrew formula. This updates
 B1's historical statement above that installer verification was still pending;
-the frozen format, Go acceptance and vector bytes remain unchanged. No component
-manifest is published.
+the frozen format, Go acceptance and vector bytes remain unchanged. The verifiers
+stay off by default although sets are published from release `v0.0.349` on.
 
 Only `WS_COMPONENT_SET_DIR` selects installer verification. It names a local
 bundle containing `component-set.json`, `delegation.json`, their adjacent

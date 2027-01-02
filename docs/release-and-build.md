@@ -1619,9 +1619,10 @@ PowerShell installer installs the native Windows x64 CLI.
 Component-set bootstrap verification is off by default: only an explicit
 `WS_COMPONENT_SET_DIR` selects it, and the installers check it against their
 built-in production root, or against the file that `WS_TRUST_ROOT_PEM_FILE`
-names. No component manifest is published yet. Homebrew includes the verifier
-only for a future formula opting into `LocalCell`; the current `witself`,
-`witself-admin` and `witself-infra` formulae are unchanged. See [Bootstrap verifiers](research/local-cell/component-set-trust.md#bootstrap-verifiers)
+names. Release `v0.0.349` is the first one that has a component set. Homebrew
+includes the verifier only for a future formula opting into `LocalCell`; the
+current `witself`, `witself-admin` and `witself-infra` formulae are unchanged.
+See [Bootstrap verifiers](research/local-cell/component-set-trust.md#bootstrap-verifiers)
 for the trusted-verifier prerequisites and remaining channel boundary.
 
 Expected invocation:
