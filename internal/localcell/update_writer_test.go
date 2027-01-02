@@ -274,6 +274,11 @@ func TestUpdateJournalClosureRefusesOtherFileBeforeSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Windows reads a file's identity at the first comparison. The product's
+	// reading comes from an open handle and already has it.
+	if !os.SameFile(seen, seen) {
+		t.Fatal("cannot identify the first journal file")
+	}
 	if err := os.Rename(path, path+".previous"); err != nil {
 		t.Fatal(err)
 	}

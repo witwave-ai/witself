@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -558,12 +559,20 @@ func TestUpdateSweepThenInstall(t *testing.T) {
 	bundle.Manifest, err = ParseComponentSet(input.set.Document)
 	requireInstallationPublishFixture(t, err)
 	bundle.Platform = bundle.Manifest.Platforms[0]
-	requireInstallationPublishFixture(t, InstallGeneration(t.Context(), root, testInstallationID, bundle, func(actual Generation) error {
+	err = InstallGeneration(t.Context(), root, testInstallationID, bundle, func(actual Generation) error {
 		if actual.Name != g.Name {
 			t.Fatal("ordinary installation selected a different generation")
 		}
 		return nil
-	}))
+	})
+	if runtime.GOARCH != "amd64" {
+		// The installer is Linux amd64 only.
+		if err != ReasonWrongPlatform {
+			t.Fatalf("installation on another processor answered %v", err)
+		}
+		return
+	}
+	requireInstallationPublishFixture(t, err)
 }
 
 func TestUpdateSweepNoReplace(t *testing.T) {

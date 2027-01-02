@@ -19,7 +19,7 @@ func placeRemovalHostBlocker(t *testing.T, c *Cell, blocker string) error {
 		updateTestFence(t, c)
 		return errMaintenanceFenceActive
 	}
-	if err := os.WriteFile(c.path("journal", "operations.jsonl"), []byte(journalUpdateTestOpen(journalUpdateTestID)), 0o600); err != nil {
+	if err := testWriteFile(c.path("journal", "operations.jsonl"), []byte(journalUpdateTestOpen(journalUpdateTestID)), 0o600); err != nil {
 		t.Fatal("cannot publish the pending update fixture")
 	}
 	return ErrUpdateOpen
