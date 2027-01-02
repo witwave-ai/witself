@@ -959,7 +959,7 @@ signature protects against these changes.
 
 #### What a pair is
 
-An update of a local cell installs the release of the program that runs the
+An update of a local cell installs the release of the program that starts the
 update. That program admits only the pairs in its own list, `production` in
 [`internal/localcell/update/pair.go`](../internal/localcell/update/pair.go).
 Each row of the list is one pair: the older release N, which is installed, and
@@ -1012,7 +1012,7 @@ row N to C, a person on N must first update with B's program and B's set. If C
 leaves out both, nobody can update to C. Nobody loses anything: the cell stays
 on its release.
 
-**Before the first pair.** All of this is true before the first row is
+**Before the first pair.** All of this must be true before the first row is
 written:
 
 - `witself local update` can be called. With an empty list it refuses and
@@ -1029,8 +1029,9 @@ written:
   there too.
 - The tests of every sync of files and folders pass. Tests with a real loss of
   power for each file system may come later.
-- Released programs of N have started, served and handed over before and after
-  the commit of an update.
+- Released programs of N have started on what an update left: after its commit,
+  once while it was still open and once after B's host had closed it, after an
+  aborted update, and after a discarded one.
 - A refusal because of a kept checkpoint names the checkpoint. The record of
   the database move needs no program of N.
 - The release checks ask for the pairs before the tag and again before the set
@@ -1060,8 +1061,9 @@ Five more conditions come later:
 - Before the first pair with a migration: tests show that the update refuses
   wrong migration records, and that it recovers from a stop between two
   migration files. Until then the check before the tag refuses such a row.
-- Before the third pair: an update can reuse the staging claims that finished
-  updates left behind.
+- Before the third pair: the next update deletes the staging claim that a
+  finished update left for its private build place, where nothing stands any
+  more. The claim for the final name stays while that release is kept.
 - Before a fourth release is offered as an update: old releases below
   `payload/` can be removed. A cell has room for four.
 
