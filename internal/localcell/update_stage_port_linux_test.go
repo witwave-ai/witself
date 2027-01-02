@@ -20,6 +20,7 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 	"github.com/witwave-ai/witself/internal/localcell/update/run"
+	"golang.org/x/sys/unix"
 )
 
 func TestCommandUpdateSpentStageRecords(t *testing.T) {
@@ -1049,6 +1050,16 @@ func prepareCopyStageColdSource(t *testing.T, c *Cell) {
 func withCopiedStageTarget(work, operation context.Context, t *testing.T, f realStageTargetFixture,
 	use func(trust.UpdateSession, port.Local, run.StageTargetRequest, commandCopyFixture)) {
 	t.Helper()
+	updateHoldCheck(t, withCopiedStageTargetPlan(work, operation, t, f, nil,
+		func(session trust.UpdateSession, _ *updateCommandScope, local port.Local, req run.StageTargetRequest, copied commandCopyFixture) {
+			use(session, local, req, copied)
+		}))
+}
+
+func withCopiedStageTargetPlan(work, operation context.Context, t *testing.T, f realStageTargetFixture,
+	change func(trust.UpdateSession, run.StageTargetRequest, *updatePreparationInput),
+	use func(trust.UpdateSession, *updateCommandScope, port.Local, run.StageTargetRequest, commandCopyFixture)) error {
+	t.Helper()
 	c := f.cell
 	marker, err := trust.HoldInstallation(work, c.cfg.Root)
 	updateHoldCheck(t, err)
@@ -1056,12 +1067,15 @@ func withCopiedStageTarget(work, operation context.Context, t *testing.T, f real
 	pair, err := c.HoldUpdate(work)
 	updateHoldCheck(t, err)
 	defer func() { updateHoldCheck(t, pair.Close()) }()
-	updateHoldCheck(t, trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
+	return trust.WithUpdateSession(operation, marker, pair, marker.ID(), func(session trust.UpdateSession, _ trust.TrustState) error {
 		req := readSignedUpdateStage(t, session, f.directory, f.input, f.clock, "", 0)
 		return c.withUpdateStore(operation, pair, marker, session.HostSession, "", func(scope *updateCommandScope) error {
 			copied := prepareCommandCopyFixture(t, c, scope, func(input *updatePreparationInput) {
 				input.Target, input.Generation = f.target, f.generation
 				input.plan.TargetAnchor = updatePlanAnchor(req.Anchor)
+				if change != nil {
+					change(session, req, input)
+				}
 				input.Entry = input.plan.TargetMember.EntryIdentity(input.Generation, input.plan.TargetAnchor.Document)
 			})
 			req.Stage.Operation, req.Stage.Maintenance = copied.input.OperationID, uint64(copied.input.Initial.Counter)
@@ -1087,10 +1101,10 @@ func withCopiedStageTarget(work, operation context.Context, t *testing.T, f real
 			updateHoldCheck(t, run.CopySource(work, local, func(context.Context, uint64, bool) (uint64, uint64, error) {
 				return 0, 0, nil
 			}))
-			use(session, local, req, copied)
+			use(session, scope, local, req, copied)
 			return nil
 		})
-	}))
+	})
 }
 
 func seedCopyStageIntroduction(work, operation context.Context, t *testing.T, f realStageTargetFixture) string {
@@ -1188,4 +1202,396 @@ func assertCopyStageEvent(work context.Context, t *testing.T, c *Cell, copied co
 	if seen.progress.head.revision != 10 || proof.Event != seen.progress.head.id || proof.Kind != "copy-witness" || string(proof.Body) != wantBody {
 		t.Fatal("event ten did not identify the durable copy witness")
 	}
+}
+
+func TestCommitTargetWithCommandSwitch(t *testing.T) {
+	for _, cut := range []string{"good", "changed_source", "lost_lock", "intent_deadline", "commit_deadline", "append_error", "shortage", "escaped_round"} {
+		t.Run(cut, func(t *testing.T) { testCommitTargetWithCommandSwitch(t, cut, -1) })
+	}
+	for process, role := range [...]string{"server", "worker", "postmaster"} {
+		for _, cut := range []string{"before_sample", "intent_check", "after_intent", "commit_check"} {
+			t.Run(role+"_"+cut, func(t *testing.T) { testCommitTargetWithCommandSwitch(t, cut, process) })
+		}
+	}
+}
+
+func testCommitTargetWithCommandSwitch(t *testing.T, cut string, process int) {
+	t.Helper()
+	f := newRealStageTargetFixture(t)
+	prepareCopyStageColdSource(t, f.cell)
+	work, operation, _, _, _ := updateCancellationContexts(t)
+	outer := withCopiedStageTargetPlan(work, operation, t, f,
+		func(session trust.UpdateSession, req run.StageTargetRequest, input *updatePreparationInput) {
+			prepareJoinedSwitchPlan(t, session, req, input)
+		},
+		func(session trust.UpdateSession, scope *updateCommandScope, local port.Local, req run.StageTargetRequest, copied commandCopyFixture) {
+			staged, err := run.StageCandidate(work, session, local, req)
+			updateHoldCheck(t, err)
+			if staged.Publication.Outcome != trust.UpdateSwitchReplaced || staged.Generation.Name != f.generation {
+				t.Fatal("the switch fixture did not publish S")
+			}
+			stagedBytes := updateEventTestRead(t, f.cell.path("payload", "handoff.json"))
+			join := joinedCommandSwitch{scope: scope, copied: copied, binding: appendJoinedSwitchHealth(operation, t, scope.store, copied)}
+			forwardTestReturnWorking(t, *scope.store, copied.subject.key)
+			join.run(work, operation, t, session, local, stagedBytes, cut, process)
+		})
+	if cut == "lost_lock" {
+		if !errors.Is(outer, errUpdateStoreScope) {
+			t.Fatalf("the lost hold left the outer scope with %v", outer)
+		}
+	} else {
+		updateHoldCheck(t, outer)
+	}
+}
+
+func prepareJoinedSwitchPlan(t *testing.T, session trust.UpdateSession, req run.StageTargetRequest, input *updatePreparationInput) {
+	t.Helper()
+	before, err := session.ReadUpdateSelection(req.First)
+	updateHoldCheck(t, err)
+	source := before.Generation
+	manifest, err := trust.ParseComponentSet(req.Stage.Set.Document)
+	updateHoldCheck(t, err)
+	bundle := trust.SetBundle{Manifest: manifest, Platform: manifest.Platforms[0], Set: req.Stage.Set}
+	target, err := bundle.GenerationMetadata()
+	updateHoldCheck(t, err)
+	host, err := trust.HandoffSignedHost(target)
+	updateHoldCheck(t, err)
+	others, err := trust.HandoffRemaining(before.Canonical, source.Name, target.Name)
+	updateHoldCheck(t, err)
+	row := before.Rows[source.Name]
+	input.StopEpoch, input.journal = before.Journal.Revision, []byte(before.Canonical)
+	plan := &input.plan
+	plan.Source = updateComponentSetIdentity{ManifestDigest: source.ManifestDigest, Channel: source.Channel, Sequence: source.Sequence, Tag: source.Tag}
+	plan.SourceGeneration, plan.SourceEntry, plan.SourceReceipt = source.Name, row.Entry, row.Receipt
+	plan.OtherRows, plan.JournalDigest = update.Digest([]byte(others)), update.Digest(input.journal)
+	plan.RevisionLimit = input.StopEpoch + 3
+	plan.TargetMember = update.HostMember{Path: host.Path, Role: host.Role, Size: host.Size, Digest: host.Digest}
+	plan.PriorDescriptor = updatePlanNoPriorDescriptor
+	input.Initial.Lineage, input.Initial.Data = update.FirstReference(input.Initial.Scope.InstallationID, source.Name, row.Receipt)
+}
+
+func appendJoinedSwitchHealth(operation context.Context, t *testing.T, store *updateStore, copied commandCopyFixture) update.Binding {
+	t.Helper()
+	for number := 11; number <= 16; number++ {
+		log, err := store.cell.readUpdateLog(operation)
+		updateHoldCheck(t, err)
+		if log.tornTail || len(log.lines) != number-1 {
+			t.Fatalf("health fixture has %d lines before event %d", len(log.lines), number)
+		}
+		seen, err := store.cell.observeUpdateProgress(operation, log, copied.subject)
+		updateHoldCheck(t, err)
+		step := [...]updateState{updateMigrating, updateActivated, updateHealthVerified}[(number-11)/2]
+		event, line, err := newUpdateEventLine(copied.subject, seen.progress.head, fmt.Sprintf("proof-fixture-%d", number), step, uint64(number))
+		updateHoldCheck(t, err)
+		kind := update.ProgressEvidenceKind(number)
+		var body []byte
+		switch number {
+		case 12:
+			kind, body, err = update.MigratedProgress("attempt_aaaaaaaaaaaaaaaa", "attempt_bbbbbbbbbbbbbbbb", []byte{0, 255, 1})
+		case 14:
+			kind, body, err = update.ProgramsProgress("attempt_cccccccccccccccc", "attempt_dddddddddddddddd")
+		case 16:
+			kind, body, err = update.HealthProgress(update.Digest([]byte("target SQL fixture")), []byte{0, 255, 1})
+		}
+		updateHoldCheck(t, err)
+		updateHoldCheck(t, store.appendUpdateProgress(operation, event, line, kind, body, updateFenceAcknowledgment{}))
+	}
+	binding, err := store.readUpdateHealthBinding(operation, copied.input.updatePreparation, copied.input.plan, copied.subject)
+	updateHoldCheck(t, err)
+	return binding
+}
+
+type joinedCommandSwitch struct {
+	scope   *updateCommandScope
+	copied  commandCopyFixture
+	binding update.Binding
+}
+
+func (j joinedCommandSwitch) run(work, operation context.Context, t *testing.T, session trust.UpdateSession, local port.Local,
+	staged []byte, cut string, process int) {
+	t.Helper()
+	store, key := j.scope.store, j.copied.subject.key
+	processes, kill := joinedSwitchProcesses(t)
+	killSelected := func() { kill(process) }
+
+	var checks int
+	gateContext := operation
+	limits := defaultCommandSwitchTestLimits()
+	if cut == "intent_deadline" || cut == "commit_deadline" {
+		limits = updateHealthLimits{delivery: time.Second, hold: 2 * time.Second, exchange: 500 * time.Millisecond}
+		var cancel context.CancelFunc
+		gateContext, cancel = context.WithTimeout(operation, limits.hold)
+		defer cancel()
+	}
+	var restore func()
+	gate, released, closeLines := newCommandSwitchTestGate(gateContext, t, j.binding, processes, limits, func(ctx context.Context) error {
+		checks++
+		switch {
+		case cut == "intent_check" && checks == 1, cut == "commit_check" && checks == 2:
+			killSelected()
+		case cut == "intent_deadline":
+			<-ctx.Done()
+		case cut == "lost_lock":
+			restore = commandAuthorityExchange(t, store.cell, updateHoldRunFile)
+		}
+		return nil
+	})
+	defer func() {
+		if restore != nil {
+			restore()
+		}
+	}()
+
+	var memberErr error
+	var escaped port.Round
+	var liveJudge func(port.Switch) (update.HandoffSelection, error)
+	var releaseCalls int
+	marked := errors.New("cut at the event 17 append")
+	shortage := port.Shortage{Bytes: 4096, Inodes: 2}
+	permitted := func(ctx context.Context) error { return j.scope.permitCommandSwitchRelease(ctx, j.copied.subject) }
+	local.ProveCandidate = func(ctx context.Context, _ port.Programs, use func(port.Round) error) error {
+		defer closeLines()
+		memberErr = j.scope.withCommandRead(ctx, func() error {
+			return j.scope.completeCommandSwitchRound(newUpdateSwitchRound(gate, permitted), j.binding, j.copied.subject, func(round port.Round) error {
+				escaped = round
+				release := round.Release
+				round.Release = func(ctx context.Context) error {
+					releaseCalls++
+					return release(ctx)
+				}
+				switch cut {
+				case "before_sample":
+					checkSource := round.CheckSource
+					round.CheckSource = func(ctx context.Context) error {
+						err := checkSource(ctx)
+						if err == nil {
+							killSelected()
+						}
+						return err
+					}
+				case "append_error", "escaped_round":
+					round.AppendCommit = func(_ context.Context, judge func(port.Switch) (update.HandoffSelection, error)) (port.Shortage, error) {
+						liveJudge = judge
+						return port.Shortage{}, marked
+					}
+				case "shortage":
+					round.AppendCommit = func(ctx context.Context, judge func(port.Switch) (update.HandoffSelection, error)) (port.Shortage, error) {
+						return j.scope.appendCommandSwitchCommit(ctx, port.Subject{ID: key.operation, Generation: key.generation}, judge,
+							func(context.Context, updateTxnKey, updateForwardRoomWork) (updateBudgetShortage, error) {
+								return updateBudgetShortage(shortage), nil
+							})
+					}
+				}
+				return use(round)
+			})
+		})
+		return memberErr
+	}
+	var calls [2]int
+	publishIntent, publishCommit := session.PublishActivationIntent, session.PublishActivationCommit
+	session.PublishActivationIntent = func(before trust.UpdateObservation, source trust.HandoffPredecessor, target, binding string, proof update.SwitchProof) trust.UpdateSwitchResult {
+		calls[0]++
+		result := publishIntent(before, source, target, binding, proof)
+		if result.Outcome == trust.UpdateSwitchReplaced {
+			switch cut {
+			case "after_intent":
+				killSelected()
+			case "commit_deadline":
+				<-gateContext.Done()
+			}
+		}
+		return result
+	}
+	session.PublishActivationCommit = func(before trust.UpdateObservation, source trust.HandoffPredecessor, target, binding string, proof update.SwitchProof) trust.UpdateSwitchResult {
+		calls[1]++
+		return publishCommit(before, source, target, binding, proof)
+	}
+	if cut == "changed_source" {
+		manifest := store.cell.path("manifest.json")
+		data := updateEventTestRead(t, manifest)
+		updateHoldCheck(t, os.WriteFile(manifest, append(data, ' '), 0o600))
+	}
+
+	result, err := run.CommitTarget(work, operation, session, local, j.copied.input.Generation, port.Programs{})
+	j.checkResult(t, result, err, memberErr, marked, shortage, calls, cut, staged)
+	wantChecks := 2
+	switch cut {
+	case "changed_source", "before_sample":
+		wantChecks = 0
+	case "intent_check", "intent_deadline", "lost_lock", "after_intent", "commit_deadline":
+		wantChecks = 1
+	}
+	if checks != wantChecks {
+		t.Errorf("kernel checks = %d, want %d", checks, wantChecks)
+	}
+	wantRelease := 0
+	if cut == "good" {
+		wantRelease = 1
+	}
+	if releaseCalls != wantRelease {
+		t.Errorf("release calls = %d, want %d", releaseCalls, wantRelease)
+	}
+	if cut == "escaped_round" {
+		checkEscapedSwitchRound(operation, t, escaped, liveJudge)
+	}
+	log := updateLogObserve(t, store.cell)
+	head := 16
+	if cut == "good" {
+		head = 17
+	}
+	if log.tornTail || len(log.lines) != head {
+		t.Fatalf("switch left %d complete lines, want %d", len(log.lines), head)
+	}
+	checkJoinedSwitchReplies(operation, t, released, processes, cut)
+	switch cut {
+	case "good":
+		if store.hold.PublicationUnproved() || store.hold.RevalidatePair(operation, store.cell.cfg.Root) != nil {
+			t.Fatal("the completed switch lost its pair")
+		}
+		seen, readErr := store.cell.observeUpdateProgress(operation, log, j.copied.subject)
+		updateHoldCheck(t, readErr)
+		commit := seen.evidence[16].Commit
+		if commit == nil || commit.JournalRevision != result.Commit.After.Journal.Revision || commit.Binding != result.Binding || commit.Receipt != result.Commit.ReceiptIdentity {
+			t.Fatal("event 17 does not name the proved commit")
+		}
+	case "before_sample", "intent_check", "intent_deadline":
+		j.recordAbort(operation, t)
+	}
+}
+
+func joinedSwitchProcesses(t *testing.T) ([3]*os.File, func(int)) {
+	t.Helper()
+	var processes [3]*os.File
+	for i := range processes {
+		child := startUpdateHealthTestChild(t, t.TempDir())
+		fd, err := unix.PidfdOpen(child.PID, 0)
+		updateHoldCheck(t, err)
+		file := os.NewFile(uintptr(fd), "switch process fixture")
+		t.Cleanup(func() { updateHoldCheck(t, file.Close()) })
+		processes[i] = file
+	}
+	return processes, func(process int) {
+		fd := int(processes[process].Fd())
+		updateHoldCheck(t, unix.PidfdSendSignal(fd, unix.SIGKILL, nil, 0))
+		ready, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 1000)
+		updateHoldCheck(t, err)
+		if ready != 1 {
+			t.Fatal("the killed process did not become ready on its pidfd")
+		}
+	}
+}
+
+func (j joinedCommandSwitch) checkResult(t *testing.T, result run.CommitTargetResult, err, memberErr, marked error,
+	shortage port.Shortage, calls [2]int, cut string, staged []byte) {
+	t.Helper()
+	var direction port.Direction
+	var outcomes [2]trust.UpdateSwitchOutcome
+	var expectedShort port.Shortage
+	var expectedErr error
+	expectedCalls, row := [2]int{1, 0}, "staged"
+	switch cut {
+	case "changed_source":
+		direction, expectedErr, expectedCalls = port.Direction{GiveUp: true}, errUpdateColdChanged, [2]int{}
+	case "before_sample", "intent_check", "intent_deadline":
+		direction, outcomes[0] = port.Direction{GiveUp: true}, trust.UpdateSwitchNotReplaced
+		expectedErr = result.Intent.Publication.FirstError
+	case "lost_lock":
+		expectedErr = result.Intent.Publication.FirstError
+		if memberErr != errUpdateStoreScope || result.Intent.Publication.Stages.RenameTried || expectedErr == nil {
+			t.Fatal("the hold lost inside the first round reached rename or did not invalidate the scope")
+		}
+	case "after_intent", "commit_check", "commit_deadline":
+		direction, expectedCalls, row = port.Direction{Hold: true}, [2]int{1, 1}, "activating"
+		outcomes = [2]trust.UpdateSwitchOutcome{trust.UpdateSwitchReplaced, trust.UpdateSwitchNotReplaced}
+		expectedErr = result.Commit.Publication.FirstError
+	default:
+		direction, expectedCalls, row = port.Direction{Forward: true}, [2]int{1, 1}, "activated"
+		outcomes = [2]trust.UpdateSwitchOutcome{trust.UpdateSwitchReplaced, trust.UpdateSwitchReplaced}
+		switch cut {
+		case "append_error", "escaped_round":
+			expectedErr = marked
+		case "shortage":
+			expectedShort = shortage
+		}
+	}
+	if calls != expectedCalls || result.Direction != direction || [2]trust.UpdateSwitchOutcome{result.Intent.Outcome, result.Commit.Outcome} != outcomes {
+		t.Fatalf("switch calls %v, direction %+v, outcomes %d and %d, want %v, %+v, and %v",
+			calls, result.Direction, result.Intent.Outcome, result.Commit.Outcome, expectedCalls, direction, outcomes)
+	}
+	if !errors.Is(err, expectedErr) || result.Event17Complete != (cut == "good") || result.Shortage != expectedShort || result.ReleaseError != nil {
+		t.Fatalf("switch event or error differs: event 17 %t, shortage %+v, error %v", result.Event17Complete, result.Shortage, err)
+	}
+	current := updateEventTestRead(t, j.scope.store.cell.path("payload", "handoff.json"))
+	if row == "staged" {
+		if !bytes.Equal(staged, current) {
+			t.Fatal("the failed first round changed the staged handoff bytes")
+		}
+		return
+	}
+	journal, readErr := trust.DecodeSavedHandoff(string(current))
+	updateHoldCheck(t, readErr)
+	target := journal.Generations[j.copied.input.Generation]
+	if target.State != row || target.UpdateBinding == nil || *target.UpdateBinding != update.BindingCommitment(j.binding) ||
+		result.Binding != *target.UpdateBinding {
+		t.Fatal("the on-disk publication does not have the expected state and binding")
+	}
+}
+
+func checkEscapedSwitchRound(operation context.Context, t *testing.T, round port.Round,
+	judge func(port.Switch) (update.HandoffSelection, error)) {
+	t.Helper()
+	if judge == nil {
+		t.Fatal("the callback did not lend the real commit judge")
+	}
+	if err := round.CheckSource(operation); err != errUpdateCommandUnavailable {
+		t.Errorf("expired source check returned %v", err)
+	}
+	if short, err := round.AppendCommit(operation, judge); err != errUpdateCommandUnavailable || short != (port.Shortage{}) {
+		t.Errorf("expired append returned %v", err)
+	}
+	if err := round.Release(operation); err != errUpdateCommandUnavailable {
+		t.Errorf("expired release returned %v", err)
+	}
+}
+
+func checkJoinedSwitchReplies(operation context.Context, t *testing.T, released [2]<-chan bool, processes [3]*os.File, cut string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(operation, time.Second)
+	defer cancel()
+	for _, reply := range released {
+		select {
+		case got := <-reply:
+			if got != (cut == "good") {
+				t.Errorf("restricted line saw release %t, want %t", got, cut == "good")
+			}
+		case <-ctx.Done():
+			t.Fatal("restricted line did not end at callback return")
+		}
+	}
+	if cut == "append_error" {
+		for _, process := range processes {
+			ready, err := unix.Poll([]unix.PollFd{{Fd: int32(process.Fd()), Events: unix.POLLIN}}, 0)
+			updateHoldCheck(t, err)
+			if ready != 0 {
+				t.Fatal("closing the restricted lines signaled a child")
+			}
+		}
+	}
+}
+
+func (j joinedCommandSwitch) recordAbort(operation context.Context, t *testing.T) {
+	t.Helper()
+	prep, plan := j.copied.input.updatePreparation, j.copied.input.plan
+	handoff := plan.updatePlanIntent(prep).handoff
+	staged := handoff.old
+	staged.revision++
+	staged.rows.target = updateTxnRow{id: handoff.target, state: updateTxnRowStaged}
+	selection := updateTxnSelection{journal: staged, bridge: &updateTxnBridgeEvidence{
+		current: staged, previous: handoff.old, old: handoff.old, count: 16,
+	}}
+	abort := updateAbortDecision{Operation: prep.OperationID, Generation: prep.Fence.Generation, Events: 16,
+		Selected: plan.SourceGeneration, Revision: staged.revision, Reason: updateAbortFailedStep}
+	updateHoldCheck(t, j.scope.store.recordUpdateAbort(operation, j.copied.subject.key, abort, func() (updateTxnSelection, error) {
+		return selection, nil
+	}))
 }

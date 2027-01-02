@@ -773,6 +773,146 @@ func updateDiscardRunReference(path, owner, name string) bool {
 	}
 }
 
+func updateRunSwitchReference(path, owner, name string) bool {
+	if path != updateRunSwitchFile {
+		return false
+	}
+	switch name {
+	case "commitTarget":
+		return owner == "CommitTarget"
+	case "applySwitchRound":
+		return owner == "commitTarget"
+	case "judgeSwitchCommit", "switchPublication":
+		return owner == "applySwitchRound"
+	case "UpdateSession":
+		return owner == "CommitTarget" || owner == "commitTarget" || owner == "applySwitchRound"
+	case "ProveCandidate":
+		return owner == "commitTarget"
+	case "PublishActivationIntent", "PublishActivationCommit", "SettleHandoff":
+		return owner == "applySwitchRound"
+	case "UpdateSwitchResult":
+		return owner == "CommitTargetResult" || owner == "switchPublication"
+	case "UpdateSwitchReplaced", "UpdateSwitchNotReplaced":
+		return owner == "switchPublication"
+	case "UpdateHandoffSettlement", "SettledHandoff":
+		return owner == "judgeSwitchCommit"
+	}
+	return false
+}
+
+func checkUpdateSwitchPublications(report func(string, ...any), fset *token.FileSet, file *ast.File) {
+	counts := map[string]int{"PublishActivationIntent": 0, "PublishActivationCommit": 0}
+	ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
+		id, ok := node.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		if _, tracked := counts[id.Name]; !tracked {
+			return true
+		}
+		counts[id.Name]++
+		selector, selects := stack[len(stack)-1].(*ast.SelectorExpr)
+		var direct bool
+		if selects && selector.Sel == id {
+			call, invokes := stack[len(stack)-2].(*ast.CallExpr)
+			direct = invokes && call.Fun == selector
+		}
+		if !direct {
+			report("%s: %s must be a direct publication call", fset.PositionFor(id.Pos(), false), id.Name)
+		}
+		for _, parent := range stack {
+			switch parent.(type) {
+			case *ast.ForStmt, *ast.RangeStmt:
+				report("%s: %s must stand outside loops", fset.PositionFor(id.Pos(), false), id.Name)
+				return true
+			}
+		}
+		return true
+	})
+	for _, name := range []string{"PublishActivationIntent", "PublishActivationCommit"} {
+		if counts[name] != 1 {
+			report("%s: %s has %d references, want one", fset.PositionFor(file.Pos(), false), name, counts[name])
+		}
+	}
+}
+
+func TestUpdateSwitchRunReferenceFixtures(t *testing.T) {
+	var parses sourceParses
+	defer parses.close()
+	for _, row := range []struct{ owner, member string }{
+		{"CommitTarget", "commitTarget"},
+		{"commitTarget", "applySwitchRound"},
+		{"applySwitchRound", "judgeSwitchCommit"},
+		{"applySwitchRound", "switchPublication"},
+		{"CommitTarget", "UpdateSession"},
+		{"commitTarget", "UpdateSession"},
+		{"commitTarget", "ProveCandidate"},
+		{"applySwitchRound", "UpdateSession"},
+		{"applySwitchRound", "PublishActivationIntent"},
+		{"applySwitchRound", "PublishActivationCommit"},
+		{"applySwitchRound", "SettleHandoff"},
+		{"CommitTargetResult", "UpdateSwitchResult"},
+		{"switchPublication", "UpdateSwitchResult"},
+		{"switchPublication", "UpdateSwitchReplaced"},
+		{"switchPublication", "UpdateSwitchNotReplaced"},
+		{"judgeSwitchCommit", "UpdateHandoffSettlement"},
+		{"judgeSwitchCommit", "SettledHandoff"},
+	} {
+		t.Run(row.owner+"/"+row.member, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				for _, owner := range []string{row.owner, "wrongOwner"} {
+					source := "package run\nfunc " + owner + "() { _ = value." + row.member + " }\n"
+					file, err := parses.parse(updateRunSwitchFile, strings.ReplaceAll(source, "\n", ending), parser.SkipObjectResolution)
+					if err != nil {
+						t.Fatal(err)
+					}
+					decl := file.Decls[0].(*ast.FuncDecl)
+					selection := decl.Body.List[0].(*ast.AssignStmt).Rhs[0].(*ast.SelectorExpr)
+					if got := updateRunSwitchReference(updateRunSwitchFile, decl.Name.Name, selection.Sel.Name); got != (owner == row.owner) {
+						t.Errorf("line ending %q: %s permission for %s = %v", ending, owner, row.member, got)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestUpdateSwitchRunPublicationFixtures(t *testing.T) {
+	var parses sourceParses
+	defer parses.close()
+	for _, moment := range []string{"Intent", "Commit"} {
+		member := "PublishActivation" + moment
+		call := "session." + member + "()"
+		const body = "package run\nfunc applySwitchRound() {\n session.PublishActivationIntent()\n session.PublishActivationCommit()\n}\n"
+		for _, row := range []struct{ name, replacement, want string }{
+			{"direct", call, ""},
+			{"missing", "", member + " has 0 references, want one"},
+			{"duplicate", call + "\n" + call, member + " has 2 references, want one"},
+			{"loop", "for { " + call + " }", member + " must stand outside loops"},
+			{"range", "for range inputs { " + call + " }", member + " must stand outside loops"},
+			{"value", "_ = session." + member, member + " must be a direct publication call"},
+		} {
+			t.Run(moment+"/"+row.name, func(t *testing.T) {
+				for _, ending := range []string{"\n", "\r\n"} {
+					source := strings.ReplaceAll(strings.Replace(body, call, row.replacement, 1), "\n", ending)
+					file, err := parses.parse(updateRunSwitchFile, source, parser.SkipObjectResolution)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var diagnostics []string
+					checkUpdateSwitchPublications(func(format string, args ...any) {
+						diagnostics = append(diagnostics, fmt.Sprintf(format, args...))
+					}, sourceFileSet, file)
+					if row.want == "" && len(diagnostics) == 0 || len(diagnostics) == 1 && strings.HasSuffix(diagnostics[0], ": "+row.want) {
+						continue
+					}
+					t.Errorf("line ending %q: want only %q, got %v", ending, row.want, diagnostics)
+				}
+			})
+		}
+	}
+}
+
 func updateNextPhysicalReference(path, owner, name string) bool {
 	switch {
 	case path == updateCommandPortLocal && owner == "Physical":
@@ -1702,6 +1842,9 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 		checkUpdateHelperEntryReferences(t.Errorf, fset, path, file)
 		checkUpdateProbeBoundary(t.Errorf, fset, path, file)
 		checkUpdateSelectionReferences(t.Errorf, fset, path, file)
+		if path == updateRunSwitchFile {
+			checkUpdateSwitchPublications(t.Errorf, fset, file)
+		}
 		nextRefs := updateNextReferences(path, file, nextNames)
 		factRefs := updateBridgeFactReferences(file)
 		for _, declaration := range file.Decls {
@@ -1810,8 +1953,14 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != "internal/localcell/update_context_linux.go" || !isFunction || function.Recv != nil || id != function.Name)
 					case "OrdinaryWriterAdvice":
 						referenced = (path != startGuard || !isFunction || id != function.Name) && (path != repairEntry || owner != "republishRepairEntry")
+					case "CommitTarget", "commitTarget", "applySwitchRound", "judgeSwitchCommit", "switchPublication":
+						referenced = (path != updateRunSwitchFile || !isFunction || id != function.Name) && !updateRunSwitchReference(path, owner, id.Name)
+					case "ProveCandidate":
+						referenced = (path != updateCommandPortLocal || owner != "Local") &&
+							(path != updateCommandFile || owner != "(*Cell).WithCommandUpdate") && !updateRunSwitchReference(path, owner, id.Name)
 					case "PublishActivationIntent", "PublishActivationCommit":
-						referenced = path != session || owner != "WithUpdateSession" && owner != "UpdateSession"
+						referenced = (path != session || owner != "WithUpdateSession" && owner != "UpdateSession") &&
+							!updateRunSwitchReference(path, owner, id.Name)
 					case "publishActivationIntent", "publishActivationCommit":
 						referenced = (path != session || owner != "WithUpdateSession") &&
 							(path != switchStep || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name)
@@ -1853,7 +2002,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != switchStep || !slices.Contains([]string{"UpdateSwitchResult", "(*updateSession).publishActivationIntent",
 							"(*updateSession).publishActivationCommit", "(*updateSession).switchActivation", "(*updateSession).publishHandoff", "(*updateSession).classifyHandoffPublication"}, owner)) &&
 							(path != session || owner != "UpdateSession") && (path != updateStageFile || owner != "(*updateSession).publishStage") && !faultMethod &&
-							!updateStageRunReference(path, owner, id.Name) && !updateDiscardRunReference(path, owner, id.Name)
+							!updateStageRunReference(path, owner, id.Name) && !updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
 					case "UpdateSwitchOutcome":
 						referenced = (path != switchStep || owner != "UpdateSwitchResult" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != publicationEvidence || owner != id.Name && owner != "UpdateSwitchUnproved")
@@ -1862,11 +2011,11 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != updateStageFile || owner != "(*updateSession).publishStage") &&
 							(path != updateStageCandidateFile || owner != "finishStage" || id.Name != "UpdateSwitchReplaced") &&
-							!updateDiscardRunReference(path, owner, id.Name)
+							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
 					case "UpdateSwitchNotReplaced":
 						referenced = (path != publicationEvidence || owner != id.Name) &&
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication" &&
-								owner != "(*updateSession).switchActivation") && !updateDiscardRunReference(path, owner, id.Name)
+								owner != "(*updateSession).switchActivation") && !updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
 					case "UpdateSwitchPublicationEvidence":
 						referenced = path != switchStep || owner != "UpdateSwitchResult" && owner != id.Name
 					case "PublishedIdentity":
@@ -2064,7 +2213,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							!updateStageRunReference(path, owner, id.Name) && (path != updateStageCandidateFile || owner != "StageCandidate") &&
 							(path != updateRunCandidateFile || owner != "MigrateTarget") &&
 							(path != updateRunAdmissionFile || owner != "admitUpdate" && owner != "judgeAdmissionError") &&
-							!updateDiscardRunReference(path, owner, id.Name)
+							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
 					case "readUpdateTrust":
 						referenced = (path != switchStep || owner != "(*updateSession).issueSwitchObservation") && (path != host || owner != "withUpdateHost") &&
 							(path != updateSweepFile || owner != "(*updateSession).generationCapacity") && (path != updateStatusTrustFile || owner != updateStatusObserve)
@@ -2112,14 +2261,14 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "SettledHandoff":
 						referenced = (path != reader || owner != "(UpdateObservation).SettledHandoff" || !isFunction || id != function.Name) &&
 							(path != bridgeFacts || owner != "Selection") && !updateStageRunReference(path, owner, id.Name) &&
-							!updateDiscardRunReference(path, owner, id.Name)
+							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
 					case "checkUpdateHandoff":
 						referenced = (path != reader || !slices.Contains([]string{"(UpdateObservation).checkUpdateHandoff", "sealUpdateHandoff"}, owner)) &&
 							(path != namesReader || owner != "readUpdateNames")
 					case "SettleHandoff":
 						referenced = (path != session || owner != "UpdateSession" && owner != "WithUpdateSession") &&
 							(path != reader || owner != "(UpdateObservation).SettleHandoff" || !isFunction || id != function.Name) &&
-							!updateDiscardRunReference(path, owner, id.Name)
+							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
 					case "SettleTrust":
 						referenced = path != session || owner != "UpdateSession" && owner != "WithUpdateSession"
 					case "settleHandoff":
@@ -2159,7 +2308,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != reader || !slices.Contains([]string{"UpdateObservation", "UpdateHandoffSettlement", "(UpdateObservation).SettleHandoff", "(UpdateObservation).SettledHandoff", "sealUpdateHandoff"}, owner)) &&
 							(path != session || owner != "UpdateSession") && (path != author || owner != "(*updateSession).settleHandoff") &&
 							(path != host || owner != "withUpdateHost") && (path != bridgeFacts || owner != "Selection") && !updateStageRunReference(path, owner, id.Name) &&
-							!updateDiscardRunReference(path, owner, id.Name)
+							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
 					case "publishUpdateRecord", "settleUpdateRecord":
 						referenced = path != session || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name
 					case "publishUpdateRecordWith":
@@ -3137,10 +3286,13 @@ const (
 
 func updateCommandSwitchProofReference(path, owner, name string) bool {
 	return path == updateCommandPortLocal && owner == "Round" && (name == "SwitchProof" || name == "SwitchMoment") ||
-		path == updateProbeHealth && owner == updateHealthRoundOwner && slices.Contains([]string{"SwitchProof", "SwitchMoment", "SwitchIntent", "SwitchCommit"}, name)
+		path == updateProbeHealth && owner == updateHealthRoundOwner && slices.Contains([]string{"SwitchProof", "SwitchMoment", "SwitchIntent", "SwitchCommit"}, name) ||
+		path == updateRunSwitchFile && owner == "applySwitchRound" && (name == "SwitchIntent" || name == "SwitchCommit")
 }
 
 func TestUpdateSwitchProofReferenceFixtures(t *testing.T) {
+	var parses sourceParses
+	defer parses.close()
 	for _, row := range []struct{ path, owner, member string }{
 		{updateCommandPortLocal, "Round", "SwitchProof"},
 		{updateCommandPortLocal, "Round", "SwitchMoment"},
@@ -3148,12 +3300,14 @@ func TestUpdateSwitchProofReferenceFixtures(t *testing.T) {
 		{updateProbeHealth, updateHealthRoundOwner, "SwitchMoment"},
 		{updateProbeHealth, updateHealthRoundOwner, "SwitchIntent"},
 		{updateProbeHealth, updateHealthRoundOwner, "SwitchCommit"},
+		{updateRunSwitchFile, "applySwitchRound", "SwitchIntent"},
+		{updateRunSwitchFile, "applySwitchRound", "SwitchCommit"},
 	} {
 		t.Run(row.owner+"/"+row.member, func(t *testing.T) {
 			for _, owner := range []string{row.owner, "other"} {
 				for _, ending := range []string{"\n", "\r\n"} {
 					source := "package fixture\nfunc " + owner + "() { _ = update." + row.member + " }\n"
-					file, err := parser.ParseFile(token.NewFileSet(), row.path, strings.ReplaceAll(source, "\n", ending), parser.SkipObjectResolution)
+					file, err := parses.parse(row.path, strings.ReplaceAll(source, "\n", ending), parser.SkipObjectResolution)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -4000,6 +4154,8 @@ const (
 	updateRunQuiesceTest    = updateRunPath + "quiesce_linux_test.go"
 	updateRunCandidateFile  = updateRunPath + "candidate_linux.go"
 	updateRunCandidateTest  = updateRunPath + "candidate_linux_test.go"
+	updateRunSwitchFile     = updateRunPath + "switch_linux.go"
+	updateRunSwitchTest     = updateRunPath + "switch_linux_test.go"
 	updateQuiesceTest       = "internal/localcell/update_quiesce_linux_test.go"
 	updateRunFactsFile      = updateRunPath + "facts.go"
 	updateRunFactsTest      = updateRunPath + "facts_test.go"
@@ -4109,6 +4265,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
 		path == updateRunQuiesceFile || path == updateRunQuiesceTest ||
 		path == updateRunCandidateFile || path == updateRunCandidateTest || path == updateQuiesceTest ||
+		path == updateRunSwitchFile || path == updateRunSwitchTest ||
 		path == updatePhysicalFile || path == updatePhysicalTest || path == updateSettlementFile || path == updateSettlementTest || path == updateForwardFile || path == updateForwardTest || path == updateReserveTest || path == updateRunFactsFile || path == updateRunFactsTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
@@ -4346,6 +4503,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"run_candidate_port_import", updateRunCandidateFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_candidate_test_port_import", updateRunCandidateTest, "import \"" + updateCommandPort + "\"", ""},
 		{"run_candidate_renamed_port_import", updateRunCandidateFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"run_switch_port_import", updateRunSwitchFile, "import \"" + updateCommandPort + "\"", ""},
+		{"run_switch_test_port_import", updateRunSwitchTest, "import \"" + updateCommandPort + "\"", ""},
+		{"run_switch_renamed_port_import", updateRunSwitchFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"quiesce_test_port_import", updateQuiesceTest, "import \"" + updateCommandPort + "\"", ""},
 		{"quiesce_test_renamed_port_import", updateQuiesceTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"quiesce_production_port_import", "internal/localcell/update_quiesce_linux.go", "import \"" + updateCommandPort + "\"", "command update port import"},

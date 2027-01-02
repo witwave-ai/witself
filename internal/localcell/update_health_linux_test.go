@@ -529,7 +529,7 @@ func TestUpdateSwitchRoundMapping(t *testing.T) {
 				{"neither", port.Published{}, port.Direction{}, port.Direction{}},
 			} {
 				t.Run(row.name, func(t *testing.T) {
-					gate, _ := newCommandSwitchTestGate(t.Context(), t, binding, processes, func(context.Context) error { return nil })
+					gate, _, _ := newCommandSwitchTestGate(t.Context(), t, binding, processes, defaultCommandSwitchTestLimits(), func(context.Context) error { return nil })
 					round := newUpdateSwitchRound(gate, nil)
 					var want port.Direction
 					switch moment.kind {
@@ -569,10 +569,65 @@ func requireCommandSwitchRoundProof(t *testing.T, proof update.SwitchProof, bind
 	}
 }
 
+func TestCommandSwitchSettlesBeforeHealth(t *testing.T) {
+	f := newUpdateProgressFixture(t)
+	for _, event := range f.events[:12] {
+		updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
+	}
+	scope := updateCommandScope{store: &f.updateStore, ctx: t.Context()}
+	err := scope.proveCommandCandidate(t.Context(), port.Programs{}, func(port.Round) error {
+		t.Fatal("proof called back without a candidate")
+		return nil
+	})
+	if err != errUpdateStoreRecord {
+		t.Fatalf("proof stopped before checking for the candidate's launch permits: %v", err)
+	}
+	if log := updateLogObserve(t, f.cell); len(log.lines) != 12 || log.tornTail {
+		t.Fatal("refusing the missing candidate changed the twelve complete events")
+	}
+}
+
+func TestCommandSwitchReleaseContext(t *testing.T) {
+	fd, err := unix.PidfdOpen(os.Getpid(), 0)
+	updateHoldCheck(t, err)
+	handle := os.NewFile(uintptr(fd), "switch release process")
+	t.Cleanup(func() { updateHoldCheck(t, handle.Close()) })
+	binding := update.Binding{
+		Installation: "installation", Operation: "op_switch", Generation: 18, CandidateData: "copied-data",
+		Intent: "intent", HealthLink: "event-16", HealthRevision: 16, HealthProof: "health-proof",
+	}
+	gate, _, _ := newCommandSwitchTestGate(t.Context(), t, binding, [3]*os.File{handle, handle, handle},
+		defaultCommandSwitchTestLimits(), func(context.Context) error { return nil })
+	type markKey struct{}
+	deadline := time.Now().Add(time.Minute)
+	release, cancel := context.WithDeadline(context.WithValue(t.Context(), markKey{}, "settlement"), deadline)
+	defer cancel()
+	called := 0
+	refused := errors.New("fixture did not prove durable release permission")
+	round := newUpdateSwitchRound(gate, func(ctx context.Context) error {
+		called++
+		end, ok := ctx.Deadline()
+		if ctx.Value(markKey{}) != "settlement" || !ok || !end.Equal(deadline) || ctx.Done() != release.Done() {
+			t.Error("permission did not receive the release context's mark and end")
+		}
+		return refused
+	})
+	scope := updateCommandScope{}
+	err = scope.completeCommandSwitchRound(round, binding, updateTxnSubject{}, func(scoped port.Round) error {
+		if scoped.Abandon() != (port.Direction{GiveUp: true}) {
+			t.Fatal("release fixture could not surrender the gate")
+		}
+		return scoped.Release(release)
+	})
+	if called != 1 || err != refused {
+		t.Fatalf("release permission calls = %d, error = %v", called, err)
+	}
+}
+
 // newCommandSwitchTestGate gives each program a real line and lends the caller's process handles.
 func newCommandSwitchTestGate(ctx context.Context, t *testing.T, binding update.Binding, processes [3]*os.File,
-	checkProcesses func(context.Context) error,
-) (*probe.SwitchGate, [2]<-chan bool) {
+	limits updateHealthLimits, checkProcesses func(context.Context) error,
+) (*probe.SwitchGate, [2]<-chan bool, func()) {
 	t.Helper()
 	now := time.Now()
 	peer := probe.Peer{Network: "unix", Address: "/candidate/socket"}
@@ -583,7 +638,7 @@ func newCommandSwitchTestGate(ctx context.Context, t *testing.T, binding update.
 		Candidate: probe.Candidate{Identity: binding.CandidateData, Database: "private_db", Role: "proof_reader",
 			DefaultAccount: "default-fixture", Marker: "update-ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
 		Core: 18, Sync: 9, PostmasterStart: 1730000000000000, Server: role, Worker: role,
-		DeliveryDeadline: now.Add(4 * time.Second), HoldDeadline: now.Add(10 * time.Second), SampleLimit: time.Second,
+		DeliveryDeadline: now.Add(limits.delivery), HoldDeadline: now.Add(limits.hold), SampleLimit: limits.exchange,
 	}
 	plan.Worker.Instance, plan.Worker.Attempt = "worker-instance", "attempt_bcdefghijklmnopq"
 	ctx, cancel := context.WithDeadline(ctx, plan.HoldDeadline)
@@ -623,7 +678,15 @@ func newCommandSwitchTestGate(ctx context.Context, t *testing.T, binding update.
 	}
 	gate, err := probe.NewSwitchGate(ctx, judge, binding, lines[0], lines[1], processes, checkProcesses)
 	updateHoldCheck(t, err)
-	return gate, released
+	return gate, released, func() {
+		for _, line := range lines {
+			_ = line.Close()
+		}
+	}
+}
+
+func defaultCommandSwitchTestLimits() updateHealthLimits {
+	return updateHealthLimits{delivery: 4 * time.Second, hold: 10 * time.Second, exchange: time.Second}
 }
 
 func answerCommandSwitchRequests(ctx context.Context, channel probe.Channel, answer probe.Answer) bool {
