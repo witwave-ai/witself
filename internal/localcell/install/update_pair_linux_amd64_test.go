@@ -38,6 +38,22 @@ type updatePair struct {
 	first, second                  Request
 	oldSet, newSet                 trust.ComponentSet
 	binaries                       localcell.Binaries
+	token                          Token
+	memories                       []updatePairMemory
+}
+
+// The last memory of a pair was deleted again.
+type updatePairMemory struct{ id, content string }
+
+// The command measures the version in the same way.
+var updatePairPostgresNumber = regexp.MustCompile(`\b([0-9]+\.[0-9]+)(?:\.[0-9]+)?\b`)
+
+func updatePairPostgres(line string) string {
+	number := updatePairPostgresNumber.FindStringSubmatch(line)
+	if number == nil {
+		return ""
+	}
+	return number[1]
 }
 
 func newUpdatePair(t *testing.T) updatePair {
@@ -76,9 +92,13 @@ func newUpdatePair(t *testing.T) updatePair {
 		t.Fatal("paired fixture did not select the first release")
 	}
 	var schema uint64
+	var postgres string
 	for _, c := range g.Components {
-		if c.Component.Role == "server" {
+		switch c.Component.Role {
+		case "server":
 			schema = c.Component.Schema.Target
+		case "postgresql":
+			postgres = c.Component.Version
 		}
 	}
 	cfg, err := configuration(pair.root, g)
@@ -104,7 +124,11 @@ func newUpdatePair(t *testing.T) updatePair {
 		schema == 0 || uint64(i.Manifest.LastVerifiedSchemaVersion) != schema {
 		t.Fatal("paired fixture did not verify the default account and schema")
 	}
-	seedUpdatePair(ctx, t, i.Manifest.Ports.ServerAPI, got.AgentToken.Reveal())
+	if postgres == "" || updatePairPostgres(i.Manifest.PostgreSQLVersion) != postgres {
+		t.Fatal("paired fixture signed another PostgreSQL version than the cell has measured")
+	}
+	pair.token = got.AgentToken
+	pair.memories = seedUpdatePair(ctx, t, i.Manifest.Ports.ServerAPI, got.AgentToken.Reveal())
 	if cell.Stop(ctx) != nil {
 		t.Fatal("paired fixture did not stop cleanly")
 	}
@@ -140,11 +164,19 @@ func updatePairSets(t *testing.T) (Request, trust.ComponentSet, Request, trust.C
 	if pg == "" {
 		t.Skip("NOT RUN: no PostgreSQL binaries")
 	}
+	line, err := exec.CommandContext(t.Context(), filepath.Join(pg, "postgres"), "--version").Output()
+	version := updatePairPostgres(string(line))
+	if err != nil || version == "" {
+		t.Fatal("cannot read the version of the given PostgreSQL")
+	}
 	first, oldSet := fixture(t, "")
 	for index := range oldSet.Platforms[0].Components {
 		c := &oldSet.Platforms[0].Components[index]
 		if c.Role == "postgresql" {
 			fixtureArchive(t, first.SetDir, pg, "", c)
+			postgres := *c.PostgreSQL
+			postgres.Version = version
+			c.Version, c.PostgreSQL = version, &postgres
 		}
 	}
 	first.ReleaseTag = oldSet.ReleaseTag
@@ -270,10 +302,11 @@ func differentUpdatePairProgram(old, next trust.Component) bool {
 
 // The token is held only in memory. The local server's capture and deletion
 // handlers write through the shipped store, including a genuine tombstone.
-func seedUpdatePair(ctx context.Context, t *testing.T, port int, token string) {
+func seedUpdatePair(ctx context.Context, t *testing.T, port int, token string) []updatePairMemory {
 	t.Helper()
 	api := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	var deleted string
+	var memories []updatePairMemory
 	for i, content := range []string{"Café Ελληνικά", "日本語 🐘", strings.Repeat("large 雪 ", 16*1024), "Supprimé"} {
 		result, err := client.CaptureMemory(ctx, api, token, client.CaptureMemoryInput{
 			Content: content, Kind: "observation", CaptureReason: "explicit", IdempotencyKey: "pair-row-" + strconv.Itoa(i),
@@ -283,6 +316,7 @@ func seedUpdatePair(ctx context.Context, t *testing.T, port int, token string) {
 			t.Fatal("paired data row was not captured")
 		}
 		deleted = result.Memory.ID
+		memories = append(memories, updatePairMemory{deleted, content})
 	}
 	preview, err := client.PreviewDeleteMemory(ctx, api, token, deleted)
 	if err != nil || preview.MemoryID != deleted || preview.PriorVersion != 1 || preview.Blocked {
@@ -295,6 +329,7 @@ func seedUpdatePair(ctx context.Context, t *testing.T, port int, token string) {
 	if err != nil || !result.Applied || result.MemoryID != deleted || result.DeletedAt == nil {
 		t.Fatal("paired row was not deleted")
 	}
+	return memories
 }
 
 func (p updatePair) stage(ctx context.Context, t *testing.T) trust.Generation {
@@ -632,8 +667,8 @@ func listUpdatePictureProcesses(root string) (map[int]string, bool) {
 		if ownerErr == nil && !ours {
 			continue
 		}
-		cwd, cwdErr := os.Readlink(filepath.Join(path, "cwd"))
-		exe, exeErr := os.Readlink(filepath.Join(path, "exe"))
+		cwd, cwdErr := updatePictureLink(filepath.Join(path, "cwd"))
+		exe, exeErr := updatePictureLink(filepath.Join(path, "exe"))
 		args, argsErr := os.ReadFile(filepath.Join(path, "cmdline"))
 		after, statusErr := updatePictureProcessIdentity(path)
 		if errors.Is(statusErr, os.ErrNotExist) || statusErr == nil && after == "" {
@@ -662,6 +697,22 @@ func listUpdatePictureProcesses(root string) (map[int]string, bool) {
 		}
 	}
 	return found, complete
+}
+
+// updatePictureLink gives nothing for a process that is not dumpable, such as
+// the session of a login that began during the test. The kernel refuses its
+// links and shows them as root's. The exec of a readable program makes a process
+// dumpable, and no program of an installation turns that off, so such a process
+// is none of it. The census of the product has the same rule (processSurvey.link).
+func updatePictureLink(path string) (string, error) {
+	text, err := os.Readlink(path)
+	if errors.Is(err, fs.ErrPermission) {
+		info, statErr := os.Lstat(path)
+		if statErr == nil && info.Sys().(*syscall.Stat_t).Uid != uint32(os.Geteuid()) {
+			return "", nil
+		}
+	}
+	return text, err
 }
 
 func updatePictureStartedBefore(process, reference string) bool {
@@ -1027,7 +1078,10 @@ const updatePictureDatabaseRows = `SELECT format($observer$
 
 func readUpdatePictureRows(ctx context.Context, t *testing.T, pg updatePicturePostgres, system string) map[string][sha256.Size]byte {
 	t.Helper()
-	const databases = `SELECT datname, datallowconn, encode(sha256(convert_to((to_jsonb(d)-'datfrozenxid'-'datminmxid')::text, 'UTF8')), 'hex')
+	// No stored rights and the written default are one state. PostgreSQL writes
+	// the default out when it grants a right, also when that right goes again.
+	const databases = `SELECT datname, datallowconn, encode(sha256(convert_to(((to_jsonb(d)-'datfrozenxid'-'datminmxid')||
+  jsonb_build_object('datacl', COALESCE(d.datacl, acldefault('d', d.datdba))::text))::text, 'UTF8')), 'hex')
  FROM pg_database AS d ORDER BY datname COLLATE "C"`
 	dbs, err := pg.query(ctx, pg.database, databases)
 	if err != nil || len(dbs) == 0 {
@@ -1109,6 +1163,33 @@ func testUpdatePictureDatabaseRow(t *testing.T, root, bin string) {
 	})
 }
 
+// A right that was given and taken again leaves no difference, one that stays
+// is one changed database.
+func testUpdatePictureDatabaseGrant(t *testing.T, root, bin string) {
+	t.Helper()
+	withUpdatePicturePostgres(t, root, bin, func(ctx context.Context, pg updatePicturePostgres, settings map[string]string) {
+		look := func(script string) updatePicture {
+			t.Helper()
+			if _, err := pg.query(ctx, pg.database, script); err != nil {
+				t.Fatal("cannot change the rights of the private picture database")
+			}
+			rows := readUpdatePictureRows(ctx, t, pg, settings["Database system identifier"])
+			return updatePicture{processesKnown: true, databaseMeasured: true, rows: rows}
+		}
+		before := look(`CREATE ROLE pairlab_observation_role NOLOGIN;`)
+		name := `"` + strings.ReplaceAll(pg.database, `"`, `""`) + `"`
+		after := look(`GRANT CONNECT ON DATABASE ` + name + ` TO pairlab_observation_role;`)
+		got := compareUpdatePictureData(before, after)
+		if len(got) != 1 || !regexp.MustCompile(`^database [0-9]+ changed$`).MatchString(got[0]) {
+			t.Fatalf("database picture did not detect its single changed right: %q", got)
+		}
+		after = look(`DROP OWNED BY pairlab_observation_role;`)
+		if got := compareUpdatePictureData(before, after); len(got) != 0 {
+			t.Fatalf("database picture found a right that was taken again: %q", got)
+		}
+	})
+}
+
 func TestUpdatePictureUnchanged(t *testing.T) {
 	root := t.TempDir()
 	if os.WriteFile(filepath.Join(root, "manifest.json"), []byte("fixture"), 0600) != nil {
@@ -1116,6 +1197,50 @@ func TestUpdatePictureUnchanged(t *testing.T) {
 	}
 	before := takeUpdatePictureFiles(t, root)
 	expectUpdatePictureUnchanged(t, before, takeUpdatePictureFiles(t, root))
+}
+
+const updatePictureLoginArg = "localcell-update-picture-login-child"
+
+// TestUpdatePictureLoginChild hides its places from its own user, as the
+// session of a login does, until its input ends.
+func TestUpdatePictureLoginChild(t *testing.T) {
+	if !slices.Contains(os.Args, updatePictureLoginArg) {
+		return
+	}
+	if unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0) != nil {
+		t.Fatal("cannot hide the login fixture")
+	}
+	_, _ = os.Stdout.WriteString("hidden\n")
+	_, _ = io.Copy(io.Discard, os.Stdin)
+}
+
+func TestUpdatePictureLogin(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("NOT RUN: no process hides its places from root")
+	}
+	cmd := exec.CommandContext(context.WithoutCancel(t.Context()), "/proc/self/exe", "-test.run=^TestUpdatePictureLoginChild$", "--", updatePictureLoginArg)
+	input, inputErr := cmd.StdinPipe()
+	output, outputErr := cmd.StdoutPipe()
+	if inputErr != nil || outputErr != nil || cmd.Start() != nil {
+		t.Fatal("cannot start the login fixture")
+	}
+	t.Cleanup(func() {
+		_ = input.Close()
+		_, _ = io.Copy(io.Discard, output)
+		if cmd.Wait() != nil {
+			t.Error("cannot reap the login fixture")
+		}
+	})
+	line := make([]byte, len("hidden\n"))
+	if _, err := io.ReadFull(output, line); err != nil || string(line) != "hidden\n" {
+		t.Fatal("the login fixture did not hide")
+	}
+	if _, err := os.Readlink(filepath.Join("/proc", strconv.Itoa(cmd.Process.Pid), "cwd")); !errors.Is(err, fs.ErrPermission) {
+		t.Fatal("the login fixture is not hidden")
+	}
+	if found, complete := updatePictureProcesses(t.TempDir()); len(found) != 0 || !complete {
+		t.Fatalf("a login hides the processes of an installation: %d found, list complete %t", len(found), complete)
+	}
 }
 
 func TestUpdatePictureNegative(t *testing.T) {

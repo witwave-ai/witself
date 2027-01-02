@@ -16,6 +16,8 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
 
+const updateUnfinished = "update_unfinished"
+
 var (
 	errLocation = errors.New("location_invalid")
 	errIdentity = errors.New("localcell: installation identity differs")
@@ -59,6 +61,9 @@ func launch(stderr io.Writer, marked bool) int {
 	if err != nil {
 		return finish(ctx, stderr, false, err)
 	}
+	if err := start.RecoverUpdate(ctx, cell); err != nil {
+		return finish(ctx, stderr, false, err)
+	}
 	admitted, err := cell.RunAdmitted(ctx, start.Guard, start.Admission, start.Entry, start.Pair, start.Predecessor)
 	return finish(ctx, stderr, admitted, err)
 }
@@ -97,7 +102,10 @@ func finish(ctx context.Context, stderr io.Writer, admitted bool, err error) int
 	default:
 		word := refusalWord(err)
 		_, _ = fmt.Fprintln(stderr, "witself-service-host: start refused:", word)
-		if word == string(trust.ReasonEntryInvalid) {
+		switch word {
+		case updateUnfinished:
+			_, _ = fmt.Fprintln(stderr, "witself-service-host: run witself local status with the same root")
+		case string(trust.ReasonEntryInvalid):
 			_, _ = fmt.Fprintln(stderr, "witself-service-host: if removal was interrupted, finish it with witself local remove")
 			_, _ = fmt.Fprintln(stderr, "witself-service-host: otherwise, run witself local repair with the same root while stopped")
 		}
@@ -108,6 +116,8 @@ func finish(ctx context.Context, stderr io.Writer, admitted bool, err error) int
 func refusalWord(err error) string {
 	var reason trust.Reason
 	switch {
+	case errors.Is(err, localcell.ErrUpdateOpen):
+		return updateUnfinished
 	case errors.Is(err, errLocation):
 		return "location_invalid"
 	case errors.As(err, &reason):

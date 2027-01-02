@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -122,7 +125,7 @@ func checkUpdateLocksReleased(t *testing.T, root, except string) {
 func TestRecoverUpdateIdle(t *testing.T) {
 	root, _, _ := updateFixture(t, false)
 	before := removeSnapshot(t, root)
-	entered, result, err := recoverUpdate(t.Context(), root, "")
+	entered, result, _, err := recoverUpdate(t.Context(), root, "")
 	if err != nil {
 		t.Fatalf("idle recovery failed while holding or releasing the update: %v", err)
 	}
@@ -135,18 +138,37 @@ func TestRecoverUpdateIdle(t *testing.T) {
 	checkUpdateLocksReleased(t, root, "")
 }
 
+// The journal closes an update whose records are gone. Choosing the
+// programs does not ask for them, so only the recovery itself fails.
+func TestRecoverUpdateFailed(t *testing.T) {
+	root, _, _ := updateFixture(t, false)
+	removeWrite(t, root, "journal/operations.jsonl", []byte(repairUpdateOpener()+repairUpdateRecord("update", "operation", "done", "")))
+	before := removeSnapshot(t, root)
+	entered, result, answer, err := recoverUpdate(t.Context(), root, removeID)
+	if !entered || err == nil || !result.Opening.Closed {
+		t.Fatalf("recovery did not return its own error: entered=%t, closed=%t, err=%v", entered, result.Opening.Closed, err)
+	}
+	if answer.Token != update.ResultUnfinished || answer.Reason != update.ReasonRecordsNotReadable {
+		t.Fatalf("answer = %+v, want unfinished, records_not_readable", answer)
+	}
+	if !maps.Equal(before, removeSnapshot(t, root)) {
+		t.Fatal("the failed recovery changed the installation")
+	}
+	checkUpdateLocksReleased(t, root, "")
+}
+
 func TestHeldUpdateDriverRefusals(t *testing.T) {
 	root, _, _ := updateFixture(t, false)
 	before := removeSnapshot(t, root)
 	t.Run("apply_development", func(t *testing.T) {
-		entered, result, err := applyUpdate(t.Context(), root, run.ApplyRequest{})
+		entered, result, _, err := applyUpdate(t.Context(), root, "", run.ApplyRequest{})
 		var refusal *update.Refusal
 		if !entered || !errors.As(err, &refusal) || refusal.Reason != update.ReasonDevelopmentBuild || result != (run.ApplyResult{}) {
 			t.Fatalf("development apply did not return its admission refusal: entered=%t, err=%v", entered, err)
 		}
 	})
 	t.Run("discard_idle", func(t *testing.T) {
-		entered, discarded, reconciled, err := discardUpdate(t.Context(), root, "op", "discard-pending-update")
+		entered, discarded, reconciled, _, err := discardUpdate(t.Context(), root, "", "op", "discard-pending-update")
 		if !entered || err == nil || err.Error() != "update discard refused" ||
 			discarded.Opening.Operation != update.NextNoOperation || reconciled != (run.Reconciled{}) {
 			t.Fatalf("idle discard did not return its refusal without reconciliation: entered=%t, err=%v", entered, err)
@@ -191,26 +213,43 @@ func TestHeldUpdateBusy(t *testing.T) {
 }
 
 func TestHeldUpdateInstallationID(t *testing.T) {
+	recovered := func(t *testing.T, root, expected string) (bool, error) {
+		entered, _, _, err := recoverUpdate(t.Context(), root, expected)
+		return entered, err
+	}
 	for _, row := range []struct {
 		name, expected string
 		mismatch       bool
+		call           func(t *testing.T, root, expected string) (bool, error)
 	}{
-		{name: "other", expected: "lc_bbcdefghijklmnop", mismatch: true},
-		{name: "same", expected: removeID},
-		{name: "empty"},
+		{"recover_other", "lc_bbcdefghijklmnop", true, recovered},
+		{"discard_other", "lc_bbcdefghijklmnop", true, func(t *testing.T, root, expected string) (bool, error) {
+			entered, _, _, _, err := discardUpdate(t.Context(), root, expected, "op", "discard-pending-update")
+			return entered, err
+		}},
+		{"apply_other", "lc_bbcdefghijklmnop", true, func(t *testing.T, root, expected string) (bool, error) {
+			entered, _, _, err := applyUpdate(t.Context(), root, expected, run.ApplyRequest{})
+			return entered, err
+		}},
+		{"same", removeID, false, recovered},
+		{"empty", "", false, recovered},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			root, _, _ := updateFixture(t, false)
 			if row.mismatch {
 				removeHeld(t, root, ".owner.lock")
 			}
-			entered, _, err := recoverUpdate(t.Context(), root, row.expected)
+			before := removeSnapshot(t, root)
+			entered, err := row.call(t, root, row.expected)
 			if row.mismatch {
 				if entered || err != trust.ReasonInstallationInvalid {
 					t.Fatalf("expected ID did not refuse before the busy operation pair: entered=%t, err=%v", entered, err)
 				}
 			} else if !entered || err != nil {
 				t.Fatalf("matching or empty ID blocked recovery: entered=%t, err=%v", entered, err)
+			}
+			if !maps.Equal(before, removeSnapshot(t, root)) {
+				t.Fatal("the run changed the installation")
 			}
 		})
 	}
@@ -427,6 +466,27 @@ func TestHeldUpdateEndsOperation(t *testing.T) {
 	}
 }
 
+// Nothing recovers a panic of the work. The scope, the session and the locks
+// let go on its way out, and the next command reads what stands.
+func TestHeldUpdatePanic(t *testing.T) {
+	root, _, _ := updateFixture(t, false)
+	before := removeSnapshot(t, root)
+	value := &struct{ name string }{"fixture panic"}
+	var seen any
+	func() {
+		defer func() { seen = recover() }()
+		_, _ = withHeldUpdate(t.Context(), root, removeID, run.ReplacedRelease,
+			func(context.Context, context.Context, port.Local, trust.UpdateSession) error { panic(value) })
+	}()
+	if seen != value {
+		t.Errorf("the helper let out %v, want the value of the panic", seen)
+	}
+	if !maps.Equal(before, removeSnapshot(t, root)) {
+		t.Error("the panic left a change in the installation")
+	}
+	checkUpdateLocksReleased(t, root, "")
+}
+
 func TestSessionRegistration(t *testing.T) {
 	root, _, _ := updateFixture(t, false)
 	repairRecorded(t, root)
@@ -475,6 +535,492 @@ func TestUpdateRegistration(t *testing.T) {
 			unit, link, err := updateRegistration(root, removeID)(work)
 			if unit != want.unit || link != want.link || err != row.want {
 				t.Fatalf("registration paths or error differ: paths match=%t, err=%v, want %v", unit == want.unit && link == want.link, err, row.want)
+			}
+		})
+	}
+}
+
+func TestAnswerUpdatePlace(t *testing.T) {
+	for _, ends := range []bool{false, true} {
+		name := "live_work"
+		if ends {
+			name = "ended_work"
+		}
+		t.Run(name, func(t *testing.T) {
+			root, _, _ := updateFixture(t, false)
+			parent, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var calls []string
+			ending := run.Ending{Command: update.ResultApply, Operation: "fixture"}
+			want := run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonProcessAlive}
+			entered, answer, err := answerUpdate(parent, root, removeID,
+				func(ctx context.Context, local port.Local, session trust.UpdateSession, got run.Ending) run.Answer {
+					calls = append(calls, "finish")
+					if got != ending || session.Observe == nil {
+						t.Errorf("finish received the ending %+v, want %+v", got, ending)
+					}
+					if ctx.Err() != nil {
+						t.Errorf("finish received an ended context: %v", ctx.Err())
+					}
+					if prefix, err := local.ReadPrefix(ctx); err != nil || prefix.InstallationID != removeID {
+						t.Errorf("finish cannot read under the holds: %v", err)
+					}
+					return want
+				},
+				func(work, operation context.Context, local port.Local, _ trust.UpdateSession) run.Ending {
+					calls = append(calls, "step")
+					if ends {
+						cancel()
+					}
+					if (work.Err() != nil) != ends || operation.Err() != nil || local.ReadPrefix == nil {
+						t.Errorf("step received the wrong contexts: work=%v, operation=%v", work.Err(), operation.Err())
+					}
+					return ending
+				})
+			if !entered || err != nil || answer != want {
+				t.Fatalf("answer = %+v, entered=%t, err=%v, want %+v", answer, entered, err, want)
+			}
+			if !slices.Equal(calls, []string{"step", "finish"}) {
+				t.Fatalf("calls = %v, want one step and one finish behind it", calls)
+			}
+			checkUpdateLocksReleased(t, root, "")
+		})
+	}
+}
+
+// The closing question of the scope finds the exchanged lock. An error of the
+// closing itself needs a failed flock or close, which no row can cause.
+func TestAnswerUpdateLockLost(t *testing.T) {
+	root, _, _ := updateFixture(t, false)
+	entered, answer, err := answerUpdate(t.Context(), root, removeID,
+		func(context.Context, port.Local, trust.UpdateSession, run.Ending) run.Answer {
+			lock := filepath.Join(root, "run/operation.lock")
+			removeMust(t, os.Rename(lock, filepath.Join(root, "run/operation.away")))
+			removeWrite(t, root, "run/operation.lock", nil)
+			return run.Answer{Token: update.ResultUpdated, Success: true, Operation: "fixture", Installed: "v1", Target: "v2", Object: "name"}
+		},
+		func(context.Context, context.Context, port.Local, trust.UpdateSession) run.Ending {
+			return run.Ending{}
+		})
+	want := run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonLockLost, Operation: "fixture", Installed: "v1", Target: "v2"}
+	if !entered || err == nil || answer != want {
+		t.Fatalf("answer = %+v, entered=%t, err=%v, want %+v", answer, entered, err, want)
+	}
+}
+
+func TestAnswerUpdateFailedRun(t *testing.T) {
+	root, _, _ := updateFixture(t, false)
+	failure := errors.New("fixture run error")
+	want := run.Answer{Token: update.ResultUpdatedNotReady, Reason: update.ReasonSettlementUnfinished, Operation: "fixture"}
+	entered, answer, err := answerUpdate(t.Context(), root, removeID,
+		func(_ context.Context, _ port.Local, _ trust.UpdateSession, ending run.Ending) run.Answer {
+			if ending.Cause != failure {
+				t.Errorf("finish saw the cause %v, want %v", ending.Cause, failure)
+			}
+			return want
+		},
+		func(context.Context, context.Context, port.Local, trust.UpdateSession) run.Ending {
+			return run.Ending{Cause: failure}
+		})
+	if !entered || err != nil || answer != want {
+		t.Fatalf("answer = %+v, entered=%t, err=%v, want %+v", answer, entered, err, want)
+	}
+	checkUpdateLocksReleased(t, root, "")
+}
+
+func TestUnheldAnswer(t *testing.T) {
+	other := &update.Refusal{Token: update.ResultRefused, Reason: update.ReasonCellDiffers, Object: "ckpt_fixture"}
+	for _, row := range []struct {
+		name  string
+		err   error
+		ended bool
+		want  run.Answer
+	}{
+		{"busy", trust.ReasonInstallationBusy, false, run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonBusy}},
+		{"busy_ended", trust.ReasonInstallationBusy, true, run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonBusy}},
+		{"ended", context.Canceled, true, run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonStateUnclear}},
+		{"ended_wrapped", fmt.Errorf("fixture lock: %w", context.Canceled), true, run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonStateUnclear}},
+		{"canceled_live", context.Canceled, false, run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonRecordsNotReadable}},
+		{"refusal", &update.Refusal{Token: update.ResultUnfinished, Reason: update.ReasonLockLost}, false, run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonLockLost}},
+		{"refusal_other", other, false, run.Answer{Token: update.ResultRefused, Reason: update.ReasonCellDiffers, Object: "ckpt_fixture"}},
+		{"programs", errUpdateSourcePrograms, false, run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonStateUnclear}},
+		{"other", errors.New("fixture error"), false, run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonRecordsNotReadable}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			work, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if row.ended {
+				cancel()
+			}
+			if got := unheldAnswer(work, row.err); got != row.want {
+				t.Fatalf("answer = %+v, want %+v", got, row.want)
+			}
+		})
+	}
+	t.Run("held_lock", func(t *testing.T) {
+		root, _, _ := updateFixture(t, false)
+		removeHeld(t, filepath.Join(root, "run"), "operation.lock")
+		called := false
+		entered, answer, err := answerUpdate(t.Context(), root, removeID,
+			func(context.Context, port.Local, trust.UpdateSession, run.Ending) run.Answer {
+				called = true
+				return run.Answer{}
+			},
+			func(context.Context, context.Context, port.Local, trust.UpdateSession) run.Ending {
+				called = true
+				return run.Ending{}
+			})
+		want := run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonBusy}
+		if entered || called || answer != want || err != trust.ReasonInstallationBusy {
+			t.Fatalf("answer = %+v, entered=%t, called=%t, err=%v, want %+v", answer, entered, called, err, want)
+		}
+	})
+}
+
+func TestAnswerUpdateInstalledTag(t *testing.T) {
+	root, _, activated := updateFixture(t, false)
+	generation, err := trust.LoadGeneration(root, activated)
+	removeMust(t, err)
+	if generation.Tag == "" || generation.Tag == "v9.9.9" {
+		t.Fatalf("the fixture's tag %q tells nothing apart", generation.Tag)
+	}
+	for _, row := range []struct {
+		name          string
+		token         update.ResultToken
+		answers, want string
+	}{
+		{"refused_unread", update.ResultRefused, "", generation.Tag},
+		{"refused_read", update.ResultRefused, "v9.9.9", "v9.9.9"},
+		{"unfinished_unread", update.ResultUnfinished, "", ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			entered, answer, err := answerUpdate(t.Context(), root, removeID,
+				func(context.Context, port.Local, trust.UpdateSession, run.Ending) run.Answer {
+					return run.Answer{Token: row.token, Reason: update.ReasonBusy, Installed: row.answers}
+				},
+				func(context.Context, context.Context, port.Local, trust.UpdateSession) run.Ending {
+					return run.Ending{}
+				})
+			want := run.Answer{Token: row.token, Reason: update.ReasonBusy, Installed: row.want}
+			if !entered || err != nil || answer != want {
+				t.Fatalf("answer = %+v, entered=%t, err=%v, want %+v", answer, entered, err, want)
+			}
+		})
+	}
+	t.Run("session", func(t *testing.T) {
+		entered, err := withHeldUpdate(t.Context(), root, "", run.ReplacedRelease,
+			func(_, _ context.Context, _ port.Local, session trust.UpdateSession) error {
+				if got := sessionInstalledTag(session); got != generation.Tag {
+					t.Errorf("the good session gave %q, want %q", got, generation.Tag)
+				}
+				absent, failed := session, session
+				absent.Observe = func() (trust.UpdateObservation, error) {
+					observation, err := session.Observe()
+					observation.Activated = removeOtherGeneration
+					return observation, err
+				}
+				if got := sessionInstalledTag(absent); got != "" {
+					t.Errorf("a generation that does not exist gave %q", got)
+				}
+				failed.Observe = func() (trust.UpdateObservation, error) {
+					observation, err := session.Observe()
+					removeMust(t, err)
+					return observation, errors.New("fixture observation error")
+				}
+				if got := sessionInstalledTag(failed); got != "" {
+					t.Errorf("a failed observation gave %q", got)
+				}
+				return nil
+			})
+		if !entered || err != nil {
+			t.Fatalf("the tag spoiled the held update: entered=%t, err=%v", entered, err)
+		}
+	})
+}
+
+func updateHostUnasked(t *testing.T) func(*localcell.Cell, context.Context) bool {
+	return func(*localcell.Cell, context.Context) bool {
+		t.Errorf("the service host was asked")
+		return true
+	}
+}
+
+func TestUpdateIdle(t *testing.T) {
+	root, _, activated := updateFixture(t, false)
+	generation, err := trust.LoadGeneration(root, activated)
+	removeMust(t, err)
+	before := removeSnapshot(t, root)
+	for _, row := range []struct {
+		name    string
+		request UpdateRequest
+		reason  update.ResultReason
+		target  string
+	}{
+		{"continue", UpdateRequest{Command: update.ResultApply, ReleaseTag: "v1.2.3"}, update.ReasonNothingPending, ""},
+		{"discard", UpdateRequest{Command: update.ResultDiscard, Operation: "update_abcdefghijklmnop", Confirmation: "discard-pending-update", ReleaseTag: "v1.2.3"},
+			update.ReasonNothingToDiscard, ""},
+		// The admission asks for the release first, so this set does not exist.
+		{"start", UpdateRequest{Command: update.ResultApply, SetDir: filepath.Join(root, "set")}, update.ReasonDevelopmentBuild, ""},
+		// With a release it asks for the channel next, and the fixture's is not ours.
+		{"start_release", UpdateRequest{Command: update.ResultApply, SetDir: filepath.Join(root, "set"), ReleaseTag: "v9.9.9"}, update.ReasonCellDiffers, "v9.9.9"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			row.request.Root = root
+			want := UpdateResult{Token: update.ResultRefused, Reason: row.reason, InstallationID: removeID, Installed: generation.Tag, Target: row.target,
+				Registration: RepairUnregistered, DesiredState: "stopped"}
+			if got := runUpdate(t.Context(), row.request, updateHostUnasked(t)); got != want {
+				t.Errorf("result = %+v, want %+v", got, want)
+			}
+			if !maps.Equal(before, removeSnapshot(t, root)) {
+				t.Error("the refusal changed the installation")
+			}
+			checkUpdateLocksReleased(t, root, "")
+		})
+	}
+}
+
+// Only a record that is proved absent is not_installed. One that stands, or that
+// nobody can look for, stays unreadable.
+func TestUpdateWithoutInstallation(t *testing.T) {
+	notInstalled := UpdateResult{Token: update.ResultRefused, Reason: update.ReasonNotInstalled}
+	unreadable := UpdateResult{Token: update.ResultUnfinished, Reason: update.ReasonRecordsNotReadable}
+	missing := func(t *testing.T) string {
+		parent := t.TempDir()
+		removeMust(t, os.Chmod(parent, 0o700))
+		return filepath.Join(parent, "c")
+	}
+	for _, row := range []struct {
+		name   string
+		root   func(*testing.T) string
+		closed bool
+		want   UpdateResult
+	}{
+		{"no_root", missing, false, notInstalled},
+		{"empty_folder", func(t *testing.T) string {
+			root := missing(t)
+			removeMust(t, os.Mkdir(root, 0o700))
+			return root
+		}, false, notInstalled},
+		{"record_gone", func(t *testing.T) string {
+			root := repairFixture(t)
+			removeMust(t, os.Remove(filepath.Join(root, removeMarker)))
+			return root
+		}, false, notInstalled},
+		{"damaged_record", func(t *testing.T) string {
+			root := missing(t)
+			removeWrite(t, root, removeMarker, []byte("{}"))
+			return root
+		}, false, unreadable},
+		{"record_is_link", func(t *testing.T) string {
+			root := missing(t)
+			removeMust(t, os.Mkdir(root, 0o700))
+			removeMust(t, os.Symlink("absent", filepath.Join(root, removeMarker)))
+			return root
+		}, false, unreadable},
+		// The record is good, but nobody can ask for its name.
+		{"closed_folder", repairFixture, true, unreadable},
+		{"root_is_link", func(t *testing.T) string {
+			root := missing(t)
+			removeMust(t, os.Symlink("absent", root))
+			return root
+		}, false, unreadable},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root := row.root(t)
+			before := removeSnapshot(t, filepath.Dir(root))
+			if row.closed {
+				t.Cleanup(func() { removeMust(t, os.Chmod(root, 0o700)) })
+				removeMust(t, os.Chmod(root, 0))
+			}
+			for _, request := range []UpdateRequest{
+				{Command: update.ResultApply, SetDir: filepath.Join(root, "set")},
+				{Command: update.ResultApply},
+				{Command: update.ResultDiscard, Operation: "update_abcdefghijklmnop", Confirmation: "discard-pending-update"},
+			} {
+				request.Root, request.ReleaseTag = root, "v0.0.348"
+				if got := runUpdate(t.Context(), request, updateHostUnasked(t)); got != row.want {
+					t.Errorf("command %d with set %t = %+v, want %+v", request.Command, request.SetDir != "", got, row.want)
+				}
+			}
+			if row.closed {
+				removeMust(t, os.Chmod(root, 0o700))
+			}
+			if !maps.Equal(before, removeSnapshot(t, filepath.Dir(root))) {
+				t.Error("the answer changed the folder")
+			}
+		})
+	}
+}
+
+// A call would find the lock held and answer busy.
+func TestUpdateUnknownCommand(t *testing.T) {
+	root, _, _ := updateFixture(t, false)
+	removeHeld(t, filepath.Join(root, "run"), "operation.lock")
+	for _, command := range []update.ResultCommand{0, update.ResultStatus} {
+		for _, set := range []string{"", filepath.Join(root, "set")} {
+			got := runUpdate(t.Context(), UpdateRequest{Command: command, Root: root, SetDir: set, ReleaseTag: "v1.2.3"}, updateHostUnasked(t))
+			if got.Token != update.ResultUnfinished || got.Reason != update.ReasonStateUnclear || got.InstallationID != removeID {
+				t.Errorf("command %d gave %+v", command, got)
+			}
+		}
+	}
+}
+
+func TestUpdateAsksAfterRelease(t *testing.T) {
+	root, _, _ := updateFixture(t, false)
+	removeHeld(t, filepath.Join(root, "run"), "operation.lock")
+	asked := 0
+	got := runUpdate(t.Context(), UpdateRequest{Command: update.ResultApply, Root: root}, func(cell *localcell.Cell, ctx context.Context) bool {
+		asked++
+		if cell == nil || ctx != t.Context() {
+			t.Errorf("the question did not get the cell and the caller's context")
+		}
+		checkUpdateLocksReleased(t, root, "run/operation.lock")
+		return true
+	})
+	if asked != 1 || !got.HostRunning || got.Token != update.ResultUnfinished || got.Reason != update.ReasonBusy {
+		t.Fatalf("the host was asked %d times for %+v", asked, got)
+	}
+}
+
+func TestUpdateHostRunning(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		status  int // Zero for no listener.
+		running bool
+	}{
+		{"answers", http.StatusOK, true},
+		{"deferred", http.StatusAccepted, true},
+		{"refuses", http.StatusUnauthorized, false},
+		{"silent", 0, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, _, _ := updateFixture(t, false)
+			removeHeld(t, root, ".service-host.lock")
+			asked, want := func() []string { return nil }, []string(nil)
+			if row.status != 0 {
+				asked, want = repairControl(t, root, row.status), []string{"/observe"}
+			}
+			got := Update(t.Context(), UpdateRequest{Command: update.ResultApply, Root: root})
+			if got.Token != update.ResultUnfinished || got.Reason != update.ReasonBusy || got.HostRunning != row.running {
+				t.Errorf("result = %+v, want unfinished, busy and a running host %t", got, row.running)
+			}
+			if calls := asked(); !slices.Equal(calls, want) {
+				t.Errorf("the host saw %v, want %v", calls, want)
+			}
+		})
+	}
+}
+
+func TestRecoverUpdateNeverAsks(t *testing.T) {
+	root, _, _ := updateFixture(t, false)
+	removeHeld(t, root, ".service-host.lock")
+	asked := repairControl(t, root, http.StatusOK)
+	entered, _, answer, err := recoverUpdate(t.Context(), root, removeID)
+	if entered || err != trust.ReasonInstallationBusy || answer.Reason != update.ReasonBusy {
+		t.Fatalf("answer = %+v, entered=%t, err=%v, want a busy host", answer, entered, err)
+	}
+	if calls := asked(); len(calls) != 0 {
+		t.Fatalf("a start asked the host for %v", calls)
+	}
+}
+
+func TestUpdateAdvice(t *testing.T) {
+	for _, row := range []struct {
+		name, record, state string // An empty state is a damaged descriptor.
+		ended               bool
+		registration        RepairRegistration
+		unit, desired       string
+	}{
+		{name: "none", state: "stopped", registration: RepairUnregistered, desired: "stopped"},
+		{name: "none_state_damaged", registration: RepairUnregistered},
+		{name: "running", record: "recorded", state: "running", registration: RepairRegistered, unit: removeUnit, desired: "running"},
+		{name: "stopped", record: "recorded", state: "stopped", registration: RepairRegistered, unit: removeUnit, desired: "stopped"},
+		{name: "maintenance", record: "recorded", state: "maintenance"},
+		{name: "state_damaged", record: "recorded"},
+		{name: "record_damaged", record: "damaged", state: "stopped", registration: RepairRegistrationUnreadable, desired: "stopped"},
+		{name: "ended_work", record: "recorded", state: "running", ended: true, registration: RepairRegistered, unit: removeUnit, desired: "running"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root, _, _ := updateFixture(t, false)
+			if row.state == "" {
+				removeWrite(t, root, removeDescriptor, []byte("damaged"))
+			} else if d := serviceDescriptor(t, root); d.DesiredState != row.state {
+				d.DesiredState, d.Revision = row.state, d.Revision+1
+				repairReplace(t, root, removeDescriptor, d)
+			}
+			switch row.record {
+			case "recorded":
+				repairRecorded(t, root)
+			case "damaged":
+				removeWrite(t, root, registrationRecord, []byte("damaged"))
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			token, reason := update.ResultRefused, update.ReasonNothingPending
+			if row.ended {
+				cancel()
+				token, reason = update.ResultUnfinished, update.ReasonStateUnclear
+			}
+			got := runUpdate(ctx, UpdateRequest{Command: update.ResultApply, Root: root}, updateHostUnasked(t))
+			if got.Registration != row.registration || got.Unit != row.unit || got.DesiredState != row.desired {
+				t.Errorf("advice = %q, %q, %q, want %q, %q, %q", got.Registration, got.Unit, got.DesiredState, row.registration, row.unit, row.desired)
+			}
+			if got.Token != token || got.Reason != reason || got.Stopped != row.ended {
+				t.Errorf("answer = %s, %s, stopped %t, want %s, %s, stopped %t", got.Token, got.Reason, got.Stopped, token, reason, row.ended)
+			}
+		})
+	}
+}
+
+func TestUpdateValue(t *testing.T) {
+	forwarded := func(held bool, shortage port.Shortage) run.ApplyResult {
+		return run.ApplyResult{Reconciled: run.Reconciled{ForwardResult: run.ForwardResult{Forwarded: port.Forwarded{Held: held, Shortage: shortage}}}}
+	}
+	refused := run.Answer{Token: update.ResultRefused, Reason: update.ReasonSetNotAccepted}
+	refusedValue := UpdateResult{Token: update.ResultRefused, Reason: update.ReasonSetNotAccepted, InstallationID: removeID}
+	with := func(value UpdateResult, change func(*UpdateResult)) UpdateResult {
+		change(&value)
+		return value
+	}
+	apply := UpdateRequest{Command: update.ResultApply, ReleaseTag: "v3"}
+	start, discard := apply, apply
+	start.SetDir, discard.SetDir, discard.Command = "/set", "/set", update.ResultDiscard
+	for _, row := range []struct {
+		name    string
+		request UpdateRequest
+		result  run.ApplyResult
+		answer  run.Answer
+		stopped bool
+		want    UpdateResult
+	}{
+		{name: "members", request: start, stopped: true,
+			answer: run.Answer{Token: update.ResultHeld, Reason: update.ReasonActivationPending, Success: true, Operation: "op", Installed: "v1", Target: "v2", Object: "name"},
+			want: UpdateResult{Token: update.ResultHeld, Reason: update.ReasonActivationPending, Success: true, InstallationID: removeID,
+				Operation: "op", Installed: "v1", Target: "v2", Object: "name", Stopped: true}},
+		{name: "leftover", request: apply,
+			answer: run.Answer{Token: update.ResultRefused, Reason: update.ReasonLeftoverUnexplained, Object: "journal/updates/x.json"},
+			want:   UpdateResult{Token: update.ResultRefused, Reason: update.ReasonLeftoverUnexplained, InstallationID: removeID, Object: "journal/updates/x.json"}},
+		{name: "checkpoint", request: apply,
+			answer: run.Answer{Token: update.ResultRefused, Reason: update.ReasonCellDiffers, Object: "ckpt_abcdefghijklmnop"},
+			want:   UpdateResult{Token: update.ResultRefused, Reason: update.ReasonCellDiffers, InstallationID: removeID, Object: "ckpt_abcdefghijklmnop"}},
+		{name: "held_bytes", request: apply, result: forwarded(true, port.Shortage{Bytes: 1}), answer: refused, want: with(refusedValue, func(v *UpdateResult) { v.NoSpace = true })},
+		{name: "held_names", request: apply, result: forwarded(true, port.Shortage{Inodes: 1}), answer: refused, want: with(refusedValue, func(v *UpdateResult) { v.NoSpace = true })},
+		{name: "held_alone", request: apply, result: forwarded(true, port.Shortage{}), answer: refused, want: refusedValue},
+		{name: "short_alone", request: apply, result: forwarded(false, port.Shortage{Bytes: 1, Inodes: 1}), answer: refused, want: refusedValue},
+		{name: "set_refused", request: start, answer: refused, want: with(refusedValue, func(v *UpdateResult) { v.Target = "v3" })},
+		{name: "no_set_refused", request: apply, answer: refused, want: refusedValue},
+		{name: "discard_refused", request: discard, answer: refused, want: refusedValue},
+		{name: "update_open", request: start, result: run.ApplyResult{Kind: run.ApplyUpdateOpen}, answer: refused, want: with(refusedValue, func(v *UpdateResult) { v.SetUnused = true })},
+		{name: "names_due", request: start, result: run.ApplyResult{Kind: run.ApplyNamesDue}, answer: refused, want: with(refusedValue, func(v *UpdateResult) { v.Target = "v3" })},
+		{name: "set_unfinished", request: start, answer: run.Answer{Token: update.ResultUnfinished, Reason: update.ReasonRecordsNotReadable},
+			want: UpdateResult{Token: update.ResultUnfinished, Reason: update.ReasonRecordsNotReadable, InstallationID: removeID}},
+		{name: "target_read", request: start, answer: run.Answer{Token: update.ResultRefused, Reason: update.ReasonUpdateCommitted, Target: "v2"},
+			want: UpdateResult{Token: update.ResultRefused, Reason: update.ReasonUpdateCommitted, InstallationID: removeID, Target: "v2"}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if got := updateValue(row.request, removeID, row.result, row.answer, row.stopped); got != row.want {
+				t.Errorf("value = %+v, want %+v", got, row.want)
 			}
 		})
 	}

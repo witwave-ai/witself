@@ -337,7 +337,7 @@ func (f NextFacts) nextSettlement(count int, forward bool) (NextStep, NextReason
 		nextRule{f.Asker != NextCommand && f.Asker != NextHost && f.Asker != NextDirect, NextHold, nextAsker},
 		nextRule{f.Asker == NextCommand && f.Entry != want, NextWriteEntry, nextEntry},
 		nextRule{f.Asker == NextCommand && f.Binding != want && f.Binding != NextNotApplicable, NextWriteBinding, nextBinding},
-		nextRule{f.Reserve == NextExact, NextDisposeReserve, nextReserve}, // M637
+		nextRule{f.Reserve == NextExact, NextDisposeReserve, nextReserve}, // the reserve goes before the closing line
 		nextRule{terminal == NextAbsent, publish, nextTerminal},
 		nextRule{f.Fence == NextFenceExact, NextRemoveFence, nextFence},
 		nextRule{f.Fence == NextUnlinkUnsynced, NextSyncFenceRemoval, nextFence},
@@ -379,7 +379,7 @@ func (f NextFacts) nextForward(count int) (NextStep, NextReason) {
 		nextRule{f.Layout == NextSourceLayout && f.Candidate != NextWhole && f.Candidate != NextDirty && f.Candidate != NextClean, NextHold, nextCandidate},
 		nextRule{count == 16 && f.Layout != NextSourceLayout, NextHold, nextLayout},
 		nextRule{count == 16, NextAppendCommit, nextProgress},                                           // 26–26a
-		nextRule{f.Programs == "" || f.Programs == NextDepartureUnproved, NextUnfinished, nextPrograms}, // 27–28e, 49e, M626.B
+		nextRule{f.Programs == "" || f.Programs == NextDepartureUnproved, NextUnfinished, nextPrograms}, // 27–28e, 49e
 		nextRule{f.Layout != NextSourceLayout && f.Programs != NextDeparted, NextHold, nextPrograms},
 		nextRule{f.Programs == NextRestricted, NextEndRestricted, nextPrograms},
 		nextRule{dirtyRecovery && f.SQL == 0, NextUnfinished, nextSQL},
@@ -403,7 +403,7 @@ func (f NextFacts) nextForward(count int) (NextStep, NextReason) {
 		nextRule{f.Ticket == 0, NextUnfinished, nextTicket},
 		nextRule{f.Layout == NextSourceLayout && f.Ticket == NextAbsent, NextPublishTicket, nextTicket},
 		nextRule{f.Ticket != NextExact, NextHold, nextTicket},
-		nextRule{f.Manifest == "" || f.Reference == "", NextUnfinished, nextManifest}, // 29–32c, M600.E
+		nextRule{f.Manifest == "" || f.Reference == "", NextUnfinished, nextManifest}, // 29–32c
 		nextRule{f.Manifest != NextOriginal && f.Manifest != NextResult && f.Manifest != NextEqual, NextHold, nextManifest},
 		nextRule{f.Layout != NextSecondMove && (f.Manifest == NextResult || f.Reference != NextOriginal), NextHold, nextLayout},
 		nextRule{f.ReferenceDurable == 0, NextUnfinished, nextReference},

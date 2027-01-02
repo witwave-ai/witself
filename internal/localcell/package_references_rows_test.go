@@ -747,6 +747,8 @@ func updateDiscardRunReference(path, owner, name string) bool {
 		return name == "UpdateSession"
 	case path == updateRunApplyFile && owner == "discardAndAbort":
 		return name == "UpdateSession" || name == "NextOpen" || name == "DiscardReadHappened" || name == "DiscardNothingToDiscard"
+	case path == updateRunEndingFile && owner == "EndingOf":
+		return slices.Contains([]string{"NextOpen", "NextAbsent", "NextExact", "NextHold", "DiscardReadHappened"}, name)
 	case path == updateRunFinishFile && owner == "Finish":
 		return slices.Contains([]string{"UpdateSession", "LookIdleNames", "ReadUpdateSelection", "NextOperation", "NextClosedAbort", "NextClosedForward"}, name)
 	case path == updateRunResultFile && owner == "finalReadings":
@@ -796,6 +798,23 @@ func updateRunSwitchReference(path, owner, name string) bool {
 		return owner == "switchPublication"
 	case "UpdateHandoffSettlement", "SettledHandoff":
 		return owner == "judgeSwitchCommit"
+	}
+	return false
+}
+
+func updateRunDriverReference(path, owner, name string) bool {
+	if path != updateRunDriverFile {
+		return false
+	}
+	switch name {
+	case "CommitTarget", "FinishCommitted", "Reconcile", "UpdateSession", "SettleHandoff":
+		return owner == "sessionSteps"
+	case "UpdateHandoffSettlement":
+		return owner == "driverSteps"
+	case "UpdateStageRequest":
+		return owner == "driveUpdate"
+	case "UpdateSwitchResult", "UpdateSwitchUnproved":
+		return owner == "publicationUnproved"
 	}
 	return false
 }
@@ -872,6 +891,42 @@ func TestUpdateSwitchRunReferenceFixtures(t *testing.T) {
 						t.Errorf("line ending %q: %s permission for %s = %v", ending, owner, row.member, got)
 					}
 				}
+			}
+		})
+	}
+}
+
+func TestUpdateDriverRunReferenceFixtures(t *testing.T) {
+	var parses sourceParses
+	defer parses.close()
+	for _, row := range []struct{ owner, wrong, member string }{
+		{"sessionSteps", "driveUpdate", "CommitTarget"},
+		{"sessionSteps", "driveUpdate", "FinishCommitted"},
+		{"sessionSteps", "driveUpdate", "Reconcile"},
+		{"sessionSteps", "driveUpdate", "UpdateSession"},
+		{"sessionSteps", "driveUpdate", "SettleHandoff"},
+		{"driverSteps", "driveUpdate", "UpdateHandoffSettlement"},
+		{"driveUpdate", "sessionSteps", "UpdateStageRequest"},
+		{"publicationUnproved", "driveUpdate", "UpdateSwitchResult"},
+		{"publicationUnproved", "driveUpdate", "UpdateSwitchUnproved"},
+	} {
+		t.Run(row.owner+"/"+row.member, func(t *testing.T) {
+			for _, ending := range []string{"\n", "\r\n"} {
+				for _, owner := range []string{row.owner, row.wrong} {
+					source := "package run\nfunc " + owner + "() { _ = value." + row.member + " }\n"
+					file, err := parses.parse(updateRunDriverFile, strings.ReplaceAll(source, "\n", ending), parser.SkipObjectResolution)
+					if err != nil {
+						t.Fatal(err)
+					}
+					decl := file.Decls[0].(*ast.FuncDecl)
+					selection := decl.Body.List[0].(*ast.AssignStmt).Rhs[0].(*ast.SelectorExpr)
+					if got := updateRunDriverReference(updateRunDriverFile, decl.Name.Name, selection.Sel.Name); got != (owner == row.owner) {
+						t.Errorf("line ending %q: %s permission for %s = %v", ending, owner, row.member, got)
+					}
+				}
+			}
+			if updateRunDriverReference(updateRunApplyFile, row.owner, row.member) {
+				t.Errorf("another file can use %s", row.member)
 			}
 		})
 	}
@@ -1251,6 +1306,14 @@ func TestUpdateDiscardRunReferenceRows(t *testing.T) {
 		{updateDiscardRunFile, "Discard", "NextUpdateStep", false},
 		{updateDiscardRunFile, "ReadDiscarded", "FaultBound", false},
 		{updateStageRunFile, "Discard", "FaultBound", false},
+		{updateRunEndingFile, "EndingOf", "NextOpen", true},
+		{updateRunEndingFile, "EndingOf", "NextAbsent", true},
+		{updateRunEndingFile, "EndingOf", "NextExact", true},
+		{updateRunEndingFile, "EndingOf", "NextHold", true},
+		{updateRunEndingFile, "EndingOf", "DiscardReadHappened", true},
+		{updateRunEndingFile, "EndingOf", "NextCommit", false},
+		{updateRunEndingFile, "otherFunction", "NextOpen", false},
+		{updateRunEndingFile, "otherFunction", "DiscardReadHappened", false},
 		{updateRunFinishFile, "Finish", "UpdateSession", true},
 		{updateRunFinishFile, "Finish", "LookIdleNames", true},
 		{updateRunFinishFile, "Finish", "ReadUpdateSelection", true},
@@ -1808,6 +1871,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 	const serviceLaunch = "internal/localcell/install/service_linux_amd64.go"
 	const repairEntry = "internal/localcell/install/repair_linux_amd64.go"
 	const repairOutcome = "internal/localcell/install/repair.go"
+	const hostLaunch = "cmd/witself-service-host/launch_linux.go"
 	projectionOwners := []string{
 		"(*updateSession).projectEntry", "(*updateSession).projectBinding", "(*updateSession).projectUpdateName", "(*updateSession).projectionCheck",
 		"(*updateSession).projectServiceBinding", "projectionPair", "projectionRelease", "projectionTargetUnavailable", "projectionEntryState", "projectionBindingState", "settleProjection",
@@ -1925,6 +1989,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "ErrUpdateOpen":
 						referenced = (path != startGuard || owner != "ErrUpdateOpen" && owner != "(*Cell).updateLineAllows" && owner != "(*Cell).OrdinaryWriterAdvice" && owner != "(*Cell).RemovalAllows") &&
 							(path != "internal/localcell/service_boot.go" || owner != "(*Cell).reconcileServiceBootLocked") &&
+							(path != updateHostStartFile || owner != "(*Start).recoverUpdate") && (path != hostLaunch || owner != "refusalWord") &&
 							(path != serviceLaunch || owner != "serviceFailure") &&
 							(path != repairEntry || owner != "republishRepairEntry") && (path != repairOutcome || owner != "repairEntryOutcome")
 					case "HoldUpdate":
@@ -1933,7 +1998,9 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = !commandHolder && (path != repairEntry || owner != "republishRepairEntry")
 					case "WithUpdateSession":
 						referenced = !commandHolder
-					case "HoldUpdateForStart", "WithUpdateHost", "PublishUpdateRecord", "SettleUpdateRecord":
+					case "HoldUpdateForStart", "WithUpdateHost":
+						referenced = path != updateHostStartFile || owner != "(*Start)."+updateHostStartHolder
+					case "PublishUpdateRecord", "SettleUpdateRecord":
 						referenced = true
 					case updateCommandEntryName:
 						referenced = !commandHolder && (path != updateCommandFile || owner != "(*Cell).WithCommandUpdate" || !isFunction || id != function.Name)
@@ -1947,14 +2014,17 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != updateRunStartFile || owner != "recoveryWhileWorking") &&
 							(path != updateRunStartLinux || owner != "RecoverStart")
 					case updateStartingEntryName:
-						referenced = path != updateStartingFile || owner != "(*Cell).WithStartingUpdate" || !isFunction || id != function.Name
+						referenced = (path != updateStartingFile || owner != "(*Cell).WithStartingUpdate" || !isFunction || id != function.Name) &&
+							(path != updateHostStartFile || owner != "(*Start)."+updateHostStartHolder)
 					case "WithUpdateOperation":
-						referenced = (path != updateInstallFile || owner != "updateContexts") &&
+						referenced = (path != updateInstallFile || owner != "updateContexts") && (path != updateHostStartFile || owner != "startOperation") &&
 							(path != "internal/localcell/update_context_linux.go" || !isFunction || function.Recv != nil || id != function.Name)
 					case "OrdinaryWriterAdvice":
-						referenced = (path != startGuard || !isFunction || id != function.Name) && (path != repairEntry || owner != "republishRepairEntry")
+						referenced = (path != startGuard || !isFunction || id != function.Name) && (path != repairEntry || owner != "republishRepairEntry") &&
+							(path != updateHostStartFile || owner != "(*Start).recoverUpdate")
 					case "CommitTarget", "commitTarget", "applySwitchRound", "judgeSwitchCommit", "switchPublication":
-						referenced = (path != updateRunSwitchFile || !isFunction || id != function.Name) && !updateRunSwitchReference(path, owner, id.Name)
+						referenced = (path != updateRunSwitchFile || !isFunction || id != function.Name) &&
+							!updateRunSwitchReference(path, owner, id.Name) && !updateRunDriverReference(path, owner, id.Name)
 					case "ProveCandidate":
 						referenced = (path != updateCommandPortLocal || owner != "Local") &&
 							(path != updateCommandFile || owner != "(*Cell).WithCommandUpdate") && !updateRunSwitchReference(path, owner, id.Name)
@@ -2002,7 +2072,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != switchStep || !slices.Contains([]string{"UpdateSwitchResult", "(*updateSession).publishActivationIntent",
 							"(*updateSession).publishActivationCommit", "(*updateSession).switchActivation", "(*updateSession).publishHandoff", "(*updateSession).classifyHandoffPublication"}, owner)) &&
 							(path != session || owner != "UpdateSession") && (path != updateStageFile || owner != "(*updateSession).publishStage") && !faultMethod &&
-							!updateStageRunReference(path, owner, id.Name) && !updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
+							!updateStageRunReference(path, owner, id.Name) && !updateDiscardRunReference(path, owner, id.Name) &&
+							!updateRunSwitchReference(path, owner, id.Name) && !updateRunDriverReference(path, owner, id.Name)
 					case "UpdateSwitchOutcome":
 						referenced = (path != switchStep || owner != "UpdateSwitchResult" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != publicationEvidence || owner != id.Name && owner != "UpdateSwitchUnproved")
@@ -2011,7 +2082,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication") &&
 							(path != updateStageFile || owner != "(*updateSession).publishStage") &&
 							(path != updateStageCandidateFile || owner != "finishStage" || id.Name != "UpdateSwitchReplaced") &&
-							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
+							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name) &&
+							!updateRunDriverReference(path, owner, id.Name)
 					case "UpdateSwitchNotReplaced":
 						referenced = (path != publicationEvidence || owner != id.Name) &&
 							(path != switchStep || owner != "(*updateSession).publishHandoff" && owner != "(*updateSession).classifyHandoffPublication" &&
@@ -2208,12 +2280,13 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "InstallationHold":
 						referenced = path != record && id != retainedHoldType
 					case "UpdateSession":
-						commandSession := path == updateInstallFile && slices.Contains([]string{updateInstallHolder, "updateGenerationConfig", "recoverUpdate", "applyUpdate", "discardUpdate", "sessionRegistration"}, owner)
+						commandSession := path == updateInstallFile && slices.Contains([]string{updateInstallHolder, "updateGenerationConfig", updateInstallAnswer, "sessionInstalledTag", "recoverUpdate", "applyUpdate", "discardUpdate", "sessionRegistration"}, owner)
 						referenced = !commandSession && (path != session || owner != "WithUpdateSession" && owner != "UpdateSession") &&
 							!updateStageRunReference(path, owner, id.Name) && (path != updateStageCandidateFile || owner != "StageCandidate") &&
 							(path != updateRunCandidateFile || owner != "MigrateTarget") &&
 							(path != updateRunAdmissionFile || owner != "admitUpdate" && owner != "judgeAdmissionError") &&
-							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
+							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name) &&
+							!updateRunDriverReference(path, owner, id.Name)
 					case "readUpdateTrust":
 						referenced = (path != switchStep || owner != "(*updateSession).issueSwitchObservation") && (path != host || owner != "withUpdateHost") &&
 							(path != updateSweepFile || owner != "(*updateSession).generationCapacity") && (path != updateStatusTrustFile || owner != updateStatusObserve)
@@ -2268,7 +2341,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "SettleHandoff":
 						referenced = (path != session || owner != "UpdateSession" && owner != "WithUpdateSession") &&
 							(path != reader || owner != "(UpdateObservation).SettleHandoff" || !isFunction || id != function.Name) &&
-							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
+							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name) &&
+							!updateRunDriverReference(path, owner, id.Name)
 					case "SettleTrust":
 						referenced = path != session || owner != "UpdateSession" && owner != "WithUpdateSession"
 					case "settleHandoff":
@@ -2308,7 +2382,8 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 						referenced = (path != reader || !slices.Contains([]string{"UpdateObservation", "UpdateHandoffSettlement", "(UpdateObservation).SettleHandoff", "(UpdateObservation).SettledHandoff", "sealUpdateHandoff"}, owner)) &&
 							(path != session || owner != "UpdateSession") && (path != author || owner != "(*updateSession).settleHandoff") &&
 							(path != host || owner != "withUpdateHost") && (path != bridgeFacts || owner != "Selection") && !updateStageRunReference(path, owner, id.Name) &&
-							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name)
+							!updateDiscardRunReference(path, owner, id.Name) && !updateRunSwitchReference(path, owner, id.Name) &&
+							!updateRunDriverReference(path, owner, id.Name)
 					case "publishUpdateRecord", "settleUpdateRecord":
 						referenced = path != session || owner != "(*updateSession)."+id.Name || !isFunction || id != function.Name
 					case "publishUpdateRecordWith":
@@ -2647,20 +2722,19 @@ func TestUpdateInputProductionReferenceRows(t *testing.T) {
 	}
 }
 
-// updateHeldCallIssue pins what the three callers of the holding helper hand
-// on. Both contexts have one type, and only the source shows an exchange.
+// updateHeldCallIssue pins what the entrance, the launch, the three callers of the answer,
+// and the answer itself hand on. Both contexts have one type, and only the source
+// shows an exchange. A function without a case here gets no issue: a name that
+// only the lists of checkUpdateSelectionReferences admit is not pinned, and a new
+// caller of one of the two needs its case.
 func updateHeldCallIssue(function *ast.FuncDecl) string {
-	step, contexts := "", []string{"work", "operation"}
-	switch function.Name.Name {
-	case "recoverUpdate":
-		step, contexts = "run.Reconcile", contexts[1:]
-	case "discardUpdate":
-		step = "run.DiscardAndAbort"
-	case "applyUpdate":
-		step = "run.Apply"
-	default:
-		return ""
+	type step struct {
+		name     string
+		contexts []string
 	}
+	both := []string{"work", "operation"}
+	callee, fourth, command, started := updateInstallAnswer, "run.Finish", "update.ResultApply", `""`
+	discarded, reconciled := "run.DiscardResult{}", "result"
 	calls := func(node ast.Node, name string) (found []*ast.CallExpr) {
 		ast.Inspect(node, func(node ast.Node) bool {
 			if call, ok := node.(*ast.CallExpr); ok && types.ExprString(call.Fun) == name {
@@ -2670,12 +2744,68 @@ func updateHeldCallIssue(function *ast.FuncDecl) string {
 		})
 		return found
 	}
-	held := calls(function, updateInstallHolder)
-	if len(held) != 1 || len(held[0].Args) != 5 {
-		return "does not call the holding helper once"
+	var wanted []step
+	switch function.Name.Name {
+	case "recoverUpdate":
+		wanted = []step{{"run.Reconcile", both[1:]}}
+	case "discardUpdate":
+		wanted, command = []step{{"run.DiscardAndAbort", both}}, "update.ResultDiscard"
+		discarded, reconciled = "result", "reconciled"
+	case "applyUpdate":
+		wanted, started, reconciled = []step{{"run.Apply", both}}, "result.Operation", "result.Reconciled"
+	case updateInstallAnswer:
+		callee, fourth, command = updateInstallHolder, "run.ReplacedRelease", ""
+		wanted = []step{{"step", both}, {"finish", both[1:]}}
+	case updateInstallRun:
+		// Without the ID another installation at the same root would be updated under this one's name.
+		for _, name := range []string{"recoverUpdate", "discardUpdate", "applyUpdate"} {
+			if found := calls(function, name); len(found) != 1 || len(found[0].Args) < 3 || types.ExprString(found[0].Args[2]) != "id" {
+				return "does not hand " + name + " the installation's ID"
+			}
+		}
+		return ""
+	case updateLaunchCalls:
+		// The member is a literal. Its own three parameters go on in their order.
+		found, uses := calls(function, "recoverUpdate"), 0
+		ast.Inspect(function, func(node ast.Node) bool {
+			if name, ok := node.(*ast.Ident); ok && name.Name == "recoverUpdate" {
+				uses++
+			}
+			return true
+		})
+		if len(found) != 1 || uses != 1 {
+			return "does not call recoverUpdate once"
+		}
+		var given []string
+		ast.Inspect(function, func(node ast.Node) bool {
+			if literal, ok := node.(*ast.FuncLit); ok && literal.Pos() <= found[0].Pos() && found[0].End() <= literal.End() {
+				given = nil
+				for _, field := range literal.Type.Params.List {
+					for _, name := range field.Names {
+						given = append(given, name.Name)
+					}
+				}
+			}
+			return true
+		})
+		if len(given) != 3 || len(found[0].Args) != 3 {
+			return "does not hand recoverUpdate the member's three arguments"
+		}
+		for i, what := range []string{"context", "root", "ID"} {
+			if types.ExprString(found[0].Args[i]) != given[i] {
+				return "does not hand recoverUpdate the member's " + what
+			}
+		}
+		return ""
+	default:
+		return ""
 	}
-	if types.ExprString(held[0].Args[3]) != "run.ReplacedRelease" {
-		return "does not look up the replaced release"
+	held := calls(function, callee)
+	if len(held) != 1 || len(held[0].Args) != 5 {
+		return "does not call " + callee + " once"
+	}
+	if types.ExprString(held[0].Args[3]) != fourth {
+		return "does not hand on " + fourth
 	}
 	callback, ok := held[0].Args[4].(*ast.FuncLit)
 	if !ok {
@@ -2687,18 +2817,34 @@ func updateHeldCallIssue(function *ast.FuncDecl) string {
 			names = append(names, name.Name)
 		}
 	}
-	// Without a name for WORK, the step would take the caller's own context.
-	unnamed := len(contexts) == 1 && len(names) > 0 && names[0] == "_"
-	if len(names) < 2 || names[0] != "work" && !unnamed || names[1] != "operation" {
+	// Without a name for WORK, the literal would ask the caller's own context.
+	if len(names) < 2 || !slices.Equal(names[:2], both) {
 		return "does not name its contexts work and operation"
 	}
-	steps := calls(callback, step)
-	if len(steps) != 1 || len(steps[0].Args) < len(contexts) {
-		return "does not call its step once"
+	for _, step := range wanted {
+		found := calls(callback, step.name)
+		if len(found) != 1 || len(found[0].Args) < len(step.contexts) {
+			return "does not call " + step.name + " once"
+		}
+		for i, want := range step.contexts {
+			if types.ExprString(found[0].Args[i]) != want {
+				return "does not hand " + step.name + " the right contexts"
+			}
+		}
 	}
-	for i, want := range contexts {
-		if types.ExprString(steps[0].Args[i]) != want {
-			return "does not hand its step the right contexts"
+	if command == "" {
+		return ""
+	}
+	endings := calls(callback, "run.EndingOf")
+	if len(endings) != 1 || len(endings[0].Args) != 6 {
+		return "does not call run.EndingOf once"
+	}
+	for _, rule := range []struct {
+		argument int
+		want     string
+	}{{0, command}, {1, started}, {2, discarded}, {3, reconciled}, {4, "work.Err() != nil"}, {5, "stepErr"}} {
+		if types.ExprString(endings[0].Args[rule.argument]) != rule.want {
+			return "does not hand run.EndingOf " + rule.want
 		}
 	}
 	return ""
@@ -2724,7 +2870,7 @@ func checkUpdateSelectionReferences(report func(string, ...any), fset *token.Fil
 				checkPrivateProbeInitializer(report, fset, node, "update selection")
 			}
 			function, isFunction := node.(*ast.FuncDecl)
-			if isFunction && path == updateInstallFile {
+			if isFunction && (path == updateInstallFile || path == updateLaunchFile) {
 				if issue := updateHeldCallIssue(function); issue != "" {
 					report("%s: %s %s", fset.PositionFor(function.Pos(), false), owner, issue)
 				}
@@ -2744,19 +2890,25 @@ func checkUpdateSelectionReferences(report func(string, ...any), fset *token.Fil
 				var forbidden bool
 				switch id.Name {
 				case "FinishCommitted":
-					forbidden = path != updateRunForwardLinux || owner != id.Name || !definition
+					forbidden = (path != updateRunForwardLinux || owner != id.Name || !definition) && !updateRunDriverReference(path, owner, id.Name)
 				case "Reconcile":
 					forbidden = runRefs[id] && (path != updateRunReconcileLinux || !definition) &&
 						(path != updateRunApplyFile || owner != "Apply" && owner != "DiscardAndAbort") &&
-						(path != updateInstallFile || owner != "recoverUpdate")
+						(path != updateInstallFile || owner != "recoverUpdate") && !updateRunDriverReference(path, owner, id.Name)
 				case "reconcile":
 					forbidden = runRefs[id] && (path != updateRunReconcileFile || !definition) &&
 						(path != updateRunReconcileLinux || owner != "Reconcile") && (path != updateRunStartLinux || owner != "RecoverStart")
 				case "RecoverStart":
-					forbidden = runRefs[id] && (path != updateRunStartLinux || owner != id.Name || !definition)
+					forbidden = runRefs[id] && (path != updateRunStartLinux || owner != id.Name || !definition) &&
+						(path != updateHostStartFile || owner != "newUpdateSteps")
 				case "ReplacedRelease":
 					forbidden = runRefs[id] && (path != updateRunReconcileFile || !definition) &&
-						(path != updateInstallFile || owner != "recoverUpdate" && owner != "applyUpdate" && owner != "discardUpdate")
+						(path != updateInstallFile || owner != updateInstallAnswer) &&
+						(path != updateHostStartFile || owner != "newUpdateSteps")
+				case "newUpdateSteps":
+					forbidden = !definition && (path != updateHostStartFile || owner != "(*Start).RecoverUpdate")
+				case "RecoverUpdate":
+					forbidden = !definition && (path != "cmd/witself-service-host/launch_linux.go" || owner != "launch")
 				case "Apply":
 					forbidden = runRefs[id] && (path != updateRunApplyFile || !definition) && (path != updateInstallFile || owner != "applyUpdate")
 				case "DiscardAndAbort":
@@ -2779,10 +2931,15 @@ func checkUpdateSelectionReferences(report func(string, ...any), fset *token.Fil
 						(path != updateNextPackage+"/discard.go" || owner != "DiscardNothingToDiscard" && owner != "AdmitDiscard") &&
 						!updateDiscardRunReference(path, owner, id.Name)
 				case "recoverUpdate", "applyUpdate", "discardUpdate":
-					forbidden = strings.HasPrefix(path, "internal/localcell/install/") && (path != updateInstallFile || !definition)
-				case updateInstallHolder:
+					forbidden = strings.HasPrefix(path, "internal/localcell/install/") &&
+						(path != updateInstallFile || !definition && owner != updateInstallRun) &&
+						(path != updateLaunchFile || owner != updateLaunchCalls || id.Name != "recoverUpdate")
+				case updateInstallAnswer:
 					forbidden = strings.HasPrefix(path, "internal/localcell/install/") &&
 						(path != updateInstallFile || !definition && owner != "recoverUpdate" && owner != "applyUpdate" && owner != "discardUpdate")
+				case updateInstallHolder:
+					forbidden = strings.HasPrefix(path, "internal/localcell/install/") &&
+						(path != updateInstallFile || !definition && owner != updateInstallAnswer)
 				case "ReadUpdateSelection":
 					forbidden = !wiring[id] && (path != session || owner != "UpdateSession") &&
 						(path != updateStageCandidateFile || owner != "StageCandidate") &&
@@ -2834,9 +2991,34 @@ func selectionSessionWiring(literal *ast.CompositeLit, allowed map[*ast.Ident]bo
 }
 
 func TestUpdateSelectionProductionReferenceRows(t *testing.T) {
-	held := func(caller, lookup, contexts, step string) string {
-		return "package install; import \"" + updateRunPackage + "\"; func " + caller + "() { " + updateInstallHolder +
-			"(work, root, id, " + lookup + ", func(" + contexts + " context.Context) { " + step + " }) }"
+	held := func(caller, callee, fourth, contexts, steps string) string {
+		return "package install; import \"" + updateRunPackage + "\"; func " + caller + "() { " + callee +
+			"(work, root, id, " + fourth + ", func(" + contexts + " context.Context) { " + steps + " }) }"
+	}
+	const named = "work, operation"
+	const reconciled, discarded, applied = "run.Reconcile(operation); ", "run.DiscardAndAbort(work, operation); ", "run.Apply(work, operation); "
+	const answered = "step(work, operation); finish(operation)"
+	ending := func(arguments string) string { return "run.EndingOf(" + arguments + ")" }
+	recovered := ending(`update.ResultApply, "", run.DiscardResult{}, result, work.Err() != nil, stepErr`)
+	gaveUp := ending(`update.ResultDiscard, "", result, reconciled, work.Err() != nil, stepErr`)
+	started := ending("update.ResultApply, result.Operation, run.DiscardResult{}, result.Reconciled, work.Err() != nil, stepErr")
+	entrance := func(recovery, discard, apply string) string {
+		return "package install; func " + updateInstallRun + "() { recoverUpdate(ctx, root, " + recovery + "); discardUpdate(ctx, root, " + discard + "); applyUpdate(ctx, root, " + apply + ") }"
+	}
+	launch := func(steps string) string {
+		return "package install; func " + updateLaunchCalls + "() { calls.update = func(ctx context.Context, root, id string) { " + steps + " } }"
+	}
+	recovery := func(fourth, contexts, steps string) string {
+		return held("recoverUpdate", updateInstallAnswer, fourth, contexts, steps)
+	}
+	discard := func(fourth, contexts, steps string) string {
+		return held("discardUpdate", updateInstallAnswer, fourth, contexts, steps)
+	}
+	apply := func(fourth, contexts, steps string) string {
+		return held("applyUpdate", updateInstallAnswer, fourth, contexts, steps)
+	}
+	answer := func(fourth, contexts, steps string) string {
+		return held(updateInstallAnswer, updateInstallHolder, fourth, contexts, steps)
 	}
 	for _, row := range []struct {
 		name, path, source, refusal string
@@ -2859,9 +3041,39 @@ func TestUpdateSelectionProductionReferenceRows(t *testing.T) {
 		{"shipped_recover_start_caller", updateStatusInstallFile,
 			"package install; import updateRun \"" + updateRunPackage + "\"; func start() { _ = updateRun.RecoverStart }",
 			"production reference to RecoverStart in start"},
+		{"host_start_recover_wrong_owner", updateHostStartFile,
+			"package hostentry; import \"" + updateRunPackage + "\"; func other() { _ = run.RecoverStart }",
+			"production reference to RecoverStart in other"},
+		{"host_start_recover_other_file", "internal/localcell/hostentry/start_linux.go",
+			"package hostentry; import \"" + updateRunPackage + "\"; func newUpdateSteps() { _ = run.RecoverStart }",
+			"production reference to RecoverStart in newUpdateSteps"},
+		{"host_start_replaced_wrong_owner", updateHostStartFile,
+			"package hostentry; import \"" + updateRunPackage + "\"; func other() { _ = run.ReplacedRelease }",
+			"production reference to ReplacedRelease in other"},
+		{"host_start_replaced_other_file", "internal/localcell/hostentry/start_linux.go",
+			"package hostentry; import \"" + updateRunPackage + "\"; func newUpdateSteps() { _ = run.ReplacedRelease }",
+			"production reference to ReplacedRelease in newUpdateSteps"},
+		{"host_start_steps_wrong_owner", updateHostStartFile,
+			"package hostentry; func other() { _ = newUpdateSteps }",
+			"production reference to newUpdateSteps in other"},
+		{"host_start_steps_other_file", "internal/localcell/hostentry/start_linux.go",
+			"package hostentry; func (*Start) RecoverUpdate() { _ = newUpdateSteps }",
+			"production reference to newUpdateSteps in (*Start).RecoverUpdate"},
+		{"host_start_entry_other_caller", "cmd/witself-service-host/launch_linux.go",
+			"package main; func other() { _ = start.RecoverUpdate }",
+			"production reference to RecoverUpdate in other"},
+		{"host_start_entry_install", updateStatusInstallFile,
+			"package install; func launch() { _ = start.RecoverUpdate }",
+			"production reference to RecoverUpdate in launch"},
 		{"foreign_apply_reconcile", updateRunApplyFile,
 			"package run; func command() { _ = Reconcile }",
 			"production reference to Reconcile in command"},
+		{"foreign_driver_finish", updateRunDriverFile,
+			"package run; func driveUpdate() { _ = FinishCommitted }",
+			"production reference to FinishCommitted in driveUpdate"},
+		{"foreign_driver_reconcile", updateRunDriverFile,
+			"package run; func driveUpdate() { _ = Reconcile }",
+			"production reference to Reconcile in driveUpdate"},
 		{"foreign_replaced_release", updateInstallFile,
 			"package install; import \"" + updateRunPackage + "\"; func command() { _ = run.ReplacedRelease }",
 			"production reference to ReplacedRelease in command"},
@@ -2901,32 +3113,108 @@ func TestUpdateSelectionProductionReferenceRows(t *testing.T) {
 		{"shipped_install_holder", "internal/localcell/install/service_linux_amd64.go",
 			"package install; func command() { _ = " + updateInstallHolder + " }",
 			"production reference to " + updateInstallHolder + " in command"},
-		{"held_recover_lookup", updateInstallFile, held("recoverUpdate", "idle", "_, operation", "run.Reconcile(operation)"),
-			"recoverUpdate does not look up the replaced release"},
-		{"held_recover_names", updateInstallFile, held("recoverUpdate", "run.ReplacedRelease", "operation, work", "run.Reconcile(operation)"),
+		{"shipped_install_answer", "internal/localcell/install/service_linux_amd64.go",
+			"package install; func command() { _ = " + updateInstallAnswer + " }",
+			"production reference to " + updateInstallAnswer + " in command"},
+		{"foreign_recover", updateInstallFile, "package install; func command() { _ = recoverUpdate }",
+			"production reference to recoverUpdate in command"},
+		{"foreign_answer", updateInstallFile, "package install; func command() { _ = " + updateInstallAnswer + " }",
+			"production reference to " + updateInstallAnswer + " in command"},
+		{"foreign_holder", updateInstallFile, "package install; func command() { _ = " + updateInstallHolder + " }",
+			"production reference to " + updateInstallHolder + " in command"},
+		{"held_recover_fourth", updateInstallFile, recovery("idle", named, reconciled+recovered),
+			"recoverUpdate does not hand on run.Finish"},
+		{"held_recover_names", updateInstallFile, recovery("run.Finish", "operation, work", reconciled+recovered),
 			"recoverUpdate does not name its contexts work and operation"},
-		{"held_recover_work", updateInstallFile, held("recoverUpdate", "run.ReplacedRelease", "_, operation", "run.Reconcile(work)"),
-			"recoverUpdate does not hand its step the right contexts"},
-		{"held_recover_second_scope", updateInstallFile,
-			held("recoverUpdate", "run.ReplacedRelease", "_, operation", "run.Reconcile(operation); "+updateInstallHolder+"()"),
-			"recoverUpdate does not call the holding helper once"},
-		{"held_recover_second_step", updateInstallFile,
-			held("recoverUpdate", "run.ReplacedRelease", "_, operation", "run.Reconcile(operation); run.Reconcile(work)"),
-			"recoverUpdate does not call its step once"},
-		{"held_discard_lookup", updateInstallFile, held("discardUpdate", "idle", "work, operation", "run.DiscardAndAbort(work, operation)"),
-			"discardUpdate does not look up the replaced release"},
-		{"held_discard_names", updateInstallFile, held("discardUpdate", "run.ReplacedRelease", "operation, work", "run.DiscardAndAbort(work, operation)"),
+		{"held_recover_unnamed_work", updateInstallFile, recovery("run.Finish", "_, operation", reconciled+recovered),
+			"recoverUpdate does not name its contexts work and operation"},
+		{"held_recover_work", updateInstallFile, recovery("run.Finish", named, "run.Reconcile(work); "+recovered),
+			"recoverUpdate does not hand run.Reconcile the right contexts"},
+		{"held_recover_second_scope", updateInstallFile, recovery("run.Finish", named, reconciled+recovered+"; "+updateInstallAnswer+"()"),
+			"recoverUpdate does not call " + updateInstallAnswer + " once"},
+		{"held_recover_second_step", updateInstallFile, recovery("run.Finish", named, reconciled+reconciled+recovered),
+			"recoverUpdate does not call run.Reconcile once"},
+		{"held_recover_literal", updateInstallFile, "package install; import \"" + updateRunPackage + "\"; func recoverUpdate() { " + updateInstallAnswer + "(work, root, id, run.Finish, saved) }",
+			"recoverUpdate does not hand on a function literal"},
+		{"held_recover_second_ending", updateInstallFile, recovery("run.Finish", named, reconciled+recovered+"; "+recovered),
+			"recoverUpdate does not call run.EndingOf once"},
+		{"held_recover_ending_command", updateInstallFile, recovery("run.Finish", named, reconciled+gaveUp),
+			"recoverUpdate does not hand run.EndingOf update.ResultApply"},
+		{"held_recover_ending_canceled", updateInstallFile, recovery("run.Finish", named, reconciled+strings.Replace(recovered, "work.Err()", "operation.Err()", 1)),
+			"recoverUpdate does not hand run.EndingOf work.Err() != nil"},
+		{"held_recover_ending_discard", updateInstallFile, recovery("run.Finish", named, reconciled+strings.Replace(recovered, "run.DiscardResult{}", "discard", 1)),
+			"recoverUpdate does not hand run.EndingOf run.DiscardResult{}"},
+		{"held_recover_ending_error", updateInstallFile, recovery("run.Finish", named, reconciled+strings.Replace(recovered, "stepErr", "nil", 1)),
+			"recoverUpdate does not hand run.EndingOf stepErr"},
+		{"held_discard_ending_result", updateInstallFile, discard("run.Finish", named, discarded+strings.Replace(gaveUp, "result", "run.DiscardResult{}", 1)),
+			"discardUpdate does not hand run.EndingOf result"},
+		{"held_discard_ending_reconciled", updateInstallFile, discard("run.Finish", named, discarded+strings.Replace(gaveUp, "reconciled", "run.Reconciled{}", 1)),
+			"discardUpdate does not hand run.EndingOf reconciled"},
+		{"held_apply_ending_reconciled", updateInstallFile, apply("run.Finish", named, applied+strings.Replace(started, "result.Reconciled", "run.Reconciled{}", 1)),
+			"applyUpdate does not hand run.EndingOf result.Reconciled"},
+		{"held_run_recover_id", updateInstallFile, entrance(`""`, "id", "id"),
+			updateInstallRun + " does not hand recoverUpdate the installation's ID"},
+		{"held_run_discard_id", updateInstallFile, entrance("id", `""`, "id"),
+			updateInstallRun + " does not hand discardUpdate the installation's ID"},
+		{"held_run_apply_id", updateInstallFile, entrance("id", "id", `""`),
+			updateInstallRun + " does not hand applyUpdate the installation's ID"},
+		{"launch_recover_owner", updateLaunchFile, "package install; func command() { _ = recoverUpdate }",
+			"production reference to recoverUpdate in command"},
+		{"launch_recover_file", "internal/localcell/install/service_linux_amd64.go",
+			"package install; func " + updateLaunchCalls + "() { _ = recoverUpdate }",
+			"production reference to recoverUpdate in " + updateLaunchCalls},
+		{"launch_apply", updateLaunchFile, launch("recoverUpdate(ctx, root, id); applyUpdate()"),
+			"production reference to applyUpdate in " + updateLaunchCalls},
+		{"launch_discard", updateLaunchFile, launch("recoverUpdate(ctx, root, id); discardUpdate()"),
+			"production reference to discardUpdate in " + updateLaunchCalls},
+		{"launch_recover_no_id", updateLaunchFile, launch(`recoverUpdate(ctx, root, "")`),
+			updateLaunchCalls + " does not hand recoverUpdate the member's ID"},
+		{"launch_recover_root", updateLaunchFile, launch("recoverUpdate(ctx, path, id)"),
+			updateLaunchCalls + " does not hand recoverUpdate the member's root"},
+		{"launch_recover_context", updateLaunchFile, launch("recoverUpdate(work, root, id)"),
+			updateLaunchCalls + " does not hand recoverUpdate the member's context"},
+		{"launch_recover_second", updateLaunchFile, launch("recoverUpdate(ctx, root, id); recoverUpdate(ctx, root, id)"),
+			updateLaunchCalls + " does not call recoverUpdate once"},
+		{"launch_recover_value", updateLaunchFile, launch(`recoverUpdate(ctx, root, id); again := recoverUpdate; again(ctx, root, "")`),
+			updateLaunchCalls + " does not call recoverUpdate once"},
+		{"launch_recover_outside", updateLaunchFile, "package install; func " + updateLaunchCalls + "(ctx context.Context, root, id string) { recoverUpdate(ctx, root, id) }",
+			updateLaunchCalls + " does not hand recoverUpdate the member's three arguments"},
+		{"held_discard_fourth", updateInstallFile, discard("idle", named, discarded+gaveUp),
+			"discardUpdate does not hand on run.Finish"},
+		{"held_discard_names", updateInstallFile, discard("run.Finish", "operation, work", discarded+gaveUp),
 			"discardUpdate does not name its contexts work and operation"},
-		{"held_discard_unnamed_work", updateInstallFile, held("discardUpdate", "run.ReplacedRelease", "_, operation", "run.DiscardAndAbort(work, operation)"),
+		{"held_discard_unnamed_work", updateInstallFile, discard("run.Finish", "_, operation", discarded+gaveUp),
 			"discardUpdate does not name its contexts work and operation"},
-		{"held_discard_exchange", updateInstallFile, held("discardUpdate", "run.ReplacedRelease", "work, operation", "run.DiscardAndAbort(operation, work)"),
-			"discardUpdate does not hand its step the right contexts"},
-		{"held_apply_lookup", updateInstallFile, held("applyUpdate", "idle", "work, operation", "run.Apply(work, operation)"),
-			"applyUpdate does not look up the replaced release"},
-		{"held_apply_names", updateInstallFile, held("applyUpdate", "run.ReplacedRelease", "operation, work", "run.Apply(work, operation)"),
+		{"held_discard_exchange", updateInstallFile, discard("run.Finish", named, "run.DiscardAndAbort(operation, work); "+gaveUp),
+			"discardUpdate does not hand run.DiscardAndAbort the right contexts"},
+		{"held_discard_ending_command", updateInstallFile, discard("run.Finish", named, discarded+recovered),
+			"discardUpdate does not hand run.EndingOf update.ResultDiscard"},
+		{"held_apply_fourth", updateInstallFile, apply("idle", named, applied+started),
+			"applyUpdate does not hand on run.Finish"},
+		{"held_apply_names", updateInstallFile, apply("run.Finish", "operation, work", applied+started),
 			"applyUpdate does not name its contexts work and operation"},
-		{"held_apply_exchange", updateInstallFile, held("applyUpdate", "run.ReplacedRelease", "work, operation", "run.Apply(operation, work)"),
-			"applyUpdate does not hand its step the right contexts"},
+		{"held_apply_unnamed_work", updateInstallFile, apply("run.Finish", "_, operation", applied+started),
+			"applyUpdate does not name its contexts work and operation"},
+		{"held_apply_exchange", updateInstallFile, apply("run.Finish", named, "run.Apply(operation, work); "+started),
+			"applyUpdate does not hand run.Apply the right contexts"},
+		{"held_apply_ending_started", updateInstallFile, apply("run.Finish", named, applied+recovered),
+			"applyUpdate does not hand run.EndingOf result.Operation"},
+		{"held_answer_fourth", updateInstallFile, answer("idle", named, answered),
+			updateInstallAnswer + " does not hand on run.ReplacedRelease"},
+		{"held_answer_names", updateInstallFile, answer("run.ReplacedRelease", "operation, work", answered),
+			updateInstallAnswer + " does not name its contexts work and operation"},
+		{"held_answer_unnamed_work", updateInstallFile, answer("run.ReplacedRelease", "_, operation", answered),
+			updateInstallAnswer + " does not name its contexts work and operation"},
+		{"held_answer_exchange", updateInstallFile, answer("run.ReplacedRelease", named, "step(operation, work); finish(operation)"),
+			updateInstallAnswer + " does not hand step the right contexts"},
+		{"held_answer_finish_work", updateInstallFile, answer("run.ReplacedRelease", named, "step(work, operation); finish(work)"),
+			updateInstallAnswer + " does not hand finish the right contexts"},
+		{"held_answer_second_scope", updateInstallFile, answer("run.ReplacedRelease", named, answered+"; "+updateInstallHolder+"()"),
+			updateInstallAnswer + " does not call " + updateInstallHolder + " once"},
+		{"held_answer_second_step", updateInstallFile, answer("run.ReplacedRelease", named, "step(work, operation); "+answered),
+			updateInstallAnswer + " does not call step once"},
+		{"held_answer_second_finish", updateInstallFile, answer("run.ReplacedRelease", named, answered+"; finish(operation)"),
+			updateInstallAnswer + " does not call finish once"},
 		{"host_method_value", "internal/localcell/trust/update_host_linux.go",
 			"//go:build plan9\n\npackage trust; func withUpdateHost(s *updateSession) { _ = s.readUpdateSelection }",
 			"production reference to readUpdateSelection in withUpdateHost"},
@@ -3027,7 +3315,7 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 	case "StageUpdate", "PublishStage":
 		return (path != session || owner != "UpdateSession" && owner != "WithUpdateSession") && !updateStageRunReference(path, owner, name)
 	case "MeasureUpdateStage":
-		return path != updateStageCandidateFile || owner != "StageCandidate"
+		return (path != updateStageCandidateFile || owner != "StageCandidate") && (path != updateRunApplyFile || owner != "apply")
 	case "measureUpdateStage":
 		return path != updateStageFile || owner != stageMeasurementOwner || !definition
 	case "measureStageCensus":
@@ -3042,7 +3330,8 @@ func updateSweepProductionReference(path, owner, name string, definition bool) b
 			(path != updateStageCandidateFile || owner != "StageCandidate" || name != "UpdateStageMeasurementRequest") &&
 			(path != updateRunPrepareFile || owner != "admissionRoom")
 	case "UpdateStageRequest":
-		return (path != session || owner != "UpdateSession") && path != updateStageFile && !updateStageRunReference(path, owner, name)
+		return (path != session || owner != "UpdateSession") && path != updateStageFile &&
+			!updateStageRunReference(path, owner, name) && !updateRunDriverReference(path, owner, name)
 	case "stageUpdate":
 		return path != updateStageFile && (path != session || owner != "WithUpdateSession")
 	case "checkStageInput":
@@ -3190,6 +3479,7 @@ func TestUpdateSweepProductionReferenceRows(t *testing.T) {
 		{updateRunAdmissionFile, "admissionRoom", "UpdateStageMeasurement"},
 		{updateRunAdmissionFile, "admissionRoom", "UpdateStageMeasurementRequest"},
 		{updateRunPrepareFile, "admissionRoom", "MeasureUpdateStage"},
+		{updateRunApplyFile, "Apply", "MeasureUpdateStage"},
 		{updateStageFile, "(*updateSession).publishStage", "CheckRoom"},
 		{updateStageCandidateFile, "finishStage", "CheckRoom"},
 		{updateStageCandidateFile, "finishStage", "MeasureUpdateStage"},
@@ -4113,6 +4403,13 @@ const (
 	updateInstallFile       = "internal/localcell/install/update_linux_amd64.go"
 	updateInstallTest       = "internal/localcell/install/update_linux_amd64_test.go"
 	updateInstallHolder     = "withHeldUpdate"
+	updateInstallAnswer     = "answerUpdate"
+	updateInstallRun        = "runUpdate"
+	updateLaunchFile        = "internal/localcell/install/update_start_linux_amd64.go"
+	updateLaunchCalls       = "recoveringCalls"
+	updateHostStartFile     = "internal/localcell/hostentry/update_start_linux.go"
+	updateHostStartTest     = "internal/localcell/hostentry/update_start_linux_test.go"
+	updateHostStartHolder   = "finishUpdate"
 	updateStatusRunFile     = updateRunPath + "status_linux.go"
 	updateStatusRunTest     = updateRunPath + "status_linux_test.go"
 	updateStartingEntryName = "WithStartingUpdate"
@@ -4146,6 +4443,8 @@ const (
 	updateRunResultFile     = updateRunPath + "result.go"
 	updateRunResultTest     = updateRunPath + "result_test.go"
 	updateRunFinishFile     = updateRunPath + "result_linux.go"
+	updateRunEndingFile     = updateRunPath + "ending_linux.go"
+	updateRunEndingTest     = updateRunPath + "ending_linux_test.go"
 	updateRunAdmissionFile  = updateRunPath + "admission_linux.go"
 	updateRunAdmissionTest  = updateRunPath + "admission_linux_amd64_test.go"
 	updateRunPrepareFile    = updateRunPath + "prepare_linux.go"
@@ -4156,6 +4455,8 @@ const (
 	updateRunCandidateTest  = updateRunPath + "candidate_linux_test.go"
 	updateRunSwitchFile     = updateRunPath + "switch_linux.go"
 	updateRunSwitchTest     = updateRunPath + "switch_linux_test.go"
+	updateRunDriverFile     = updateRunPath + "driver_linux.go"
+	updateRunDriverTest     = updateRunPath + "driver_linux_test.go"
 	updateQuiesceTest       = "internal/localcell/update_quiesce_linux_test.go"
 	updateRunFactsFile      = updateRunPath + "facts.go"
 	updateRunFactsTest      = updateRunPath + "facts_test.go"
@@ -4254,18 +4555,20 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateSwitchPortFile || path == updateProbeHealth || path == updateHealthTest || path == updateHostEffectsTest ||
 		path == updateCommandFinalFile || path == updateCommandFinalTest ||
 		path == updateDiscardRunFile || path == updateDiscardRunTest ||
-		path == updateRunResultFile || path == updateRunResultTest || path == updateRunFinishFile ||
+		path == updateRunResultFile || path == updateRunResultTest || path == updateRunFinishFile || path == updateRunEndingTest ||
 		path == updateNormalizeFile || path == updateNormalizeTest ||
 		path == updateRunSettleFile || path == updateRunSettleTest ||
 		path == updateRunForwardFile || path == updateRunForwardTest || path == updateRunForwardLinux || path == updateForwardWiringTest ||
 		path == updateRunReconcileFile || path == updateRunReconcileLinux || path == updateRunReconcileTest ||
 		path == updateRunStartFile || path == updateRunStartTest || path == updateRunStartLinux || path == updateRunStartLinuxTest ||
 		path == updateInstallFile || path == updateInstallTest || path == updateRunApplyFile || path == updateRunApplyTest ||
+		path == updateHostStartFile || path == updateHostStartTest ||
 		path == updateRunAdmissionFile || path == updateRunAdmissionTest ||
 		path == updateRunPrepareFile || path == updateRunPrepareTest ||
 		path == updateRunQuiesceFile || path == updateRunQuiesceTest ||
 		path == updateRunCandidateFile || path == updateRunCandidateTest || path == updateQuiesceTest ||
 		path == updateRunSwitchFile || path == updateRunSwitchTest ||
+		path == updateRunDriverFile || path == updateRunDriverTest ||
 		path == updatePhysicalFile || path == updatePhysicalTest || path == updateSettlementFile || path == updateSettlementTest || path == updateForwardFile || path == updateForwardTest || path == updateReserveTest || path == updateRunFactsFile || path == updateRunFactsTest ||
 		path == updateCommandPortPath+"local_test.go" || path == updateCommandPortPath+"recovery_test.go" ||
 		path == updateStageRecordsFile || path == updateStageRecordsTest || path == updateStagePortTest || path == updateStageRunFile ||
@@ -4273,7 +4576,7 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		path == updateRunCopyFile || path == updateRunCopyTest ||
 		path == updateStatusRunFile || path == updateStatusRunTest
 	allowedRunImport := path == updateCommandTest || path == updateStagePortTest || path == updateCommandSwitchTest || path == updateForwardWiringTest ||
-		path == updateStatusInstallFile || path == updateInstallFile || path == updateInstallTest
+		path == updateStatusInstallFile || path == updateInstallFile || path == updateInstallTest || path == updateHostStartFile
 	for _, spec := range file.Imports {
 		imported, _ := strconv.Unquote(spec.Path.Value)
 		if imported == updateCommandPort && (!allowedImport || spec.Name != nil) {
@@ -4305,13 +4608,19 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		}
 	}
 	allowed := make(map[*ast.Ident]bool)
+	// One function of each holding file may open its two scopes.
 	var holder *ast.FuncDecl
-	var commandCalls int
+	var heldEntry string
+	var heldCalls int
 	ast.Inspect(file, func(node ast.Node) bool {
 		switch node := node.(type) {
 		case *ast.FuncDecl:
 			if path == updateInstallFile && node.Recv == nil && node.Name.Name == updateInstallHolder {
-				holder = node
+				holder, heldEntry = node, updateCommandEntryName
+			}
+			if path == updateHostStartFile && node.Name.Name == updateHostStartHolder && node.Recv.NumFields() == 1 &&
+				types.ExprString(node.Recv.List[0].Type) == "*Start" {
+				holder, heldEntry = node, updateStartingEntryName
 			}
 			production, _, _ := entry(node.Name.Name)
 			if path == production && node.Recv.NumFields() == 1 &&
@@ -4321,13 +4630,13 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		case *ast.CallExpr:
 			if selection, ok := node.Fun.(*ast.SelectorExpr); ok {
 				_, test, _ := entry(selection.Sel.Name)
-				commandCall := selection.Sel.Name == updateCommandEntryName && holder != nil &&
+				heldCall := holder != nil && selection.Sel.Name == heldEntry &&
 					holder.Pos() < node.Pos() && node.End() <= holder.End()
-				if path != test && !commandCall {
+				if path != test && !heldCall {
 					break
 				}
 				receiver := ast.Unparen(selection.X)
-				for !commandCall {
+				for !heldCall {
 					field, ok := receiver.(*ast.SelectorExpr)
 					if !ok {
 						break
@@ -4335,11 +4644,11 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 					receiver = ast.Unparen(field.X)
 				}
 				if variable, ok := receiver.(*ast.Ident); ok && variable.Obj != nil && variable.Obj.Kind == ast.Var {
-					if commandCall {
+					if heldCall {
 						if variable.Obj.Pos() < holder.Pos() || variable.Obj.Pos() >= node.Pos() {
 							break
 						}
-						commandCalls++
+						heldCalls++
 					}
 					allowed[selection.Sel] = true
 				}
@@ -4351,8 +4660,9 @@ func checkUpdateCommandReferences(report func(string, ...any), fset *token.FileS
 		}
 		return true
 	})
-	if holder != nil && commandCalls != 2 {
-		report("%s: command update entry count is %d, want 2", fset.PositionFor(holder.Pos(), false), commandCalls)
+	if holder != nil && heldCalls != 2 {
+		_, _, label := entry(heldEntry)
+		report("%s: %s update entry count is %d, want 2", fset.PositionFor(holder.Pos(), false), label, heldCalls)
 	}
 }
 
@@ -4377,7 +4687,7 @@ func TestUpdateCommandPortReferences(t *testing.T) {
 			return err
 		}
 		mode := parser.ParseComments | parser.SkipObjectResolution
-		if path == updateCommandTest || path == updateStartingTest || path == updateInstallFile {
+		if path == updateCommandTest || path == updateStartingTest || path == updateInstallFile || path == updateHostStartFile {
 			mode = parser.ParseComments
 		}
 		file, err := parser.ParseFile(fset, path, source, mode)
@@ -4394,6 +4704,8 @@ func TestUpdateCommandPortReferences(t *testing.T) {
 func TestUpdateCommandReferenceFixtures(t *testing.T) {
 	const heldScope = "func " + updateInstallHolder + "(cell *Cell) { cell.WithCommandUpdate(); "
 	const heldScopes = heldScope + "cell.WithCommandUpdate(); "
+	const hostScope = "func (*Start) " + updateHostStartHolder + "(cell *Cell) { cell.WithStartingUpdate(); "
+	const hostScopes = hostScope + "cell.WithStartingUpdate(); "
 	for _, row := range []struct{ name, path, source, want string }{
 		{"entry", updateCommandFile, "func (*Cell) WithCommandUpdate() {}", ""},
 		{"test_call", updateCommandTest, "func use(c *Cell) { c.WithCommandUpdate() }", ""},
@@ -4404,6 +4716,14 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"install_extra_call", updateInstallFile, heldScopes + "cell.WithCommandUpdate() }", "command update entry count"},
 		{"install_outer_cell", updateInstallFile, "var outer *Cell\n" + heldScopes + "outer.WithCommandUpdate() }", "command update entry reference"},
 		{"install_missing_call", updateInstallFile, heldScope + "}", "command update entry count"},
+		{"host_start_scopes", updateHostStartFile, hostScopes + "}", ""},
+		{"host_start_wrong_owner", updateHostStartFile, hostScopes + "}\nfunc use(c *Cell) { c.WithStartingUpdate() }", "starting update entry reference"},
+		{"host_start_other_receiver", updateHostStartFile, "func (*Other) " + updateHostStartHolder + "(cell *Cell) { cell.WithStartingUpdate() }", "starting update entry reference"},
+		{"host_start_other_file", "internal/localcell/hostentry/start_linux.go", hostScope + "}", "starting update entry reference"},
+		{"host_start_saved_method", updateHostStartFile, hostScopes + "_ = cell.WithStartingUpdate }", "starting update entry reference"},
+		{"host_start_outer_cell", updateHostStartFile, "var outer *Cell\n" + hostScopes + "outer.WithStartingUpdate() }", "starting update entry reference"},
+		{"host_start_extra_call", updateHostStartFile, hostScopes + "cell.WithStartingUpdate() }", "starting update entry count"},
+		{"host_start_missing_call", updateHostStartFile, hostScope + "}", "starting update entry count"},
 		{"ordinary_call", "internal/localcell/start.go", "func use(c *Cell) { c.WithCommandUpdate() }", "command update entry reference"},
 		{"saved_method", updateCommandTest, "func use(c *Cell) { _ = c.WithCommandUpdate }", "command update entry reference"},
 		{"parenthesized_method", updateCommandTest, "func use(c *Cell) { (c.WithCommandUpdate)() }", "command update entry reference"},
@@ -4456,6 +4776,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"result_test_port_import", updateRunResultTest, "import \"" + updateCommandPort + "\"", ""},
 		{"finish_port_import", updateRunFinishFile, "import \"" + updateCommandPort + "\"", ""},
 		{"finish_renamed_port_import", updateRunFinishFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"ending_test_port_import", updateRunEndingTest, "import \"" + updateCommandPort + "\"", ""},
+		{"ending_port_import", updateRunEndingFile, "import \"" + updateCommandPort + "\"", "command update port import"},
+		{"ending_test_renamed_port_import", updateRunEndingTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"status_run_port_import", updateStatusRunFile, "import \"" + updateCommandPort + "\"", ""},
 		{"status_run_test_port_import", updateStatusRunTest, "import \"" + updateCommandPort + "\"", ""},
 		{"status_run_renamed_port_import", updateStatusRunFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
@@ -4483,6 +4806,12 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"install_port_import", updateInstallFile, "import \"" + updateCommandPort + "\"", ""},
 		{"install_test_port_import", updateInstallTest, "import \"" + updateCommandPort + "\"", ""},
 		{"install_renamed_port_import", updateInstallFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"host_start_port_import", updateHostStartFile, "import \"" + updateCommandPort + "\"", ""},
+		{"host_start_renamed_port_import", updateHostStartFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"host_start_test_port_import", updateHostStartTest, "import \"" + updateCommandPort + "\"", ""},
+		{"host_start_test_renamed_port_import", updateHostStartTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"host_start_run_import", updateHostStartFile, "import \"" + updateRunPackage + "\"", ""},
+		{"host_start_renamed_run_import", updateHostStartFile, "import renamed \"" + updateRunPackage + "\"", "update run import"},
 		{"run_apply_port_import", updateRunApplyFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_apply_test_port_import", updateRunApplyTest, "import \"" + updateCommandPort + "\"", ""},
 		{"run_apply_renamed_port_import", updateRunApplyFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
@@ -4506,6 +4835,9 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"run_switch_port_import", updateRunSwitchFile, "import \"" + updateCommandPort + "\"", ""},
 		{"run_switch_test_port_import", updateRunSwitchTest, "import \"" + updateCommandPort + "\"", ""},
 		{"run_switch_renamed_port_import", updateRunSwitchFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
+		{"run_driver_port_import", updateRunDriverFile, "import \"" + updateCommandPort + "\"", ""},
+		{"run_driver_test_port_import", updateRunDriverTest, "import \"" + updateCommandPort + "\"", ""},
+		{"run_driver_renamed_port_import", updateRunDriverFile, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"quiesce_test_port_import", updateQuiesceTest, "import \"" + updateCommandPort + "\"", ""},
 		{"quiesce_test_renamed_port_import", updateQuiesceTest, "import renamed \"" + updateCommandPort + "\"", "command update port import"},
 		{"quiesce_production_port_import", "internal/localcell/update_quiesce_linux.go", "import \"" + updateCommandPort + "\"", "command update port import"},

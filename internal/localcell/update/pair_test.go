@@ -2,12 +2,14 @@ package update
 
 import (
 	"bytes"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"math"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -426,6 +428,63 @@ func TestAdmitProductionPairEmpty(t *testing.T) {
 			got, schemas, reason := AdmitProductionPair(tc.seen)
 			checkProductionPairResult(t, got, schemas, reason, Pair{}, Schemas{}, ReasonEmpty)
 		})
+	}
+}
+
+func overlayInBuild(name, text string) error {
+	if strings.Contains(text, "-overlay") {
+		return errors.New(name + " hands the compiler an overlay")
+	}
+	return nil
+}
+
+// A test reaches the list above through a file that exists only in a compiler
+// overlay. No build of a release and no check may use one.
+func TestNoBuildUsesAnOverlay(t *testing.T) {
+	for _, row := range []struct {
+		text string
+		want bool
+	}{
+		{"go build -overlay=x", true}, {"go build -overlay x", true}, {"GOFLAGS=-overlay=x", true}, {"mount -t overlayfs", false},
+	} {
+		if got := overlayInBuild("row", row.text) != nil; got != row.want {
+			t.Errorf("%q is an overlay: %t, want %t", row.text, got, row.want)
+		}
+	}
+	root := filepath.Join("..", "..", "..")
+	var read, images int
+	look := func(path string) {
+		t.Helper()
+		text, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := overlayInBuild(path, string(text)); err != nil {
+			t.Error(err)
+		}
+		read++
+	}
+	look(filepath.Join(root, "Makefile"))
+	look(filepath.Join(root, ".goreleaser.yaml"))
+	for _, folder := range []string{"scripts", ".github", "images"} {
+		before := read
+		if err := filepath.WalkDir(filepath.Join(root, folder), func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || !entry.Type().IsRegular() || folder == "images" && entry.Name() != "Dockerfile" {
+				return err
+			}
+			look(path)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if folder == "images" {
+			images = read - before
+		} else if read == before {
+			t.Errorf("%s has no file to read", folder)
+		}
+	}
+	if images != 4 {
+		t.Errorf("read %d image builds, want 4", images)
 	}
 }
 

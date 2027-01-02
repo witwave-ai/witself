@@ -12,6 +12,13 @@ type ServiceResult struct {
 	DescriptorKind                 ServiceDescriptorKind            `json:"-"`
 	InstallationID, Endpoint       string
 	AlreadyHealthy, MayHaveChanged bool
+
+	// UpdateOpen says that an update of this installation stands open at the
+	// end of this call. UpdateHeld says that this call found it held between
+	// its last two steps. UpdateProgram is the release tag of the program that
+	// can read what this one cannot.
+	UpdateOpen, UpdateHeld bool   `json:"-"`
+	UpdateProgram          string `json:"-"`
 }
 
 // ServiceDescriptorKind describes the descriptor found before preparation.

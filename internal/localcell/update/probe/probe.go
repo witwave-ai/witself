@@ -276,8 +276,8 @@ func (wire *updateProbeWire) observe(
 	if result := wire.beginReadOnly(); result != Observed {
 		return Proof{}, result
 	}
-	// This is the complete, provisional read list. LC-UPDATE-P1 owns
-	// verification of these reads with the actual probe role and database.
+	// This is the complete, provisional read list. The native rows
+	// verify these reads with the actual probe role and database.
 	const (
 		sessionRead = iota
 		coreRead

@@ -278,7 +278,7 @@ var lcAdapterNames = []string{"Binaries", "Bytes", "Checkpoint", "CheckpointID",
 var lcAdapterHandler = []string{"localCheckpointCommand", "localCheckpointParse", "localCheckpointCallbacks", "localCheckpointRequest", "localCheckpointFailure", "localCheckpointObservation", "localCheckpointSummary"}
 
 // The command sources that may import os/signal, closed (LC-S7D2F4B2R G-3).
-var lcSignalFiles = []string{"dashboard.go", "local_checkpoint_adapter.go", "local_install_adapter.go", "memory_curator_auto.go", "tui.go", "tui_console_child.go"}
+var lcSignalFiles = []string{"dashboard.go", "local_checkpoint_adapter.go", "local_install_adapter.go", "local_update_command.go", "memory_curator_auto.go", "tui.go", "tui_console_child.go"}
 
 // Signal names and objects, only inside localCheckpointSignals (pinned text).
 var lcSignalNames = []string{"AfterFunc", "Background", "CancelFunc", "Interrupt", "NotifyContext", "SIGHUP", "SIGTERM"}

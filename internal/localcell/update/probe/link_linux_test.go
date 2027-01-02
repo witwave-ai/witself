@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -297,7 +298,6 @@ func TestProofLinkLostProcess(t *testing.T) {
 			var cmd *exec.Cmd
 			var ready *os.File
 			var observe func() error
-			var observer *proofLink
 			if side == "program" {
 				link, peer := proofLinkUpdater(t)
 				identity := proofLinkIdentity(t, peer)
@@ -305,7 +305,6 @@ func TestProofLinkLostProcess(t *testing.T) {
 				if err := link.SendGrant(ctx, proofLinkGrant(ServerRole), identity); err != nil {
 					t.Fatal(err)
 				}
-				observer = link.proofLink
 				observe = func() error { _, err := link.ReceiveAnswer(ctx); return err }
 			} else {
 				p := newProofLinkPair(t)
@@ -317,13 +316,12 @@ func TestProofLinkLostProcess(t *testing.T) {
 				t.Cleanup(func() { _ = updaterFD.Close() })
 				cmd, ready = startProofLinkProcess(t, "park-updater", updaterFD)
 				proofLinkErr(t, p.update.Close(), nil)
-				observer = p.program.proofLink
 				observe = func() error { _, err := p.ch.NextRequest(ctx); return err }
 			}
 			proofLinkReady(t, ready)
 			result := make(chan error, 1)
 			go func() { result <- observe() }()
-			waitForProofLinkRead(t, observer)
+			waitForProofLinkRead(t)
 			if err := cmd.Process.Kill(); err != nil {
 				t.Fatal(err)
 			}
@@ -846,7 +844,7 @@ func TestProofLinkContextLimits(t *testing.T) {
 		defer cancel()
 		result := make(chan error, 1)
 		go func() { _, err := p.ch.TakeGrant(ctx); result <- err }()
-		waitForProofLinkRead(t, p.program.proofLink)
+		waitForProofLinkRead(t)
 		cancel()
 		select {
 		case err := <-result:
@@ -953,15 +951,26 @@ func proofLinkReady(t *testing.T, ready *os.File) {
 	}
 }
 
-func waitForProofLinkRead(t *testing.T, link *proofLink) {
+// waitForProofLinkRead returns once one goroutine waits for a packet. It only
+// looks: a link refuses a second caller instead of waiting for its lock, so a
+// test that takes the lock to see who holds it can turn the receive away.
+func waitForProofLinkRead(t *testing.T) {
 	t.Helper()
-	// The sender has no packet pending. The receive holds this lock while
-	// it waits for a packet or the end of the line.
-	deadline := time.Now().Add(2 * time.Second)
-	for link.mu.TryLock() {
-		link.mu.Unlock()
+	deadline := time.Now().Add(5 * time.Second)
+	stacks := make([]byte, 1<<20)
+	for {
+		waiting := 0
+		for stack := range bytes.SplitSeq(stacks[:runtime.Stack(stacks, true)], []byte("\n\n")) {
+			state, _, _ := bytes.Cut(stack, []byte("\n"))
+			if bytes.Contains(state, []byte("[IO wait")) && bytes.Contains(stack, []byte("/probe.readLinkPacket[")) {
+				waiting++
+			}
+		}
+		if waiting == 1 {
+			return
+		}
 		if time.Now().After(deadline) {
-			t.Fatal("receive did not enter the link")
+			t.Fatalf("receive did not enter the link: %d goroutines wait for a packet", waiting)
 		}
 		time.Sleep(time.Millisecond)
 	}
@@ -1269,7 +1278,7 @@ func TestProofLinkClosedWhileWaitingForGrant(t *testing.T) {
 	defer cancel()
 	result := make(chan Outcome, 1)
 	go func() { result <- Run(ctx, ServerRole, request) }()
-	waitForProofLinkRead(t, p.program.proofLink)
+	waitForProofLinkRead(t)
 	proofLinkErr(t, p.update.Close(), nil)
 	select {
 	case got := <-result:
@@ -1285,20 +1294,20 @@ func TestProofLinkExplicitClose(t *testing.T) {
 	for _, side := range []string{"program", "updater"} {
 		t.Run(side, func(t *testing.T) {
 			p := newProofLinkPair(t)
-			var observer, peer *proofLink
+			var peer *proofLink
 			var observe func() error
 			if side == "program" {
 				p.reach(t, 1)
-				observer, peer = p.update.proofLink, p.program.proofLink
+				peer = p.program.proofLink
 				observe = func() error { _, err := p.update.ReceiveAnswer(p.ctx); return err }
 			} else {
 				p.reach(t, 2)
-				observer, peer = p.program.proofLink, p.update.proofLink
+				peer = p.update.proofLink
 				observe = func() error { _, err := p.ch.NextRequest(p.ctx); return err }
 			}
 			result := make(chan error, 1)
 			go func() { result <- observe() }()
-			waitForProofLinkRead(t, observer)
+			waitForProofLinkRead(t)
 			proofLinkErr(t, peer.Close(), nil)
 			select {
 			case err := <-result:

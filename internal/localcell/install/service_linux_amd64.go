@@ -48,6 +48,8 @@ type serviceCalls struct {
 	pause      func(context.Context, time.Duration)
 	exec       func(string, []string, []string) error
 	closeRange func(uint, uint, uint) error
+	// update finishes or aborts one open update. nil leaves an open update alone.
+	update func(ctx context.Context, root, installationID string) (updateEnd, error)
 }
 
 func serviceDefaults() serviceCalls {
@@ -77,6 +79,7 @@ type serviceLaunch struct {
 	stops      chan os.Signal
 	applied    bool
 	lockPauses int
+	updateEnd  *updateEnd // nil until the recovery of an update has given its end.
 }
 
 func (calls serviceCalls) run(ctx context.Context, path string, register bool) (ServiceResult, error) {
@@ -87,9 +90,15 @@ func (calls serviceCalls) run(ctx context.Context, path string, register bool) (
 func (s *serviceLaunch) start(ctx context.Context, path string) error {
 	// Keep a stop even if the command's NotifyContext receiver has not run.
 	s.stops = make(chan os.Signal, 1)
-	signal.Notify(s.stops, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	s.keepStops()
 	defer signal.Stop(s.stops)
 	return s.launch(ctx, path, false)
+}
+
+func (s *serviceLaunch) keepStops() {
+	if s.stops != nil {
+		signal.Notify(s.stops, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	}
 }
 
 func (s *serviceLaunch) launchResult(ctx context.Context, register bool, err error) (ServiceResult, error) {
@@ -98,12 +107,15 @@ func (s *serviceLaunch) launchResult(ctx context.Context, register bool, err err
 	} else if !s.applied && ctx.Err() != nil {
 		s.result.Faulted, err = false, ServiceCancelled
 	}
+	// Here, because a preparation or a healthy repeat sets the member anew.
+	s.result.MayHaveChanged = s.result.MayHaveChanged || s.updateEnd != nil && s.updateEnd.entered
 	if err != nil {
 		s.result.Endpoint, s.result.AlreadyHealthy = "", false
 		reason := serviceFailure(err)
 		if register && reason == ServiceConflict {
 			s.result.DirectoryAdvice = localcell.ServiceDirectoryFailure(err)
 		}
+		s.tellUpdate(ctx, reason)
 		return s.result, reason
 	}
 	return s.result, nil
@@ -164,7 +176,10 @@ func (s *serviceLaunch) launch(ctx context.Context, path string, register bool) 
 		return ServiceRequestInvalid
 	}
 	s.root = root
-	// Update recovery belongs here before status can refuse an unfinished installation.
+	// An open update is recovered here and nowhere else in a launch. Another
+	// installation is refused first. An empty ID never leads to a recovery,
+	// because it would admit every installation, and busy never does. The
+	// recorded unit is checked in existing, behind this loop.
 	current, err := s.status(ctx, root)
 	s.result.InstallationID = current.InstallationID
 	for {
@@ -174,10 +189,14 @@ func (s *serviceLaunch) launch(ctx context.Context, path string, register bool) 
 		if current.InstallationID != "" && current.InstallationID != s.result.InstallationID {
 			return ServiceConflict
 		}
-		if current.InstallationID == "" || current.State == "unfinished" {
+		if current.InstallationID == "" || s.updateEnd != nil && s.updateEnd.failed {
 			return ServiceUnfinished
 		}
-		if current.State != "busy" || !s.launchWait(ctx) {
+		if current.State == "unfinished" {
+			if !s.meetUpdate(ctx) {
+				return ServiceUnfinished
+			}
+		} else if current.State != "busy" || !s.launchWait(ctx) {
 			break
 		}
 		current, err = s.status(ctx, root)

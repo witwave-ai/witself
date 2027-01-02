@@ -111,10 +111,13 @@ func TestServiceStartStops(t *testing.T) {
 	removeMust(t, err)
 	run := func(t *testing.T, mode string, sig unix.Signal) {
 		var root string
-		if mode == "queued" || mode == "cleanup" {
+		if mode != "dispositions" && mode != "quiet" && mode != "kernel" {
 			r, _ := serviceFixture(t)
 			removeStage(t, r.Root)
 			root = r.Root
+			if mode == "recovery" || mode == "queued_recovery" {
+				removeOpenOperation(t, root, "update")
+			}
 		}
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
@@ -130,8 +133,15 @@ func TestServiceStartStops(t *testing.T) {
 			"WITSELF_HOME=" + t.TempDir(),
 			"DSH_HOME=" + t.TempDir(),
 		}
+		if mode == "recovery" {
+			// Under nohup the child would inherit an ignored stop, and get that
+			// back with its last subscription. Exec resets a caught one.
+			caught := make(chan os.Signal, 1)
+			signal.Notify(caught, sig)
+			defer signal.Stop(caught)
+		}
 		output, err := cmd.CombinedOutput()
-		if mode == "kernel" {
+		if mode == "kernel" || mode == "recovery" {
 			if cmd.ProcessState != nil {
 				status, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
 				if ok && status.Signaled() && status.Signal() == sig {
@@ -149,7 +159,7 @@ func TestServiceStartStops(t *testing.T) {
 		t.Run(mode, func(t *testing.T) { run(t, mode, 0) })
 	}
 	for _, sig := range []unix.Signal{unix.SIGINT, unix.SIGTERM, unix.SIGHUP} {
-		for _, mode := range []string{"queued", "kernel"} {
+		for _, mode := range []string{"queued", "queued_recovery", "kernel", "recovery"} {
 			t.Run(mode+"/"+sig.String(), func(t *testing.T) { run(t, mode, sig) })
 		}
 	}
@@ -166,7 +176,24 @@ func serviceStartStopProbe(t *testing.T, mode string, sig unix.Signal, root stri
 	// stops, withhold its cancellation from the launch.
 	command, stop := signal.NotifyContext(t.Context(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
+	if mode == "recovery" {
+		// The caller gives its subscription back while the recovery runs.
+		_, err := StartAndRecover(command, root, launchUpdateTag, func() func() {
+			stop()
+			removeMust(t, unix.Kill(unix.Getpid(), sig))
+			time.Sleep(5 * time.Second)
+			return func() {}
+		})
+		t.Fatalf("a stop during the recovery was swallowed, the start gives %v", err)
+	}
 	s := serviceLaunch{serviceCalls: serviceDefaults()}
+	if mode == "queued_recovery" {
+		mode = "queued"
+		s.update = func(context.Context, string, string) (updateEnd, error) {
+			launchUpdateEnded(t, root)
+			return updateEnd{entered: true}, nil
+		}
+	}
 	if mode == "queued" {
 		ctx := context.WithoutCancel(command)
 		s.closeRange = func(first, last, flags uint) error {

@@ -1533,7 +1533,7 @@ func TestUpdateMoveTicketPendingPrefix(t *testing.T) {
 }
 
 // After the commit the old folder may change between two holders, and with it
-// the ticket's word about it (M639 point 18).
+// the ticket's word about it.
 func TestUpdateMoveTicketPendingOfEarlierOldState(t *testing.T) {
 	for _, row := range []struct {
 		name         string

@@ -12,10 +12,15 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
 
+var errHeldSettlement = errors.New("fixture settlement")
+
 // heldStepInputs gives a port and a session that differ from empty ones.
 func heldStepInputs() (local port.Local, session trust.UpdateSession) {
 	local.Normalize = func(context.Context, port.Subject) (port.Opening, error) { return port.Opening{}, nil }
 	session.Observe = func() (trust.UpdateObservation, error) { return trust.UpdateObservation{}, nil }
+	session.SettleHandoff = func(trust.UpdateObservation) trust.UpdateHandoffSettlement {
+		return trust.UpdateHandoffSettlement{UpdatePublicationEvidence: trust.UpdatePublicationEvidence{FirstError: errHeldSettlement}}
+	}
 	return local, session
 }
 
@@ -30,15 +35,17 @@ func TestApplyAdmission(t *testing.T) {
 	refusal := &update.Refusal{Token: update.ResultRefused, Reason: update.ReasonCellDiffers}
 	admissionErr := errors.New("fixture admission error")
 	recoveryErr := errors.New("fixture recovery error")
+	driveErr := errors.New("fixture driver error")
 	for _, row := range []struct {
-		name                     string
-		answer, want             admissionKind
-		admissionErr, recoverErr error
-		cancelWork, wantRecovery bool
+		name                               string
+		answer, want                       admissionKind
+		admissionErr, recoverErr, driveErr error
+		cancelWork, wantRecovery           bool
 	}{
 		{name: "open", answer: admissionUpdateOpen, want: ApplyUpdateOpen, wantRecovery: true},
 		{name: "names_due", answer: admissionNamesDue, want: ApplyNamesDue, wantRecovery: true},
 		{name: "may_start", answer: admissionMayStart, want: ApplyMayStart},
+		{name: "driver_error", answer: admissionMayStart, want: ApplyMayStart, driveErr: driveErr},
 		{name: "refusal", answer: admissionUpdateOpen, admissionErr: refusal},
 		{name: "error", answer: admissionNamesDue, admissionErr: admissionErr},
 		{name: "canceled_open", answer: admissionUpdateOpen, want: ApplyUpdateOpen, cancelWork: true, wantRecovery: true},
@@ -70,8 +77,8 @@ func TestApplyAdmission(t *testing.T) {
 					t.Error("admission did not receive WORK")
 				}
 				if given.directory != request.Directory || given.tag != request.Tag || !reflect.DeepEqual(given.roots, request.Roots) ||
-					given.clock != request.Clock || given.admitPair != nil || given.room != nil || given.readRegistration == nil {
-					t.Fatal("admission received different input or a supplied pair or room function")
+					given.clock != request.Clock || given.admitPair != nil || given.room == nil || given.readRegistration == nil {
+					t.Fatal("admission received different input, a supplied pair function or no room function")
 				}
 				unit, registration, err := given.readRegistration(ctx)
 				if unit != "fixture-unit" || registration != "fixture-registration" || err != nil {
@@ -80,7 +87,21 @@ func TestApplyAdmission(t *testing.T) {
 				if row.cancelWork {
 					cancel()
 				}
-				return admissionAnswer{kind: row.answer}, row.admissionErr
+				return admissionAnswer{kind: row.answer, target: trust.Generation{Name: "fixture-target"}}, row.admissionErr
+			}
+			driven := ApplyResult{Kind: ApplyMayStart, Operation: "fixture-operation", Reconciled: Reconciled{Selection: update.NextCommit}}
+			drive := func(w, op context.Context, given ApplyRequest, answer admissionAnswer, steps driverSteps) (ApplyResult, error) {
+				calls = append(calls, "drive")
+				if w != work || op != operation {
+					t.Error("driver did not receive WORK and OPERATION")
+				}
+				if given.Directory != request.Directory || given.Tag != request.Tag || answer.kind != row.answer || answer.target.Name != "fixture-target" {
+					t.Error("driver did not receive the request and the answer of the admission")
+				}
+				if steps.settle(trust.UpdateObservation{}).FirstError != errHeldSettlement {
+					t.Error("driver did not receive the steps of the held session")
+				}
+				return driven, row.driveErr
 			}
 			settled := Reconciled{NamesMoved: true}
 			recovery := func(ctx context.Context, local port.Local, session trust.UpdateSession) (Reconciled, error) {
@@ -91,13 +112,17 @@ func TestApplyAdmission(t *testing.T) {
 				}
 				return settled, row.recoverErr
 			}
-			got, err := apply(work, operation, local, session, request, admit, recovery)
+			got, err := apply(work, operation, local, session, request, admit, drive, recovery)
 			wantCalls := []string{"admit"}
 			want := ApplyResult{Kind: row.want}
 			wantErr := row.admissionErr
-			if row.wantRecovery {
+			switch {
+			case row.wantRecovery:
 				wantCalls = append(wantCalls, "reconcile")
 				want.Reconciled, wantErr = settled, row.recoverErr
+			case row.want == ApplyMayStart:
+				wantCalls = append(wantCalls, "drive")
+				want.Operation, want.Reconciled, wantErr = "fixture-operation", Reconciled{Selection: update.NextCommit}, row.driveErr
 			}
 			if !slices.Equal(calls, wantCalls) {
 				t.Errorf("apply calls = %v, want %v", calls, wantCalls)
@@ -106,6 +131,37 @@ func TestApplyAdmission(t *testing.T) {
 				t.Errorf("apply result = %+v, %v, want %+v, %v", got, err, want, wantErr)
 			}
 		})
+	}
+}
+
+// The room question of the admission measures with the session of this run and
+// the budget that the staging gets.
+func TestApplyRoom(t *testing.T) {
+	marked := errors.New("fixture measurement")
+	local, session := heldStepInputs()
+	local.Room = func(ctx context.Context, _ port.Preparation, measure func(context.Context, uint64, map[string]update.StageMember) (port.StageRoom, error)) (port.Room, error) {
+		_, err := measure(ctx, 4096, nil)
+		return port.Room{}, err
+	}
+	session.MeasureUpdateStage = func(_ context.Context, _ trust.UpdateObservation, given trust.UpdateStageMeasurementRequest) (trust.UpdateStageMeasurement, error) {
+		if given.Unit != 4096 || given.Budget != 2<<30 {
+			t.Errorf("measurement received unit %d and budget %d, want 4096 and 2 GiB", given.Unit, given.Budget)
+		}
+		return trust.UpdateStageMeasurement{}, marked
+	}
+	admit := func(ctx context.Context, _ port.Local, _ trust.UpdateSession, given admissionRequest) (admissionAnswer, error) {
+		if given.room == nil {
+			t.Fatal("admission received no room function")
+		}
+		host := trust.Component{Role: "service_host", Inventory: []trust.InventoryEntry{{Path: "bin/program", Size: 4, Mode: "0755", Executable: true}}}
+		_, err := given.room(ctx, admissionAnswer{
+			selection: trust.UpdateSelectionInput{TargetAnchor: &trust.HandoffAnchor{}, Canonical: `{"generations":{}}`},
+			target:    trust.Generation{Name: "fixture-target", Host: "service_host/bin/program", Components: []trust.GenerationComponent{{Directory: "service_host", Component: host}}},
+		})
+		return admissionAnswer{}, err
+	}
+	if _, err := apply(t.Context(), t.Context(), local, session, ApplyRequest{}, admit, nil, nil); err != marked {
+		t.Fatalf("room question = %v, want that of the session's measurement", err)
 	}
 }
 

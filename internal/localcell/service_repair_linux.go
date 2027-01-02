@@ -154,7 +154,7 @@ func (r *faultRepair) run(ctx context.Context) (FaultRepairReason, string) {
 	// programs unattended. A missing lock proves nothing about a host.
 	host, err := lockfile.AcquireExisting(context.WithoutCancel(ctx), c.cfg.Root, ".service-host.lock")
 	if errors.Is(err, lockfile.ErrBusy) {
-		if c.serviceHostAnswers(ctx) {
+		if c.ServiceHostAnswers(ctx) {
 			return FaultHostRunning, ""
 		}
 		return FaultBusy, ""
@@ -195,9 +195,10 @@ func (r *faultRepair) found(records faultRecords) {
 	}
 }
 
-// serviceHostAnswers asks the holder of the host lock over the authenticated
+// ServiceHostAnswers asks the holder of the host lock over the authenticated
 // control socket. A deferral follows authentication, so it is an answer too.
-func (c *Cell) serviceHostAnswers(ctx context.Context) bool {
+// The answer selects the advice and is no authority to do anything.
+func (c *Cell) ServiceHostAnswers(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, faultRepairObserve)
 	defer cancel()
 	_, err := c.Control(ctx, "observe")

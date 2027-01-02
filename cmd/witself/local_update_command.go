@@ -6,11 +6,16 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/install"
+	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
@@ -92,6 +97,59 @@ func localUpdateCommand(args []string, adapter func(localUpdateRequest) int, std
 		return 0
 	}
 	return 2
+}
+
+// localUpdateMain is the whole command for the words behind local update.
+func localUpdateMain(args []string, update func(context.Context, install.UpdateRequest) install.UpdateResult) int {
+	return localUpdateCommand(args, func(r localUpdateRequest) int {
+		// Uncaught, SIGPIPE ends a program that writes to a closed stdout or
+		// stderr, here in the middle of a settlement. Caught, the write fails.
+		pipe := make(chan os.Signal, 1)
+		signal.Notify(pipe, syscall.SIGPIPE)
+		defer signal.Stop(pipe)
+		return localUpdateAnswer(localUpdateAction(localServiceContext, update, os.Stderr), os.Stdout)(r)
+	}, os.Stderr)
+}
+
+// localUpdateAction runs update once with a context that the first signal ends.
+// From then on a further signal acts as usual, and one sentence says so.
+func localUpdateAction(
+	signals func() (context.Context, context.CancelFunc),
+	update func(context.Context, install.UpdateRequest) install.UpdateResult,
+	stderr io.Writer,
+) func(localUpdateRequest) install.UpdateResult {
+	return func(r localUpdateRequest) install.UpdateResult {
+		// The control socket of the service host requires the local runtime.
+		if os.Setenv("WITSELF_RUNTIME", "local") != nil {
+			return install.UpdateResult{}
+		}
+		ctx, stop := signals()
+		said := make(chan struct{})
+		quiet := context.AfterFunc(ctx, func() {
+			defer close(said)
+			// stop comes first: the sentence promises what it does, and the write can block.
+			stop()
+			_, _ = io.WriteString(stderr, "Finishing safely. Press Ctrl-C again to stop now; the update can be continued later.\n")
+		})
+		got := update(ctx, localUpdateInstallRequest(r))
+		// stop ends ctx too, so the sentence is taken back before it.
+		if !quiet() {
+			<-said
+		}
+		stop()
+		return got
+	}
+}
+
+func localUpdateInstallRequest(r localUpdateRequest) install.UpdateRequest {
+	command := update.ResultApply
+	if r.operation == "discard" {
+		command = update.ResultDiscard
+	}
+	return install.UpdateRequest{
+		Command: command, Root: r.root, SetDir: r.setDir, Operation: r.operationID, Confirmation: r.confirm,
+		Roots: trust.ProductionRoots(), Clock: trust.Clock{Now: time.Now().UTC(), Trusted: true}, ReleaseTag: r.releaseTag,
+	}
 }
 
 // localUpdateReceipt leaves the reason out only for updated, which has none.
@@ -212,7 +270,11 @@ func localUpdateSentences(got install.UpdateResult) (now, next string) {
 	stop := "Stop it or wait until it has ended, then run this command again."
 	if got.Registration != "" {
 		record := install.RepairResult{Registration: got.Registration, Unit: got.Unit, DesiredState: got.DesiredState}
-		start, stop = localRepairNext(record), localRepairStopHost(record)
+		start, stop = localRepairNext(record), localRepairStopAdvice(record, ". ")
+	}
+	holder := "Another command or the service host is using this cell."
+	if got.HostRunning {
+		holder = "A service host is running."
 	}
 	// Anybody can have made the name, so only a plain one is printed.
 	leftover, move := got.Object+" in the installation's folder", "Move only this one out of the installation's folder, then run this command again."
@@ -245,13 +307,15 @@ func localUpdateSentences(got install.UpdateResult) (now, next string) {
 			update.ReasonNotEnoughSpace:          {begin + "There is too little room in this installation for a copy of the database and the new release.", "Free some space on its file system, then run this command again."},
 			update.ReasonFileSystemNotSupported:  {begin + "An installation can be updated only on one ext4 file system with nothing else mounted inside its folder.", "If something is mounted inside it, unmount that and run this command again. Otherwise keep the installed release."},
 			update.ReasonProcessesNotVisible:     {begin + "This command could not prove that every program of this cell has ended.", "Stop the cell, then run this command again from a login where systemctl --user show --property=Version works. If it says the same, disable the automatic start of the cell, restart the machine, and run this command again before you start the cell."},
-			update.ReasonBusy:                    {begin + "Another command or the service host is using this cell.", stop},
+			update.ReasonBusy:                    {begin + holder, stop},
 			update.ReasonStopped:                 {begin + "The command was stopped before an update began.", "Run this command again."},
 			update.ReasonNothingPending:          {"No update is pending.", "To start one, run witself local update apply with --set and the absolute path of the component set of this program's release."},
 			update.ReasonNothingToDiscard:        {"No update waits to be discarded.", "Run witself local update apply without --set: it continues an update that is still open, or says that none is pending."},
 			update.ReasonOperationMismatch:       {"This command discarded nothing. The pending update has another ID than the one given with --operation.", "Run witself local update apply without --set: it continues the pending update, or prints the line that discards it."},
 			update.ReasonUpdateCommitted:         {firstTarget + " is already the selected release, so this update cannot be discarded any more.", "Run witself local update apply without --set to finish the update."},
 			update.ReasonDevelopmentBuild:        {"This program is a development build. Only a released witself starts, continues or discards an update. This command changed nothing.", "Run the same command with a released program."},
+			update.ReasonPlatformNotSupported:    {"Only a witself program for Linux on amd64 can update an installation. This command changed nothing.", "Run the same command with a released witself for Linux on amd64, on the machine that holds the installation."},
+			update.ReasonNotInstalled:            {"There is no installation at this root. This command changed nothing.", "Check the path given with --root. To make a new installation, run witself local install."},
 		},
 		update.ResultNotUpdated: {
 			update.ReasonStepFailed: {"The update to " + target + " could not be completed and was taken back. " + back, start},
@@ -272,7 +336,7 @@ func localUpdateSentences(got install.UpdateResult) (now, next string) {
 			update.ReasonDataHeld:             {firstTarget + " and its new database are the selected ones, but this command could not finish the update." + keep, again},
 		},
 		update.ResultUnfinished: {
-			update.ReasonBusy:               {"Another command or the service host is using this cell." + unknown, stop},
+			update.ReasonBusy:               {holder + unknown, stop},
 			update.ReasonLockLost:           {"This command can no longer prove that it alone works on this installation." + unknown, once},
 			update.ReasonRecordsNotReadable: {"This program cannot read a record of this installation." + unknown, reader},
 			update.ReasonProcessAlive:       {"A program of this cell could not be proved to have ended." + unknown, once},

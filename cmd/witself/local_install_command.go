@@ -629,10 +629,42 @@ const localLaunchFaultAdvice = " The service has a fault. When no service host i
 
 const localLaunchRepairAdvice = " If the cell is stopped, witself local repair with the same --root may fix this. Then run this command again."
 
+// These stand in place of the usual advice while an update is open.
+const (
+	localServiceUpdateLook = "An update of this installation is not finished. Check witself local status with the same --root. It says how far the update came and what can be done."
+	localServiceUpdateRun  = " To finish the update or to take it back, run witself local update apply with the same --root and without --set"
+	localServiceUpdateBusy = "An update of this installation is not finished, and another program is using the installation now. " +
+		"It can be the update itself, or a service host that finishes it. Check witself local status with the same --root. " +
+		"If that no longer says busy and the cell does not run, run this command again."
+)
+
+// localServiceUpdateAdvice names no command beside a held update: only the
+// person's consent ends that one, and status prints the line for it.
+func localServiceUpdateAdvice(got install.ServiceResult) string {
+	switch {
+	case got.UpdateHeld:
+		return localServiceUpdateLook
+	case got.UpdateProgram != "":
+		return localServiceUpdateLook + localServiceUpdateRun + ", with the witself program of " + got.UpdateProgram +
+			", because this program cannot read a record of the update."
+	}
+	return localServiceUpdateLook + localServiceUpdateRun + "."
+}
+
 func localServiceMessage(verb string, reason install.ServiceReason, got install.ServiceResult, message string) string {
 	if verb == "register" && reason == install.ServiceConflict {
 		if advice := got.DirectoryAdvice.Message(); advice != "" {
 			return advice
+		}
+	}
+	if got.UpdateOpen {
+		switch reason {
+		case install.ServiceUnfinished:
+			return localServiceUpdateAdvice(got)
+		case install.ServiceRegisteredUnhealthy:
+			return message + " " + localServiceUpdateAdvice(got)
+		case install.ServiceBusy:
+			return localServiceUpdateBusy
 		}
 	}
 	if got.Faulted {

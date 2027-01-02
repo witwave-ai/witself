@@ -264,6 +264,89 @@ func TestLocalServiceReceipts(t *testing.T) {
 	}
 }
 
+// Beside an open update three reasons lead to the update's status and, unless
+// it is held, to the command that ends it. Nothing else changes a message.
+func TestLocalServiceUpdateReceipts(t *testing.T) {
+	f := liSetup(t)
+	const look = "An update of this installation is not finished. Check witself local status with the same --root. It says how far the update came and what can be done."
+	const run = " To finish the update or to take it back, run witself local update apply with the same --root and without --set."
+	const runTag = " To finish the update or to take it back, run witself local update apply with the same --root and without --set, with the witself program of v0.0.2, because this program cannot read a record of the update."
+	const unhealthy = "Witself could not confirm the host's health. "
+	const busy = "An update of this installation is not finished, and another program is using the installation now. It can be the update itself, or a service host that finishes it. Check witself local status with the same --root. If that no longer says busy and the cell does not run, run this command again."
+	receipt := func(t *testing.T, verb string, result install.ServiceResult, reason install.ServiceReason) string {
+		t.Helper()
+		call := func(context.Context, string) (install.ServiceResult, error) { return result, reason }
+		var out bytes.Buffer
+		if code := localServiceCommand(verb, []string{"--root", f.root}, localCellActions{start: call, register: call}, &out); code != 1 {
+			t.Fatalf("exit %d, want 1", code)
+		}
+		return out.String()
+	}
+	for _, row := range []struct {
+		name, reason  string
+		held, program bool
+		message       string
+	}{
+		{"unfinished", "unfinished", false, false, look + run},
+		{"unfinished_program", "unfinished", false, true, look + runTag},
+		{"unfinished_held", "unfinished", true, false, look},
+		{"unfinished_held_program", "unfinished", true, true, look},
+		{"unhealthy", "registered_unhealthy", false, false, unhealthy + look + run},
+		{"unhealthy_program", "registered_unhealthy", false, true, unhealthy + look + runTag},
+		{"unhealthy_held", "registered_unhealthy", true, false, unhealthy + look},
+		{"unhealthy_held_program", "registered_unhealthy", true, true, unhealthy + look},
+		{"busy", "busy", false, false, busy},
+		{"busy_program", "busy", false, true, busy},
+		{"busy_held", "busy", true, false, busy},
+		{"busy_held_program", "busy", true, true, busy},
+	} {
+		for _, verb := range []string{"start", "register"} {
+			for _, faulted := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/faulted=%t", row.name, verb, faulted), func(t *testing.T) {
+					for changed, outcome := range map[bool]string{false: "refused", true: "failed"} {
+						result := install.ServiceResult{
+							InstallationID: liID, MayHaveChanged: changed, Faulted: faulted, DescriptorKind: install.ServiceDescriptorCut,
+							UpdateOpen: true, UpdateHeld: row.held,
+						}
+						if row.program {
+							result.UpdateProgram = "v0.0.2"
+						}
+						message, err := json.Marshal(row.message)
+						liMust(t, err)
+						want := `{"operation":"` + verb + `","outcome":"` + outcome + `","reason":"` + row.reason + `","installation_id":"` + liID + `","message":` + string(message) + "}\n"
+						if got := receipt(t, verb, result, install.ServiceReason(row.reason)); got != want {
+							t.Errorf("receipt = %s want %s", got, want)
+						}
+					}
+				})
+			}
+		}
+	}
+	for reason := range localServiceMessages {
+		t.Run("unchanged/"+string(reason), func(t *testing.T) {
+			for _, verb := range []string{"start", "register"} {
+				for _, faulted := range []bool{false, true} {
+					today := install.ServiceResult{InstallationID: liID, Faulted: faulted, DescriptorKind: install.ServiceDescriptorCut}
+					want := receipt(t, verb, today, reason)
+					other := today
+					other.UpdateHeld, other.UpdateProgram = true, "v0.0.2"
+					if got := receipt(t, verb, other, reason); got != want {
+						t.Errorf("without an open update the receipt is %s want %s", got, want)
+					}
+					switch reason {
+					case install.ServiceUnfinished, install.ServiceBusy, install.ServiceRegisteredUnhealthy:
+						continue
+					}
+					other.UpdateOpen = true
+					if got := receipt(t, verb, other, reason); got != want {
+						t.Errorf("beside an open update the receipt is %s want %s", got, want)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestLocalRepairBuildAdvice(t *testing.T) {
 	for _, reason := range localRepairReasons() {
 		for _, cause := range []install.RepairEntryCause{
@@ -285,5 +368,10 @@ func TestLocalServiceDescriptorKindJSON(t *testing.T) {
 		if !bytes.Equal(got, want) {
 			t.Fatal("initial descriptor kind changed the JSON form")
 		}
+	}
+	got, err := json.Marshal(install.ServiceResult{InstallationID: liID, UpdateOpen: true, UpdateHeld: true, UpdateProgram: "v0.0.2"})
+	liMust(t, err)
+	if !bytes.Equal(got, want) {
+		t.Fatal("the open update changed the JSON form")
 	}
 }

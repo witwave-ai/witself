@@ -1,19 +1,30 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"context"
 	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell/install"
+	"github.com/witwave-ai/witself/internal/localcell/trust"
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/version"
 )
@@ -294,6 +305,8 @@ var localUpdateTestMessages = []struct{ outcome, reason, message string }{
 	{"refused", "operation_mismatch", "This command discarded nothing. The pending update has another ID than the one given with --operation. Run witself local update apply without --set: it continues the pending update, or prints the line that discards it."},
 	{"refused", "update_committed", "v0.0.348 is already the selected release, so this update cannot be discarded any more. Run witself local update apply without --set to finish the update."},
 	{"refused", "development_build", "This program is a development build. Only a released witself starts, continues or discards an update. This command changed nothing. Run the same command with a released program."},
+	{"refused", "platform_not_supported", "Only a witself program for Linux on amd64 can update an installation. This command changed nothing. Run the same command with a released witself for Linux on amd64, on the machine that holds the installation."},
+	{"refused", "not_installed", "There is no installation at this root. This command changed nothing. Check the path given with --root. To make a new installation, run witself local install."},
 	{"not_updated", "step_failed", "The update to v0.0.348 could not be completed and was taken back. v0.0.347 is still installed, with its own database. The cell is stopped. No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."},
 	{"not_updated", "stopped", "The command was stopped, and the update to v0.0.348 was taken back. v0.0.347 is still installed, with its own database. The cell is stopped. No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."},
 	{"not_updated", "discarded", "The interrupted update was discarded. v0.0.347 is still installed, with its own database. The cell is stopped. No unit is recorded, so the next login starts nothing. To start the cell now, run witself local start."},
@@ -368,6 +381,9 @@ func localUpdateTestPrinted(t *testing.T, form localUpdateTestForm, value instal
 	if !ended || rest != "" {
 		t.Error("the answer is not one line with one line feed")
 	}
+	if strings.Contains(line, "did not ask") {
+		t.Error("the answer says that somebody was not asked")
+	}
 	// A Windows path has its backslashes doubled on the line.
 	text := strings.ReplaceAll(line, `\\`, `\`)
 	for _, typed := range []string{form.want.root, filepath.Join(filepath.Dir(form.want.root), "component set"), localUpdateTestID} {
@@ -402,7 +418,7 @@ func localUpdateTestJSON(operation, outcome, reason, message string) string {
 		`","update_operation":"update_ponmlkjihgfedcba","message":"` + message + `"}`
 }
 
-// The product of the 34 pairs, both verbs and both values of Success: 136 cases,
+// The product of the 36 pairs, both verbs and both values of Success: 144 cases,
 // and exactly the two in succeeds exit 0.
 func TestLocalUpdateAnswerPairs(t *testing.T) {
 	forms := localUpdateTestSetup(t)
@@ -410,7 +426,7 @@ func TestLocalUpdateAnswerPairs(t *testing.T) {
 	table := map[string]string{
 		"refused": "already_installed target_not_newer nothing_pending nothing_to_discard operation_mismatch update_committed " +
 			"release_pair_not_supported development_build set_not_accepted cell_never_started cell_differs history_missing " +
-			"names_not_ours leftover_unexplained not_enough_space file_system_not_supported processes_not_visible busy stopped",
+			"names_not_ours leftover_unexplained not_enough_space file_system_not_supported processes_not_visible busy stopped platform_not_supported not_installed",
 		"not_updated":           "step_failed stopped discarded",
 		"not_updated_not_ready": "step_failed stopped discarded",
 		"held":                  "activation_pending",
@@ -448,8 +464,8 @@ func TestLocalUpdateAnswerPairs(t *testing.T) {
 			}
 		})
 	}
-	if !maps.Equal(seen, want) || len(localUpdateTestMessages) != 34 || len(succeeds) != 2 {
-		t.Errorf("%d rows for %d pairs, want one for each of the 34 of the closed table", len(localUpdateTestMessages), len(seen))
+	if !maps.Equal(seen, want) || len(localUpdateTestMessages) != 36 || len(succeeds) != 2 {
+		t.Errorf("%d rows for %d pairs, want one for each of the 36 of the closed table", len(localUpdateTestMessages), len(seen))
 	}
 	if !maps.Equal(before, lcaTree(t, forms.parent)) {
 		t.Error("the answer changed the cell tree")
@@ -501,6 +517,12 @@ func TestLocalUpdateAnswerParts(t *testing.T) {
 			}
 		}
 	}
+	hostRunning := func(state install.RepairRegistration) func(*install.UpdateResult) {
+		return func(r *install.UpdateResult) {
+			registration(state, "running")(r)
+			r.HostRunning = true
+		}
+	}
 	untagged := func(r *install.UpdateResult) { r.Installed, r.Target = "", "" }
 	object := func(name string) func(*install.UpdateResult) {
 		return func(r *install.UpdateResult) { r.Object = name }
@@ -522,13 +544,31 @@ func TestLocalUpdateAnswerParts(t *testing.T) {
 		{"start_unread", "updated", "", registration("", ""),
 			"v0.0.348 is installed. The cell is stopped. Start it with witself local start, or with witself local register if a unit is registered."},
 		{"stop_recorded", "unfinished", "busy", registration(install.RepairRegistered, "running"),
-			busy + ctrlC + "Only if the recorded unit runs this installation's host instead, run systemctl --user stop " + unit + ". This command did not ask the service manager, so check the unit first. Then run this command again."},
+			busy + ctrlC + "Only if the recorded unit runs this installation's host instead, run systemctl --user stop " + unit + ". Then run this command again."},
 		{"stop_no_unit", "unfinished", "busy", registration(install.RepairUnregistered, "running"),
 			busy + ctrlC + "Then run this command again."},
 		{"stop_unreadable", "unfinished", "busy", registration(install.RepairRegistrationUnreadable, ""),
 			busy + "The registration record cannot be read, so no unit is named here. " + ctrlC + "Then run this command again."},
 		{"stop_unread", "unfinished", "busy", registration("", ""),
 			busy + "Stop it or wait until it has ended, then run this command again."},
+		{"host_refused_recorded", "refused", "busy", hostRunning(install.RepairRegistered),
+			"No update was started. The installed release and its data are as before. A service host is running. If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. Only if the recorded unit runs this installation's host instead, run systemctl --user stop witself-cell-" + liID + ".service. Then run this command again."},
+		{"host_refused_no_unit", "refused", "busy", hostRunning(install.RepairUnregistered),
+			"No update was started. The installed release and its data are as before. A service host is running. If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. Then run this command again."},
+		{"host_refused_unreadable", "refused", "busy", hostRunning(install.RepairRegistrationUnreadable),
+			"No update was started. The installed release and its data are as before. A service host is running. The registration record cannot be read, so no unit is named here. If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. Then run this command again."},
+		{"host_refused_unread", "refused", "busy", hostRunning(""),
+			"No update was started. The installed release and its data are as before. A service host is running. Stop it or wait until it has ended, then run this command again."},
+		{"host_unfinished_recorded", "unfinished", "busy", hostRunning(install.RepairRegistered),
+			"A service host is running. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. Only if the recorded unit runs this installation's host instead, run systemctl --user stop witself-cell-" + liID + ".service. Then run this command again."},
+		{"host_unfinished_no_unit", "unfinished", "busy", hostRunning(install.RepairUnregistered),
+			"A service host is running. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. Then run this command again."},
+		{"host_unfinished_unreadable", "unfinished", "busy", hostRunning(install.RepairRegistrationUnreadable),
+			"A service host is running. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. The registration record cannot be read, so no unit is named here. If witself local start runs it in a terminal, press Ctrl-C there. If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. Then run this command again."},
+		{"host_unfinished_unread", "unfinished", "busy", hostRunning(""),
+			"A service host is running. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. Stop it or wait until it has ended, then run this command again."},
+		{"host_lock_lost", "unfinished", "lock_lost", hostRunning(install.RepairUnregistered),
+			"This command can no longer prove that it alone works on this installation. It is not known whether an update is open or how far it came. Do not delete anything in the installation's folder, above all not journal/. Run witself local update apply without --set once more. If it says the same, run witself local status."},
 		{"untagged_updated", "updated", "", untagged,
 			"The new release is installed. The cell is stopped. " + noUnit},
 		{"untagged_not_updated_not_ready", "not_updated_not_ready", "step_failed", untagged,
@@ -880,6 +920,396 @@ func TestLocalUpdateAnswerUnwritten(t *testing.T) {
 	}
 }
 
+const localUpdateTestSentence = "Finishing safely. Press Ctrl-C again to stop now; the update can be continued later.\n"
+
+// localUpdateTestNotes stands for the signals and for stderr, and keeps the
+// order of what happens. slow is how long stderr takes for one write.
+type localUpdateTestNotes struct {
+	mu     sync.Mutex
+	notes  []string
+	signal context.CancelFunc
+	slow   time.Duration
+}
+
+func (n *localUpdateTestNotes) note(what string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.notes = append(n.notes, what)
+}
+
+func (n *localUpdateTestNotes) Write(data []byte) (int, error) {
+	time.Sleep(n.slow)
+	n.note(string(data))
+	return len(data), nil
+}
+
+// signals gives a stop that ends the context, as signal.NotifyContext does.
+func (n *localUpdateTestNotes) signals() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	n.signal = cancel
+	return ctx, func() {
+		n.note("stop")
+		cancel()
+	}
+}
+
+func (n *localUpdateTestNotes) expect(t *testing.T, want ...string) {
+	t.Helper()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !slices.Equal(n.notes, want) {
+		t.Errorf("order = %q, want %q", n.notes, want)
+	}
+}
+
+func TestLocalUpdateActionSignals(t *testing.T) {
+	t.Setenv("WITSELF_RUNTIME", "initial")
+	value := localUpdateTestValue("updated", "")
+	value.Success = true
+	// Each row is one run. after is what update does before it returns value.
+	act := func(t *testing.T, n *localUpdateTestNotes, stderr io.Writer, after func()) {
+		t.Helper()
+		calls := 0
+		got := localUpdateAction(n.signals, func(context.Context, install.UpdateRequest) install.UpdateResult {
+			calls++
+			after()
+			return value
+		}, stderr)(localUpdateRequest{operation: "apply"})
+		if got != value || calls != 1 {
+			t.Errorf("%d updates gave %+v, want the value of one", calls, got)
+		}
+	}
+	t.Run("first_signal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			n := &localUpdateTestNotes{}
+			act(t, n, n, func() {
+				n.signal()
+				synctest.Wait()
+				n.note("return")
+			})
+			n.expect(t, "stop", localUpdateTestSentence, "return", "stop")
+		})
+	})
+	t.Run("quiet", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			n := &localUpdateTestNotes{}
+			act(t, n, n, func() { n.note("return") })
+			synctest.Wait()
+			n.expect(t, "return", "stop")
+		})
+	})
+	t.Run("sentence_before_answer", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			n := &localUpdateTestNotes{slow: time.Second}
+			act(t, n, n, func() { n.signal() })
+			n.expect(t, "stop", localUpdateTestSentence, "stop")
+			// A writer that nobody waited for must end before the bubble does.
+			time.Sleep(2 * n.slow)
+		})
+	})
+	t.Run("failing_stderr", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			n := &localUpdateTestNotes{}
+			act(t, n, liFull{}, func() {
+				n.signal()
+				synctest.Wait()
+			})
+			n.expect(t, "stop", "stop")
+		})
+	})
+}
+
+func TestLocalUpdateActionRuntime(t *testing.T) {
+	t.Setenv("WITSELF_RUNTIME", "initial")
+	n := &localUpdateTestNotes{}
+	seen := ""
+	localUpdateAction(n.signals, func(context.Context, install.UpdateRequest) install.UpdateResult {
+		seen = os.Getenv("WITSELF_RUNTIME")
+		return install.UpdateResult{}
+	}, n)(localUpdateRequest{operation: "apply"})
+	if seen != "local" {
+		t.Errorf("update ran with the runtime %q, want local", seen)
+	}
+}
+
+func TestLocalUpdateActionRequests(t *testing.T) {
+	t.Setenv("WITSELF_RUNTIME", "initial")
+	forms := localUpdateTestSetup(t)
+	root := forms.start.want.root
+	for _, tc := range []struct {
+		name string
+		args []string
+		want install.UpdateRequest
+	}{
+		{"start", forms.start.args, install.UpdateRequest{Command: update.ResultApply, SetDir: filepath.Join(forms.parent, "component set")}},
+		{"continue", forms.continuing.args, install.UpdateRequest{Command: update.ResultApply}},
+		{"discard", forms.discard.args, install.UpdateRequest{Command: update.ResultDiscard, Operation: localUpdateTestID, Confirmation: "discard-pending-update"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := &localUpdateTestNotes{}
+			var got install.UpdateRequest
+			before := time.Now()
+			localUpdateCommand(tc.args, localUpdateAnswer(localUpdateAction(n.signals, func(_ context.Context, r install.UpdateRequest) install.UpdateResult {
+				got = r
+				return install.UpdateResult{}
+			}, n), io.Discard), n)
+			after := time.Now()
+			if now := got.Clock.Now; now.Before(before) || now.After(after) || now.Location() != time.UTC {
+				t.Errorf("the clock says %v, want the time of this run in UTC", now)
+			}
+			// No key ID gets into the output of a failed row.
+			if !slices.Equal(got.Roots, trust.ProductionRoots()) {
+				t.Error("the roots are not the production roots")
+			}
+			got.Roots = nil
+			tc.want.Root, tc.want.ReleaseTag = root, "v0.0.348"
+			tc.want.Clock = trust.Clock{Now: got.Clock.Now, Trusted: true}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("request = %+v\nwant      %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestLocalUpdateSignalHelperProcess is the child of the rows with real signals
+// when its last argument is local-update-signal-helper. Its update says blocked,
+// waits for its context and then works on until stdin ends, each for at most
+// 20 s. An update that returned with the signal could be faster than the
+// sentence, which is then rightly not written.
+func TestLocalUpdateSignalHelperProcess(_ *testing.T) {
+	if os.Args[len(os.Args)-1] != "local-update-signal-helper" {
+		return
+	}
+	version.Version = "0.0.348"
+	released := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		close(released)
+	}()
+	os.Exit(localUpdateMain([]string{"apply", "--root=" + filepath.Join(os.TempDir(), "no-cell")}, func(ctx context.Context, _ install.UpdateRequest) install.UpdateResult {
+		_, _ = io.WriteString(os.Stderr, "blocked\n")
+		select {
+		case <-ctx.Done():
+		case <-time.After(20 * time.Second):
+			return install.UpdateResult{}
+		}
+		select {
+		case <-released:
+		case <-time.After(20 * time.Second):
+		}
+		return install.UpdateResult{Token: update.ResultUpdated, Success: true}
+	}))
+}
+
+const localUpdateTestChildAnswer = `{"operation":"update_apply","outcome":"updated","message":"The new release is installed. The cell is stopped. Start it with witself local start, or with witself local register if a unit is registered."}` + "\n"
+
+// localUpdateTestChild is the helper, whose update blocks. closes is the end
+// of its stdout that this process holds, for a row that closes it.
+type localUpdateTestChild struct {
+	*exec.Cmd
+	name           string // The signal of the row.
+	release        io.Closer
+	stdout         bytes.Buffer
+	closes, stderr io.ReadCloser
+	lines          *bufio.Reader
+}
+
+// localUpdateTestStart returns once the update blocks. The helper is killed
+// after 30 s. Without closes its stdout is collected.
+func localUpdateTestStart(t *testing.T, name string, closes bool) *localUpdateTestChild {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	c := &localUpdateTestChild{name: name}
+	c.Cmd = exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLocalUpdateSignalHelperProcess$", "--", "local-update-signal-helper")
+	// A coverage build writes its data on exit, here into the row's own directory.
+	c.Env = []string{"WITSELF_HOME=" + t.TempDir(), "DSH_HOME=" + t.TempDir(), "GOCOVERDIR=" + t.TempDir()}
+	release, inErr := c.StdinPipe()
+	c.release = release
+	var outErr, errErr error
+	if closes {
+		c.closes, outErr = c.StdoutPipe()
+	} else {
+		c.Stdout = &c.stdout
+	}
+	c.stderr, errErr = c.StderrPipe()
+	if inErr != nil || outErr != nil || errErr != nil || lcsStart(c.Cmd, name) != nil {
+		t.Fatal("cannot start the signal helper")
+	}
+	t.Cleanup(func() {
+		_ = c.Process.Kill()
+		_ = c.Wait()
+	})
+	c.lines = bufio.NewReader(c.stderr)
+	if line, err := c.lines.ReadString('\n'); err != nil || line != "blocked\n" {
+		t.Fatal("the signal helper did not block in its update")
+	}
+	return c
+}
+
+func (c *localUpdateTestChild) send(t *testing.T) {
+	t.Helper()
+	if lcsSend(c.Process, c.name) != nil {
+		t.Fatal("cannot signal the signal helper")
+	}
+}
+
+// sentence reads the one sentence, which stands there while the update works.
+func (c *localUpdateTestChild) sentence(t *testing.T) {
+	t.Helper()
+	if line, err := c.lines.ReadString('\n'); err != nil || line != localUpdateTestSentence {
+		t.Fatalf("stderr = %q, want the one sentence", line)
+	}
+}
+
+// rest reads stderr to its end, which is the end of the helper, for at most
+// ten seconds. With again it repeats the signal every 50 ms. The helper is not
+// reaped while signals are sent, so its identifier cannot name another process.
+func (c *localUpdateTestChild) rest(t *testing.T, again bool) string {
+	t.Helper()
+	ended := make(chan string, 1)
+	go func() {
+		rest, _ := io.ReadAll(c.lines)
+		ended <- string(rest)
+	}()
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		select {
+		case rest := <-ended:
+			_ = c.Wait()
+			return rest
+		case <-time.After(50 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatal("the signalled command did not end within its bound")
+			}
+			if again {
+				_ = lcsSend(c.Process, c.name)
+			}
+		}
+	}
+}
+
+// The first signal ends the context of the update, which then answers.
+func TestLocalUpdateSignal(t *testing.T) {
+	for _, name := range lcsNames {
+		t.Run(name, func(t *testing.T) {
+			child := localUpdateTestStart(t, name, false)
+			child.send(t)
+			child.sentence(t)
+			_ = child.release.Close()
+			if rest := child.rest(t, false); rest != "" || child.ProcessState.ExitCode() != 0 || child.stdout.String() != localUpdateTestChildAnswer {
+				t.Errorf("the command gave %v, more stderr %q, stdout %q, want exit 0 and the answer", child.ProcessState, rest, &child.stdout)
+			}
+		})
+	}
+}
+
+// A second signal ends the command while its update still works.
+func TestLocalUpdateSecondSignal(t *testing.T) {
+	for _, name := range lcsNames {
+		t.Run(name, func(t *testing.T) {
+			child := localUpdateTestStart(t, name, false)
+			child.send(t)
+			child.sentence(t)
+			if rest := child.rest(t, true); rest != "" || child.stdout.Len() != 0 || !lcsEndedBy(child.ProcessState, name) {
+				t.Errorf("the command gave %v, stderr %q, stdout %q, want only the end by that signal", child.ProcessState, rest, &child.stdout)
+			}
+		})
+	}
+}
+
+// With 2>&1 | tee the same Ctrl-C ends the reader first.
+func TestLocalUpdateBrokenPipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("NOT RUN on Windows: a broken pipe raises no signal there")
+	}
+	t.Run("stderr", func(t *testing.T) {
+		child := localUpdateTestStart(t, "terminate", false)
+		if child.stderr.Close() != nil {
+			t.Fatal("cannot close stderr")
+		}
+		child.send(t)
+		// Nobody can see the sentence now, so its write gets a second. A command
+		// that has not tried it by then passes too.
+		time.Sleep(time.Second)
+		_ = child.release.Close()
+		_ = child.Wait() // At most until the helper is killed.
+		if code := child.ProcessState.ExitCode(); code != 0 || child.stdout.String() != localUpdateTestChildAnswer {
+			t.Errorf("the command gave %v, stdout %q, want exit 0 and the answer", child.ProcessState, &child.stdout)
+		}
+	})
+	t.Run("stdout", func(t *testing.T) {
+		child := localUpdateTestStart(t, "terminate", true)
+		if child.closes.Close() != nil {
+			t.Fatal("cannot close stdout")
+		}
+		child.send(t)
+		child.sentence(t)
+		_ = child.release.Close()
+		if rest := child.rest(t, false); rest != "" || child.ProcessState.ExitCode() != 1 {
+			t.Errorf("the command gave %v, more stderr %q, want exit 1", child.ProcessState, rest)
+		}
+	})
+}
+
+func TestLocalUpdateMainUsage(t *testing.T) {
+	t.Setenv("WITSELF_RUNTIME", "initial")
+	for _, tc := range []struct {
+		name string
+		args []string
+		code int
+	}{
+		{"help", []string{"--help"}, 0},
+		{"missing_root", []string{"apply"}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			stdout, stderr, code := capturePlanCLI(t, func() int {
+				return localUpdateMain(tc.args, func(context.Context, install.UpdateRequest) install.UpdateResult {
+					calls++
+					return install.UpdateResult{}
+				})
+			})
+			if code != tc.code || stdout != "" || stderr != localUpdateTestUsage || calls != 0 {
+				t.Errorf("exit %d after %d updates, want %d, none and the usage on stderr", code, calls, tc.code)
+			}
+		})
+	}
+}
+
+// The command with the real update of this system, at a root where nothing is.
+func TestLocalUpdateMainInstall(t *testing.T) {
+	t.Setenv("WITSELF_RUNTIME", "initial")
+	localUpdateTestBuild(t, "0.0.348")
+	parent, _ := lcaRoot(t)
+	rootArg := "--root=" + filepath.Join(parent, "absent")
+	answer := `"outcome":"refused","reason":"platform_not_supported","message":"Only a witself program for Linux on amd64 can update an installation. This command changed nothing. Run the same command with a released witself for Linux on amd64, on the machine that holds the installation."}` + "\n"
+	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+		answer = `"outcome":"refused","reason":"not_installed","message":"There is no installation at this root. This command changed nothing. Check the path given with --root. To make a new installation, run witself local install."}` + "\n"
+	}
+	before := lcaTree(t, parent)
+	for _, tc := range []struct {
+		name, operation string
+		args            []string
+	}{
+		{"start", "update_apply", []string{"apply", rootArg, "--set=" + filepath.Join(parent, "component set")}},
+		{"continue", "update_apply", []string{"apply", rootArg}},
+		{"discard", "update_discard", []string{"discard", rootArg, "--operation=" + localUpdateTestID, "--confirm=discard-pending-update"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, code := capturePlanCLI(t, func() int { return localUpdateMain(tc.args, install.Update) })
+			if want := `{"operation":"` + tc.operation + `",` + answer; stdout != want {
+				t.Errorf("line = %swant   %s", stdout, want)
+			}
+			if code != 1 || stderr != "" {
+				t.Errorf("exit = %d, stderr = %q, want 1 and nothing", code, stderr)
+			}
+			if !maps.Equal(before, lcaTree(t, parent)) {
+				t.Error("the update changed the folder beside the absent root")
+			}
+		})
+	}
+}
+
 func TestLocalUpdateDispatcherRemainsUnknown(t *testing.T) {
 	parent, root := lcaRoot(t)
 	dir := filepath.Join(parent, "component set")
@@ -947,8 +1377,9 @@ func TestLocalUpdateHasNoReferencesOutsideItsFiles(t *testing.T) {
 	})
 	t.Run("imports", func(t *testing.T) {
 		allowed := []string{
-			"context", "encoding/json", "errors", "flag", "io", "path/filepath", "slices", "strings",
+			"context", "encoding/json", "errors", "flag", "io", "os", "os/signal", "path/filepath", "slices", "strings", "syscall", "time",
 			"github.com/witwave-ai/witself/internal/localcell/install",
+			"github.com/witwave-ai/witself/internal/localcell/trust",
 			"github.com/witwave-ai/witself/internal/localcell/update",
 		}
 		for _, imp := range product.Imports {

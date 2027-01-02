@@ -322,7 +322,7 @@ func TestUpdatePhysicalReserveFileAccess(t *testing.T) {
 			})
 		})
 	}))
-	// SPACEPLAN1 opens a writable descriptor for the truncation itself.
+	// The truncation opens a writable descriptor of its own.
 	if err := f.store.shrinkUpdateReserve(ctx, f.key, f.block); err != nil {
 		t.Fatalf("working return could not truncate the reserve: %v", err)
 	}
