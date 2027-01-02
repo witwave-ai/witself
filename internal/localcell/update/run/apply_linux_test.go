@@ -1,0 +1,186 @@
+package run
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"slices"
+	"testing"
+
+	"github.com/witwave-ai/witself/internal/localcell/trust"
+	"github.com/witwave-ai/witself/internal/localcell/update"
+	"github.com/witwave-ai/witself/internal/localcell/update/port"
+)
+
+func TestApplyAdmission(t *testing.T) {
+	refusal := &update.Refusal{Token: update.ResultRefused, Reason: update.ReasonCellDiffers}
+	admissionErr := errors.New("fixture admission error")
+	recoveryErr := errors.New("fixture recovery error")
+	for _, row := range []struct {
+		name                     string
+		answer, want             admissionKind
+		admissionErr, recoverErr error
+		cancelWork, wantRecovery bool
+	}{
+		{name: "open", answer: admissionUpdateOpen, want: ApplyUpdateOpen, wantRecovery: true},
+		{name: "names_due", answer: admissionNamesDue, want: ApplyNamesDue, wantRecovery: true},
+		{name: "may_start", answer: admissionMayStart, want: ApplyMayStart},
+		{name: "refusal", answer: admissionUpdateOpen, admissionErr: refusal},
+		{name: "error", answer: admissionNamesDue, admissionErr: admissionErr},
+		{name: "canceled_open", answer: admissionUpdateOpen, want: ApplyUpdateOpen, cancelWork: true, wantRecovery: true},
+		{name: "recovery_error", answer: admissionUpdateOpen, want: ApplyUpdateOpen, recoverErr: recoveryErr, wantRecovery: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			operation := t.Context()
+			work, cancel := context.WithCancel(operation)
+			defer cancel()
+			request := ApplyRequest{
+				Directory: "fixture-set", Tag: "v1.2.3", Roots: []trust.PublicKey{{}}, Clock: trust.Clock{Trusted: true},
+				ReadRegistration: func(ctx context.Context) (string, string, error) {
+					if ctx != work {
+						t.Error("registration reader did not receive WORK")
+					}
+					return "fixture-unit", "fixture-registration", nil
+				},
+			}
+			var calls []string
+			var local port.Local
+			local.Normalize = func(context.Context, port.Subject) (port.Opening, error) {
+				calls = append(calls, "normalize")
+				return port.Opening{}, nil
+			}
+			admit := func(ctx context.Context, _ port.Local, _ trust.UpdateSession, given admissionRequest) (admissionAnswer, error) {
+				calls = append(calls, "admit")
+				if ctx != work {
+					t.Error("admission did not receive WORK")
+				}
+				if given.directory != request.Directory || given.tag != request.Tag || !reflect.DeepEqual(given.roots, request.Roots) ||
+					given.clock != request.Clock || given.admitPair != nil || given.room != nil || given.readRegistration == nil {
+					t.Fatal("admission received different input or a supplied pair or room function")
+				}
+				unit, registration, err := given.readRegistration(ctx)
+				if unit != "fixture-unit" || registration != "fixture-registration" || err != nil {
+					t.Fatal("admission received a different registration reader")
+				}
+				if row.cancelWork {
+					cancel()
+				}
+				return admissionAnswer{kind: row.answer}, row.admissionErr
+			}
+			settled := Reconciled{NamesMoved: true}
+			recovery := func(ctx context.Context, _ port.Local, _ trust.UpdateSession) (Reconciled, error) {
+				calls = append(calls, "reconcile")
+				if ctx != operation || ctx.Err() != nil {
+					t.Error("reconciliation did not receive live OPERATION")
+				}
+				return settled, row.recoverErr
+			}
+			got, err := apply(work, operation, local, trust.UpdateSession{}, request, admit, recovery)
+			wantCalls := []string{"admit"}
+			want := ApplyResult{Kind: row.want}
+			wantErr := row.admissionErr
+			if row.wantRecovery {
+				wantCalls = append(wantCalls, "reconcile")
+				want.Reconciled, wantErr = settled, row.recoverErr
+			}
+			if !slices.Equal(calls, wantCalls) {
+				t.Errorf("apply calls = %v, want %v", calls, wantCalls)
+			}
+			if got != want || err != wantErr {
+				t.Errorf("apply result = %+v, %v, want %+v, %v", got, err, want, wantErr)
+			}
+		})
+	}
+}
+
+func TestApplyDevelopmentBuild(t *testing.T) {
+	got, err := Apply(t.Context(), t.Context(), port.Local{}, trust.UpdateSession{}, ApplyRequest{})
+	var refusal *update.Refusal
+	if got != (ApplyResult{}) || !errors.As(err, &refusal) ||
+		refusal.Token != update.ResultRefused || refusal.Reason != update.ReasonDevelopmentBuild {
+		t.Fatalf("development apply = %+v, %v, want development-build refusal", got, err)
+	}
+}
+
+func TestDiscardAndAbort(t *testing.T) {
+	discardErr := errors.New("fixture discard error")
+	recoverErr := errors.New("fixture recovery error")
+	nothing := discardRefusal{update.DiscardConsentGranted, update.DiscardNothingToDiscard}
+	open := port.Opening{Operation: update.NextOpen}
+	absent := port.Opening{Operation: update.NextNoOperation}
+	closed := port.Opening{Operation: update.NextClosedAbort, Closed: true}
+	for _, row := range []struct {
+		name        string
+		opening     port.Opening
+		read        update.DiscardReadback
+		discardErr  error
+		recoverErr  error
+		wantErr     error
+		wantRecover bool
+	}{
+		{"happened", open, update.DiscardReadHappened, nil, nil, nil, true},
+		{"discard_error", open, update.DiscardReadHappened, discardErr, nil, discardErr, false},
+		{"still_bound", open, update.DiscardReadStillBound, nil, nil, errDiscardUnproved, false},
+		{"unknown", open, update.DiscardReadUnknown, nil, nil, errDiscardUnproved, false},
+		{"abort_error", open, update.DiscardReadHappened, nil, recoverErr, recoverErr, true},
+		{"nothing_open", open, update.DiscardReadUnknown, nothing, nil, nothing, true},
+		{"nothing_open_abort_error", open, update.DiscardReadUnknown, nothing, recoverErr, nothing, true},
+		{"nothing_absent", absent, update.DiscardReadUnknown, nothing, nil, nothing, false},
+		{"nothing_closed", closed, update.DiscardReadUnknown, nothing, nil, nothing, false},
+		{name: "operation_required", opening: open, discardErr: discardRefusal{update.DiscardOperationRequired, update.DiscardAdmissionNoConsent}},
+		{name: "committed", opening: open, discardErr: discardRefusal{update.DiscardConsentGranted, update.DiscardAlreadyCommitted}},
+		{name: "admission_unknown", opening: open, discardErr: discardRefusal{update.DiscardConsentGranted, update.DiscardAdmissionUnknown}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			operation := t.Context()
+			work, cancel := context.WithCancel(operation)
+			defer cancel()
+			request := DiscardRequest{Operation: "operation", Confirmation: "discard-pending-update"}
+			var calls []string
+			discarded := DiscardResult{Opening: row.opening, Read: row.read}
+			discard := func(w, op context.Context, _ port.Local, _ trust.UpdateSession, given DiscardRequest) (DiscardResult, error) {
+				calls = append(calls, "discard")
+				if w != work || op != operation || given != request {
+					t.Error("discard received different contexts or consent words")
+				}
+				cancel()
+				return discarded, row.discardErr
+			}
+			reconciled := Reconciled{Selection: update.NextDiscarded}
+			recovery := func(ctx context.Context, _ port.Local, _ trust.UpdateSession) (Reconciled, error) {
+				calls = append(calls, "reconcile")
+				if ctx != operation || ctx.Err() != nil {
+					t.Error("abort recovery did not receive live OPERATION")
+				}
+				return reconciled, row.recoverErr
+			}
+			got, after, err := discardAndAbort(work, operation, port.Local{}, trust.UpdateSession{}, request, discard, recovery)
+			wantCalls := []string{"discard"}
+			want := Reconciled{}
+			if row.wantRecover {
+				wantCalls = append(wantCalls, "reconcile")
+				want = reconciled
+			}
+			if !slices.Equal(calls, wantCalls) {
+				t.Errorf("discard calls = %v, want %v", calls, wantCalls)
+			}
+			if !reflect.DeepEqual(got, discarded) || after != want {
+				t.Error("discard lost the readback or reconciliation answer")
+			}
+			if expected, refused := row.discardErr.(discardRefusal); refused {
+				var refusal discardRefusal
+				if !errors.As(err, &refusal) || refusal != expected {
+					t.Fatalf("discard lost its refusal: %v", err)
+				}
+				if row.recoverErr != nil && !errors.Is(err, row.recoverErr) {
+					t.Fatalf("refused discard lost the abort error: %v", err)
+				}
+				if row.recoverErr == nil && err != expected {
+					t.Fatalf("refused discard changed its only error: %v", err)
+				}
+			} else if err != row.wantErr {
+				t.Fatalf("discard error = %v, want %v", err, row.wantErr)
+			}
+		})
+	}
+}

@@ -16,6 +16,19 @@ type Reconciled struct {
 	NamesMoved bool
 }
 
+// ReplacedRelease names the source generation of the one open update.
+func ReplacedRelease(ctx context.Context, local port.Local) (name string, open bool, err error) {
+	opening, err := local.Normalize(ctx, port.Subject{})
+	if err != nil || opening.Operation != update.NextOpen {
+		return "", false, err
+	}
+	seen, err := local.ReadSwitch(ctx, port.Subject{})
+	if err != nil {
+		return "", false, err
+	}
+	return seen.Source, true, nil
+}
+
 type reconcileCalls struct {
 	forwardCalls
 	ObserveClosed       func(context.Context, port.Subject) (update.NextFacts, error)

@@ -523,7 +523,9 @@ var trustWriterCensus = []struct {
 	{"InspectHandoff", "handoff.go", "withWriterSession", sessionOrdinary, false, [][2]string{{writerCensusHarness, "runPayloadTrustCommand"}}},
 	{"DiscardPendingActivation", "handoff.go", "withWriterSession", sessionOrdinary, false, [][2]string{{writerCensusHarness, "runPayloadTrustCommand"}}},
 	{"Retire", "handoff.go", "withWriterSession", sessionOrdinary, false, [][2]string{{writerCensusHarness, "runPayloadTrustCommand"}}},
-	{"WithUpdateSession", "update_session_linux.go", "openWriterSessionView", sessionUpdate, false, nil},
+	{"WithUpdateSession", "update_session_linux.go", "openWriterSessionView", sessionUpdate, false, [][2]string{
+		{writerCensusInstall + "update_linux_amd64.go", "withHeldUpdate"},
+	}},
 }
 
 // Pin the private edges too, so a new exported wrapper cannot reach an

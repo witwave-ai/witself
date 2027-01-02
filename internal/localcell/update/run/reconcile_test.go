@@ -2,6 +2,7 @@ package run
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,6 +11,58 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
+
+func TestReplacedRelease(t *testing.T) {
+	normalizeErr := errors.New("fixture normalization error")
+	switchErr := errors.New("fixture switch error")
+	const source = "fixture-source"
+	for _, row := range []struct {
+		name         string
+		operation    update.NextOperation
+		normalizeErr error
+		switchErr    error
+		want         string
+		wantErr      error
+		wantSwitch   bool
+	}{
+		{name: "absent", operation: update.NextNoOperation},
+		{name: "closed", operation: update.NextClosedForward},
+		{name: "open", operation: update.NextOpen, want: source, wantSwitch: true},
+		{name: "normalize_error", operation: update.NextOpen, normalizeErr: normalizeErr, wantErr: normalizeErr},
+		{name: "switch_error", operation: update.NextOpen, switchErr: switchErr, wantErr: switchErr, wantSwitch: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := t.Context()
+			var calls []string
+			record := func(given context.Context, subject port.Subject, name string) {
+				calls = append(calls, name)
+				if given != ctx || subject != (port.Subject{}) {
+					t.Errorf("%s did not receive the context and a zero subject", name)
+				}
+			}
+			var local port.Local
+			local.Normalize = func(ctx context.Context, subject port.Subject) (port.Opening, error) {
+				record(ctx, subject, "normalize")
+				return port.Opening{Operation: row.operation, Closed: row.operation == update.NextClosedForward}, row.normalizeErr
+			}
+			local.ReadSwitch = func(ctx context.Context, subject port.Subject) (port.Switch, error) {
+				record(ctx, subject, "switch")
+				return port.Switch{Source: source, Target: "fixture-target"}, row.switchErr
+			}
+			got, open, err := ReplacedRelease(ctx, local)
+			wantCalls := []string{"normalize"}
+			if row.wantSwitch {
+				wantCalls = append(wantCalls, "switch")
+			}
+			if !slices.Equal(calls, wantCalls) {
+				t.Errorf("release lookup calls = %v, want %v", calls, wantCalls)
+			}
+			if got != row.want || open != (row.want != "") || err != row.wantErr {
+				t.Errorf("release lookup = %q, %t, %v, want %q, %t, %v", got, open, err, row.want, row.want != "", row.wantErr)
+			}
+		})
+	}
+}
 
 type reconcileTestCell struct {
 	*forwardTestCell

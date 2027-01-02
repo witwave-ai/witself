@@ -582,6 +582,54 @@ func TestReconcileChoosesAbortMember(t *testing.T) {
 	}
 }
 
+func TestDiscardAndAbortPreservesPublishedFault(t *testing.T) {
+	f := newCommandSwitchTestFixture(t)
+	f.seedIntent(t)
+	_, source := commandSwitchTestGeneration(t, f.cell.cfg.Root, f.want.Source)
+	updateHoldCheck(t, os.Symlink(source.EntryText(f.want.Source), f.cell.path("witself-service-host")))
+	operation := t.Context()
+	failure := errors.New("fixture abort decision failed")
+	updateHoldCheck(t, f.withCommandAbortTestPort(operation, f.hold, f.marker, f.hold, func(local port.Local, session trust.UpdateSession) error {
+		// This fixture supplies the signed handoff and event log. Use the abort
+		// step directly so the row needs no source PostgreSQL binaries.
+		local.Forward = func(ctx context.Context, subject port.Subject, facts update.NextFacts, shortage port.Shortage,
+			_ func(port.Switch) (update.HandoffSelection, error)) (port.Forwarded, error) {
+			if ctx != operation || subject != f.want.Subject || facts.Selection != update.NextDiscarded || shortage != (port.Shortage{}) {
+				t.Fatal("reconciliation did not pass the proved discarded operation to Forward")
+			}
+			return port.Forwarded{Step: update.NextRecordAbort}, nil
+		}
+		local.DecideAbort = func(ctx context.Context, subject port.Subject, judge func(port.Switch) (update.HandoffSelection, error)) error {
+			if ctx != operation || subject != f.want.Subject {
+				t.Fatal("abort decision did not receive the operation context and exact subject")
+			}
+			image, err := local.ReadSwitch(ctx, subject)
+			updateHoldCheck(t, err)
+			selection, err := judge(image)
+			updateHoldCheck(t, err)
+			if selection.Meaning != update.HandoffFaulted || selection.Count != 16 {
+				t.Fatal("the abort decision did not see a proved fault with sixteen events")
+			}
+			return failure
+		}
+		request := run.DiscardRequest{Operation: f.want.Subject.ID, Confirmation: "discard-pending-update"}
+		discarded, outcome, err := run.DiscardAndAbort(t.Context(), operation, local, session, request)
+		if err != failure || outcome.Selection != update.NextDiscarded || outcome.Forwarded.Step != update.NextRecordAbort {
+			t.Fatalf("discard lost the abort decision or its error: step %v, selection %v, error %v",
+				outcome.Forwarded.Step, outcome.Selection, err)
+		}
+		if discarded.Read != update.DiscardReadHappened || discarded.Switch.Count != 16 {
+			t.Fatal("the composed run lost the proved discard")
+		}
+		observed, err := session.Observe()
+		updateHoldCheck(t, err)
+		if observed.Journal.Generations[f.want.Target].State != "faulted" || observed.Journal.Revision != f.journal.Revision+2 {
+			t.Fatal("the abort error did not leave the faulted image")
+		}
+		return nil
+	}))
+}
+
 func TestReconcileReadsTargetVersions(t *testing.T) {
 	for _, name := range []string{"measured", "measurement_error"} {
 		t.Run(name, func(t *testing.T) {
