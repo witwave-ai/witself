@@ -1,5 +1,10 @@
 # WitSelf for iPhone and iPad
 
+This folder holds two apps. This page is about WitSelf, the app for the people
+who use Witself. [WitSelf HQ](WitSelfHQ/README.md), for the people who
+run it, has a project of its own in `WitSelfHQ/` and compiles some of this
+app's files in place.
+
 One SwiftUI target supports iOS and iPadOS 18 or later. The app has five
 screens under a floating tab bar:
 

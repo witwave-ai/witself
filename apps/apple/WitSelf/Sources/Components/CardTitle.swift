@@ -37,7 +37,7 @@ extension View {
     func cardTitleStyle(unit: CGFloat) -> some View {
         conceptFont(10.5, weight: .semibold, design: .monospaced, unit: unit, relativeTo: .caption2)
             .tracking(1.47 * unit)
-            .foregroundStyle(Theme.mint)
+            .foregroundStyle(Theme.accent)
     }
 
     /// The type of the detail at the end of a card's title row.
