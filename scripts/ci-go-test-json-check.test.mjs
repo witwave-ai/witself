@@ -2370,6 +2370,10 @@ const restrictedRows = [
   `${restrictedParent}/transaction_open`,
   `${restrictedParent}/transaction_failed`,
   `${restrictedParent}/tcp_address`,
+  `${restrictedParent}/backend_ended`,
+  `${restrictedParent}/channel_closed`,
+  `${restrictedParent}/hold_expired`,
+  `${restrictedParent}/postmaster_restarted`,
 ];
 const restrictedStreamFailure = 'FAIL: invalid or incomplete restricted server proof';
 const restrictedSelectionFailure = 'FAIL: invalid restricted server proof selection';

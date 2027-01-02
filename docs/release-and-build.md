@@ -1083,8 +1083,6 @@ Five more conditions come later:
 - A new check refuses a list from which a supported public source release has
   disappeared.
 - The entry of the update in the feature catalog changes.
-- The sentence "No such set is published yet." in the command reference is
-  gone by then. It goes away with N's set.
 
 ## Release Artifacts
 

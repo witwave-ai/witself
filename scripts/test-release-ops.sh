@@ -1256,7 +1256,7 @@ reset_case pairs-fail
 run "$TAG" 1.2.4 --commit "$TAG_COMMIT" --execute
 absent "$OUT/calls" '<tag> <-a>'; absent "$OUT/calls" '<push> <origin>'
 expect_rc 1
-last_line 'release-tag: FAIL the update pairs of this commit are not proved; give --pair-evidence or take the rows out of internal/localcell/update/pair.go; no tag was made'
+last_line 'release-tag: FAIL the check of the update pairs did not pass, the line above says why; if it refused a pair, give --pair-evidence or take the rows out of internal/localcell/update/pair.go; no tag was made'
 CASE='T6 pair evidence'
 reset_case
 run "$TAG" 1.2.4 --commit "$TAG_COMMIT" --pair-evidence "$TEST_ROOT/pair evidence" --execute

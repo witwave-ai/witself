@@ -179,7 +179,7 @@ else
     "$RO_NAME" "${BASH_REMATCH[1]:0:8}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
   # Once the tag and a signed set are public, nobody can take an update pair back.
   "$BASH" "$ROOT/scripts/check-release-pairs.sh" "$VERSION" --commit "$SHA" ${PAIR_EVIDENCE:+--evidence "$PAIR_EVIDENCE"} \
-    || ro_die 'the update pairs of this commit are not proved; give --pair-evidence or take the rows out of internal/localcell/update/pair.go; no tag was made'
+    || ro_die 'the check of the update pairs did not pass, the line above says why; if it refused a pair, give --pair-evidence or take the rows out of internal/localcell/update/pair.go; no tag was made'
   git -C "$ROOT" tag -a "v$VERSION" -m "v$VERSION" "$SHA" 2>/dev/null || ro_die 'cannot create annotated release tag'
   git -C "$ROOT" push origin "refs/tags/v$VERSION" 2>/dev/null || ro_die 'cannot push release tag'
   printf '%s: TAGGED v%s at %s\n' "$RO_NAME" "$VERSION" "${SHA:0:8}"

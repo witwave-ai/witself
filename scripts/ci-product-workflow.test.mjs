@@ -1117,6 +1117,7 @@ const restrictedProbeParent = 'TestUpdateRestrictedProbePostgres';
 const restrictedProbeRows = [restrictedProbeParent, ...[
   'happy', 'wrong_start', 'wrong_account', 'missing_sync', 'under_granted', 'expired', 'aggregate_resolution',
   'wrong_marker', 'sequence', 'type_resolution', 'transaction_open', 'transaction_failed', 'tcp_address',
+  'backend_ended', 'channel_closed', 'hold_expired', 'postmaster_restarted',
 ].map(child => `${restrictedProbeParent}/${child}`)];
 const restrictedProbeFile = 'lc-pg16/restricted-probe-proof.json';
 const restrictedProbeRun = [
@@ -1143,7 +1144,7 @@ function assertLocalcellUnixJob(ci) {
   assert.equal(job['runs-on'], '${{ matrix.runner }}');
   assert.deepEqual(job.strategy, {'fail-fast': false, matrix: {include: unixRows}}, `${label}: exact native Unix matrix`);
   assert.deepEqual(job.permissions, {contents: 'read'});
-  assert.equal(job['timeout-minutes'], 60);
+  assert.equal(job['timeout-minutes'], 80);
   for (const key of ['continue-on-error', 'environment', 'env', 'services', 'secrets', 'defaults']) {
     assert.equal(job[key], undefined, `${label}: no ${key}`);
   }
@@ -1650,6 +1651,10 @@ test('restricted server Unix proof requires the exact server rows', async () => 
   assert.equal(packageName, restrictedProbePackage);
   const required = selection.split(',');
   assert.deepEqual(required, restrictedProbeRows);
+  // The Go table is the source of the names: a row added there must reach every list here.
+  const source = readFileSync(join(root, 'cmd/witself-server/update_restricted_probe_postgres_test.go'), 'utf8');
+  const table = source.split(`func ${restrictedProbeParent}(t *testing.T) {`)[1]?.split('\n\t} {\n')[0] ?? '';
+  assert.deepEqual([...table.matchAll(/^\t\t\{"([a-z_]+)", /gmu)].map(([, name]) => `${restrictedProbeParent}/${name}`), restrictedProbeRows.slice(1));
   const event = (Action, Test) => ({Action, Package: packageName, ...(Test === undefined ? {} : {Test})});
   const resultRows = names => names.flatMap(name => [event('run', name), event('pass', name)]);
   const [parent, ...children] = required;

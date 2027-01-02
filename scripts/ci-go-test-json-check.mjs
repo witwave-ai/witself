@@ -19,6 +19,7 @@ const restrictedProbeParent = 'TestUpdateRestrictedProbePostgres';
 const restrictedProbeTests = new Set([restrictedProbeParent, ...[
   'happy', 'wrong_start', 'wrong_account', 'missing_sync', 'under_granted', 'expired', 'aggregate_resolution',
   'wrong_marker', 'sequence', 'type_resolution', 'transaction_open', 'transaction_failed', 'tcp_address',
+  'backend_ended', 'channel_closed', 'hold_expired', 'postmaster_restarted',
 ].map(child => `${restrictedProbeParent}/${child}`)]);
 
 const terminalActions = new Set(['pass', 'skip', 'fail']);
