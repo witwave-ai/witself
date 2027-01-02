@@ -102,7 +102,8 @@
 				7A3D10342F4C1E90005A1D2B /* Assets.xcassets */,
 				7A3D10362F4C1E90005A1D2B /* Info.plist */,
 			);
-			path = WitSelfHQ;
+			name = WitSelfHQ;
+			path = WitSelfHQ/WitSelfHQ;
 			sourceTree = "<group>";
 		};
 		9B52C4052F4C1E90005A1D2B /* WitSelfHQUITests */ = {
@@ -110,7 +111,8 @@
 			children = (
 				9B52C4022F4C1E90005A1D2B /* WitSelfHQUITests.swift */,
 			);
-			path = WitSelfHQUITests;
+			name = WitSelfHQUITests;
+			path = WitSelfHQ/WitSelfHQUITests;
 			sourceTree = "<group>";
 		};
 		C4E000032F4C1E90005A1D2B /* Shared with WitSelf */ = {
@@ -122,7 +124,7 @@
 				C4E004032F4C1E90005A1D2B /* Model */,
 			);
 			name = "Shared with WitSelf";
-			path = ../WitSelf/Sources;
+			path = WitSelf/Sources;
 			sourceTree = "<group>";
 		};
 		C4E001032F4C1E90005A1D2B /* Theme */ = {
@@ -333,7 +335,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = WitSelfHQ/Info.plist;
+				INFOPLIST_FILE = WitSelfHQ/WitSelfHQ/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "WitSelf HQ";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
@@ -363,7 +365,7 @@
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
-				INFOPLIST_FILE = WitSelfHQ/Info.plist;
+				INFOPLIST_FILE = WitSelfHQ/WitSelfHQ/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "WitSelf HQ";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;

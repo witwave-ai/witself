@@ -65,7 +65,7 @@ off. The script's tests run in its folder with `python3 -B -m unittest`.
 
 ## Run and test
 
-Open `WitSelfHQ.xcodeproj` and run the shared **WitSelfHQ** scheme. Its
+Open `../WitSelfHQ.xcodeproj` and run the shared **WitSelfHQ** scheme. Its
 UI tests start the app on an iPhone or iPad simulator, upright and sideways,
 read what the charts tell VoiceOver, tap a week, set the clock to another
 year, try the largest text size, and rehearse an answer and every trouble
