@@ -108,6 +108,11 @@ func TestTrustStandardLibraryDependencyBoundary(t *testing.T) {
 				if (target == "linux" || target == "darwin") && dependency.ImportPath == "golang.org/x/sys/unix" {
 					continue
 				}
+				// The update's pure rules: that package has no nonstandard dependency
+				// itself (TestPairImports), and Windows has no use for them here.
+				if (target == "linux" || target == "darwin") && dependency.ImportPath == "github.com/witwave-ai/witself/internal/localcell/update" {
+					continue
+				}
 				if !dependency.Standard && dependency.ImportPath != "github.com/witwave-ai/witself/internal/localcell/trust" &&
 					dependency.ImportPath != "github.com/witwave-ai/witself/internal/localcell/lockfile" &&
 					dependency.ImportPath != "github.com/witwave-ai/witself/internal/localcell/servicebinding" {

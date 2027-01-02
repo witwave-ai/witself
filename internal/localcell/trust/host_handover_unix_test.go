@@ -84,6 +84,7 @@ func TestHostHandoverDecision(t *testing.T) {
 				claim, want = foreign, ReasonPayloadIdentity
 			case "own":
 				claim = own
+				entryTestLink(t, root, installationEntryName, runningHostMember(t, root, prior))
 			}
 			holdHandoverLock(t, root)
 			before := installationSnapshot(t, root)
@@ -377,14 +378,20 @@ func TestHostHandoverReadOnly(t *testing.T) {
 	}
 	binding := filepath.Join(service, "binding.json")
 	entry := filepath.Join(root, "witself-service-host")
-	entryTarget, err := filepath.Rel(root, prior.executable)
-	if err != nil || !installationEntryShape(entryTarget) {
+	entryTarget := runningHostMember(t, root, prior)
+	if !installationEntryShape(entryTarget) {
 		t.Fatal("could not make the relative predecessor entry text")
 	}
-	for _, name := range []string{"active", "previous", "absent", "damaged", "entry_absent", "unreadable_records"} {
+	for _, name := range []string{"active", "previous", "absent", "damaged", "entry_absent", "entry_foreign", "entry_absolute", "unreadable_records"} {
 		t.Run(name, func(t *testing.T) {
-			if name != "entry_absent" && os.Symlink(entryTarget, entry) != nil {
-				t.Fatal("could not make the stale fixture entry")
+			switch name {
+			case "entry_foreign":
+				requireInstallationPublishFixture(t, os.WriteFile(entry, nil, 0600))
+			case "entry_absolute":
+				requireInstallationPublishFixture(t, os.Symlink(prior.executable, entry))
+			case "entry_absent":
+			default:
+				requireInstallationPublishFixture(t, os.Symlink(entryTarget, entry))
 			}
 			if name != "entry_absent" {
 				t.Cleanup(func() {
@@ -419,11 +426,19 @@ func TestHostHandoverReadOnly(t *testing.T) {
 			got, err := prior.observe(t.Context(), root)
 			requireHandoverStart(t, got, err, own.executable)
 			requireUnchangedInstallation(t, root, before)
-			if name == "unreadable_records" {
-				got, err := own.observe(t.Context(), root)
+			got, err = own.observe(t.Context(), root)
+			switch name {
+			case "unreadable_records":
 				requireRunningRefusal(t, "H7 unreadable records for S", got, err, ReasonStateInvalid)
-				requireUnchangedInstallation(t, root, before)
+			case "entry_absent", "entry_foreign", "entry_absolute":
+				requireRunningRefusal(t, "same entry for S", got, err, ReasonEntryInvalid)
+			default:
+				active, fullErr := ObserveHostStart(t.Context(), root, own.generation, own.executable)
+				if err != nil || fullErr != nil || !reflect.DeepEqual(got, active) {
+					t.Fatalf("the activated image did not accept the relative predecessor entry: %v, %v", err, fullErr)
+				}
 			}
+			requireUnchangedInstallation(t, root, before)
 		})
 	}
 }

@@ -139,12 +139,14 @@ var drillPublishCalls = map[string][]string{
 var drillPublishDark = strings.Fields("prepareDrillStartupLocked prepareDrillStartupWithSource publishDrillConfig stageDrillConfig checkDrillProfileRecord drillStartupHandoff drillProfilePathsFit drillProfileLeafFits drillProfileNamesMatch drillProfileBytesMatch drillConfigWrite drillConfigSync drillConfigClose drillConfigRenameFault drillConfigReopenFault")
 
 func drillPublishUncalled(sources map[string]string) []string {
+	var parses sourceParses
+	defer parses.close()
 	var failures []string
 	for name, source := range sources {
 		if name == drillPublishFile {
 			continue
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), name, source, 0)
+		file, err := parses.parse(name, source, 0)
 		if err != nil {
 			failures = append(failures, "publication darkness source does not parse")
 			continue

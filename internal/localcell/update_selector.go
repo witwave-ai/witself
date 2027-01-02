@@ -1,6 +1,10 @@
 package localcell
 
-import "math"
+import (
+	"math"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
+)
 
 type updateTxnRowState uint8
 
@@ -45,7 +49,7 @@ type updateTxnRow struct {
 	id      updateTxnRowID
 	state   updateTxnRowState
 	receipt string
-	binding updateTxnBinding
+	binding string
 }
 
 type updateTxnRows struct {
@@ -53,6 +57,8 @@ type updateTxnRows struct {
 	other          string // Identity of the remaining journal rows.
 }
 
+// A generation's own revision and its predecessor pair are outside this
+// projection. BRIDGE2 supplies them.
 type updateTxnProjection struct {
 	revision uint64
 	rows     updateTxnRows
@@ -72,14 +78,14 @@ func updateTxnValidHandoffPlan(plan updateTxnHandoffPlan) bool {
 		target.generation != source.id.generation && target.entry != source.id.entry &&
 		updateTxnIDs(old.rows.other, source.receipt) &&
 		source.state == updateTxnRowActivated &&
-		(source.binding == (updateTxnBinding{}) || updateTxnValidPriorBinding(source.binding)) &&
+		(source.binding == "" || update.ValidDigest(source.binding)) &&
 		(old.rows.target == (updateTxnRow{}) || old.rows.target == (updateTxnRow{id: target, state: updateTxnRowStaged}))
 }
 
 func updateTxnValidProjection(observed updateTxnProjection) bool {
 	source, target := observed.rows.source, observed.rows.target
 	if observed.revision == 0 || !updateTxnIDs(observed.rows.other, source.receipt) ||
-		!updateTxnValidRowID(source.id) || (source.binding != (updateTxnBinding{}) && !updateTxnValidPriorBinding(source.binding)) {
+		!updateTxnValidRowID(source.id) || (source.binding != "" && !update.ValidDigest(source.binding)) {
 		return false
 	}
 	if target == (updateTxnRow{}) {
@@ -90,12 +96,12 @@ func updateTxnValidProjection(observed updateTxnProjection) bool {
 	}
 	switch target.state {
 	case updateTxnRowStaged:
-		return source.state == updateTxnRowActivated && target.receipt == "" && target.binding == (updateTxnBinding{})
+		return source.state == updateTxnRowActivated && target.receipt == "" && target.binding == ""
 	case updateTxnRowActivating, updateTxnRowFaulted:
-		return source.state == updateTxnRowActivated && target.receipt == "" && updateTxnValidBinding(target.binding)
+		return source.state == updateTxnRowActivated && target.receipt == "" && update.ValidDigest(target.binding)
 	case updateTxnRowActivated:
 		return source.state == updateTxnRowSuperseded && updateTxnIDs(target.receipt) &&
-			target.receipt != source.receipt && updateTxnValidBinding(target.binding)
+			target.receipt != source.receipt && update.ValidDigest(target.binding)
 	default:
 		return false
 	}
@@ -115,11 +121,88 @@ const (
 )
 
 type updateTxnSelection struct {
-	journal    updateTxnProjection
-	previous   updateTxnProjection
-	binding    updateTxnBinding // Independent observation for this operation and completed health proof.
-	settlement updateTxnSettlement
-	receipt    string
+	journal updateTxnProjection
+	receipt string // Independent observation of the commit receipt.
+
+	bridge *updateTxnBridgeEvidence // Admitted projections from the offline trust bridge.
+}
+
+type updateTxnBridgeEvidence struct {
+	current, previous, old updateTxnProjection
+	count                  uint64
+	continuous             bool
+}
+
+func updateTxnSelectionProjection(image update.HandoffProjection, plan updateTxnHandoffPlan) (updateTxnProjection, bool) {
+	if image == (update.HandoffProjection{}) {
+		return updateTxnProjection{}, true
+	}
+	row := func(seen update.HandoffRow, id updateTxnRowID) (updateTxnRow, bool) {
+		if seen == (update.HandoffRow{}) {
+			return updateTxnRow{}, true
+		}
+		states := map[string]updateTxnRowState{
+			"staged": updateTxnRowStaged, "activating": updateTxnRowActivating, "activated": updateTxnRowActivated,
+			"superseded": updateTxnRowSuperseded, "faulted": updateTxnRowFaulted,
+		}
+		return updateTxnRow{id: id, state: states[seen.State], receipt: seen.Receipt, binding: seen.Binding},
+			seen.Generation == id.generation && seen.Entry == id.entry
+	}
+	source, sourceOK := row(image.Source, plan.old.rows.source.id)
+	target, targetOK := row(image.Target, plan.target)
+	projection := updateTxnProjection{image.Revision, updateTxnRows{source, target, image.Other}}
+	return projection, sourceOK && targetOK && updateTxnValidProjection(projection)
+}
+
+func updateTxnAdmitSelection(plan updateTxnHandoffPlan, evidence update.HandoffSelection) (updateTxnSelection, bool) {
+	current, currentOK := updateTxnSelectionProjection(evidence.Current, plan)
+	previous, previousOK := updateTxnSelectionProjection(evidence.Previous, plan)
+	old, oldOK := updateTxnSelectionProjection(evidence.Old, plan)
+	meaning := [...]update.HandoffMeaning{
+		0: update.HandoffOld, updateTxnRowStaged: update.HandoffOwnStaged, updateTxnRowActivating: update.HandoffActivating,
+		updateTxnRowActivated: update.HandoffCommitted, updateTxnRowFaulted: update.HandoffFaulted,
+	}[current.rows.target.state]
+	if meaning == update.HandoffOwnStaged && plan.old.rows.target != (updateTxnRow{}) {
+		meaning = update.HandoffPreStaged
+	}
+	if !currentOK || !previousOK || !oldOK || current.revision == 0 || evidence.Revision != current.revision ||
+		meaning != evidence.Meaning || evidence.Receipt != current.rows.target.receipt || old != plan.old {
+		return updateTxnSelection{}, false
+	}
+	return updateTxnSelection{journal: current, receipt: evidence.Receipt,
+		bridge: &updateTxnBridgeEvidence{current, previous, old, evidence.Count, evidence.Continuous}}, true
+}
+
+func updateTxnRebuildPrevious(plan updateTxnHandoffPlan, journal updateTxnProjection) (updateTxnProjection, updateTxnSettlement, bool) {
+	if !updateTxnValidProjection(journal) {
+		return updateTxnProjection{}, updateTxnNoSettlement, false
+	}
+	previous := journal
+	settlement := updateTxnNoSettlement
+	target := &previous.rows.target
+	switch target.state {
+	case 0:
+		return updateTxnProjection{}, settlement, true
+	case updateTxnRowStaged:
+		if plan.old.rows.target != (updateTxnRow{}) {
+			return updateTxnProjection{}, settlement, true
+		}
+		*target = updateTxnRow{}
+	case updateTxnRowActivating:
+		target.state, target.binding = updateTxnRowStaged, ""
+	case updateTxnRowActivated:
+		settlement = updateTxnDefinitiveCommit
+		previous.rows.source.state = updateTxnRowActivated
+		target.state, target.receipt = updateTxnRowActivating, ""
+	case updateTxnRowFaulted:
+		settlement = updateTxnExplicitDiscard
+		target.state = updateTxnRowActivating
+	}
+	if previous.revision <= 1 {
+		return updateTxnProjection{}, updateTxnNoSettlement, false
+	}
+	previous.revision--
+	return previous, settlement, updateTxnValidProjection(previous)
 }
 
 type updateTxnSelectionResult uint8
@@ -133,56 +216,84 @@ const (
 
 // Selection comes from exact journal replacements. The progress log can
 // establish eligibility for a replacement but cannot select a generation.
-func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, observed updateTxnSelection) updateTxnSelectionResult {
+func updateTxnSelect(intent updateTxnIntent, progress updateTxnScanResult, observed updateTxnSelection, observer updateTxnObserver) updateTxnSelectionResult {
 	plan := intent.handoff
 	if !updateTxnValidHandoffPlan(plan) {
 		return updateTxnSelectionUnknown
 	}
+	_, retained := observer.(updateTxnContinuous)
+	if bridge := observed.bridge; bridge == nil || bridge.count != progress.head.revision ||
+		retained != bridge.continuous || bridge.old != plan.old || bridge.current != observed.journal {
+		return updateTxnSelectionUnknown
+	}
+	switch observer := observer.(type) {
+	case updateTxnContinuous:
+		return updateTxnSelectObserved(intent, progress, observed, observer.previous, observer.settlement)
+	case updateTxnFresh:
+		previous, settlement, valid := updateTxnRebuildPrevious(plan, observed.journal)
+		if valid {
+			return updateTxnSelectObserved(intent, progress, observed, previous, settlement)
+		}
+	}
+	return updateTxnSelectionUnknown
+}
+
+func updateTxnSwitchBinding(intent updateTxnIntent, progress updateTxnScanResult) update.Binding {
+	return update.Binding{
+		Intent: intent.id, Installation: intent.key.installation, Operation: intent.key.operation, Generation: uint64(intent.key.generation),
+		HealthLink: progress.health.link.id, HealthRevision: progress.health.link.revision,
+		HealthProof: progress.health.proof, CandidateData: intent.stagedData,
+	}
+}
+
+func updateTxnSelectObserved(intent updateTxnIntent, progress updateTxnScanResult, observed updateTxnSelection, previous updateTxnProjection, settlement updateTxnSettlement) updateTxnSelectionResult {
+	if observed.bridge.previous != previous {
+		return updateTxnSelectionUnknown
+	}
+	const stageBoundary = 9
+	const healthBoundary = updateTxnEventLimit - 2
+	count := progress.head.revision
+	plan := intent.handoff
+	prestaged := plan.old.rows.target != (updateTxnRow{})
 	staged := plan.old
-	if staged.rows.target == (updateTxnRow{}) {
+	if !prestaged {
 		staged.revision++
 		staged.rows.target = updateTxnRow{id: plan.target, state: updateTxnRowStaged}
 	}
-	old := updateTxnMatches(plan.old, observed.journal) && observed.previous == (updateTxnProjection{})
-	staging := plan.old.rows.target == (updateTxnRow{}) && updateTxnMatches(staged, observed.journal) &&
-		updateTxnMatches(plan.old, observed.previous)
+	old := updateTxnMatches(plan.old, observed.journal) && previous == (updateTxnProjection{})
+	staging := !prestaged && updateTxnMatches(staged, observed.journal) &&
+		updateTxnMatches(plan.old, previous)
 	if old || staging {
-		if observed.settlement == updateTxnNoSettlement && observed.binding == (updateTxnBinding{}) &&
-			observed.receipt == "" && progress.begun != updateCommitted {
+		inWindow := (old && (prestaged || count <= stageBoundary)) || (staging && count >= stageBoundary)
+		if inWindow && count <= healthBoundary && settlement == updateTxnNoSettlement && observed.receipt == "" {
 			return updateTxnSourceSelected
 		}
 		return updateTxnSelectionUnknown
 	}
-	bound := updateTxnBinding{
-		intent: intent.id, key: intent.key, health: progress.health.link,
-		healthProof: progress.health.proof, data: intent.stagedData,
-	}
-	if !updateTxnValidBinding(bound) || !updateTxnValidBinding(observed.binding) ||
-		bound.intent != observed.binding.intent || bound.key != observed.binding.key ||
-		bound.health != observed.binding.health || bound.data != observed.binding.data ||
-		bound.healthProof != observed.binding.healthProof {
+	if progress.health == (updateTxnEvent{}) {
 		return updateTxnSelectionUnknown
 	}
+	bound := update.BindingCommitment(updateTxnSwitchBinding(intent, progress))
 	activating := staged
 	activating.revision++
 	activating.rows.target.state = updateTxnRowActivating
-	activating.rows.target.binding = observed.binding
+	activating.rows.target.binding = bound
 	if updateTxnMatches(activating, observed.journal) {
-		if observed.settlement == updateTxnNoSettlement && observed.receipt == "" && progress.begun != updateCommitted &&
-			updateTxnMatches(staged, observed.previous) {
+		if settlement == updateTxnNoSettlement && observed.receipt == "" && count == healthBoundary &&
+			updateTxnMatches(staged, previous) {
 			return updateTxnSwitchPending
 		}
 		return updateTxnSelectionUnknown
 	}
 	settled := activating
 	settled.revision++
-	if !updateTxnMatches(activating, observed.previous) {
+	if !updateTxnMatches(activating, previous) {
 		return updateTxnSelectionUnknown
 	}
-	switch observed.settlement {
+	switch settlement {
 	case updateTxnExplicitDiscard:
 		settled.rows.target.state = updateTxnRowFaulted
-		if observed.receipt == "" && progress.begun != updateCommitted && updateTxnMatches(settled, observed.journal) {
+		if observed.receipt == "" && count == healthBoundary && updateTxnMatches(settled, observed.journal) {
 			return updateTxnSourceSelected
 		}
 	case updateTxnDefinitiveCommit:
@@ -261,6 +372,7 @@ type updateTxnPublicationView uint8
 const (
 	updateTxnViewOld updateTxnPublicationView = iota + 1
 	updateTxnViewNew
+	updateTxnViewReopenFailed // Only the author's original check can record this result.
 )
 
 type updateTxnFailure uint8
@@ -282,27 +394,58 @@ type updateTxnPublicationProof struct {
 	partial                               bool
 }
 
+// updateTxnPublicationObservation leaves effect unknown (zero) when a rename
+// was attempted and did not succeed, even if reopening finds the old bytes.
 type updateTxnPublicationObservation struct {
 	cut      updateTxnPublicationCut
 	effect   updateTxnPublicationEffect
 	view     updateTxnPublicationView
 	reopened updateTxnLink
 	proof    updateTxnPublicationProof
+	// The result of the author's original check. Zero means no check was recorded.
+	authorCheck updateTxnPublicationView
 }
 
 type updateTxnPublicationResult struct {
-	class   updateTxnPublicationClass
-	primary updateTxnFailure
+	class       updateTxnPublicationClass
+	primary     updateTxnFailure
+	authorCheck updateTxnPublicationView
 }
 
-// A later proof can classify the same cut without changing its primary failure.
-func updateTxnClassifyPublication(expected updateTxnPublicationCut, observed updateTxnPublicationObservation, primary updateTxnFailure) updateTxnPublicationResult {
-	result := updateTxnPublicationResult{primary: primary}
+type updateTxnPublicationOrigin uint8
+
+const (
+	updateTxnPublicationAuthor updateTxnPublicationOrigin = iota + 1
+	updateTxnPublicationLaterHolder
+)
+
+func updateTxnClassifyPublication(expected updateTxnPublicationCut, origin updateTxnPublicationOrigin, observed updateTxnPublicationObservation, primary updateTxnFailure) updateTxnPublicationResult {
+	result := updateTxnPublicationResult{primary: primary, authorCheck: observed.authorCheck}
 	if !updateTxnValidPublicationCut(expected) || !updateTxnValidPublicationCut(observed.cut) || expected != observed.cut {
 		return result
 	}
 	proof := observed.proof
 	if !proof.reopened || proof.partial {
+		return result
+	}
+	switch origin {
+	case updateTxnPublicationLaterHolder:
+		// These syncs apply to the file and its parent before the holder rereads it.
+		if proof.fileSync && proof.parentOpened && proof.parentSync {
+			switch {
+			case observed.view == updateTxnViewOld && observed.reopened == expected.previous:
+				result.class = updateTxnDefinitelyOld
+			case observed.view == updateTxnViewNew && observed.reopened == expected.next:
+				result.class = updateTxnDefinitelyNew
+			}
+		}
+		return result
+	case updateTxnPublicationAuthor:
+		// A later read cannot supply the author's original validation.
+		if observed.view != observed.authorCheck || primary == updateTxnReopenFailed {
+			return result
+		}
+	default:
 		return result
 	}
 	switch observed.view {
@@ -313,7 +456,8 @@ func updateTxnClassifyPublication(expected updateTxnPublicationCut, observed upd
 			result.class = updateTxnDefinitelyOld
 		}
 	case updateTxnViewNew:
-		if observed.effect == updateTxnFullEffect && observed.reopened == expected.next &&
+		if (primary == 0 || primary == updateTxnAcknowledgementLost) &&
+			observed.effect == updateTxnFullEffect && observed.reopened == expected.next &&
 			proof.fullWrite && proof.fileSync && proof.closed && proof.replaced && proof.parentOpened && proof.parentSync {
 			result.class = updateTxnDefinitelyNew
 		}

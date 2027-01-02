@@ -15,14 +15,27 @@ type ServiceBindingPair struct {
 	ActivationRevision uint64
 }
 
-// AdmitServicePreparation reads the maintenance fence while the caller holds
-// the lifetime lock, which prevents the fence from appearing before publication.
-// PrepareService checks it again under the owner lock.
+// ServiceBindingMatches reports whether the binding names the activated row or
+// its recorded predecessor. The caller supplies the selection from the journal.
+func ServiceBindingMatches(bound, active, predecessor ServiceBindingPair) bool {
+	if active.ActivationRevision == 0 || !servicebinding.ValidGeneration(active.Generation) {
+		return false
+	}
+	return bound == active || (bound == predecessor && predecessor.ActivationRevision != 0 &&
+		servicebinding.ValidGeneration(predecessor.Generation))
+}
+
+// AdmitServicePreparation reads the maintenance fence and the operation journal
+// while the caller holds the lifetime lock. PrepareService checks them again
+// under the owner lock before publishing the descriptor.
 func (c *Cell) AdmitServicePreparation(ctx context.Context) error {
 	if os.Getenv("WITSELF_RUNTIME") != "local" {
 		return errors.New("service_local_runtime_required")
 	}
 	if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
+		return err
+	}
+	if err := c.updateLineAllows(ctx); err != nil {
 		return err
 	}
 	return nil

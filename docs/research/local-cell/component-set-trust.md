@@ -12,13 +12,15 @@ A compromised script fetched and executed directly can replace its own key; no
 downstream signature authenticates an already-compromised script. Existing
 Sigstore release evidence remains independent evidence, not replaced by this
 format. Root custody and production signing require S7-F2 approval. The owner
-gave the root-custody part and made the root keys on 2026-12-29 UTC.
+gave the root-custody part and made the root keys on 2026-12-29 UTC. The first
+root delegated the release key that signs the sets; release `v0.0.349` has the
+first published set.
 
-The following **do not exist yet**: a release key, a published component
-manifest, an LC-S7D update/restore flow or supervisor launch-check
-wiring, and a Windows MSI build. B2 bootstrap verification and B3 channel
-ownership/private payload handoff exist only through their explicit dark paths.
-Windows production packaging remains gated by the S7-F1 follow-up.
+The following **do not exist yet**: a command that runs the LC-S7D
+update/restore flow (its parts are in the code and switched off), supervisor
+launch-check wiring, and a Windows MSI build. B2 bootstrap verification and B3
+channel ownership/private payload handoff exist only through their explicit dark
+paths. Windows production packaging remains gated by the S7-F1 follow-up.
 `ProductionRoots()` returns the one production root in
 `internal/localcell/trust/production_root.txt`. Its key ID is
 `1d208e3ccc1c25118e645abfc59b622b87e85b095171f70e5a04f85f70ca6a22`, and a test
@@ -497,8 +499,8 @@ Extraction reasons:
 LC-S7B2 adds an off-by-default bootstrap path to `install.sh` and `install.ps1`
 and a dormant helper for an explicitly opted-in Homebrew formula. This updates
 B1's historical statement above that installer verification was still pending;
-the frozen format, Go acceptance and vector bytes remain unchanged. No component
-manifest is published.
+the frozen format, Go acceptance and vector bytes remain unchanged. The verifiers
+stay off by default although sets are published from release `v0.0.349` on.
 
 Only `WS_COMPONENT_SET_DIR` selects installer verification. It names a local
 bundle containing `component-set.json`, `delegation.json`, their adjacent
@@ -747,18 +749,29 @@ In every run that gets as far as the entry and is not refused there, `Republish`
 also compares the record `service/binding.json` with the activated generation.
 The record is one JSON object with four members: `version` (1), `generation`,
 `activation_revision` (that generation's own, from the journal) and
-`record_revision` (the record's own). It selects nothing either: the journal
-alone does. A removal that finds `service/descriptor.json` and has to stop
-programs of the cell without its host takes the programs that stop them from the
-generation that the record names, if there is a usable record. A record that
-names the activated generation and its activation revision is right. One that
-names another pair gets the activated generation's pair and the next
-`record_revision`, whatever it named before. One that is missing or damaged, or
-that names another pair and has the greatest `record_revision`, is written new
-with `record_revision` 1, but only if `service/descriptor.json` has the adapter
-`systemd-user` and names the root's entry as its host; otherwise it is left
-alone. The first preparation of a start writes the binding and then the
-descriptor that names the entry. `Republish` never creates the folder `service`.
+`record_revision` (the record's own). The journal selects the activated
+generation.
+
+When removal has to stop programs of a cell that has a service record but no
+host, it checks the binding. When the installation's structure is valid and its
+journal is settled, removal checks the binding against the activated generation
+and the one it directly replaced. A match at the named generation's activation
+revision selects the activated generation's programs. Otherwise a usable binding
+selects the generation it names. If the chosen generation cannot be verified,
+removal has no programs to stop PostgreSQL. To stop programs from an
+interrupted installation without a service record, removal looks up the
+activated generation directly.
+
+For `Republish`, a record that names the activated generation and its activation
+revision is right. One that names another pair gets the activated generation's
+pair and the next `record_revision`, whatever it named before. One that is
+missing or damaged, or that names another pair and has the greatest
+`record_revision`, is written new with `record_revision` 1, but only if
+`service/descriptor.json` has the adapter `systemd-user` and names the root's
+entry as its host. The first preparation by `start` or `register` writes the
+binding or finds it already written, then writes the descriptor that names the
+entry. Later starts leave the binding as it is. `Republish` never creates the
+folder `service`.
 
 `Republish` looks at the record twice. The first look stands before the entry is
 changed and only refuses. If what stands at the name is not a regular file of
@@ -782,7 +795,8 @@ inode numbers. An unreadable or invalid binding or entry also prevents
 retirement. Retirement checks the generation, host path, arguments, file size
 and SHA-256 against the saved record. `witself local repair`
 writes a damaged binding again when the `systemd-user` descriptor names the
-installation's entry. Without a descriptor the first start writes the binding.
+installation's entry. The first preparation writes the binding or finds it
+already written before publishing the descriptor.
 For a descriptor that names a generation's host, the damaged binding stays
 until removal.
 B3 native process-reference observation is Linux-only; unsupported hosts refuse retirement; their native process fixture is NOT RUN.
@@ -803,8 +817,8 @@ does not resolve PATH. The harness's `payload activate --launch-check` calls
 `VerifyPayloadIdentity` to reopen the host and reject a changed identity,
 observed content change or symlink substitution. `Activate` reopens and checks
 the host, closes its handle, and returns a pathname. It does not execute the
-host. The service record that a first start writes does not hold this payload:
-it names the installation's entry and a placeholder generation. `binding.json`
+host. The first preparation writes a service record naming the installation's
+entry and a placeholder generation. `binding.json`
 names the activated generation once its publication has succeeded; until then
 the activation journal decides.
 
@@ -830,8 +844,20 @@ If the activated host file does not match, or the system refuses to load it,
 the earlier program refuses with `handover_failed`. A program that was handed
 a start and is still not the activated one refuses with `handover_repeated`.
 The new program takes the lifetime lock itself and makes its own full check.
-The binding must name the activated generation. All other programs at this
-decision refuse with `payload_identity_changed`.
+All other programs at this decision refuse with `payload_identity_changed`.
+The activated host checks the entry even when started by its own path. It
+reads the link text twice, checks that the link belongs to the installation's
+owner, and requires the exact relative path of its own program or of the
+previous program recorded for the activation it directly replaced. It never
+follows the link to make that check. When the link target is gone, starting
+through the link itself fails before the host can run. The binding can name
+either exact activation. Starting leaves the entry and binding as they were.
+While the cell is stopped, `witself local repair` can bring both up to date.
+
+Registration reads the entry's kind and exact text along with the activation
+and binding before and after asking the live host. It retries a change between
+the readings. For equal readings, it checks the entry against the active and
+directly replaced host receipts by the same rule as the running host.
 
 `VerifyPayloadIdentity` proves at check time that it refuses a host file whose
 identity differs from the receipt's, and a symlink.

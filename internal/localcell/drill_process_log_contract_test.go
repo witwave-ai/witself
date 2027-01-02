@@ -73,6 +73,8 @@ func drillStreamEffectContract(file *ast.File, failures map[string]bool) map[ast
 }
 
 func drillStreamSourceKey(sources map[string]string) string {
+	var parses sourceParses
+	defer parses.close()
 	surface := map[string]string{
 		"drillProcessLogCap":       "drillProcessLogCap = 64 * 1024",
 		"drillProcessLogChunk":     "drillProcessLogChunk = 4096",
@@ -87,7 +89,7 @@ func drillStreamSourceKey(sources map[string]string) string {
 	}
 	parsed := map[string]*ast.File{}
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
-		file, err := parser.ParseFile(token.NewFileSet(), name, sources[name], parser.ParseComments|parser.SkipObjectResolution)
+		file, err := parses.parse(name, sources[name], parser.ParseComments|parser.SkipObjectResolution)
 		if err != nil {
 			return "stream_parse:" + name
 		}
@@ -198,7 +200,9 @@ func drillStreamWriteKey(body *ast.BlockStmt) string {
 }
 
 func drillStreamBoundaryKey(sources map[string]string) string {
-	file, err := parser.ParseFile(token.NewFileSet(), drillStreamFile, sources[drillStreamFile], parser.SkipObjectResolution)
+	var parses sourceParses
+	defer parses.close()
+	file, err := parses.parse(drillStreamFile, sources[drillStreamFile], parser.SkipObjectResolution)
 	if err != nil {
 		return "stream_parse:" + drillStreamFile
 	}

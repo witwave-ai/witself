@@ -163,6 +163,26 @@ func verifySyncPrincipalTopologyPredicate(ctx context.Context, q syncVersionRead
 		}
 		return nil
 	}
+	return verifySyncPrincipalCatalogPredicate(func(query string, args ...any) bool {
+		var valid bool
+		return q.QueryRow(ctx, query, args...).Scan(&valid) == nil && valid
+	}, predicate, roles)
+}
+
+// VerifySyncPrincipalCatalog verifies managed object ownership and function
+// rights through a reader of single boolean results in the application schema.
+// The reader must return false for missing, unreadable, or false results.
+func VerifySyncPrincipalCatalog(read func(string, ...any) bool) error {
+	roles := syncPrincipalRoleNames()
+	for _, predicate := range []syncPrincipalTopologyPredicate{syncPrincipalTopologyOwnerIdentity, syncPrincipalTopologyFunctionACL} {
+		if err := verifySyncPrincipalCatalogPredicate(read, predicate, roles); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifySyncPrincipalCatalogPredicate(read func(string, ...any) bool, predicate syncPrincipalTopologyPredicate, roles []string) error {
 	var query string
 	var args []any
 	switch predicate {
@@ -175,8 +195,7 @@ func verifySyncPrincipalTopologyPredicate(ctx context.Context, q syncVersionRead
 	default:
 		return ErrSyncPrincipalTopologyUnverified
 	}
-	var valid bool
-	if err := q.QueryRow(ctx, query, args...).Scan(&valid); err != nil || !valid {
+	if !read(query, args...) {
 		return ErrSyncPrincipalTopologyUnverified
 	}
 	return nil

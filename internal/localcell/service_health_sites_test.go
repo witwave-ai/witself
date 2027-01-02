@@ -4,12 +4,41 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"go/ast"
 	"os"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestServiceHealthBeatJournalReads(t *testing.T) {
+	sources := admissionReadSources(t)
+	for _, location := range []struct{ file, name string }{
+		{"service_supervisor.go", "tick"},
+		{"service_supervisor.go", "step"},
+		{"service_health.go", "ServiceHealth"},
+		{"service_maintenance.go", "serviceMaintenanceObservation"},
+		{"service_maintenance.go", "observeServiceMaintenanceInto"},
+	} {
+		t.Run(location.name, func(t *testing.T) {
+			fn := serviceAdmissionFunction(t, location.file, sources[location.file], location.name)
+			reads := 0
+			ast.Inspect(fn.Body, func(node ast.Node) bool {
+				if selector, ok := node.(*ast.SelectorExpr); ok {
+					switch selector.Sel.Name {
+					case "readJournal", "updateLineAllows", "AdmitServicePreparation", "AdmitServiceRegistration":
+						reads++
+					}
+				}
+				return true
+			})
+			if reads != 0 {
+				t.Fatalf("steady health and maintenance path has %d journal read sites, want 0", reads)
+			}
+		})
+	}
+}
 
 func TestServiceHealthFailureSubstep(t *testing.T) {
 	t.Setenv("WITSELF_HOME", t.TempDir())

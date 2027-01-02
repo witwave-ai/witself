@@ -185,11 +185,11 @@ func measureUpdateEntryChild(mode string) int {
 	}
 	var sample int
 	var measured, ordinary bool
-	status := runServerEntry(func() *updateEntryRequest {
+	status := runServerEntry(proofOrder(func() *updateEntryRequest {
 		sample, err = sampleUpdateEntryResources()
 		measured = true
 		return nil
-	}, func() int { ordinary = true; return 2 })
+	}), func() int { ordinary = true; return 2 })
 	if cleanup() != nil {
 		return updateEntryControlCleanupFailed
 	}

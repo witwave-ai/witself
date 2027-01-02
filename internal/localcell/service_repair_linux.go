@@ -347,16 +347,6 @@ func (c *Cell) repairMaintenanceAdmission() error {
 	return nil
 }
 
-// MaintenanceAdvice is one closed answer of Cell.MaintenanceAdvice.
-type MaintenanceAdvice string
-
-// Only MaintenanceClear lets the entry be republished.
-const (
-	MaintenanceClear      MaintenanceAdvice = "clear"
-	MaintenanceActive     MaintenanceAdvice = "maintenance"
-	MaintenanceUnreadable MaintenanceAdvice = "unreadable"
-)
-
 // MaintenanceAdvice reads, in the order of the fault repair's decision, the
 // records and the fence that say that the cell is under maintenance. A fence
 // that is damaged or cannot be read counts as one that stands. A record that is

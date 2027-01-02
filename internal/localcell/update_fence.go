@@ -29,6 +29,12 @@ func (f maintenanceFence) valid() bool {
 	return f.Generation > 0 && validUpdateOperationID(f.OperationID) && !f.Since.IsZero()
 }
 
+// updateMaintenanceBytes encodes a fence from an already validated preparation.
+func updateMaintenanceBytes(fence maintenanceFence) []byte {
+	data, _ := json.Marshal(fence)
+	return data
+}
+
 func (c *Cell) readMaintenanceFence(ctx context.Context) (*maintenanceFence, error) {
 	return c.readMaintenanceFenceWith(func(path string, dst any) error { return readMaintenanceFenceJSON(ctx, path, dst) })
 }

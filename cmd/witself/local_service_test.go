@@ -213,7 +213,7 @@ func TestLocalServiceReceipts(t *testing.T) {
 				"manager_unavailable":  "The systemd user manager is unavailable. You can run witself local start in the foreground. You can remove a cell without the manager if it was never registered or its unit files are gone.",
 				"registration_failed":  "Registration could not be confirmed. The unit may already exist.",
 				"exec_failed":          "The service host could not be launched.",
-				"registered_unhealthy": "The unit is registered, but its host did not become healthy.",
+				"registered_unhealthy": "Witself could not confirm the host's health.",
 				"status_unavailable":   "The unit is registered, but the current endpoint could not be confirmed. Check witself local status before signing in.",
 			} {
 				outcome := "refused"

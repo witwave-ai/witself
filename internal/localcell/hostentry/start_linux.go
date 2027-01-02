@@ -14,10 +14,11 @@ import (
 
 // Start holds the installation lock for the lifetime of the verified host.
 type Start struct {
-	Config    localcell.Config
-	Admission localcell.ServiceHostAdmission
-	Entry     string
-	Pair      localcell.ServiceBindingPair
+	Config      localcell.Config
+	Admission   localcell.ServiceHostAdmission
+	Entry       string
+	Pair        localcell.ServiceBindingPair
+	Predecessor localcell.ServiceBindingPair
 	// Handover is set instead of the admission for a replacement.
 	Handover string
 	*lockfile.Guard
@@ -63,6 +64,9 @@ func openObserved(ctx context.Context, root, generation, executable string, obse
 		},
 		Entry: EntryPath(root),
 		Pair:  localcell.ServiceBindingPair{Generation: observed.Generation.Name, ActivationRevision: observed.Revision},
+		Predecessor: localcell.ServiceBindingPair{
+			Generation: observed.Predecessor.Generation, ActivationRevision: observed.Predecessor.Revision,
+		},
 		Guard: guard,
 	}, nil
 }
@@ -73,6 +77,7 @@ func Prepare(ctx context.Context, root, installationID string) error {
 	if len(filepath.Join(root, "service", "control.sock")) > 107 {
 		return errors.New("localcell: control socket path is too long")
 	}
+	// Update recovery belongs here before preparation chooses a generation.
 	// InspectHandoff can reconcile an interrupted activation. Keep this lookup
 	// read-only until Open pins the installation and confirms its identity.
 	generation, err := trust.ReadActivatedGeneration(ctx, root)
@@ -121,6 +126,9 @@ func prepareObservedGeneration(ctx context.Context, root, installationID, genera
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if err := cell.AdmitServicePreparation(ctx); err != nil {
+			return err
+		}
 		if err := start.Revalidate(ctx); err != nil {
 			return err
 		}
@@ -129,6 +137,10 @@ func prepareObservedGeneration(ctx context.Context, root, installationID, genera
 		}
 	case err != nil:
 		return err
+	case state.Interrupted != nil && state.Interrupted.Operation == "update":
+		if err := cell.AdmitServicePreparation(ctx); err != nil {
+			return err
+		}
 	}
 	if err := cell.PrepareService(ctx, localcell.ServiceDescriptor{
 		Adapter: "systemd-user", DesiredState: "stopped",

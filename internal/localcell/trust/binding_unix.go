@@ -9,19 +9,20 @@ import (
 	"path/filepath"
 
 	"github.com/witwave-ai/witself/internal/localcell/servicebinding"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 // The record service/binding.json names the activated generation and its own
 // activation revision. Like the entry it is never a selection: the journal alone
 // says which generation is activated.
 
-type serviceBindingKind int
+type serviceBindingKind = update.ProjectionObservation
 
 const (
-	serviceBindingAbsent  serviceBindingKind = iota
-	serviceBindingDamaged                    // a private file of this user that holds no record
-	serviceBindingForeign                    // anything else at the name
-	serviceBindingRecord
+	serviceBindingAbsent  = update.ProjectionMissing
+	serviceBindingDamaged = update.ProjectionUnread // a private file of this user that holds no record
+	serviceBindingForeign = update.ProjectionUnowned
+	serviceBindingRecord  = update.ProjectionPresent
 )
 
 // readServiceBinding says what stands at the record's name. It never follows a
@@ -134,19 +135,32 @@ func republishServiceBinding(ctx context.Context, s *writerSession, active strin
 	if next == nil {
 		return result, nil
 	}
+	return publishServiceBinding(ctx, s, *next, result, nil)
+}
+
+// publishServiceBinding shares the private replacement used by repair and
+// projection. Projection supplies an additional check at each effect.
+func publishServiceBinding(ctx context.Context, s *writerSession, next servicebinding.Record, result RepublishResult, before func(string) error) (RepublishResult, error) {
 	result.BindingDue = true
-	raw, ok := servicebinding.Encode(*next) // refuses nothing that a journal's activated row holds
+	raw, ok := servicebinding.Encode(next) // refuses nothing that a journal's activated row holds
 	if ctx.Err() != nil || !ok {
 		result.BindingRefused = true
 		return result, ReasonStateIO
 	}
 	var refusal error
-	err = writeJSONBytesRecord(filepath.Join(s.root, "service"), servicebinding.FileName, ".handoff-tmp-", raw, func(step string) error {
-		if refusal = s.before(ctx, step); refusal == nil {
+	check := func(step string) error {
+		if refusal != nil {
+			return refusal
+		}
+		if refusal = s.before(ctx, step); refusal == nil && before != nil {
+			refusal = before(step)
+		}
+		if refusal == nil {
 			result.BindingMayHaveWritten = true
 		}
 		return refusal
-	})
+	}
+	err := writeServiceBindingRecord(filepath.Join(s.root, "service"), raw, check, before != nil)
 	switch {
 	case refusal != nil:
 		return result, refusal
@@ -162,4 +176,26 @@ func republishServiceBinding(ctx context.Context, s *writerSession, active strin
 	}
 	result.BindingWritten = true
 	return result, nil
+}
+
+func writeServiceBindingRecord(dir string, raw []byte, check func(string) error, guarded bool) error {
+	if privateDirectory(dir, false) != nil {
+		return ReasonStateIO
+	}
+	ops, err := newUnixPrivateRecordOps(dir, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ops.close() }()
+	if guarded {
+		// A temporary in service with this prefix belongs to binding publication.
+		ops.beforeBindingCleanup = func() error { return check("cleanup " + servicebinding.FileName) }
+		return writeGuardedPrivateRecord(ops, servicebinding.FileName, ".handoff-tmp-", raw, check)
+	}
+	if err := check("temporary " + servicebinding.FileName); err != nil {
+		return err
+	}
+	return writePrivateRecord(ops, servicebinding.FileName, ".handoff-tmp-", raw, func() error {
+		return check("rename " + servicebinding.FileName)
+	})
 }

@@ -286,37 +286,44 @@ func checkpointVerifyDigest(value string) bool {
 }
 
 func checkpointVerifyShape(inventory checkpointInventory, witness checkpointWitness, budget *checkpointRetryBudget) error {
-	files, directories, total := 0, 0, int64(0)
-	previous := ""
-	for index, entry := range inventory.Entries {
-		if index > 0 && entry.Path <= previous {
-			return checkpointVerifyError{checkpointVerifyInventoryMalformed}
-		}
-		previous = entry.Path
-		if !checkpointVerifyPath(entry.Path) {
-			return checkpointVerifyError{checkpointVerifyPathRefused}
-		}
-		switch entry.Type {
-		case "file":
-			if entry.Size == nil || *entry.Size < 0 || !checkpointVerifyDigest(entry.SHA256) || *entry.Size > math.MaxInt64-total {
-				return checkpointVerifyError{checkpointVerifyInventoryMalformed}
-			}
-			files++
-			total += *entry.Size
-		case "dir":
-			if entry.Size != nil || entry.SHA256 != "" {
-				return checkpointVerifyError{checkpointVerifyInventoryMalformed}
-			}
-			directories++
-		default:
-			return checkpointVerifyError{checkpointVerifyInventoryMalformed}
-		}
+	files, directories, total, err := checkpointInventoryShape(inventory)
+	if err != nil {
+		return err
 	}
 	if files != witness.Files || directories != witness.Directories || total != witness.Bytes {
 		return checkpointVerifyError{checkpointVerifyCountMismatch}
 	}
 	budget.limit += time.Duration(files) * checkpointRetryPerFile
 	return nil
+}
+
+func checkpointInventoryShape(inventory checkpointInventory) (files, directories int, total int64, err error) {
+	previous := ""
+	for index, entry := range inventory.Entries {
+		if index > 0 && entry.Path <= previous {
+			return 0, 0, 0, checkpointVerifyError{checkpointVerifyInventoryMalformed}
+		}
+		previous = entry.Path
+		if !checkpointVerifyPath(entry.Path) {
+			return 0, 0, 0, checkpointVerifyError{checkpointVerifyPathRefused}
+		}
+		switch entry.Type {
+		case "file":
+			if entry.Size == nil || *entry.Size < 0 || !checkpointVerifyDigest(entry.SHA256) || *entry.Size > math.MaxInt64-total {
+				return 0, 0, 0, checkpointVerifyError{checkpointVerifyInventoryMalformed}
+			}
+			files++
+			total += *entry.Size
+		case "dir":
+			if entry.Size != nil || entry.SHA256 != "" {
+				return 0, 0, 0, checkpointVerifyError{checkpointVerifyInventoryMalformed}
+			}
+			directories++
+		default:
+			return 0, 0, 0, checkpointVerifyError{checkpointVerifyInventoryMalformed}
+		}
+	}
+	return files, directories, total, nil
 }
 
 func checkpointVerifyPath(name string) bool {

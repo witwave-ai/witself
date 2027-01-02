@@ -2,8 +2,6 @@ package localcell
 
 import (
 	"go/ast"
-	"go/parser"
-	"go/token"
 	"slices"
 	"strings"
 	"testing"
@@ -46,6 +44,8 @@ func maintenanceControlCalls(node ast.Node, name string) int {
 // This contract checks independent AST properties instead of reproducing the
 // production function body. Every property has a rejecting control below.
 func maintenanceControlSourceContract(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
 	var failures []string
 	fail := func(name string) { failures = append(failures, name) }
 	files := make(map[string]*ast.File)
@@ -54,7 +54,7 @@ func maintenanceControlSourceContract(sources map[string]string) []string {
 		if !strings.HasSuffix(filename, ".go") || strings.HasSuffix(filename, "_test.go") {
 			continue
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), filename, strings.ReplaceAll(source, "\r\n", "\n"), 0)
+		file, err := row.parse(filename, strings.ReplaceAll(source, "\r\n", "\n"), 0)
 		if err != nil {
 			fail("parse")
 			continue

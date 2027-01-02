@@ -87,7 +87,6 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		result.ProcessRunning = service.processRunning
 		result.ManagerCanStop = service.managerCanStop
 		result.ProcessUnverified = service.processUnverified
-		result.BindingUnusable = service.bindingUnusable
 		return result, err
 	}
 	// The read of the service record looks at no context, and the reconciliation
@@ -95,17 +94,25 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if ctx.Err() != nil {
 		return result, RemoveCancelled
 	}
-	// Steps from here on can write below the path. The record lock keeps other
-	// removals out until this one deletes the record or ends.
+	// The record lock pins the installation for the activation observation
+	// and for the steps that can write below the path.
 	if err := removal.HoldRecord(ctx); err != nil {
 		return result, removeLockError(ctx, err)
 	}
-	// Only a descriptor-free install may remain open through deletion.
+	ctx = localcell.WithGuardedRemoval(ctx)
+	if service.repair {
+		if err := service.chooseStopGeneration(ctx, root, first.Processes["postgres"].Alive); err != nil {
+			result.DirectoryAdvice = service.advice
+			result.BindingUnusable = service.bindingUnusable
+			return result, err
+		}
+	}
+	// A descriptor-free install keeps its own admission through deletion.
 	var pending *localcell.Interruption
 	if first.Interrupted != nil && first.Interrupted.Operation == "install" {
 		pending = first.Interrupted
 		if err := removeStopInstall(ctx, root, cell, first); err != nil {
-			return result, err
+			return result, removeAfterBoot(ctx, cell, first, err)
 		}
 	} else if err := cell.ReconcileRemovalBoot(ctx, first); err != nil {
 		return result, removeLockError(ctx, err)
@@ -113,7 +120,7 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	// Both repair and adapter removal take cell locks themselves.
 	if err := removeStopService(ctx, cell, &service); err != nil {
 		result.DirectoryAdvice = service.advice
-		return result, err
+		return result, removeAfterBoot(ctx, cell, first, err)
 	}
 	if ctx.Err() != nil {
 		return result, RemoveCancelled
@@ -141,10 +148,22 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 	if first.Manifest != nil && last.Manifest != nil {
 		same = last.Locked && last.Manifest.InstallationID == r.InstallationID
 	}
-	if err == nil && sameOperation && same {
-		err = removeUnregistered(ctx, cell, root, &service)
+	if err == nil && (sameOperation || service.resume != nil) && same {
+		if err = removeUnregistered(ctx, cell, root, &service); err == nil {
+			if blocked := cell.RemovalAllows(ctx); blocked != nil {
+				err = removeLockError(ctx, blocked)
+			}
+		}
+	} else if err == nil && same && last.Interrupted != nil && last.Interrupted.Operation == "update" {
+		err = RemoveUnfinished
 	} else {
 		err = RemoveFailed
+	}
+	if err == nil && service.resume != nil {
+		begun, markErr := cell.RemovalBegun(ctx)
+		if markErr != nil || !begun || last.Interrupted == nil || *last.Interrupted != *service.resume {
+			err = RemoveUnfinished
+		}
 	}
 	if ctx.Err() != nil {
 		return result, RemoveCancelled
@@ -153,7 +172,8 @@ func Remove(ctx context.Context, r RemoveRequest) (result RemoveResult, err erro
 		result.DirectoryAdvice = service.advice
 		// Repair, unregister and old-boot reconciliation can already have
 		// removed files. Only a read-only recheck can promise a refusal.
-		if !service.registered && !service.repair && maps.Equal(first.Processes, last.Processes) {
+		if !service.registered && !service.repair && maps.Equal(first.Processes, last.Processes) &&
+			(err != RemoveUnfinished || pending == nil) {
 			return result, err
 		}
 		return result, RemoveFailed
@@ -198,11 +218,25 @@ func removeLockError(ctx context.Context, err error) error {
 	switch {
 	case ctx.Err() != nil:
 		return RemoveCancelled
+	case errors.Is(err, localcell.ErrRemovalBlocked) && !errors.Is(err, localcell.ErrServiceRemovalFailed):
+		return RemoveUnfinished
 	case errors.Is(err, localcell.ErrLocked), errors.Is(err, localcell.ErrCellNotStopped), errors.Is(err, trust.ReasonInstallationBusy):
 		return RemoveBusy
 	default:
 		return RemoveFailed
 	}
+}
+
+// Boot reconciliation can already have removed a process record before a
+// later admission refuses. Only a read-only refusal can promise no change.
+func removeAfterBoot(ctx context.Context, cell *localcell.Cell, first localcell.Inspection, reason error) error {
+	if reason == RemoveUnfinished {
+		after, err := cell.Inspect(ctx)
+		if ctx.Err() != nil || err != nil || !maps.Equal(first.Processes, after.Processes) {
+			return removeLockError(ctx, RemoveFailed)
+		}
+	}
+	return reason
 }
 
 type removeService struct {
@@ -219,6 +253,7 @@ type removeService struct {
 	registered                        bool
 	offline                           bool
 	repair                            bool
+	resume                            *localcell.Interruption
 }
 
 // ServiceDescriptor can return ErrNotExist for a missing manifest too.
@@ -254,7 +289,17 @@ func removeInspectService(ctx context.Context, root, id string, cell *localcell.
 		if op.Operation == "install" && !exists {
 			return s, nil
 		}
-		return s, RemoveUnfinished
+		if exists {
+			return s, RemoveUnfinished
+		}
+		begun, err := cell.RemovalBegun(ctx)
+		if ctx.Err() != nil {
+			return s, RemoveCancelled
+		}
+		if err != nil || !begun {
+			return s, RemoveUnfinished
+		}
+		s.resume = op
 	}
 	if !exists {
 		// A recorded unit may have started a host even after its descriptor
@@ -275,27 +320,37 @@ func removeInspectService(ctx context.Context, root, id string, cell *localcell.
 		return s, err
 	}
 	err = s.hostGuard(ctx, root, first, true)
-	if err == nil && s.repair {
-		err = s.chooseStopGeneration(root, first.Processes["postgres"].Alive)
-	}
 	return s, err
 }
 
-// chooseStopGeneration names the generation whose programs settle the cell. It
-// runs once, whenever a repair is due and before the first step that can write.
-// The condition is the repair itself, not whether Inspect sees PostgreSQL
-// alive: after an interrupted start a live PostgreSQL can be missing from its
-// record. The repair finds it and then needs the programs.
-//
-// An empty name gives no programs, as the name of a generation that does not
-// load does.
-func (s *removeService) chooseStopGeneration(root string, postgresAlive bool) error {
+// chooseStopGeneration runs under the record lock whenever repair is due.
+// After an interrupted start, repair can find live PostgreSQL that Inspect
+// did not see in its records. An unsettled journal leaves the binding's
+// generation selected.
+func (s *removeService) chooseStopGeneration(ctx context.Context, root string, postgresAlive bool) error {
+	if ctx.Err() != nil {
+		return RemoveCancelled
+	}
 	record, state, err := readServiceBinding(root)
+	if ctx.Err() != nil {
+		return RemoveCancelled
+	}
 	switch {
 	case err != nil:
 		return RemoveBindingUnreadable
 	case state == bindingRecord:
 		s.stopGeneration = record.Generation
+		activation, err := trust.ReadActivationPairs(root, s.id)
+		if ctx.Err() != nil {
+			return RemoveCancelled
+		}
+		if err == nil && activation.InstallationID == s.id {
+			active := localcell.ServiceBindingPair{Generation: activation.Active.Generation, ActivationRevision: activation.Active.Revision}
+			predecessor := localcell.ServiceBindingPair{Generation: activation.Predecessor.Generation, ActivationRevision: activation.Predecessor.Revision}
+			if bindingMatches(record, active, predecessor) {
+				s.stopGeneration = active.Generation
+			}
+		}
 	case s.descriptor.Adapter != "systemd-user" || s.descriptor.Payload.Host != hostentry.EntryPath(root):
 		// This descriptor names the program of one generation, so its own name
 		// counts. A record that is damaged says no more than one that is
@@ -432,8 +487,9 @@ func removeStopService(ctx context.Context, cell *localcell.Cell, s *removeServi
 		}
 		if err := s.adapter.Remove(ctx, fresh); err != nil {
 			reason := removeServiceError(ctx, cell, s.descriptor.Root, err)
-			if reason == RemoveFailed {
+			if reason == RemoveFailed || (reason == RemoveUnfinished && s.repair) {
 				s.advice = localcell.ServiceDirectoryFailure(err)
+				return RemoveFailed
 			}
 			return reason
 		}
@@ -444,6 +500,9 @@ func removeStopService(ctx context.Context, cell *localcell.Cell, s *removeServi
 func removeServiceError(ctx context.Context, cell *localcell.Cell, root string, err error) error {
 	if ctx.Err() != nil {
 		return RemoveCancelled
+	}
+	if errors.Is(err, localcell.ErrRemovalBlocked) {
+		return removeLockError(ctx, err)
 	}
 	if errors.Is(err, localcell.ErrLocked) || errors.Is(err, localcell.ErrServiceHostActive) {
 		return RemoveBusy

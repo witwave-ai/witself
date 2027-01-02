@@ -25,6 +25,9 @@ func runWithPublisher(args []string, stderr io.Writer, pub publisher) int {
 	if len(args) != 0 && args[0] == "set" {
 		return newSetCommand().run(args[1:], stderr, pub)
 	}
+	if len(args) != 0 && args[0] == "pairs" {
+		return newPairsCommand().run(args[1:], stderr)
+	}
 	if len(args) == 0 || args[0] != "postgresql" {
 		line := "component-release: unknown operation refused"
 		if len(args) != 0 {

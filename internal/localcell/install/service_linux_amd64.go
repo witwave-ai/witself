@@ -40,6 +40,7 @@ type serviceCalls struct {
 	status     func(context.Context, string) (StatusResult, error)
 	prepare    func(context.Context, string, string) error
 	manager    func() localcell.ServiceAdapter
+	activation func(string, string) (trust.RegistrationActivation, error)
 	control    func(*localcell.Cell, context.Context, string) (localcell.ServiceStatus, error)
 	mainPID    func(context.Context, string) int
 	peer       func(context.Context, string) int
@@ -55,7 +56,7 @@ func serviceDefaults() serviceCalls {
 		status: func(ctx context.Context, root string) (StatusResult, error) {
 			return installationStatus(ctx, root, false)
 		},
-		prepare: hostentry.Prepare, manager: localcell.NewServiceAdapter,
+		prepare: hostentry.Prepare, manager: localcell.NewServiceAdapter, activation: trust.ReadRegistrationActivation,
 		control: (*localcell.Cell).Control, mainPID: unitPID, peer: socketPeer,
 		timeout: context.WithTimeout, exec: syscall.Exec, closeRange: unix.CloseRange,
 		pause: func(ctx context.Context, d time.Duration) {
@@ -115,6 +116,8 @@ func serviceFailure(err error) ServiceReason {
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return ServiceCancelled
+	case errors.Is(err, localcell.ErrUpdateOpen):
+		return ServiceUnfinished
 	case errors.Is(err, localcell.ErrLocked), errors.Is(err, lockfile.ErrBusy), errors.Is(err, trust.ReasonInstallationBusy):
 		return ServiceBusy
 	case errors.Is(err, localcell.ErrServiceDesiredState),
@@ -161,6 +164,7 @@ func (s *serviceLaunch) launch(ctx context.Context, path string, register bool) 
 		return ServiceRequestInvalid
 	}
 	s.root = root
+	// Update recovery belongs here before status can refuse an unfinished installation.
 	current, err := s.status(ctx, root)
 	s.result.InstallationID = current.InstallationID
 	for {
@@ -248,6 +252,9 @@ func (s *serviceLaunch) existing(ctx context.Context, register bool) (bool, erro
 		}
 	}
 	healthy, err := s.repeat(ctx, d, o)
+	if errors.Is(err, errServiceSelectionConflict) {
+		return true, ServiceConflict
+	}
 	if healthy {
 		return true, err
 	}
@@ -334,8 +341,7 @@ func (s *serviceLaunch) prepareLaunch(ctx context.Context, register bool) error 
 		return ServiceStateRefused
 	}
 	binding, kind, err := readServiceBinding(root)
-	if err != nil || kind != bindingRecord || binding.Generation != host.Pair.Generation ||
-		binding.ActivationRevision != host.Pair.ActivationRevision {
+	if err != nil || kind != bindingRecord || !bindingMatches(binding, host.Pair, host.Predecessor) {
 		return ServiceConflict
 	}
 	if register {
@@ -390,13 +396,16 @@ func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.Service
 		return err
 	}
 	if !register {
+		if err := s.cell.AdmitServicePreparation(ctx); err != nil {
+			return err
+		}
 		return s.replace(ctx, fresh.Payload.Host, fresh.InstallationID)
 	}
 	// The handoff lock has held since the descriptor was confirmed.
 	if _, err := recordRegistration(ctx, plan.Spec, s.adapter, s.launchWait, func() error { return nil }); err != nil {
 		return err
 	}
-	generation := host.Admission.Generation
+	selection := host.Pair
 	// Release the host lock for the manager's new host.
 	// Keep the handoff fence until Apply has returned, never during health.
 	if err := host.Close(); err != nil {
@@ -424,7 +433,7 @@ func (s *serviceLaunch) launchFresh(ctx context.Context, fresh localcell.Service
 	if err := handoff.Close(); err != nil {
 		return err
 	}
-	_, err = s.confirm(ctx, fresh, generation)
+	_, err = s.confirm(ctx, fresh, &selection)
 	return err
 }
 
@@ -480,11 +489,11 @@ func (s *serviceLaunch) repeat(ctx context.Context, d localcell.ServiceDescripto
 	if !o.Registered || d.DesiredState != "running" || d.Faulted {
 		return false, nil
 	}
-	binding, kind, err := readServiceBinding(s.root)
+	_, kind, err := readServiceBinding(s.root)
 	if err != nil || kind != bindingRecord {
 		return false, ServiceConflict
 	}
-	healthy, err := s.confirm(ctx, d, binding.Generation)
+	healthy, err := s.confirm(ctx, d, nil)
 	if err != nil || !healthy {
 		return healthy, err
 	}
@@ -504,14 +513,19 @@ func (s *serviceLaunch) repeat(ctx context.Context, d localcell.ServiceDescripto
 	return true, nil
 }
 
+// This refusal is final even if the earlier status was busy. The initial
+// binding check and other repeat refusals keep their existing precedence.
+var errServiceSelectionConflict = errors.New("install: service selection conflict")
+
 // confirm brackets the authenticated observation with live manager and socket
 // evidence. An inactive owned file alone must never identify a foreground host.
-// The host has to report the generation that the caller expects.
-func (s *serviceLaunch) confirm(parent context.Context, d localcell.ServiceDescriptor, generation string) (bool, error) {
+// A fresh registration pins the pair it launched. A repeat reads the selection
+// with the live observation, so its expected pair is nil.
+func (s *serviceLaunch) confirm(parent context.Context, d localcell.ServiceDescriptor, expected *localcell.ServiceBindingPair) (bool, error) {
 	ctx, cancel := s.timeout(parent, 5*time.Minute)
 	defer cancel()
 	for ctx.Err() == nil {
-		retry, err := s.observe(ctx, d, generation)
+		retry, err := s.observe(ctx, d, expected)
 		// A decided fault stands even if this limit ends right after it. run
 		// clears the evidence when the caller has cancelled.
 		if err != nil && s.result.Faulted {
@@ -549,7 +563,7 @@ func (s *serviceLaunch) livePID(ctx context.Context) int {
 	return pid
 }
 
-func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescriptor, generation string) (retry bool, err error) {
+func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescriptor, expected *localcell.ServiceBindingPair) (retry bool, err error) {
 	pid := s.livePID(ctx)
 	if s.applied && pid == unitFailed {
 		return false, ServiceRegisteredUnhealthy
@@ -561,6 +575,7 @@ func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescript
 	if s.applied {
 		action = "health"
 	}
+	before := readServiceSelection(s.root, d.InstallationID, s.activation)
 	h, err := s.control(s.cell, ctx, action)
 	if s.applied && err != nil && ctx.Err() == nil {
 		// A host that is not healthy refuses this command without its state.
@@ -573,8 +588,21 @@ func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescript
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	after := readServiceSelection(s.root, d.InstallationID, s.activation)
 	if ctx.Err() != nil || s.livePID(ctx) != pid {
 		return false, nil
+	}
+	if before != after {
+		return true, nil
+	}
+	if !after.matches(d.InstallationID, expected) {
+		if s.applied {
+			return false, ServiceRegisteredUnhealthy
+		}
+		return false, errServiceSelectionConflict
 	}
 	if err != nil {
 		return s.applied || serviceFailure(err) == ServiceBusy, nil
@@ -584,7 +612,7 @@ func (s *serviceLaunch) observe(ctx context.Context, d localcell.ServiceDescript
 	}
 	// The host's own fault still has to pass every guard below.
 	faulted := h.State == "faulted"
-	if !faulted && (!h.Healthy || h.State != "running") || h.DesiredState != "running" || h.Generation != generation {
+	if !faulted && (!h.Healthy || h.State != "running") || h.DesiredState != "running" || h.Generation != after.journal.Active.Generation {
 		return false, nil
 	}
 	o, err := s.adapter.Inspect(ctx, d)
@@ -770,6 +798,9 @@ func (s *serviceLaunch) replace(ctx context.Context, host, installationID string
 	case <-s.stops:
 		return context.Canceled
 	default:
+	}
+	if err := s.cell.AdmitServicePreparation(ctx); err != nil {
+		return err
 	}
 	_ = s.exec(host, []string{host}, environment)
 	return ServiceExecFailed

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -298,6 +299,64 @@ func generationCapacity(root string, next Generation, budget uint64) error {
 	return nil
 }
 
+// PayloadCapacity is the retained generation inventory after a sweep.
+type PayloadCapacity struct {
+	Generations    int
+	InventoryBytes uint64
+	Fits           bool
+	Staged         bool
+}
+
+func readGenerationCapacity(root string, next Generation, budget uint64, journal HandoffJournal) (PayloadCapacity, error) {
+	if !validGenerationName(next.Name) {
+		return PayloadCapacity{}, ReasonGenerationInvalid
+	}
+	dir, err := os.Open(filepath.Join(root, "payload"))
+	if err != nil {
+		return PayloadCapacity{}, ReasonStateIO
+	}
+	defer func() { _ = dir.Close() }()
+	// Each admitted receipt contributes at most DefaultPayloadBudget. Bounding
+	// the census by the journal limit also bounds the aggregate below uint64's limit.
+	const capacityEntries = 1024 + 2
+	names, err := dir.Readdirnames(capacityEntries + 1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return PayloadCapacity{}, ReasonStateIO
+	}
+	if len(names) > capacityEntries {
+		return PayloadCapacity{}, ReasonPayloadRetention
+	}
+	var inventory PayloadCapacity
+	row, occupied := journal.Generations[next.Name]
+	for _, name := range names {
+		if name == ".handoff.lock" || name == "handoff.json" {
+			continue
+		}
+		g, err := LoadGeneration(root, name)
+		if err != nil {
+			return PayloadCapacity{}, activationFailure(err)
+		}
+		inventory.Generations++
+		inventory.InventoryBytes += g.InventoryBytes
+		if name == next.Name {
+			occupied = true
+			if row.State == "staged" && row.StagingAnchor.Document == g.ManifestDigest &&
+				g.ManifestDigest == next.ManifestDigest && g.InventoryDigest == next.InventoryDigest &&
+				g.OS == next.OS && g.Arch == next.Arch && g.InventoryBytes == next.InventoryBytes {
+				if err := RecheckGeneration(root, g); err != nil {
+					return PayloadCapacity{}, activationFailure(err)
+				}
+				inventory.Staged = true
+			}
+		}
+	}
+	if inventory.InventoryBytes <= budget {
+		inventory.Fits = inventory.Staged && inventory.Generations <= MaxPayloadGenerations ||
+			!occupied && inventory.Generations < MaxPayloadGenerations && next.InventoryBytes <= budget-inventory.InventoryBytes
+	}
+	return inventory, nil
+}
+
 func extractGeneration(ctx context.Context, s *writerSession, g Generation, archives map[string]string) (result error) {
 	root := s.root
 	dir := filepath.Join(root, "payload", g.Name)
@@ -333,7 +392,7 @@ func extractGeneration(ctx context.Context, s *writerSession, g Generation, arch
 	if ctx.Err() != nil {
 		return ExtractCancelled
 	}
-	if err := syncGenerationDirectories(dir); err != nil {
+	if err := syncGenerationDirectories(dir, nil); err != nil {
 		return err
 	}
 	if err := s.writeRecord(ctx, dir, "generation.json", g); err != nil {
@@ -369,7 +428,7 @@ func extractGeneration(ctx context.Context, s *writerSession, g Generation, arch
 
 // All component inventories have been checked. Persist each new directory
 // before its parent, including the payload entry naming the generation.
-func syncGenerationDirectories(dir string) error {
+func syncGenerationDirectories(dir string, syncDir func(string) error) error {
 	var dirs []string
 	if err := filepath.WalkDir(dir, func(name string, d os.DirEntry, err error) error {
 		if err == nil && d.IsDir() {
@@ -381,12 +440,15 @@ func syncGenerationDirectories(dir string) error {
 	}
 	depth := func(i int) int { return strings.Count(dirs[i], string(filepath.Separator)) }
 	sort.Slice(dirs, func(i, j int) bool { return depth(i) > depth(j) })
-	for _, name := range dirs {
-		if err := syncPayloadDirectory(name); err != nil {
+	if syncDir == nil {
+		syncDir = syncPayloadDirectory
+	}
+	for _, name := range append(dirs, filepath.Dir(dir)) {
+		if err := syncDir(name); err != nil {
 			return err
 		}
 	}
-	return syncPayloadDirectory(filepath.Dir(dir))
+	return nil
 }
 
 // ReadActivatedGeneration reads the active name under the installation

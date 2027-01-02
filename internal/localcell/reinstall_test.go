@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	"go/parser"
-	"go/token"
 	"net"
 	"os"
 	"path/filepath"
@@ -730,13 +728,15 @@ var reinstallForbidden = []string{"Remove", "RemoveAll", "Rename", "Truncate", "
 // reinstallSourceContract pins the single marker-clearing site and seam reach
 // across all production text, independent of GOOS and build tags.
 func reinstallSourceContract(sources map[string]string) []string {
+	var parses sourceParses
+	defer parses.close()
 	var failures []string
 	clears, references := 0, map[string]int{}
 	for name, source := range sources {
 		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		file, err := parser.ParseFile(token.NewFileSet(), name, strings.ReplaceAll(source, "\r\n", "\n"), 0)
+		file, err := parses.parse(name, strings.ReplaceAll(source, "\r\n", "\n"), 0)
 		if err != nil {
 			failures = append(failures, name+"_parse")
 			continue

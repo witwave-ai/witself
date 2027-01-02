@@ -22,6 +22,9 @@ type heldLock interface {
 }
 
 type guardState struct {
+	// The acquisition location is immutable and shared by all guard copies.
+	dir  string
+	name string
 	mu   sync.Mutex
 	lock heldLock
 }
@@ -51,6 +54,14 @@ func (g *Guard) Revalidate(ctx context.Context) error {
 		return err
 	}
 	return ctx.Err()
+}
+
+// RevalidateAt checks that the guard holds the exact named location and revalidates it.
+func (g *Guard) RevalidateAt(ctx context.Context, dir, name string) error {
+	if g == nil || g.state == nil || g.state.dir != dir || g.state.name != name {
+		return ErrUnsafe
+	}
+	return g.Revalidate(ctx)
 }
 
 // Close unlocks and closes the held handle once. It leaves the file in place.

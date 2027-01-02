@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -208,6 +209,151 @@ func TestStageGenerationBudgetBeforeExtraction(t *testing.T) {
 	f = payloadNext(t, f, 2)
 	if _, err := stageGeneration(context.Background(), f.v, f.state, f.set, f.components, nil, f.root, 39); err != ReasonPayloadBudget {
 		t.Fatal("aggregate inventory budget did not refuse before extraction")
+	}
+}
+
+func TestUpdateGenerationCapacity(t *testing.T) {
+	f := payloadInput(t)
+	var first Generation
+	for sequence := uint64(1); sequence <= MaxPayloadGenerations; sequence++ {
+		if sequence > 1 {
+			f = payloadNext(t, f, sequence)
+		}
+		g, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
+		if err != nil {
+			t.Fatalf("fixture stage: %s", reasonOf(err))
+		}
+		if sequence == 1 {
+			first = g
+		}
+	}
+	journal, err := loadHandoff(f.root)
+	if err != nil {
+		t.Fatalf("fixture journal: %s", reasonOf(err))
+	}
+	const retainedBytes = MaxPayloadGenerations * 20
+	rejected := PayloadCapacity{Generations: MaxPayloadGenerations, InventoryBytes: retainedBytes}
+	for _, tc := range []struct {
+		name   string
+		budget uint64
+		alter  func(*Generation, map[string]HandoffRecord)
+		want   PayloadCapacity
+	}{
+		{"exact_at_limit", retainedBytes, nil, PayloadCapacity{Generations: MaxPayloadGenerations, InventoryBytes: retainedBytes, Fits: true, Staged: true}},
+		{"existing_over_budget", retainedBytes - 1, nil, PayloadCapacity{Generations: MaxPayloadGenerations, InventoryBytes: retainedBytes, Staged: true}},
+		{"new_over_count", retainedBytes + 20, func(next *Generation, _ map[string]HandoffRecord) {
+			next.Name = "stable-5-0123456789abcdef"
+		}, rejected},
+		{"missing_row", retainedBytes, func(next *Generation, rows map[string]HandoffRecord) {
+			delete(rows, next.Name)
+		}, rejected},
+		{"other_state", retainedBytes, func(next *Generation, rows map[string]HandoffRecord) {
+			row := rows[next.Name]
+			row.State = "retired"
+			rows[next.Name] = row
+		}, rejected},
+		{"wrong_row_anchor", retainedBytes, func(next *Generation, rows map[string]HandoffRecord) {
+			row := rows[next.Name]
+			row.StagingAnchor.Document = "other"
+			rows[next.Name] = row
+		}, rejected},
+		{"wrong_target", retainedBytes, func(next *Generation, _ map[string]HandoffRecord) {
+			next.ManifestDigest = "other"
+		}, rejected},
+		{"wrong_inventory", retainedBytes, func(next *Generation, _ map[string]HandoffRecord) {
+			next.InventoryDigest = "other"
+		}, rejected},
+		{"wrong_platform", retainedBytes, func(next *Generation, _ map[string]HandoffRecord) {
+			next.Arch = "arm64"
+		}, rejected},
+		{"wrong_os", retainedBytes, func(next *Generation, _ map[string]HandoffRecord) {
+			next.OS = "windows"
+		}, rejected},
+		{"wrong_target_size", retainedBytes, func(next *Generation, _ map[string]HandoffRecord) {
+			next.InventoryBytes++
+		}, rejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next, observed := first, journal
+			observed.Generations = maps.Clone(journal.Generations)
+			if tc.alter != nil {
+				tc.alter(&next, observed.Generations)
+			}
+			got, err := readGenerationCapacity(f.root, next, tc.budget, observed)
+			if err != nil || got != tc.want {
+				t.Fatalf("capacity = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+	t.Run("changed_tree", func(t *testing.T) {
+		name := filepath.Join(f.root, "payload", first.Name, first.Host)
+		if err := os.Chmod(name, 0700); err != nil {
+			t.Fatal("fixture mode change failed")
+		}
+		if _, err := readGenerationCapacity(f.root, first, retainedBytes, journal); err == nil {
+			t.Fatal("changed staged tree passed exact folder check")
+		}
+	})
+}
+
+func TestUpdateGenerationCapacityProspective(t *testing.T) {
+	root, existing, _ := payloadFixture(t)
+	journal, err := loadHandoff(root)
+	if err != nil {
+		t.Fatalf("fixture journal: %s", reasonOf(err))
+	}
+	const budget = 40
+	next := Generation{Name: "stable-2-0123456789abcdef", InventoryBytes: 20}
+	for _, tc := range []struct {
+		name   string
+		budget uint64
+		fits   bool
+	}{
+		{"exact_budget", budget, true},
+		{"target_over_budget", budget - 1, false},
+		{"existing_over_budget", existing.InventoryBytes - 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := readGenerationCapacity(root, next, tc.budget, journal)
+			want := PayloadCapacity{Generations: 1, InventoryBytes: existing.InventoryBytes, Fits: tc.fits}
+			if err != nil || got != want {
+				t.Fatalf("capacity = %+v, %v; want %+v", got, err, want)
+			}
+		})
+	}
+	t.Run("row_without_folder", func(t *testing.T) {
+		observed := journal
+		observed.Generations = maps.Clone(journal.Generations)
+		observed.Generations[next.Name] = journal.Generations[existing.Name]
+		got, err := readGenerationCapacity(root, next, budget, observed)
+		if err != nil || got.Fits || got.Staged {
+			t.Fatalf("row without a folder gave admission evidence: %+v, %v", got, err)
+		}
+	})
+	t.Run("folder_without_row", func(t *testing.T) {
+		got, err := readGenerationCapacity(root, existing, budget, HandoffJournal{})
+		if err != nil || got.Fits || got.Staged {
+			t.Fatalf("folder without a row gave admission evidence: %+v, %v", got, err)
+		}
+	})
+	t.Run("invalid_target", func(t *testing.T) {
+		next := Generation{Name: "../other"}
+		if _, err := readGenerationCapacity(root, next, budget, journal); err != ReasonGenerationInvalid {
+			t.Fatal("invalid target name passed capacity check")
+		}
+	})
+}
+
+func TestUpdateGenerationCapacityBound(t *testing.T) {
+	f := payloadInput(t)
+	for i := range 1025 {
+		if err := os.Mkdir(filepath.Join(f.root, "payload", strconv.Itoa(i)), 0700); err != nil {
+			t.Fatal("capacity bound fixture setup failed")
+		}
+	}
+	next := Generation{Name: "stable-2-0123456789abcdef", InventoryBytes: 20}
+	if _, err := readGenerationCapacity(f.root, next, DefaultPayloadBudget, HandoffJournal{}); err != ReasonPayloadRetention {
+		t.Fatal("entry census exceeded its bound")
 	}
 }
 

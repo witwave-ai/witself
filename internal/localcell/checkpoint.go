@@ -25,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/witwave-ai/witself/internal/id"
+	"github.com/witwave-ai/witself/internal/localcell/update"
 	"github.com/witwave-ai/witself/internal/runtimeconfig"
 )
 
@@ -128,8 +129,8 @@ func (s CheckpointSummary) Printable() bool {
 var checkpointIDPattern = regexp.MustCompile(`^ckpt_[a-z2-7]{16}$`)
 
 const (
-	checkpointLimit         = 2       // complete checkpoints kept per root (option A)
-	checkpointReserve       = 1 << 30 // free space required beyond 2*S
+	checkpointLimit         = 2 // complete checkpoints kept per root (option A)
+	checkpointReserve       = update.CheckpointReserve
 	checkpointBlock         = 4 << 10
 	checkpointControlLimit  = 16 << 10
 	checkpointInventoryName = "inventory.json"
@@ -460,13 +461,8 @@ func (c *Cell) admitCheckpoint(ctx context.Context, options CheckpointOptions, o
 			return nil, errCheckpointState
 		}
 	}
-	if _, err := c.password(ctx); err != nil {
+	if err := c.checkpointCustody(ctx, m); err != nil {
 		return nil, err
-	}
-	if m.PrincipalLayoutVersion != 0 {
-		if err := c.validatePrincipalPasswords(ctx, m); err != nil {
-			return nil, err
-		}
 	}
 	if !filepath.IsAbs(c.cfg.Binaries.PostgresDir) {
 		return nil, errors.New("explicit PostgreSQL binary directory is required")
@@ -482,18 +478,8 @@ func (c *Cell) admitCheckpoint(ctx context.Context, options CheckpointOptions, o
 	if version, err := readRegular(ctx, openPostgresReader, func(info os.FileInfo) bool { return info.Size() <= 64 }, c.path("pg", "PG_VERSION"), errCheckpointSource, errCheckpointSource, errCheckpointSource); err != nil || strings.TrimSuffix(string(version), "\n") != "16" {
 		return nil, errCheckpointSource
 	}
-	if err := c.validateRecovery(); err != nil {
+	if err := c.checkpointRoom(ctx); err != nil {
 		return nil, err
-	}
-	switch summaries, unknown, err := c.listCheckpoints(ctx); {
-	case err != nil:
-		return nil, err
-	case slices.ContainsFunc(summaries, func(summary CheckpointSummary) bool { return !summary.Complete }):
-		return nil, errCheckpointIncomplete
-	case unknown != 0:
-		return nil, checkpointStateError{reason: "unknown_entries"}
-	case len(summaries) >= checkpointLimit:
-		return nil, errCheckpointLimit
 	}
 	plan, err := c.planCheckpoint(m)
 	if err != nil {
@@ -517,6 +503,33 @@ func (c *Cell) admitCheckpoint(ctx context.Context, options CheckpointOptions, o
 	return plan, nil
 }
 
+func (c *Cell) checkpointCustody(ctx context.Context, m *Manifest) error {
+	if _, err := c.password(ctx); err != nil {
+		return err
+	}
+	if m.PrincipalLayoutVersion != 0 {
+		return c.validatePrincipalPasswords(ctx, m)
+	}
+	return nil
+}
+
+func (c *Cell) checkpointRoom(ctx context.Context) error {
+	if err := c.validateRecovery(); err != nil {
+		return err
+	}
+	switch summaries, unknown, err := c.listCheckpoints(ctx); {
+	case err != nil:
+		return err
+	case slices.ContainsFunc(summaries, func(summary CheckpointSummary) bool { return !summary.Complete }):
+		return errCheckpointIncomplete
+	case unknown != 0:
+		return checkpointStateError{reason: "unknown_entries"}
+	case len(summaries) >= checkpointLimit:
+		return errCheckpointLimit
+	}
+	return nil
+}
+
 // checkpointCold proves no recorded postgres, server or worker is alive.
 func (c *Cell) checkpointCold(ctx context.Context) error {
 	if err := c.verifyAll(ctx); err != nil {
@@ -535,22 +548,48 @@ func (c *Cell) checkpointCold(ctx context.Context) error {
 // planCheckpoint lists the copy set: PGDATA in lexical walk order (directories
 // and regular files, pg_tblspc empty), the manifest and the layout's custody.
 func (c *Cell) planCheckpoint(m *Manifest) (*checkpointPlan, error) {
-	plan := &checkpointPlan{manifest: m}
-	err := filepath.WalkDir(c.path("pg"), func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
+	plan, err := c.planCheckpointWith(m, func(add func(string, bool, bool, int64) error) error {
+		return filepath.WalkDir(c.path("pg"), func(name string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(c.path("pg"), name)
+			info, infoErr := entry.Info()
+			if err != nil || infoErr != nil {
+				return errCheckpointSource
+			}
+			return add(path.Join("pg", filepath.ToSlash(rel)), entry.IsDir(), entry.Type().IsRegular(), info.Size())
+		})
+	})
+	if err != nil {
+		return nil, err
+	}
+	_, err = os.Lstat(c.recoveryDir())
+	plan.createRecovery = errors.Is(err, fs.ErrNotExist)
+	if runtime.GOOS == "windows" {
+		sample := filepath.Join(c.recoveryDir(), "ckpt_"+strings.Repeat("a", 16))
+		fits := checkpointPathFits(sample, true)
+		for _, entry := range plan.entries {
+			fits = fits && checkpointPathFits(filepath.Join(sample, filepath.FromSlash(entry.path)), entry.directory)
 		}
-		rel, err := filepath.Rel(c.path("pg"), name)
-		item := checkpointEntry{path: path.Join("pg", filepath.ToSlash(rel)), directory: entry.IsDir()}
-		info, infoErr := entry.Info()
-		if err != nil || infoErr != nil || strings.HasPrefix(item.path, "pg/pg_tblspc/") || (!item.directory && !entry.Type().IsRegular()) ||
-			!checkpointNameSupported(item.path) {
+		if !fits {
+			return nil, errCheckpointSource
+		}
+	}
+	return plan, nil
+}
+
+func (c *Cell) planCheckpointWith(m *Manifest, walk func(func(string, bool, bool, int64) error) error) (*checkpointPlan, error) {
+	plan := &checkpointPlan{manifest: m}
+	err := walk(func(name string, directory, regular bool, size int64) error {
+		if strings.HasPrefix(name, "pg/pg_tblspc/") || (!directory && !regular) || !checkpointNameSupported(name) {
 			return errCheckpointSource
 		}
-		if !item.directory {
-			item.size = info.Size()
+		entry := checkpointEntry{path: name, directory: directory}
+		if !directory {
+			entry.size = size
 		}
-		plan.entries = append(plan.entries, item)
+		plan.entries = append(plan.entries, entry)
 		return nil
 	})
 	info, statErr := os.Lstat(c.path("manifest.json"))
@@ -573,18 +612,6 @@ func (c *Cell) planCheckpoint(m *Manifest) (*checkpointPlan, error) {
 			return nil, errCheckpointSource
 		}
 		plan.entries = append(plan.entries, checkpointEntry{path: filepath.ToSlash(rel), size: info.Size(), custody: true, purpose: purpose})
-	}
-	_, err = os.Lstat(c.recoveryDir())
-	plan.createRecovery = errors.Is(err, fs.ErrNotExist)
-	if runtime.GOOS == "windows" {
-		sample := filepath.Join(c.recoveryDir(), "ckpt_"+strings.Repeat("a", 16))
-		fits := checkpointPathFits(sample, true)
-		for _, entry := range plan.entries {
-			fits = fits && checkpointPathFits(filepath.Join(sample, filepath.FromSlash(entry.path)), entry.directory)
-		}
-		if !fits {
-			return nil, errCheckpointSource
-		}
 	}
 	return plan, nil
 }
@@ -621,10 +648,10 @@ func (p *checkpointPlan) need() uint64 {
 			size += (uint64(entry.size) + checkpointBlock - 1) / checkpointBlock * checkpointBlock
 		}
 	}
-	if size += directories * checkpointBlock; size > (math.MaxUint64-checkpointReserve)/2 {
-		return math.MaxUint64
+	if need, fits := update.CheckpointSpace(size + directories*checkpointBlock); fits {
+		return need
 	}
-	return 2*size + checkpointReserve
+	return math.MaxUint64
 }
 
 // syncCheckpointTreeDirectory syncs a directory of the copy, name its slash
@@ -1328,4 +1355,31 @@ func parseCheckpointControl(raw []byte) (pgControlData, error) {
 
 func checkpointDigits(value string, limit int) bool {
 	return len(value) >= 1 && len(value) <= limit && strings.Trim(value, "0123456789") == ""
+}
+
+func (p updateColdProbe) measureUpdateColdPostgres(ctx context.Context, dir string) (updateColdControl, error) {
+	read := func(tool string, args ...string) ([]byte, error) {
+		ctx, cancel := p.cell.deadline(ctx)
+		defer cancel()
+		cmd, err := p.cell.command(ctx, filepath.Join(p.cell.cfg.Binaries.PostgresDir, tool), args...)
+		if err != nil {
+			return nil, err
+		}
+		cmd.Env = appendEnvironment(cmd.Env, "LC_ALL=C", "LC_MESSAGES=C", "LANG=C")
+		var output checkpointControlOutput
+		cmd.Stdout, cmd.Stderr = &output, &output
+		err = cmd.Run()
+		return output.data, err
+	}
+	raw, err := read("pg_controldata", "-D", dir)
+	control, parseErr := parseCheckpointControl(raw)
+	clear(raw)
+	if err != nil || parseErr != nil || control.State != "shut down" {
+		return updateColdControl{}, errUpdatePGControl
+	}
+	raw, err = read("postgres", "-D", dir, "-C", "max_prepared_transactions")
+	if err != nil || string(raw) != "0\n" {
+		return updateColdControl{}, errUpdatePGSetting
+	}
+	return updateColdControl{control.ControlVersion, control.CatalogVersion, control.SystemIdentifier, control.State, control.CheckpointLSN}, nil
 }

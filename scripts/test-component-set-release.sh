@@ -267,7 +267,7 @@ if [[ $1 == test ]]; then
   printf '{"Package":"%s","Action":"start"}\n' "$pkg"
   if [[ $scenario != proof-parent-missing ]]; then event run "$suite"; fi
   result=pass
-  for leaf in own previous marked repeated bad_marker other exec_failure; do
+  for leaf in own previous marked repeated bad_marker other exec_failure previous_binding previous_binding_and_entry; do
     name=$suite/$leaf
     action=pass
     case $scenario:$leaf in
@@ -275,6 +275,8 @@ if [[ $1 == test ]]; then
       proof-rename:marked) name=$suite/renamed ;;
       proof-fail:exec_failure) action=fail; result=fail ;;
       proof-missing:other) continue ;;
+      proof-missing-previous-binding:previous_binding) continue ;;
+      proof-missing-previous-pair:previous_binding_and_entry) continue ;;
       proof-wrong-package:repeated)
         pkg=example.invalid/other event run "$name"
         pkg=example.invalid/other event pass "$name"
@@ -704,14 +706,17 @@ for bad in set-app service-host server worker modified revision INTERP DYNAMIC e
   rm -rf "$pack" "$records"
 done
 suite=TestHostHandoverRelease
-for bad in proof-skip proof-rename proof-fail proof-empty proof-missing proof-wrong-package \
-  proof-json proof-parent proof-parent-missing proof-mac proof-arm proof-host proof-status proof-archive-changed; do
+for bad in proof-skip proof-rename proof-fail proof-empty proof-missing proof-missing-previous-binding proof-missing-previous-pair \
+  proof-wrong-package proof-json proof-parent proof-parent-missing proof-mac proof-arm proof-host \
+  proof-status proof-archive-changed; do
   case $bad in
     proof-skip) expected="handover proof failed for $suite/previous" ;;
     proof-rename) expected="handover proof failed for $suite/marked" ;;
     proof-fail) expected="handover proof failed for $suite/exec_failure" ;;
     proof-empty|proof-json) expected="handover proof failed for $suite/own" ;;
     proof-missing) expected="handover proof failed for $suite/other" ;;
+    proof-missing-previous-binding) expected="handover proof failed for $suite/previous_binding" ;;
+    proof-missing-previous-pair) expected="handover proof failed for $suite/previous_binding_and_entry" ;;
     proof-wrong-package) expected="handover proof failed for $suite/repeated" ;;
     proof-parent|proof-parent-missing) expected="handover proof failed for $suite" ;;
     proof-mac|proof-arm) expected='handover proof requires Linux amd64' ;;
@@ -739,8 +744,10 @@ GITHUB_REF_TYPE=branch GITHUB_REF_NAME=topic GITHUB_REF=refs/heads/topic GITHUB_
 [[ $(wc -l < "$work/proofs") -eq 1 ]] || fail 'need one branch release proof'
 sums "$pack" > /dev/null
 rm -rf "$pack" "$records"
-grep -Fxq '  Use the first stable tag containing LC-HOST-HANDOVER1 or a later tag containing it.' \
-  "$root/docs/release-and-build.md" || fail 'missing rehearsal tag floor'
+for line in "  Before dispatch, check that the stable tag's host can hand over when the" \
+  '  entry and binding both still name the previous generation.'; do
+  grep -Fxq "$line" "$root/docs/release-and-build.md" || fail 'missing rehearsal tag floor'
+done
 grep -Fxq "Before the first public upload, run the systemd handover on a rehearsal's pack." \
   "$root/docs/release-and-build.md" || fail 'missing owner handover'
 : > "$work/proofs"

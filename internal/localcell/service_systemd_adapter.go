@@ -75,6 +75,7 @@ type systemdUserAdapter struct {
 	writeUnit                                         func(*os.File, []byte) error
 	syncDir                                           func(string) error
 	openDirForSync                                    func(string) (*os.File, error)
+	beforeStartEffect                                 func(string) // Fixture boundary immediately before the held reads.
 	unavailable                                       bool
 }
 
@@ -623,6 +624,17 @@ func (a *systemdUserAdapter) Plan(ctx context.Context, d ServiceSpec) (ServicePl
 	return ServicePlan{Spec: d, Observation: observation, RequiredPrivilege: "user"}, err
 }
 
+// The caller keeps the adapter's operation lock through the effect.
+func (a *systemdUserAdapter) admitStartEffect(ctx context.Context, cell *Cell, effect string) error {
+	if a.beforeStartEffect != nil {
+		a.beforeStartEffect(effect)
+	}
+	if err := cell.maintenanceFenceAllows(ctx, 0); err != nil {
+		return err
+	}
+	return cell.updateLineAllows(ctx)
+}
+
 func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error {
 	if plan.RequiredPrivilege != "user" {
 		return serviceSystemdError(ErrServiceOwnershipConflict, "apply:privilege", "not_user")
@@ -639,11 +651,17 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 	if err := cell.maintenanceFenceAllows(ctx, 0); err != nil {
 		return err
 	}
+	if err := cell.updateLineAllows(ctx); err != nil {
+		return err
+	}
 	if !reflect.DeepEqual(fresh, d) {
 		return serviceSystemdError(ErrServiceOwnershipConflict, "apply:descriptor", "stale_plan")
 	}
 	want, err := RenderSystemdUserUnit(d)
 	if err != nil {
+		return err
+	}
+	if err := a.admitStartEffect(ctx, cell, "unit_directories"); err != nil {
 		return err
 	}
 	if err := a.inspectDirectories(true); err != nil {
@@ -656,6 +674,9 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 	var created os.FileInfo
 	// An older private file is a cut registration's.
 	pending := a.pendingUnitPath(d)
+	if err := a.admitStartEffect(ctx, cell, "unit_stage"); err != nil {
+		return err
+	}
 	_ = os.Remove(pending)
 	if !exists {
 		// The unit gets its final name when it is whole; the link cannot overwrite
@@ -690,6 +711,9 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 			return a.commandError(ErrServiceRegistrationFailed, step, writeErr, d.Root)
 		}
 		created = identity
+		if err := a.admitStartEffect(ctx, cell, "unit_publish"); err != nil {
+			return err
+		}
 		if err := os.Link(pending, a.unitPath(d)); err != nil {
 			a.removeCreatedUnit(d, identity)
 			reason := ErrServiceRegistrationFailed
@@ -713,6 +737,9 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 		}
 		return primary
 	}
+	if err := a.admitStartEffect(ctx, cell, "unit_reload"); err != nil {
+		return err
+	}
 	if _, err := a.command(ctx, a.systemctl, "--user", "daemon-reload"); err != nil {
 		return cleanup(a.commandError(ErrServiceRegistrationFailed, "daemon_reload", err, d.Root))
 	}
@@ -720,8 +747,14 @@ func (a *systemdUserAdapter) Apply(ctx context.Context, plan ServicePlan) error 
 	if observation, err := a.Inspect(ctx, d); err != nil || !observation.Owned {
 		return cleanup(serviceAdapterReadFailure(ctx, err, serviceRegistrationError("post_reload", err)))
 	}
+	if err := a.admitStartEffect(ctx, cell, "unit_enable_start"); err != nil {
+		return err
+	}
 	if _, err := a.command(ctx, a.systemctl, "--user", "enable", "--now", serviceUnitLabel(d)); err != nil {
 		return a.commandError(ErrServiceRegistrationFailed, "enable_now", err, d.Root)
+	}
+	if err := a.admitStartEffect(ctx, cell, "unit_enable_sync"); err != nil {
+		return err
 	}
 	if err := a.syncEnabled(d); err != nil {
 		return err
@@ -761,6 +794,9 @@ func (a *systemdUserAdapter) RepairEnablement(ctx context.Context, d ServiceDesc
 	if err := cell.maintenanceFenceAllows(ctx, 0); err != nil {
 		return false, err
 	}
+	if err := cell.updateLineAllows(ctx); err != nil {
+		return false, err
+	}
 	if !reflect.DeepEqual(fresh, d) {
 		return false, serviceSystemdError(ErrServiceOwnershipConflict, "enablement_repair:descriptor", "stale_plan")
 	}
@@ -796,6 +832,9 @@ func (a *systemdUserAdapter) RepairEnablement(ctx context.Context, d ServiceDesc
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
+		if err := a.admitStartEffect(ctx, cell, "repair_directories"); err != nil {
+			return false, err
+		}
 		switch err := os.Mkdir(filepath.Dir(link), 0o755); {
 		case err == nil:
 			changed = true
@@ -807,6 +846,9 @@ func (a *systemdUserAdapter) RepairEnablement(ctx context.Context, d ServiceDesc
 			return false, a.commandError(ErrServiceRegistrationFailed, "enablement_repair:mkdir", err, d.Root)
 		}
 		// At the next login the user manager reads default.target.wants.
+		if err := a.admitStartEffect(ctx, cell, "repair_enable"); err != nil {
+			return changed, err
+		}
 		if err := os.Symlink(unit, link); err == nil {
 			changed = true
 		} else if !errors.Is(err, os.ErrExist) {
@@ -814,6 +856,9 @@ func (a *systemdUserAdapter) RepairEnablement(ctx context.Context, d ServiceDesc
 		}
 	}
 	// An earlier attempt may have been interrupted before the directory syncs.
+	if err := a.admitStartEffect(ctx, cell, "repair_enable_sync"); err != nil {
+		return changed, err
+	}
 	if err := a.syncEnabled(d); err != nil {
 		return changed, err
 	}
@@ -876,7 +921,7 @@ func (a *systemdUserAdapter) Remove(ctx context.Context, d ServiceIdentity) erro
 		return serviceSystemdError(ErrServiceOwnershipConflict, "remove:ownership", "not_owned")
 	}
 	// Draining needs the operation lock and must finish before either lock.
-	// The operation's own cut stays typed; every other failure is refused.
+	// The operation's own cut and a removal admission refusal stay typed.
 	if a.drain != nil {
 		if err := a.drain(ctx, d); err != nil {
 			return serviceAdapterReadFailure(ctx, err, serviceSystemdError(ErrServiceRemovalFailed, "remove:host_exit", "host_exit_failed"))
@@ -887,6 +932,9 @@ func (a *systemdUserAdapter) Remove(ctx context.Context, d ServiceIdentity) erro
 			return serviceSystemdError(ErrServiceRemovalFailed, "remove:host_exit", "host_exit_failed")
 		}
 		if err := cell.exitServiceHostForRemoval(ctx); err != nil {
+			if errors.Is(err, ErrRemovalBlocked) {
+				return err
+			}
 			return serviceAdapterReadFailure(ctx, err, serviceSystemdError(ErrServiceRemovalFailed, "remove:host_exit", "host_exit_failed"))
 		}
 	}
@@ -909,8 +957,12 @@ func (a *systemdUserAdapter) Remove(ctx context.Context, d ServiceIdentity) erro
 		return serviceSystemdError(ErrServiceRemovalFailed, "remove:host_lease", "unavailable")
 	}
 	defer releaseHost()
-	if err := cell.maintenanceFenceAllows(ctx, 0); err != nil {
-		return err
+	guarded := guardedRemoval(ctx)
+	if err := cell.RemovalAllows(ctx); err != nil {
+		if !guarded && errors.Is(err, errMaintenanceFenceActive) {
+			return errMaintenanceFenceActive
+		}
+		return serviceReadFailure(err, errors.Join(ErrServiceRemovalFailed, err))
 	}
 	observation, err = a.Inspect(ctx, d)
 	if err != nil {

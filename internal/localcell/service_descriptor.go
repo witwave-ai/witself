@@ -10,6 +10,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -242,6 +243,11 @@ func (c *Cell) PrepareService(ctx context.Context, d ServiceDescriptor) error {
 	if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
 		return err
 	}
+	if runtime.GOOS == "linux" {
+		if err := c.updateLineAllows(ctx); err != nil {
+			return err
+		}
+	}
 	if err := privateDir(c.path("service"), true); err != nil {
 		return err
 	}
@@ -344,6 +350,22 @@ func (c *Cell) SetServiceDesiredState(ctx context.Context, state string) error {
 	return c.setServiceDesiredStateLocked(ctx, state)
 }
 
+func (c *Cell) setServiceDesiredStateForRemoval(ctx context.Context) error {
+	if !guardedRemoval(ctx) || ctx.Err() != nil {
+		return c.SetServiceDesiredState(ctx, "stopped")
+	}
+	lock, err := c.own(ctx, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
+	c.serviceDescriptorBoundary("removal_stopped", ServiceDescriptor{})
+	if err := c.RemovalAllows(ctx); err != nil {
+		return err
+	}
+	return c.setServiceDesiredStateLocked(ctx, "stopped")
+}
+
 func (c *Cell) setServiceDesiredStateLocked(ctx context.Context, state string) error {
 	d, err := c.serviceDescriptor(ctx)
 	if err != nil {
@@ -361,6 +383,11 @@ func (c *Cell) setServiceDesiredStateLocked(ctx context.Context, state string) e
 		}
 		if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
 			return err
+		}
+		if runtime.GOOS == "linux" {
+			if err := c.updateLineAllows(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	d.DesiredState, d.Revision = state, d.Revision+1
@@ -416,7 +443,7 @@ func (c *Cell) commitServiceFault(ctx context.Context, faulted bool, prior *serv
 // RepairService explicitly acknowledges the fault and converges to stopped.
 // Start is a separate authenticated action; maintenance is never auto-cleared.
 func (c *Cell) RepairService(ctx context.Context) error {
-	if err := c.SetServiceDesiredState(ctx, "stopped"); err != nil {
+	if err := c.setServiceDesiredStateForRemoval(ctx); err != nil {
 		return err
 	}
 	if err := c.Repair(ctx); err != nil {
@@ -434,7 +461,12 @@ func (c *Cell) RepairService(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
+	if guardedRemoval(ctx) {
+		c.serviceDescriptorBoundary("repair_acknowledgement", d)
+		if err := c.RemovalAllows(ctx); err != nil {
+			return errors.Join(ErrServiceRemovalFailed, err)
+		}
+	} else if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
 		return err
 	}
 	d.Faulted, d.Revision, d.RepairRevision = false, d.Revision+1, d.RepairRevision+1

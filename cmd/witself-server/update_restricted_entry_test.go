@@ -15,12 +15,21 @@ import (
 	"time"
 
 	"github.com/witwave-ai/witself/internal/localcell"
+	"github.com/witwave-ai/witself/internal/localcell/update/probe"
 	"github.com/witwave-ai/witself/internal/runtimeconfig"
 	"github.com/witwave-ai/witself/internal/server"
 	"github.com/witwave-ai/witself/internal/store"
 )
 
+type updateEntryRequest = probe.Request
+
+func proofOrder(read func() *updateEntryRequest) func() (*probe.Request, *probe.MigrationRequest) {
+	return func() (*probe.Request, *probe.MigrationRequest) { return read(), nil }
+}
+
 const updateEntryChildSelector = "WITSELF_TEST_UPDATE_ENTRY_CHILD"
+const serverOrderEnv = "WITSELF_LOCALCELL_UPDATE_ORDER"
+const serverOrderWord = "--localcell-update-probe"
 
 var runUpdateEntryTestChild func(string) int
 
@@ -39,13 +48,13 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 			}
 		}
 		const want = `func main() {
-	os.Exit(runServerEntry(nil, func() int {
+	os.Exit(runServerEntry(readServerProgramOrder(os.Args[1:]), func() int {
 		return run(os.Args[1:])
 	}))
 }`
 		var actual bytes.Buffer
 		if mainDecl == nil || format.Node(&actual, files, mainDecl) != nil || actual.String() != want {
-			t.Fatal("main must immediately select with no private request and lazy unchanged ordinary arguments")
+			t.Fatal("main must immediately select the program order and pass unchanged ordinary arguments lazily")
 		}
 	})
 	for _, row := range []struct {
@@ -53,8 +62,16 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 		status int
 	}{{"ordinary_success", 0}, {"ordinary_nonzero", 27}} {
 		t.Run(row.name, func(t *testing.T) {
+			const foreignOrder = "foreign order"
+			t.Setenv(serverOrderEnv, foreignOrder)
 			calls := 0
-			status := runServerEntry(nil, func() int { calls++; return row.status })
+			status := runServerEntry(readServerProgramOrder([]string{"--version"}), func() int {
+				calls++
+				if os.Getenv(serverOrderEnv) != foreignOrder {
+					t.Fatal("ordinary server selection changed the foreign order")
+				}
+				return row.status
+			})
 			if calls != 1 || status != row.status {
 				t.Fatalf("ordinary calls=%d status=%d, want one call and status=%d", calls, status, row.status)
 			}
@@ -64,18 +81,19 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 		name                     string
 		change                   func(*updateEntryRequest)
 		empty, wire, sendFailure bool
+		wantRelease              bool
 		want                     entryProbeCounts
 	}{
 		{name: "empty_supplier", empty: true},
 		{name: "incomplete", change: func(r *updateEntryRequest) { *r = updateEntryRequest{} }},
-		{name: "no_deadline", change: func(r *updateEntryRequest) { r.deadline = time.Time{} }},
-		{name: "no_acquisition", change: func(r *updateEntryRequest) { r.acquire = nil }},
-		{name: "no_channel_operation", change: func(r *updateEntryRequest) { r.channel.sendAnswer = nil }},
-		{name: "invalid_binding", want: entryProbeCounts{takes: 1}, change: func(r *updateEntryRequest) { r.binding.Installation = "" }},
-		{name: "invalid_process", want: entryProbeCounts{takes: 1}, change: func(r *updateEntryRequest) { r.process = updateProbeProcess{} }},
+		{name: "no_deadline", change: func(r *updateEntryRequest) { r.Deadline = time.Time{} }},
+		{name: "no_acquisition", change: func(r *updateEntryRequest) { r.Acquire = nil }},
+		{name: "no_channel_operation", change: func(r *updateEntryRequest) { r.Channel.SendAnswer = nil }},
+		{name: "invalid_binding", want: entryProbeCounts{takes: 1}, change: func(r *updateEntryRequest) { r.Binding.Installation = "" }},
+		{name: "invalid_process", change: func(r *updateEntryRequest) { r.Process = updateProbeProcess{} }},
 		{name: "acquisition_failure", want: entryProbeCounts{takes: 1, acquisitions: 1}},
 		{name: "send_failure", wire: true, sendFailure: true, want: entryProbeCounts{1, 1, 1, 1, 0}},
-		{name: "delivered", wire: true, want: entryProbeCounts{1, 1, 1, 1, 1}},
+		{name: "released", wire: true, wantRelease: true, want: entryProbeCounts{1, 1, 1, 1, 1}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			var plan []fixtureProbeStep
@@ -88,18 +106,72 @@ func TestUpdateRestrictedEntrySelection(t *testing.T) {
 			}
 			probe.channel.refuseSend = row.sendFailure
 			var suppliers, ordinary int
-			status := runServerEntry(func() *updateEntryRequest {
+			status := runServerEntry(proofOrder(func() *updateEntryRequest {
 				suppliers++
 				if row.empty {
 					return nil
 				}
 				return &probe.request
-			}, func() int { ordinary++; return 27 })
+			}), func() int { ordinary++; return 27 })
 			if suppliers != 1 || ordinary != 0 {
 				t.Fatalf("terminal selection: suppliers=%d ordinary=%d, want 1 and 0", suppliers, ordinary)
 			}
-			probe.check(t, status, row.want)
+			probe.check(t, status, row.wantRelease, row.want)
 		})
+	}
+}
+
+func TestUpdateRestrictedServerOrderRefusal(t *testing.T) {
+	for _, row := range []struct {
+		name     string
+		ordinary bool
+	}{
+		{"missing_order", false},
+		{"foreign_order_with_ordinary_environment", true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ordinary := newEntryOrdinaryFixture(t)
+			clearServerRuntimeEnvironment(t)
+			if row.ordinary {
+				wire, dsn := newManagedStartupWire(t, "")
+				ordinary.wire = wire
+				t.Setenv("WITSELF_RUNTIME", "local")
+				t.Setenv("WITSELF_LOCAL_SYNC_SCHEMA", "1")
+				t.Setenv("WITSELF_LOCAL_MANAGED_PRINCIPALS", "1")
+				t.Setenv("WITSELF_LOCAL_SPOOL_DIR", ordinary.spool)
+				t.Setenv("WITSELF_LOCAL_SHUTDOWN_DESCRIPTOR", filepath.Join(ordinary.root, "service", "children", "server.json"))
+				t.Setenv("WITSELF_DATABASE_URL", dsn)
+				t.Setenv(serverOrderEnv, "foreign order")
+			}
+			status := captureEntryStreams(t, func() int {
+				return runServerEntry(readServerProgramOrder([]string{serverOrderWord}), func() int {
+					return ordinary.run(t, false)
+				})
+			})
+			if status != 1 || ordinary.calls != 0 {
+				t.Fatal("restricted server order refusal reached ordinary startup or returned a different status")
+			}
+			if _, present := os.LookupEnv(serverOrderEnv); present {
+				t.Fatal("restricted server selection left the order in the environment")
+			}
+			ordinary.checkWire(t, 0, 0)
+			ordinary.checkSpool(t, false)
+		})
+	}
+}
+
+func TestUpdateRestrictedServerMigrationSelection(t *testing.T) {
+	incomplete := func() (*probe.Request, *probe.MigrationRequest) {
+		return &probe.Request{}, &probe.MigrationRequest{}
+	}
+	status := captureEntryStreams(t, func() int {
+		return runServerEntry(incomplete, func() int {
+			t.Fatal("restricted migration reached ordinary startup")
+			return 27
+		})
+	})
+	if status != 1 {
+		t.Fatal("restricted migration failure returned a different status")
 	}
 }
 
@@ -116,32 +188,18 @@ type entryProbeFixture struct {
 
 func newEntryProbeFixture(t *testing.T, plan []fixtureProbeStep) *entryProbeFixture {
 	t.Helper()
-	binding := fixtureProbeBinding()
+	binding := fixtureProbeBinding(updateProbeServerRole)
 	f := &entryProbeFixture{channel: newFixtureProbeChannel(binding)}
 	if plan != nil {
 		ctx, _ := fixtureProbeContext(t)
 		f.db = newFixtureProbeDB(ctx, t, plan)
 	}
 	f.request = updateEntryRequest{
-		deadline: time.Now().Add(4 * time.Second), binding: binding, process: binding.Process,
-		channel: updateEntryChannel{
-			takeGrant: func(ctx context.Context) (updateProbeGrant, error) {
-				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.deadline) {
-					t.Error("grant take did not receive the request deadline")
-				}
-				return f.channel.take(ctx)
-			},
-			checkCurrent: func(ctx context.Context, binding updateProbeBinding) bool {
-				if f.db == nil || f.db.conn.closes != 1 {
-					t.Error("delivery authority checked before closing the acquired session")
-				}
-				return f.channel.current(ctx, binding)
-			},
-			sendAnswer: f.channel.send,
-		},
-		acquire: func(ctx context.Context) (updateProbeSession, error) {
+		Deadline: time.Now().Add(4 * time.Second), HoldDeadline: time.Now().Add(8 * time.Second),
+		Binding: binding, Process: binding.Process, Channel: f.channel.operations(),
+		Acquire: func(ctx context.Context) (updateProbeSession, error) {
 			f.acquisitions++
-			if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.deadline) {
+			if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.Deadline) {
 				t.Error("acquisition did not receive the request deadline")
 			}
 			if f.db == nil {
@@ -150,10 +208,22 @@ func newEntryProbeFixture(t *testing.T, plan []fixtureProbeStep) *entryProbeFixt
 			return f.db.acquire(ctx)
 		},
 	}
+	f.request.Channel.TakeGrant = func(ctx context.Context) (updateProbeGrant, error) {
+		if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(f.request.Deadline) {
+			t.Error("grant take did not receive the request deadline")
+		}
+		return f.channel.take(ctx)
+	}
+	f.request.Channel.CheckCurrent = func(ctx context.Context, binding updateProbeBinding) bool {
+		if f.db == nil || f.db.conn.closes != 0 {
+			t.Error("delivery authority checked without a retained session")
+		}
+		return f.channel.current(ctx, binding)
+	}
 	return f
 }
 
-func (f *entryProbeFixture) check(t *testing.T, status int, want entryProbeCounts) {
+func (f *entryProbeFixture) check(t *testing.T, status int, wantRelease bool, want entryProbeCounts) {
 	t.Helper()
 	if f.acquisitions != want.acquisitions {
 		t.Fatalf("session acquisition calls=%d, want %d", f.acquisitions, want.acquisitions)
@@ -169,10 +239,14 @@ func (f *entryProbeFixture) check(t *testing.T, status int, want entryProbeCount
 		f.db.assertTranscript(t, 1)
 	}
 	if want.deliveries != 0 {
-		assertFixtureProbeAnswer(t, f.channel, f.request.binding, f.db)
+		assertFixtureProbeAnswer(t, f.channel, f.request.Binding, f.db)
 	}
-	if status != 1-want.deliveries {
-		t.Fatalf("restricted status=%d with %d deliveries", status, want.deliveries)
+	wantStatus := 1
+	if wantRelease {
+		wantStatus = 0
+	}
+	if status != wantStatus {
+		t.Fatalf("restricted status=%d, want %d", status, wantStatus)
 	}
 }
 
@@ -201,7 +275,7 @@ func TestUpdateRestrictedEntryEffects(t *testing.T) {
 		name string
 		want entryProbeCounts
 	}{
-		{"delivery", entryProbeCounts{1, 1, 1, 1, 1}},
+		{"release", entryProbeCounts{1, 1, 1, 1, 1}},
 		{"early_refusal", entryProbeCounts{takes: 1}},
 		{"post_acquisition_refusal", entryProbeCounts{takes: 1, acquisitions: 1}},
 		{"late_send_refusal", entryProbeCounts{1, 1, 1, 1, 0}},
@@ -213,22 +287,22 @@ func TestUpdateRestrictedEntryEffects(t *testing.T) {
 				plan = fixtureProbePlan()
 			}
 			if row.name == "post_acquisition_refusal" {
-				plan[1].rows[0][3] = []byte("off")
-				plan = append(plan[:2:2], plan[5])
+				plan[fixtureProbeSessionRead].rows[0][3] = []byte("off")
+				plan = append(plan[:fixtureProbeSessionRead+1:fixtureProbeSessionRead+1], plan[fixtureProbeRollback])
 			}
 			probe := newEntryProbeFixture(t, plan)
 			if row.name == "early_refusal" {
-				probe.request.binding.Installation = ""
+				probe.request.Binding.Installation = ""
 			}
 			probe.channel.refuseSend = row.name == "late_send_refusal"
 			status := captureEntryStreams(t, func() int {
-				return runServerEntry(func() *updateEntryRequest { return &probe.request }, func() int {
+				return runServerEntry(proofOrder(func() *updateEntryRequest { return &probe.request }), func() int {
 					return ordinary.run(t, true)
 				})
 			})
 			ordinary.check(t, nil, 0, 0)
 			ordinary.checkSpool(t, false)
-			probe.check(t, status, row.want)
+			probe.check(t, status, row.name == "release", row.want)
 		})
 	}
 }

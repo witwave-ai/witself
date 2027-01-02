@@ -242,7 +242,7 @@ func runManagedCrashChild(t *testing.T) {
 		}
 		return nil
 	}}
-	outcome, err := target.publish(change, probe)
+	outcome, _, err := target.publish(change, probe, false)
 	if cut.point == 0 && outcome == managedPublished && err == nil {
 		signalManagedCrashReady(t)
 	}

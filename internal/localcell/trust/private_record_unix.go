@@ -10,9 +10,10 @@ import (
 )
 
 type unixPrivateRecordOps struct {
-	dir    string
-	strict bool
-	parent os.FileInfo
+	dir                  string
+	strict               bool
+	parent               os.FileInfo
+	beforeBindingCleanup func() error
 }
 type unixPrivateRecordFile struct {
 	*os.File
@@ -20,6 +21,14 @@ type unixPrivateRecordFile struct {
 }
 
 func newPrivateRecordOps(dir string, strict bool) (privateRecordOps, error) {
+	ops, err := newUnixPrivateRecordOps(dir, strict)
+	if err != nil {
+		return nil, err
+	}
+	return ops, nil
+}
+
+func newUnixPrivateRecordOps(dir string, strict bool) (*unixPrivateRecordOps, error) {
 	ops := &unixPrivateRecordOps{dir: dir, strict: strict}
 	if err := ops.checkDirectory(false); err != nil {
 		return nil, err
@@ -147,6 +156,9 @@ func (o *unixPrivateRecordOps) create(name string, temporary bool) (privateRecor
 	return result, nil
 }
 func (o *unixPrivateRecordOps) removeOwned(handle privateRecordHandle) error {
+	if o.beforeBindingCleanup != nil && o.beforeBindingCleanup() != nil {
+		return ReasonStateIO
+	}
 	f, ok := handle.(*unixPrivateRecordFile)
 	if !ok || o.checkDirectory(true) != nil {
 		return ReasonStateIO

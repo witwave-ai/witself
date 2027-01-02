@@ -198,7 +198,7 @@ func TestInstalledCommitmentSensitivity(t *testing.T) {
 // TestInstalledCommitmentExclusivity refuses any non-test source file that
 // names the installed-record commitment's internals outside the small closed
 // set of production files that may call them. SWAP1's stageHandoff, which
-// records the value, was the first caller; ADMIT1's admitWriterSession, which
+// records the value, was the first caller; admitInstalledRows, which
 // compares it, is the second.
 func TestInstalledCommitmentExclusivity(t *testing.T) {
 	entries, err := os.ReadDir(".")
@@ -206,9 +206,9 @@ func TestInstalledCommitmentExclusivity(t *testing.T) {
 		t.Fatal("package sources are unavailable")
 	}
 	allowed := map[string]bool{
-		"anchor_commit.go": true,
-		"handoff.go":       true,
-		"installation.go":  true, // admitWriterSession compares every row with it
+		"anchor_commit.go":  true,
+		"handoff.go":        true,
+		"handoff_bridge.go": true, // HandoffAnchorAdmitted checks the loaded value
 	}
 	preimageAllowed := map[string]bool{"anchor_commit.go": true}
 	scanned := false

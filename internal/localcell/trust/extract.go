@@ -184,7 +184,16 @@ func extractVerified(ctx context.Context, archivePath string, archive Archive, e
 		return err
 	}
 	defer func() { _ = file.Close() }()
-	if err = verifyArchiveBytes(ctx, file, archive); err != nil {
+	return extractArchive(ctx, file, archive, entries, total, root, nil)
+}
+
+type archiveWriteFunc func([]byte) (int, error)
+
+func (f archiveWriteFunc) Write(p []byte) (int, error) { return f(p) }
+
+// A guarded extraction stops at the first failed effect and leaves its files.
+func extractArchive(ctx context.Context, file *os.File, archive Archive, entries map[string]InventoryEntry, total uint64, root *os.Root, before func(string, string) error) error {
+	if err := verifyArchiveBytes(ctx, file, archive); err != nil {
 		return err
 	}
 	seen := make(map[string]bool, len(entries))
@@ -205,7 +214,24 @@ func extractVerified(ctx context.Context, archivePath string, archive Archive, e
 			return ExtractEntryMode
 		}
 		parent := path.Dir(name)
-		if parent != "." {
+		if before != nil {
+			dir := ""
+			for part := range strings.SplitSeq(parent, "/") {
+				if part == "." {
+					break
+				}
+				dir = path.Join(dir, part)
+				if err := before("mkdir archive directory", dir); err != nil {
+					return err
+				}
+				if err := root.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+					return ExtractFilesystem
+				}
+			}
+			if err := before("create archive file", name); err != nil {
+				return err
+			}
+		} else if parent != "." {
 			if err := root.MkdirAll(parent, 0700); err != nil {
 				return ExtractFilesystem
 			}
@@ -220,15 +246,52 @@ func extractVerified(ctx context.Context, archivePath string, archive Archive, e
 			return ExtractFilesystem
 		}
 		sum := sha256.New()
-		copyErr := consumeEntry(ctx, reader, size, io.MultiWriter(output, sum))
+		var writer io.Writer = output
+		var guardErr error
+		if before != nil {
+			defer func() { _ = output.Close() }()
+			writer = archiveWriteFunc(func(p []byte) (int, error) {
+				if guardErr = before("write archive file", name); guardErr != nil {
+					return 0, guardErr
+				}
+				n, err := output.Write(p)
+				if err != nil {
+					guardErr = ExtractFilesystem
+				}
+				return n, err
+			})
+		}
+		copyErr := consumeEntry(ctx, reader, size, io.MultiWriter(writer, sum))
+		if before != nil {
+			if guardErr != nil {
+				return guardErr
+			}
+			if copyErr != nil {
+				return copyErr
+			}
+			if hex.EncodeToString(sum.Sum(nil)) != expected.SHA256 {
+				return ExtractEntryDigest
+			}
+			if err := before("chmod archive file", name); err != nil {
+				return err
+			}
+		}
 		modeErr := output.Chmod(expectedMode)
+		if before != nil {
+			if modeErr != nil {
+				return ExtractFilesystem
+			}
+			if err := before("sync archive file", name); err != nil {
+				return err
+			}
+		}
 		syncErr := syncPayload(output)
 		closeErr := output.Close()
 		if copyErr != nil {
 			return copyErr
 		}
 
-		if hex.EncodeToString(sum.Sum(nil)) != expected.SHA256 {
+		if before == nil && hex.EncodeToString(sum.Sum(nil)) != expected.SHA256 {
 			return ExtractEntryDigest
 		}
 		if modeErr != nil || syncErr != nil || closeErr != nil {
@@ -236,7 +299,7 @@ func extractVerified(ctx context.Context, archivePath string, archive Archive, e
 		}
 		return nil
 	}
-	if err = walkArchive(ctx, file, archive, total, visitor); err != nil {
+	if err := walkArchive(ctx, file, archive, total, visitor); err != nil {
 		return err
 	}
 	if len(seen) != len(entries) {

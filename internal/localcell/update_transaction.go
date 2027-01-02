@@ -1,6 +1,11 @@
 package localcell
 
-import "math"
+import (
+	"fmt"
+	"math"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
+)
 
 const updateTxnVersion = 1
 
@@ -33,7 +38,10 @@ const (
 	updateTxnPendingSwitch
 	updateTxnMissingExclusion
 	updateTxnSelectedSource
-	updateTxnClosedCommit
+	updateTxnCommitObserved
+	updateTxnStableMemberUnreadable
+	updateTxnStableMemberMismatch
+	updateTxnContinuousMismatch
 )
 
 type updateTxnDecision struct {
@@ -66,14 +74,33 @@ type updateTxnIntent struct {
 	highWaterScope, priorDescriptor       string
 	platform, principal, account          string
 	source, target                        updateComponentSetIdentity
-	layout, pg, schemaFrom, schemaTo      int
+	layout, pg                            int
+	schemaFrom, schemaTo                  update.Schemas
 	channel, channelAction                string
 	service                               updateTxnServicePolicy
 	stopEpoch                             uint64
 	sourceLineage, sourceData, stagedData string
-	spaceReservation, custody, migration  string
+	spaceReservation, custody             string
+	migration                             updateTxnMigration
 	reservedBytes                         uint64
 	handoff                               updateTxnHandoffPlan
+	sourceBinding                         update.Binding
+}
+
+// The zero value is unknown. A no-migration decision must be explicit.
+type updateTxnMigration struct {
+	none   bool
+	digest string
+}
+
+func updateTxnValidSchemas(from, to update.Schemas, migration updateTxnMigration) bool {
+	if from.Core < 0 || from.Sync < 0 || to.Core < from.Core || to.Sync < from.Sync {
+		return false
+	}
+	if migration.none {
+		return migration.digest == "" && from == to
+	}
+	return update.ValidDigest(migration.digest)
 }
 
 func updateTxnIDs(values ...string) bool {
@@ -90,9 +117,10 @@ func updateTxnValidIntent(intent updateTxnIntent) bool {
 		intent.priorHighWater <= 0 || intent.priorHighWater == math.MaxInt ||
 		intent.key.generation != intent.priorHighWater+1 ||
 		!updateTxnIDs(intent.id, intent.highWaterScope, intent.priorDescriptor, intent.principal, intent.account,
-			intent.sourceLineage, intent.sourceData, intent.stagedData, intent.spaceReservation, intent.custody, intent.migration) ||
+			intent.sourceLineage, intent.sourceData, intent.stagedData, intent.spaceReservation, intent.custody) ||
+		!updateTxnValidSchemas(intent.schemaFrom, intent.schemaTo, intent.migration) ||
 		intent.stagedData == intent.sourceData || intent.highWaterScope == intent.stagedData ||
-		intent.highWaterScope == intent.sourceData || intent.reservedBytes == 0 || intent.stopEpoch == 0 {
+		intent.highWaterScope == intent.sourceData || intent.reservedBytes == 0 || intent.stopEpoch != intent.handoff.old.revision {
 		return false
 	}
 	switch intent.platform {
@@ -108,27 +136,81 @@ func updateTxnValidIntent(intent updateTxnIntent) bool {
 	record := updateRecord{
 		OperationID: intent.key.operation, InstallationID: intent.key.installation,
 		MaintenanceGeneration: intent.key.generation, Source: intent.source, Target: intent.target,
-		LayoutVersion: intent.layout, PGMajor: intent.pg, SchemaFrom: intent.schemaFrom, SchemaTo: intent.schemaTo,
+		LayoutVersion: intent.layout, PGMajor: intent.pg,
 		Channel: intent.channel, ChannelAction: intent.channelAction, RecoveryPoint: intent.custody, State: updatePrepared,
 	}
 	if validateUpdateRecord(&record) != nil || !updateTxnValidHandoffPlan(intent.handoff) ||
 		intent.handoff.old.rows.source.id.components != intent.source || intent.handoff.target.components != intent.target {
 		return false
 	}
-	previous := intent.handoff.old.rows.source.binding
-	return previous == (updateTxnBinding{}) || (previous.key.installation == intent.key.installation &&
-		previous.key.operation != intent.key.operation && previous.key.generation <= intent.priorHighWater &&
-		previous.data == intent.sourceData)
+	return updateTxnSourceBindingMatches(intent)
+}
+
+func updateTxnSourceBindingMatches(intent updateTxnIntent) bool {
+	previous := intent.sourceBinding
+	commitment := intent.handoff.old.rows.source.binding
+	if previous == (update.Binding{}) {
+		return commitment == ""
+	}
+	return previous.Installation == intent.key.installation && previous.Operation != intent.key.operation &&
+		previous.Generation > 0 && previous.Generation <= uint64(intent.priorHighWater) &&
+		previous.ValidHealth() && previous.CandidateData == intent.sourceData &&
+		updateTxnIDs(previous.Intent, previous.Operation, previous.HealthLink) &&
+		update.BindingCommitment(previous) == commitment
 }
 
 type updateTxnOwner struct {
 	identity, host, boot, process string
+	pid                           int
 	directory, configuration      string
 	fence                         maintenanceFence
 }
 
+func (owner updateTxnOwner) validUpdateOwnerEvidence() bool {
+	return update.ValidDigest(owner.identity) && update.ValidDigest(owner.directory) &&
+		update.ValidDigest(owner.host) && update.ValidDigest(owner.configuration)
+}
+
+func (owner updateTxnOwner) updatePrepWitness() update.PreparationWitness {
+	return update.PreparationWitness{BootID: owner.boot, StartIdentity: owner.process, PID: owner.pid}
+}
+
+type updateTxnObserver interface {
+	updateTxnObserver()
+}
+
+type updateTxnContinuous struct {
+	previous   updateTxnProjection
+	settlement updateTxnSettlement
+}
+
+type updateTxnFresh struct{}
+
+func (updateTxnContinuous) updateTxnObserver() {}
+func (updateTxnFresh) updateTxnObserver()      {}
+
+// Compare the evaluator to the preparation, leaving the witnesses in the
+// prepared subject intact for matching the evidence recorded by the update.
+func updateTxnCompareOwner(prepared, evaluator updateTxnOwner, observer updateTxnObserver) updateTxnReason {
+	if !prepared.validUpdateOwnerEvidence() || !evaluator.validUpdateOwnerEvidence() {
+		return updateTxnStableMemberUnreadable
+	}
+	if prepared.identity != evaluator.identity || prepared.directory != evaluator.directory ||
+		prepared.host != evaluator.host || prepared.configuration != evaluator.configuration {
+		return updateTxnStableMemberMismatch
+	}
+	if !prepared.updatePrepWitness().Valid() || !evaluator.updatePrepWitness().Valid() {
+		return updateTxnInvalidPreparation
+	}
+	if _, continuous := observer.(updateTxnContinuous); continuous &&
+		(prepared.boot != evaluator.boot || prepared.process != evaluator.process || prepared.pid != evaluator.pid) {
+		return updateTxnContinuousMismatch
+	}
+	return 0
+}
+
 func updateTxnValidOwner(owner updateTxnOwner, key updateTxnKey) bool {
-	return updateTxnIDs(owner.identity, owner.host, owner.boot, owner.process, owner.directory, owner.configuration) &&
+	return owner.updatePrepWitness().Valid() && owner.validUpdateOwnerEvidence() &&
 		owner.fence.valid() && owner.fence.Generation == key.generation && owner.fence.OperationID == key.operation
 }
 
@@ -146,7 +228,7 @@ func updateTxnSameSubject(expected, observed updateTxnSubject) bool {
 	}
 	return expected.intent == observed.intent && expected.key == observed.key &&
 		expected.owner.identity == observed.owner.identity && expected.owner.host == observed.owner.host &&
-		expected.owner.boot == observed.owner.boot && expected.owner.process == observed.owner.process &&
+		expected.owner.boot == observed.owner.boot && expected.owner.process == observed.owner.process && expected.owner.pid == observed.owner.pid &&
 		expected.owner.directory == observed.owner.directory && expected.owner.configuration == observed.owner.configuration &&
 		expected.owner.fence == observed.owner.fence
 }
@@ -158,15 +240,16 @@ type updateTxnRetention struct {
 
 type updateTxnPreparation struct {
 	expected, observed   updateTxnIntent
-	expectedOwner, owner updateTxnOwner
-	retained             updateTxnRetention
+	expectedOwner, owner updateTxnOwner     // Recorded preparer and current evaluator. Both observe the preparation fence.
+	retained             updateTxnRetention // Immutable reference at preparation.
+	currentRetained      updateTxnRetention // Checked by the step that lands the successor reference.
 }
 
 func updateTxnPrepare(preparation updateTxnPreparation) bool {
 	expected, observed := preparation.expected, preparation.observed
 	return updateTxnValidIntent(expected) && updateTxnValidIntent(observed) && expected == observed &&
-		updateTxnSameSubject(updateTxnSubject{expected.id, expected.key, preparation.expectedOwner},
-			updateTxnSubject{observed.id, observed.key, preparation.owner}) &&
+		updateTxnValidOwner(preparation.expectedOwner, expected.key) &&
+		preparation.expectedOwner.fence == preparation.owner.fence &&
 		preparation.retained == (updateTxnRetention{
 			highWaterScope: expected.highWaterScope, sourceLineage: expected.sourceLineage,
 			sourceData: expected.sourceData, highWater: expected.key.generation,
@@ -203,9 +286,10 @@ type updateTxnTail uint8
 const (
 	updateTxnCleanTail updateTxnTail = iota + 1
 	updateTxnTornTail
+	updateTxnTailObserved
 )
 
-const updateTxnEventLimit = 18
+const updateTxnEventLimit = journalUpdateProgressLimit
 
 type updateTxnProgress struct {
 	entries [updateTxnEventLimit]updateTxnEvent
@@ -227,6 +311,11 @@ type updateTxnScanResult struct {
 }
 
 func updateTxnScan(expected updateTxnSubject, progress updateTxnProgress) (updateTxnScanResult, bool) {
+	result, valid := updateTxnScanPrefix(expected, progress)
+	return result, valid && progress.tail == updateTxnCleanTail
+}
+
+func updateTxnScanPrefix(expected updateTxnSubject, progress updateTxnProgress) (updateTxnScanResult, bool) {
 	result := updateTxnScanResult{head: updateTxnLink{id: expected.intent}}
 	seen := map[string]bool{expected.intent: true}
 	proofs := make(map[string]bool)
@@ -252,6 +341,9 @@ func updateTxnScan(expected updateTxnSubject, progress updateTxnProgress) (updat
 			if result.begun == result.completed || event.state != result.begun {
 				return result, false
 			}
+			if event.state == updateHealthVerified && !update.ValidDigest(event.proof) {
+				return result, false
+			}
 			result.completed = event.state
 			result.completions[index] = event
 			if event.state == updateHealthVerified {
@@ -263,20 +355,27 @@ func updateTxnScan(expected updateTxnSubject, progress updateTxnProgress) (updat
 		seen[event.link.id], proofs[event.proof] = true, true
 		result.head = event.link
 	}
-	return result, progress.tail == updateTxnCleanTail && progress.head == result.head
+	return result, progress.head == result.head
 }
 
 type updateTxnCache struct {
 	presence updateTxnPresence
+	base     updateTxnSubject // Prepared image from before the first event.
 	event    updateTxnEvent
 }
 
 func updateTxnCacheAgrees(expected updateTxnSubject, cache updateTxnCache, result updateTxnScanResult) bool {
 	if cache.presence == updateTxnAbsent {
-		return cache.event == (updateTxnEvent{})
+		return cache == (updateTxnCache{presence: updateTxnAbsent})
+	}
+	if cache.presence != updateTxnPresent {
+		return false
+	}
+	if cache.base != (updateTxnSubject{}) {
+		return cache.event == (updateTxnEvent{}) && updateTxnSameSubject(expected, cache.base)
 	}
 	index := updateStateIndex(cache.event.state)
-	return cache.presence == updateTxnPresent && index >= 0 && cache.event.kind == updateTxnCompleted &&
+	return index >= 0 && cache.event.kind == updateTxnCompleted &&
 		updateTxnValidEvent(expected, cache.event) &&
 		cache.event == result.completions[index]
 }
@@ -293,14 +392,27 @@ func updateTxnValidAbsence(proof updateTxnAbsence) bool {
 type updateTxnExclusion struct {
 	status          updateTxnPresence
 	subject         updateTxnSubject
+	boot, process   string
+	pid             int
 	head            updateTxnLink
 	journalRevision uint64
 	proof           string
 }
 
-func updateTxnExcludes(exclusion updateTxnExclusion, expected updateTxnSubject, head updateTxnLink, revision uint64) bool {
+func updateTxnExcludes(exclusion updateTxnExclusion, expected updateTxnSubject, evaluator updateTxnOwner, head updateTxnLink, revision uint64, proof string) bool {
 	return exclusion.status == updateTxnPresent && updateTxnSameSubject(expected, exclusion.subject) &&
-		exclusion.head == head && exclusion.journalRevision == revision && updateTxnIDs(exclusion.proof)
+		exclusion.boot == evaluator.boot && exclusion.process == evaluator.process &&
+		exclusion.pid > 0 && exclusion.pid == evaluator.pid &&
+		exclusion.head == head && exclusion.journalRevision == revision &&
+		exclusion.proof == proof && updateTxnIDs(proof)
+}
+
+func updateTxnObserverReport(observer updateTxnObserver, exclusion updateTxnExclusion) string {
+	if _, fresh := observer.(updateTxnFresh); fresh {
+		return fmt.Sprintf("Fresh observer at handoff journal revision %d with proof %s. Preparation witnesses were recorded and were not compared.",
+			exclusion.journalRevision, exclusion.proof)
+	}
+	return ""
 }
 
 type updateTxnInput struct {
@@ -311,9 +423,19 @@ type updateTxnInput struct {
 	cache                            updateTxnCache
 	selection                        updateTxnSelection
 	exclusion                        updateTxnExclusion
+	exclusionProof                   string
 }
 
-func updateTxnEvaluate(input updateTxnInput) updateTxnDecision {
+func updateTxnEvaluate(input updateTxnInput, observer updateTxnObserver) updateTxnDecision {
+	switch observer := observer.(type) {
+	case updateTxnContinuous:
+		if input.presence == updateTxnAbsent && observer != (updateTxnContinuous{}) {
+			return updateTxnDecision{outcome: updateTxnHold, reason: updateTxnUnverified}
+		}
+	case updateTxnFresh:
+	default:
+		return updateTxnDecision{outcome: updateTxnHold, reason: updateTxnUnverified}
+	}
 	if input.presence == updateTxnAbsent {
 		expected, observed := input.expectedAbsence, input.observedAbsence
 		if updateTxnValidAbsence(expected) && updateTxnValidAbsence(observed) &&
@@ -327,6 +449,10 @@ func updateTxnEvaluate(input updateTxnInput) updateTxnDecision {
 		input.observedAbsence != (updateTxnAbsence{}) {
 		return updateTxnDecision{outcome: updateTxnHold, reason: updateTxnUnverified}
 	}
+	evaluator := input.preparation.owner
+	if reason := updateTxnCompareOwner(input.preparation.expectedOwner, evaluator, observer); reason != 0 {
+		return updateTxnDecision{outcome: updateTxnHold, reason: reason}
+	}
 	if !updateTxnPrepare(input.preparation) {
 		return updateTxnDecision{outcome: updateTxnHold, reason: updateTxnInvalidPreparation}
 	}
@@ -339,15 +465,15 @@ func updateTxnEvaluate(input updateTxnInput) updateTxnDecision {
 	if !updateTxnCacheAgrees(subject, input.cache, progress) {
 		return updateTxnDecision{updateTxnHold, progress.completed, updateTxnInvalidCache}
 	}
-	switch updateTxnSelect(intent, progress, input.selection) {
+	if !updateTxnExcludes(input.exclusion, subject, evaluator, progress.head, input.selection.journal.revision, input.exclusionProof) {
+		return updateTxnDecision{updateTxnHold, progress.completed, updateTxnMissingExclusion}
+	}
+	switch updateTxnSelect(intent, progress, input.selection, observer) {
 	case updateTxnCommitSelected:
-		return updateTxnDecision{updateTxnRollForward, progress.completed, updateTxnClosedCommit}
+		return updateTxnDecision{updateTxnRollForward, progress.completed, updateTxnCommitObserved}
 	case updateTxnSwitchPending:
 		return updateTxnDecision{updateTxnHold, progress.completed, updateTxnPendingSwitch}
 	case updateTxnSourceSelected:
-		if !updateTxnExcludes(input.exclusion, subject, progress.head, input.selection.journal.revision) {
-			return updateTxnDecision{updateTxnHold, progress.completed, updateTxnMissingExclusion}
-		}
 		// The abort classification applies only to this operation's protected staging.
 		return updateTxnDecision{updateTxnAbort, progress.completed, updateTxnSelectedSource}
 	default:

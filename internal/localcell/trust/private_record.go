@@ -157,7 +157,15 @@ func withPrivateRecordTransaction(ops privateRecordOps, lockName string, fn func
 	return fn()
 }
 
-func writePrivateRecord(ops privateRecordOps, name, prefix string, b []byte, beforePublish func() error) (result error) {
+func writePrivateRecord(ops privateRecordOps, name, prefix string, b []byte, beforePublish func() error) error {
+	return writePrivateRecordWithCheck(ops, name, prefix, b, beforePublish, nil)
+}
+
+func writeGuardedPrivateRecord(ops privateRecordOps, name, prefix string, b []byte, check func(string) error) error {
+	return writePrivateRecordWithCheck(ops, name, prefix, b, nil, check)
+}
+
+func writePrivateRecordWithCheck(ops privateRecordOps, name, prefix string, b []byte, beforePublish func() error, check func(string) error) (result error) {
 	if !privateRecordName(name) || !privateRecordName(prefix) || ops.checkDirectory(true) != nil {
 		return ReasonStateIO
 	}
@@ -169,6 +177,9 @@ func writePrivateRecord(ops privateRecordOps, name, prefix string, b []byte, bef
 	if err == nil {
 		prior = &info
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return ReasonStateIO
+	}
+	if check != nil && check("temporary "+name) != nil {
 		return ReasonStateIO
 	}
 	f, err := ops.create(prefix, true)
@@ -187,7 +198,13 @@ func writePrivateRecord(ops privateRecordOps, name, prefix string, b []byte, bef
 	if _, err := ops.inspectHandle(f); err != nil {
 		return ReasonStateIO
 	}
+	if check != nil && check("write "+name) != nil {
+		return ReasonStateIO
+	}
 	if n, err := f.Write(b); err != nil || n != len(b) {
+		return ReasonStateIO
+	}
+	if check != nil && check("sync temporary "+name) != nil {
 		return ReasonStateIO
 	}
 	if err := f.Sync(); err != nil {
@@ -202,11 +219,17 @@ func writePrivateRecord(ops privateRecordOps, name, prefix string, b []byte, bef
 	if beforePublish != nil && beforePublish() != nil {
 		return ReasonStateIO
 	}
+	if check != nil && check("rename "+name) != nil {
+		return ReasonStateIO
+	}
 	if ops.recheck(name, f, prior) != nil {
 		return ReasonStateIO
 	}
 	published, err = ops.publish(f, name)
 	if err != nil || !published {
+		return ReasonStateIO
+	}
+	if check != nil && check("sync "+name) != nil {
 		return ReasonStateIO
 	}
 	if ops.complete(f, name) != nil {

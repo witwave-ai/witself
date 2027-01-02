@@ -22,7 +22,8 @@ import (
 // private_tree_boundary.go the walk boundary (R2). The trust literal is a stage
 // label its generation seal passes to its own check, never a path.
 // checkpoint.go holds recoveryDir, the one checkpoint spelling (LC-S7D2E1 RD).
-// Removal deletes the directory by name and never reads it.
+// Removal deletes the directory by name and never reads it. The update's exit
+// order uses the same role vocabulary as the PostgreSQL permit writer.
 var recoveryBoundaryLiteralSites = map[string]int{
 	"trust/removal_unix.go":            1,
 	"checkpoint.go":                    1,
@@ -34,6 +35,31 @@ var recoveryBoundaryLiteralSites = map[string]int{
 // recoveryBoundaryDeclarationSites are the only declarations of
 // validatePrivateTree: one per platform file, with an unchanged signature.
 var recoveryBoundaryDeclarationSites = map[string]int{"files_other.go": 1, "files_windows.go": 1}
+
+func TestUpdateDisposalBoundarySourceContract(t *testing.T) {
+	source := recoveryBoundarySources(t)["update_dispose_linux.go"]
+	for _, row := range []struct {
+		name, required, weakened string
+		count                    int
+	}{
+		{"named_entry_is_confined", "Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,", "Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS,", 1},
+		{"held_directory_is_confined", "openUpdateCapacityEntry(parent, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOATIME)", "os.Open(name)", 1},
+		{"preflight_probes_whole_tree", "walkUpdateDisposal(d.parent, updateCopyDirectory, st, 0, d.disposalHeld, nil)", "func() error { return nil }()", 2},
+		{"ticket_rechecks_whole_tree", "walkUpdateDisposal(d.parent, updateCopyDirectory, copyNow, 0, d.disposalHeld, nil) == nil", "true", 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			check := func(s string) bool {
+				return strings.Count(strings.ReplaceAll(s, "\r\n", "\n"), row.required) == row.count
+			}
+			weakened := strings.Replace(source, row.required, row.weakened, 1)
+			for _, ending := range []string{"\n", "\r\n"} {
+				if !check(strings.ReplaceAll(source, "\n", ending)) || check(strings.ReplaceAll(weakened, "\n", ending)) {
+					t.Fatal("disposal lost its confined tree boundary")
+				}
+			}
+		})
+	}
+}
 
 // recoveryBoundarySources reads every non-test Go source below this package
 // directory, trust/ and testdata/ included, keyed by slash path, with LF line
@@ -53,6 +79,7 @@ func recoveryBoundarySources(t *testing.T) map[string]string {
 			return err
 		}
 		sources[filepath.ToSlash(name)] = strings.ReplaceAll(string(data), "\r\n", "\n")
+		retainSource(filepath.ToSlash(name), sources[filepath.ToSlash(name)])
 		return nil
 	})
 	if err != nil {
@@ -141,11 +168,13 @@ func recoveryBoundaryWired(function *ast.FuncDecl) bool {
 // Every source joins the literal inventory; the walk-skip, signature and
 // wiring checks apply to this package's own files.
 func recoveryBoundaryContract(sources map[string]string) []string {
+	var parses sourceParses
+	defer parses.close()
 	var failures []string
 	literals, declarations := map[string]int{}, map[string]int{}
 	skips, wired := 0, false
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
-		file, err := parser.ParseFile(token.NewFileSet(), name, sources[name], parser.SkipObjectResolution)
+		file, err := parses.parse(name, sources[name], parser.SkipObjectResolution)
 		if err != nil {
 			failures = append(failures, "parse:"+name)
 			continue
@@ -260,6 +289,7 @@ func TestRecoveryBoundarySourceContract(t *testing.T) {
 		{"trailing_dot_literal", "checkpoint_scan.go", "", "package localcell\n\nimport \"path/filepath\"\n\nfunc checkpointRoot(root string) string { return filepath.Join(root, \"recovery.\") }\n", "literal:checkpoint_scan.go"},
 		{"trust_read_site", "trust/payload.go", `entries, err := os.ReadDir(payloadDir)`, `entries, err := os.ReadDir(filepath.Join(root, "recovery"))`, "literal:trust/payload.go"},
 		{"trust_second_stage_label", "trust/private_generation_seal.go", `recovery.handle, "rollback", false)`, `recovery.handle, "recovery", false)`, "literal:trust/private_generation_seal.go"},
+		{"update_exit_private_role_literal", "update_exit_linux.go", "case updatePGPermitRole(false), updatePGPermitRole(true):", `case "postmaster", "recovery":`, "literal:update_exit_linux.go"},
 		{"testdata_read_site", "testdata/lifecyclefixture/scan.go", "", "package main\n\nimport \"os\"\n\nfunc scan() { _, _ = os.ReadDir(\"cell/recovery\") }\n", "literal:testdata/lifecyclefixture/scan.go"},
 		// Only the boundary helper may end a walk early.
 		{"skipdir_in_other_function", "checkpoint_scan.go", "", "package localcell\n\nimport \"io/fs\"\n\nfunc skipCheckpoint() error { return fs.SkipDir }\n", "skip_outside_boundary:checkpoint_scan.go"},

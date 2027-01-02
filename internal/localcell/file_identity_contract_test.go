@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
@@ -42,14 +41,24 @@ var fileIdentityExpected = map[string]fileIdentityCount{
 	"trust/activation_unix.go":           {1, 0},
 	"trust/channel_windows.go":           {4, 0},
 	"trust/extract.go":                   {2, 0},  // The inventory file open, shared by every system: each name is observed in the confined root before and after the handle.
+	"trust/installation_hold_linux.go":   {1, 0},  // Confirms the marker opened for flock is the named private inode.
 	"trust/installation_unix.go":         {2, 0},  // Linux and Darwin compare the held root and its held parent with their current names.
-	"trust/managed_publication_unix.go":  {11, 0}, // Unix-only. Windows lazy pathname resolution does not apply. The owner check classified all eleven comparisons.
+	"trust/managed_publication_unix.go":  {14, 0}, // Unix-only. The switches bind the old inode after the final sample and the readbacks bind the replacement inode.
 	"trust/path_windows.go":              {2, 0},
 	"trust/private_record_unix.go":       {5, 0},
 	"trust/removal_unix.go":              {1, 0}, // Linux and Darwin compare the removal Root handle with the held installation directory.
 	"trust/set_directory.go":             {3, 1}, // Pin the initial pathname before opening the document.
+	"trust/update_session_linux.go":      {2, 0}, // Linux binds the settled name to the synced file and the publication root to the held installation root.
 	"trust/writer_session_unix.go":       {1, 0}, // Linux and Darwin compare the open marker with its current name.
+	"update_cold_linux.go":               {1, 0}, // Linux compares run directory identities before and after reading launch records.
+	"update_hold_linux.go":               {4, 0}, // Linux compares the pinned directories during partial acquisition and revalidation, and each lock against its before-open and current name.
+	"update_land_linux.go":               {1, 0}, // Linux compares two open directory handles for parent and moved-tree continuity.
+	"update_log.go":                      {6, 0}, // Linux journal file and directory checks for admission, settlement and closure.
+	"update_manifest_linux.go":           {2, 0}, // Linux binds both published database names to the landing proof.
+	"update_postgres_linux.go":           {1, 0}, // Linux compares held directories with the descriptors reopened without following links.
+	"update_reap.go":                     {6, 0}, // Linux pins the paged listing and rechecks the updates parent, tickets and operation directories before removals.
 	"update_record.go":                   {2, 1},
+	"update_writer.go":                   {2, 0}, // Compare the first read's descriptor with the flush descriptor, then the flush descriptor with the journal name.
 }
 
 type fileIdentitySite struct {
@@ -72,10 +81,12 @@ const fileIdentityInventoryGuidance = "A pathname FileInfo is resolved lazily on
 // Both checks below operate only on supplied bytes. Parsing every selected file
 // deliberately ignores build constraints, including foreign-platform sources.
 func fileIdentityInventory(sources map[string][]byte, expected map[string]fileIdentityCount) (map[string]fileIdentityCount, []fileIdentityProblem) {
+	var parses sourceParses
+	defer parses.close()
 	measured := make(map[string]fileIdentityCount)
 	var problems []fileIdentityProblem
 	for _, name := range fileIdentitySourceNames(sources) {
-		file, imports, problem := fileIdentityParse(name, sources[name])
+		file, imports, problem := parses.fileIdentityParse(name, sources[name])
 		if problem != nil {
 			problems = append(problems, *problem)
 			continue
@@ -124,6 +135,8 @@ func fileIdentityInventory(sources map[string][]byte, expected map[string]fileId
 }
 
 func fileIdentityPinnedSites(sources map[string][]byte, sites []fileIdentitySite) []fileIdentityProblem {
+	var parses sourceParses
+	defer parses.close()
 	var problems []fileIdentityProblem
 	for _, site := range sites {
 		problem := func(rule, detail string) {
@@ -134,7 +147,7 @@ func fileIdentityPinnedSites(sources map[string][]byte, sites []fileIdentitySite
 			problem("site", "registered source is absent")
 			continue
 		}
-		file, imports, parseProblem := fileIdentityParse(site.file, source)
+		file, imports, parseProblem := parses.fileIdentityParse(site.file, source)
 		if parseProblem != nil {
 			problems = append(problems, *parseProblem)
 			continue
@@ -230,8 +243,8 @@ func fileIdentityPinnedSites(sources map[string][]byte, sites []fileIdentitySite
 	return problems
 }
 
-func fileIdentityParse(name string, source []byte) (*ast.File, map[string]string, *fileIdentityProblem) {
-	file, err := parser.ParseFile(token.NewFileSet(), name, source, 0)
+func (parses *sourceParses) fileIdentityParse(name string, source []byte) (*ast.File, map[string]string, *fileIdentityProblem) {
+	file, err := parses.parse(name, string(source), 0)
 	if err != nil {
 		return nil, nil, &fileIdentityProblem{name, "parse", "cannot parse source"}
 	}
@@ -369,6 +382,7 @@ func fileIdentityReadSources(t *testing.T) map[string][]byte {
 			return fmt.Errorf("cannot read source path %s", name)
 		}
 		sources[name] = data
+		retainSource(name, string(data))
 		return nil
 	})
 	if err != nil {
@@ -404,6 +418,29 @@ func drillCopyRecordLive(source []byte) bool {
 	return strings.Count(lf, drillCopyLiveRecord) == 1 && strings.Count(lf, "staged.Close()") == 2
 }
 
+const updateHostReadFile = "trust/update_host_linux.go"
+const updateHostViewRelease = "defer func() { _ = view.release() }()"
+
+// The view owns the root and marker descriptors through the first read and
+// both scoped steps. Its release is deferred before the first read.
+func updateHostViewLive(source []byte) bool {
+	lf := strings.ReplaceAll(string(source), "\r\n", "\n")
+	last := -1
+	for _, boundary := range []string{
+		"view, err := openInstallationView(root, os.Lstat)",
+		updateHostViewRelease,
+		"readUpdateTrust(ctx, view, check)",
+		"return work(observation, revalidate, settle)",
+	} {
+		at := strings.Index(lf, boundary)
+		if strings.Count(lf, boundary) != 1 || at <= last {
+			return false
+		}
+		last = at
+	}
+	return strings.Count(lf, "view.release()") == 1
+}
+
 var drillProfileLiveOrder = []struct{ proof, cleanup, early string }{
 	{"drillCopySameName(ctx, s.drill, name, writer)", "defer func() {\n\t\tif staged == nil {\n\t\t\t_ = drillConfigClose(writer)", "writer.Close()"},
 	{"drillReserveSame(staged, info, err)", "defer func() {\n\t\tfor _, f := range [...]*os.File{published, staged, ident, hba} {", "staged.Close()"},
@@ -431,6 +468,9 @@ func TestFileIdentitySourceContractDrillProfile(t *testing.T) {
 
 func TestFileIdentitySourceContract(t *testing.T) {
 	sources := fileIdentityReadSources(t)
+	if !updateHostViewLive(sources[updateHostReadFile]) {
+		t.Error("update host must retain the root and marker handles through the callback")
+	}
 	if !drillCopyRecordLive(sources[drillCopyRecordFile]) {
 		t.Error("drill publication must compare identity while the staged writer is live")
 	}
@@ -443,10 +483,315 @@ func TestFileIdentitySourceContract(t *testing.T) {
 	if strings.Count(strings.ReplaceAll(string(sources[drillAdmissionFile]), "\r\n", "\n"), live) != 1 {
 		t.Error("drill admission must compare two live roots before closing the named handle")
 	}
+	t.Run("update_process_image", func(t *testing.T) {
+		const match = `identity == p.Identity && unix.Stat(exe, &image) == nil &&
+			uint64(image.Dev) == child.Dev && image.Ino == child.Ino`
+		source := strings.ReplaceAll(string(sources["update_process_linux.go"]), "\r\n", "\n")
+		if strings.Count(source, match) != 1 {
+			t.Fatal("update process observation must compare the creation identity and both executable identity fields")
+		}
+	})
+	t.Run("update_process_exec", func(t *testing.T) {
+		const image = `"/proc/self/fd/"+strconv.FormatUint(uint64(image.Fd()), 10)`
+		const vector = "grant.Args"
+		const handoff = "syscall.Exec(" + image + ", " + vector + ", grant.Env)"
+		check := func(source string) bool {
+			source = strings.ReplaceAll(source, "\r\n", "\n")
+			_, body, _ := strings.Cut(source, "func execUpdateProcess(")
+			body, _, _ = strings.Cut(body, "\n}\n")
+			return strings.Count(body, handoff) == 1
+		}
+		source := strings.ReplaceAll(string(sources["update_process_linux.go"]), "\r\n", "\n")
+		for _, ending := range []string{"\n", "\r\n"} {
+			if !check(strings.ReplaceAll(source, "\n", ending)) {
+				t.Fatalf("update exec with %q must use the held image and the whole granted argument vector", ending)
+			}
+			for _, row := range []struct{ name, replacement string }{
+				{"reopen_by_vector_path", "syscall.Exec(grant.Args[0], grant.Args, grant.Env)"},
+				{"drop_vector_zero", "syscall.Exec(" + image + ", grant.Args[1:], grant.Env)"},
+			} {
+				t.Run(row.name, func(t *testing.T) {
+					mutant := strings.Replace(source, handoff, row.replacement, 1)
+					if mutant == source || check(strings.ReplaceAll(mutant, "\n", ending)) {
+						t.Fatalf("update exec with %q accepted changed image or vector forwarding", ending)
+					}
+				})
+			}
+		}
+	})
+	t.Run("update_exit_pidfd_order", func(t *testing.T) {
+		const handle = "fd, err := unix.PidfdOpen(pid, 0)"
+		const identity = "seen, alive, err := inspect(pid)"
+		source := strings.ReplaceAll(string(sources["update_exit_linux.go"]), "\r\n", "\n")
+		if strings.Count(source, handle) != 1 || strings.Count(source, identity) != 1 ||
+			strings.Index(source, handle) >= strings.Index(source, identity) {
+			t.Fatal("update departure must open a fresh pidfd before rereading its creation identity")
+		}
+	})
+	t.Run("update_proof_peer_order", func(t *testing.T) {
+		source := strings.ReplaceAll(string(sources["update_process_linux.go"]), "\r\n", "\n")
+		_, body, _ := strings.Cut(source, "func (p updateLaunchedProcess) verifyUpdateProofPeer(")
+		body, _, _ = strings.Cut(body, "\n}\n")
+		previous := -1
+		for _, check := range []string{
+			"p.proofBinding == (probe.Binding{}) || binding != p.proofBinding",
+			"p.Handle.SyscallConn()", "control.Control(func(fd uintptr)",
+			`os.ReadFile("/proc/self/fdinfo/" + strconv.FormatUint(uint64(fd), 10))`,
+			`strings.Contains(string(info), "\nPid:\t"+pid+"\n")`,
+			"processIdentity(p.PID)", "identity != p.Identity", `unix.Stat("/proc/"+pid+"/fd/3", &endpoint)`,
+			"endpoint.Mode&unix.S_IFMT != unix.S_IFSOCK", "uint64(endpoint.Dev) != dev", "endpoint.Ino != ino",
+			"pollUpdateNow([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}})",
+		} {
+			position := strings.Index(body, check)
+			if strings.Count(body, check) != 1 || position <= previous {
+				t.Fatalf("proof peer identity check is absent or out of order: %s", check)
+			}
+			previous = position
+		}
+	})
+	for _, sender := range []struct{ name, method, forwarding string }{
+		{"update_grant_forwarding", "sendUpdateProofGrant", "return line.SendGrant(ctx, grant, " + updateGrantPeerVerifier},
+		{"update_migration_grant_forwarding", "sendUpdateMigrationGrant", updateMigrationGrantForwarding},
+	} {
+		t.Run(sender.name, func(t *testing.T) {
+			source := sources["update_process_linux.go"]
+			if !updateGrantForwarded(string(source), sender.method, sender.forwarding) {
+				t.Fatal("update grant sender must forward the actual grant and verify its binding and endpoint")
+			}
+		})
+	}
+	t.Run("update_endpoint_forwarding", func(t *testing.T) {
+		const forwarding = `return line.VerifyEndpoint(ctx, func(dev, ino uint64) bool {
+		return p.verifyUpdateProofPeer(binding, dev, ino)
+	})`
+		check := func(source string) bool {
+			source = strings.ReplaceAll(source, "\r\n", "\n")
+			_, body, _ := strings.Cut(source, "func (p updateLaunchedProcess) checkUpdateProofEndpoint(")
+			body, _, _ = strings.Cut(body, "\n}\n")
+			return strings.Count(body, forwarding) == 1
+		}
+		source := strings.ReplaceAll(string(sources["update_process_linux.go"]), "\r\n", "\n")
+		mutant := strings.Replace(source, forwarding, strings.Replace(forwarding, "(binding,", "(p.proofBinding,", 1), 1)
+		for _, ending := range []string{"\n", "\r\n"} {
+			if !check(strings.ReplaceAll(source, "\n", ending)) {
+				t.Fatalf("update endpoint with %q must pass its own binding argument to the peer verifier", ending)
+			}
+			if check(strings.ReplaceAll(mutant, "\n", ending)) {
+				t.Fatalf("update endpoint with %q accepted forwarding the saved launch binding", ending)
+			}
+		}
+	})
 	_, inventory := fileIdentityInventory(sources, fileIdentityExpected)
 	problems := append(inventory, fileIdentityPinnedSites(sources, fileIdentitySites)...)
 	for _, problem := range problems {
 		t.Errorf("%s %s: %s", problem.file, problem.check, problem.detail)
+	}
+}
+
+const updateGrantPeerVerifier = `func(dev, ino uint64) bool {
+		return p.verifyUpdateProofPeer(grant.Binding, dev, ino)
+	})`
+
+const updateMigrationGrantForwarding = "return line.SendMigrationGrant(ctx, grant, order, " + updateGrantPeerVerifier
+
+func updateGrantForwarded(source, method, forwarding string) bool {
+	source = strings.ReplaceAll(source, "\r\n", "\n")
+	declaration := "func (p updateLaunchedProcess) " + method + "("
+	if strings.Count(source, declaration) != 1 {
+		return false
+	}
+	_, tail, _ := strings.Cut(source, declaration)
+	_, tail, found := strings.Cut(tail, " error {\n")
+	body, _, closed := strings.Cut(tail, "\n}\n")
+	return found && closed && strings.TrimSpace(body) == forwarding
+}
+
+func TestFileIdentitySourceContractMigrationGrantMutations(t *testing.T) {
+	const method = "sendUpdateMigrationGrant"
+	const forwarding = updateMigrationGrantForwarding
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["update_process_linux.go"]), "\r\n", "\n")
+	if strings.Count(source, forwarding) != 1 {
+		t.Fatal("migration grant mutation anchor did not match exactly once")
+	}
+	for _, ending := range []string{"\n", "\r\n"} {
+		if !updateGrantForwarded(strings.ReplaceAll(source, "\n", ending), method, forwarding) {
+			t.Fatalf("migration grant with %q must forward directly to the verified link", ending)
+		}
+		for _, row := range []struct{ name, from, to string }{
+			{"link_receiver", "line.SendMigrationGrant", "other.SendMigrationGrant"},
+			{"grant_argument", "ctx, grant, order", "ctx, otherGrant, order"},
+			{"order_argument", "ctx, grant, order", "ctx, grant, otherOrder"},
+			{"work_context", "ctx, grant, order", "context.Background(), grant, order"},
+			{"verify_receiver", "p.verifyUpdateProofPeer", "otherLaunch.verifyUpdateProofPeer"},
+			{"verify_binding", "grant.Binding", "p.proofBinding"},
+			{"verify_endpoint", "grant.Binding, dev, ino", "grant.Binding, ino, dev"},
+			{"save_sender", "return line.SendMigrationGrant(", "send := line.SendMigrationGrant\n\treturn send("},
+			{"preempt_sender", "return line.SendMigrationGrant(", "if reject { return nil }\n\treturn line.SendMigrationGrant("},
+		} {
+			t.Run(row.name, func(t *testing.T) {
+				changed := strings.Replace(forwarding, row.from, row.to, 1)
+				mutant := strings.Replace(source, forwarding, changed, 1)
+				if mutant == source || updateGrantForwarded(strings.ReplaceAll(mutant, "\n", ending), method, forwarding) {
+					t.Fatalf("migration grant with %q accepted changed forwarding", ending)
+				}
+			})
+		}
+	}
+}
+
+func TestFileIdentitySourceContractUpdateHostMutation(t *testing.T) {
+	sources := fileIdentityReadSources(t)
+	lf := strings.ReplaceAll(string(sources[updateHostReadFile]), "\r\n", "\n")
+	if strings.Count(lf, updateHostViewRelease) != 1 {
+		t.Fatal("host view mutation did not match one site")
+	}
+	mutant := strings.Replace(lf, updateHostViewRelease, "_ = view.release()", 1)
+	for _, ending := range []string{"\n", "\r\n"} {
+		if !updateHostViewLive([]byte(strings.ReplaceAll(lf, "\n", ending))) {
+			t.Fatal("host view lost the live descriptor proof")
+		}
+		if updateHostViewLive([]byte(strings.ReplaceAll(mutant, "\n", ending))) {
+			t.Fatal("host view accepted a descriptor release before the read")
+		}
+	}
+}
+
+func TestFileIdentitySourceContractUpdateCapacity(t *testing.T) {
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["update_capacity.go"]), "\r\n", "\n")
+	t.Run("pinned_entry", func(t *testing.T) {
+		const closeEntry = "defer func() { _ = entry.Close() }()"
+		const before = "unix.Fstat(int(entry.Fd()), &stat)"
+		const after = "unix.Fstat(int(entry.Fd()), &after)"
+		if strings.Count(source, "entry.Close()") != 1 || strings.Count(source, closeEntry) != 1 ||
+			strings.Count(source, before) != 1 || strings.Count(source, after) != 1 ||
+			strings.Index(source, closeEntry) >= strings.Index(source, before) || strings.Index(source, before) >= strings.Index(source, after) {
+			t.Fatal("capacity entry identity must be checked twice while its descriptor is live")
+		}
+	})
+	t.Run("confined_entry", func(t *testing.T) {
+		const confinement = "Resolve: unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV,"
+		if strings.Count(source, confinement) != 1 {
+			t.Fatal("capacity opens must stay beneath the descriptor and exclude links and mounts")
+		}
+	})
+}
+
+func TestFileIdentitySourceContractUpdateCopy(t *testing.T) {
+	const lastRead = `if n, err := in.Read(buffer[:1]); n != 0 || err != io.EOF ||
+		unix.Fstat(int(in.Fd()), &st) != nil || !sameUpdateCopySource(st, expected) {`
+	const namedAgain = "if named, err := updateCopyStat(root, e.path); err != nil || !sameUpdateCopySource(named, expected) {"
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["update_copy_linux.go"]), "\r\n", "\n")
+	checks := []struct{ name, required, withoutProof string }{
+		{"held_source_after_last_byte", lastRead, "if n, err := in.Read(buffer[:1]); n != 0 || err != io.EOF {"},
+		{"named_source_after_last_byte", namedAgain, "if _, err := updateCopyStat(root, e.path); err != nil {"},
+	}
+	inspect := func(source, required string) bool {
+		lf := strings.ReplaceAll(source, "\r\n", "\n")
+		return strings.Count(lf, required) == 1 && strings.Index(lf, lastRead) < strings.Index(lf, namedAgain)
+	}
+	for _, check := range checks {
+		t.Run(check.name, func(t *testing.T) {
+			mutant := strings.Replace(source, check.required, check.withoutProof, 1)
+			for _, ending := range []string{"\n", "\r\n"} {
+				if !inspect(strings.ReplaceAll(source, "\n", ending), check.required) {
+					t.Fatal("copy lost its source identity proof after the last byte")
+				}
+				if inspect(strings.ReplaceAll(mutant, "\n", ending), check.required) {
+					t.Fatal("copy accepted a missing source identity proof")
+				}
+			}
+		})
+	}
+}
+
+func TestFileIdentitySourceContractUpdateDisposal(t *testing.T) {
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["update_dispose_linux.go"]), "\r\n", "\n")
+	for _, row := range []struct{ name, proof, weakened string }{
+		{"stat_uses_opened_member", "err = unix.Fstat(fd, &st)", "err = unix.Fstat(int(parent.Fd()), &st)"},
+		{"opened_is_named", "updateDisposalID(opened) != updateDisposalID(st)", "false"},
+		{"rechecked_at_unlink", "\t\t\t\tif !named() {\n\t\t\t\t\treturn errUpdateDisposalBoundary\n\t\t\t\t}\n\t\t\t\treturn unix.Unlinkat", "\t\t\t\treturn unix.Unlinkat"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			check := func(s string) bool {
+				return strings.Contains(strings.ReplaceAll(s, "\r\n", "\n"), row.proof)
+			}
+			weakened := strings.ReplaceAll(source, row.proof, row.weakened)
+			for _, ending := range []string{"\n", "\r\n"} {
+				if !check(strings.ReplaceAll(source, "\n", ending)) {
+					t.Fatal("disposal lost its held and named identity check")
+				}
+				if check(strings.ReplaceAll(weakened, "\n", ending)) {
+					t.Fatal("disposal accepted a missing identity check")
+				}
+			}
+		})
+	}
+}
+
+func TestFileIdentitySourceContractUpdateWitness(t *testing.T) {
+	const held = "unix.Fstat(int(f.Fd()), &st) != nil"
+	const match = " || !sameUpdateCopySource(st, before)"
+	const read = "read(io.LimitReader(checkpointContextReader{c.ctx, f}, before.Size+1)) != nil ||\n\t\t"
+	const named = "named, err := updateCopyStat(dir, name)\n\tif err != nil"
+	rows := []struct{ name, check, reversed string }{
+		{"held_before_read", held + match + " ||\n\t\tread(", held + " ||\n\t\tread("},
+		{"held_after_read", read + held + match + " {", read + held + " {"},
+		{"named_after_read", named + " || !sameUpdateCopySource(named, before) {",
+			"_, err = updateCopyStat(dir, name)\n\tif err != nil {"},
+	}
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["update_witness_linux.go"]), "\r\n", "\n")
+	_, source, _ = strings.Cut(source, "func (c *updateCopySession) withCopyMember(")
+	source, _, _ = strings.Cut(source, "\nfunc ")
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			if strings.Count(source, row.check) != 1 {
+				t.Fatal("witness member identity check must match once")
+			}
+			mutant := strings.Replace(source, row.check, row.reversed, 1)
+			for _, ending := range []string{"\n", "\r\n"} {
+				replay := strings.ReplaceAll(mutant, "\n", ending)
+				lf := strings.ReplaceAll(replay, "\r\n", "\n")
+				for _, check := range rows {
+					if present := strings.Count(lf, check.check) == 1; present != (check.name != row.name) {
+						t.Fatalf("reversal of %s unexpectedly changed the result for %s", row.name, check.name)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestFileIdentitySourceContractUpdateLandTree(t *testing.T) {
+	sources := fileIdentityReadSources(t)
+	for _, row := range []struct{ name, file, check string }{
+		{"member_descriptor", "update_land_linux.go", "openUpdateCapacityEntry(parent, leaf, unix.O_PATH)"},
+		{"owner", "update_land_linux.go", "before.Uid != uint32(os.Geteuid())"},
+		{"pinned_open", "update_land_linux.go", `unix.Openat2(unix.AT_FDCWD, fmt.Sprintf("/proc/self/fd/%d", held.Fd()), &unix.OpenHow{`},
+		{"stable_read", "update_land_linux.go", "unix.Fstat(fd, &after) != nil || !sameUpdateCopySource(before, after)"},
+		{"no_links_or_mounts", "update_capacity.go", "unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_XDEV"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			source := strings.ReplaceAll(string(sources[row.file]), "\r\n", "\n")
+			if strings.Count(source, row.check) != 1 {
+				t.Fatal("tree identity check must match once")
+			}
+		})
+	}
+}
+
+func TestFileIdentitySourceContractUpdateInput(t *testing.T) {
+	source := strings.ReplaceAll(string(fileIdentityReadSources(t)["trust/update_input_linux.go"]), "\r\n", "\n")
+	rows := []struct{ name, proof string }{
+		{"folder_after_reads", "unix.Lstat(directory, &named) != nil || !sameUpdateInput(dir.stat, named)"},
+		{"opened_member_matches_name", "unix.Fstat(fd, &opened) != nil || !sameUpdateInput(before, opened)"},
+		{"member_after_read", "unix.Fstatat(parent, name, &after, unix.AT_SYMLINK_NOFOLLOW) != nil || !sameUpdateInput(opened, after)"},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			if strings.Count(source, row.proof) != 1 {
+				t.Fatal("set input identity comparison must match once")
+			}
+		})
 	}
 }
 
@@ -527,6 +872,32 @@ func TestFileIdentitySourceContractRejectsMutations(t *testing.T) {
 			nil, true, false, true, false},
 		{"inventory_stale_entry", "service_systemd_adapter.go", "", "", nil, true, false, false, true},
 		{"inventory_call_removed", "service_launchd.go", "!os.SameFile(info, opened)", "false", nil, true, false, false, false},
+		{"inventory_update_author_reopen_removed", "trust/managed_publication_unix.go", "err == nil && (named == nil || !os.SameFile(identity, named))", "err == nil && named == nil",
+			nil, true, false, false, false},
+		{"inventory_update_author_failure_reopen_removed", "trust/managed_publication_unix.go", "stages.Check == UpdatePublicationNew && !os.SameFile(identity, named)", "stages.Check == UpdatePublicationNew",
+			nil, true, false, false, false},
+		{"inventory_update_switch_prior_reopen_removed", "trust/managed_publication_unix.go", " || !os.SameFile(prior, named)", "",
+			nil, true, false, false, false},
+		{"inventory_update_closure_directory_removed", "update_log.go", "!os.SameFile(current.directory, after.directory) || ", "",
+			nil, true, false, false, false},
+		{"inventory_update_open_directory_removed", "update_log.go", "if !matchesIdle(current) || !os.SameFile(seen.directory, current.directory) {", "if !matchesIdle(current) {",
+			nil, true, false, false, false},
+		{"inventory_ordinary_update_closure_file_removed", "update_writer.go", " || !os.SameFile(seen, opened)", "",
+			nil, true, false, false, false},
+		{"inventory_ordinary_update_closure_name_removed", "update_writer.go", " || !os.SameFile(opened, named)", "",
+			nil, true, false, false, false},
+		{"inventory_update_settlement_reopen_removed", "trust/update_session_linux.go", " || !os.SameFile(identity, reopened)", "",
+			nil, true, false, false, false},
+		{"inventory_update_publication_root_removed", "trust/update_session_linux.go", " || !os.SameFile(pinned, opened)", "",
+			nil, true, false, false, false},
+		{"inventory_update_reap_folder_check_removed", "update_reap.go", "!os.SameFile(want.dir, got.dir)", "false",
+			nil, true, false, false, false},
+		{"inventory_update_reap_tickets_check_removed", "update_reap.go", " && os.SameFile(view.tickets, now.tickets)", "",
+			nil, true, false, false, false},
+		{"inventory_update_history_directory_check_removed", "update_reap.go", "if opened, err := f.Stat(); err != nil || !os.SameFile(want, opened) {", "if _, err := f.Stat(); err != nil {",
+			nil, true, false, false, false},
+		{"inventory_update_postgres_directory_check_removed", "update_postgres_linux.go", "os.SameFile(old, current)", "true",
+			nil, true, false, false, false},
 	} {
 		t.Run(mutant.name, func(t *testing.T) {
 			changed := make(map[string][]byte, len(sources))

@@ -97,3 +97,44 @@ func TestRemoveSystemdFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoveSystemdUpdateBeforeDrain(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		earlier bool
+		plant   func(*testing.T, string)
+		want    RemoveReason
+	}{
+		{"line", false, func(t *testing.T, root string) { removeOpenOperation(t, root, "update") }, RemoveUnfinished},
+		{"fence", false, removeMaintenanceFence, RemoveUnfinished},
+		{"after_boot_cleanup", true, removeMaintenanceFence, RemoveFailed},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r, _ := removeFixture(t)
+			removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
+			if row.earlier {
+				removeProcess(t, r.Root, "worker", exitedRemovalPID(t), "linux:previous:1")
+			}
+			var before map[string]removeEntry
+			home := removeSystemd(t, r.Root, func(query int) error {
+				if query == 2 {
+					// The initial inspection and any earlier-boot cleanup
+					// have finished. The adapter has yet to write stopped.
+					_, err := os.Lstat(filepath.Join(r.Root, "run/worker.json"))
+					if !errors.Is(err, os.ErrNotExist) {
+						t.Fatal("old boot cleanup did not precede the drain")
+					}
+					row.plant(t, r.Root)
+					before = removeSnapshot(t, r.Root)
+				}
+				return nil
+			})
+			units := removeSnapshot(t, home)
+			got, err := Remove(t.Context(), r)
+			if before == nil || err != row.want || got != (RemoveResult{AccountID: "account"}) ||
+				!maps.Equal(before, removeSnapshot(t, r.Root)) || !maps.Equal(units, removeSnapshot(t, home)) {
+				t.Fatalf("pre-drain refusal got %v with %+v, want %v and no subsequent effect", err, got, row.want)
+			}
+		})
+	}
+}

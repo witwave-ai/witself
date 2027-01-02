@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+func allowRepublish(context.Context) error { return nil }
+
 func TestHandoffPlatformBoundary(t *testing.T) {
 	const generation = "stable-1-0000000000000001"
 
@@ -66,7 +68,7 @@ func TestHandoffPlatformBoundary(t *testing.T) {
 		defer checkUnchanged()
 
 		// The ID is the one that createTestInstallation publishes.
-		result, err := Republish(context.Background(), root, "lc_abcdefghijklmnop")
+		result, err := Republish(context.Background(), root, "lc_abcdefghijklmnop", allowRepublish)
 		if result != (RepublishResult{}) {
 			t.Fatal("Republish must return a zero result without an activated generation")
 		}

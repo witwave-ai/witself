@@ -96,6 +96,19 @@ func runWriterPeer(t *testing.T, root, action, cut string) {
 			}
 			return saveHandoff(t.Context(), s, &j)
 		}
+		if action == "switch" {
+			journal, err := loadHandoff(root)
+			if err != nil {
+				return err
+			}
+			for name, row := range journal.Generations {
+				if row.State == "staged" {
+					_, _, err := activate(t.Context(), s, name, f.clock)
+					return err
+				}
+			}
+			t.Fatal("switch peer did not find the staged generation")
+		}
 		return op.run(t.Context(), t, s)
 	})
 	requireInstallationPublishFixture(t, err)
@@ -233,6 +246,7 @@ func TestInstallationWriterProcesses(t *testing.T) {
 }
 
 func TestInstallationWriterKill(t *testing.T) {
+	t.Run("switch-projections", checkInterruptedSwitchProjections)
 	t.Run("activate-again", func(t *testing.T) {
 		op := newWriterOperation(t, "activate")
 		root, name := op.input.root, op.generation.Name
@@ -312,6 +326,91 @@ func TestInstallationWriterKill(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func checkInterruptedSwitchProjections(t *testing.T) {
+	for _, row := range []struct {
+		action, step, state string
+		entryAdvanced       bool
+		bindingAdvanced     bool
+	}{
+		{action: "switch", step: "04-rename handoff.json", state: "staged"},
+		{action: "switch", step: "05-published handoff.json", state: "activating"},
+		{action: "switch", step: "07-rename handoff.json", state: "activating"},
+		{action: "switch", step: "08-published handoff.json", state: "activated"},
+		{action: "republish", step: "01-entry rename", state: "activated"},
+		{action: "republish", step: "02-entry sync", state: "activated", entryAdvanced: true},
+		{action: "republish", step: "03-temporary binding.json", state: "activated", entryAdvanced: true},
+		{action: "republish", step: "04-rename binding.json", state: "activated", entryAdvanced: true},
+		{action: "republish", step: "05-published binding.json", state: "activated", entryAdvanced: true, bindingAdvanced: true},
+	} {
+		t.Run(row.action+"/"+row.step, func(t *testing.T) {
+			f := payloadInput(t)
+			previous, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
+			requireInstallationPublishFixture(t, err)
+			_, _, err = Activate(t.Context(), f.root, previous.Name, f.clock)
+			requireInstallationPublishFixture(t, err)
+			oldBinding := bindingTestPair(t, f.root)
+			bindingTestPut(t, f.root, "binding.json", bindingTestEncode(t, oldBinding))
+			retireFixtureEntry(t, f.root, installationEntryName, previous)
+			f = payloadNext(t, f, 2)
+			successor, err := StageGeneration(t.Context(), f.v, f.state, f.set, f.components, f.archives, f.root)
+			requireInstallationPublishFixture(t, err)
+			if row.action == "republish" {
+				_, _, err = Activate(t.Context(), f.root, successor.Name, f.clock)
+				requireInstallationPublishFixture(t, err)
+			}
+			finish := startWriterPeer(t, f.root, row.action, row.step)
+			finish(true)
+
+			journal := handoverJournalFixture(t, f.root).journal
+			if journal.Generations[successor.Name].State != row.state {
+				t.Fatal("cut did not leave the expected activation state")
+			}
+			entry := previous
+			if row.entryAdvanced {
+				entry = successor
+			}
+			if got, ok := entryTestLeaf(t, f.root, installationEntryName); !ok || got != installationEntryText(entry.Name, entry.Host) {
+				t.Fatal("cut did not leave the expected complete entry text")
+			}
+			binding := oldBinding
+			if row.bindingAdvanced {
+				binding.Generation = successor.Name
+				binding.ActivationRevision = journal.Generations[successor.Name].Revision
+				binding.Revision++
+			}
+			bindingTestIs(t, f.root, binding)
+
+			holdHandoverLock(t, f.root)
+			before := installationSnapshot(t, f.root)
+			observe := func(g Generation) (HostStart, error) {
+				file := hostStartFixtureFor(f.root, g).host
+				image, err := readHostIdentity(file)
+				requireInstallationPublishFixture(t, err)
+				return (runningHostClaim{g.Name, file, image}).observe(t.Context(), f.root)
+			}
+			old, oldErr := observe(previous)
+			current, currentErr := observe(successor)
+			switch row.state {
+			case "staged":
+				if oldErr != nil || old.Generation.Name != previous.Name || old.Predecessor != (HandoffPredecessor{}) {
+					t.Fatalf("previous active host refused before intent: %s", reasonOf(oldErr))
+				}
+				requireRunningRefusal(t, "staged successor", current, currentErr, ReasonPayloadIdentity)
+			case "activating":
+				requireRunningRefusal(t, "previous host while intent remains", old, oldErr, ReasonHandoffTransition)
+				requireRunningRefusal(t, "successor host while intent remains", current, currentErr, ReasonHandoffTransition)
+			case "activated":
+				requireHandoverStart(t, old, oldErr, hostStartFixtureFor(f.root, successor).host)
+				want := HandoffPredecessor{Generation: oldBinding.Generation, Revision: oldBinding.ActivationRevision}
+				if currentErr != nil || current.Generation.Name != successor.Name || current.Predecessor != want {
+					t.Fatalf("activated host refused the committed cut or lost its predecessor: %s", reasonOf(currentErr))
+				}
+			}
+			requireUnchangedInstallation(t, f.root, before)
+		})
 	}
 }
 
@@ -503,7 +602,7 @@ func checkInterruptedRepublication(t *testing.T, op writerOperation, step string
 	if len(before) != left {
 		t.Fatalf("interruption at %q left %d temporary files, want %d", step, len(before), left)
 	}
-	if got, err := Republish(t.Context(), root, testInstallationID); err != nil || got != want {
+	if got, err := Republish(t.Context(), root, testInstallationID, allowRepublish); err != nil || got != want {
 		t.Fatalf("the next republication gives %+v and %v, want %+v", got, err, want)
 	}
 	bindingTestIs(t, root, written)

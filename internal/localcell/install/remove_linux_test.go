@@ -118,7 +118,11 @@ func removeFixture(t *testing.T) (RemoveRequest, *removeManager) {
 	old := removeAdapter
 	removeAdapter = func() localcell.ServiceAdapter { return manager }
 	t.Cleanup(func() { removeAdapter = old })
-	parent, err := filepath.EvalSymlinks(t.TempDir())
+	// Keep the cell root short even when a subtest name is long.
+	temp, err := os.MkdirTemp("", "remove-")
+	removeMust(t, err)
+	t.Cleanup(func() { removeMust(t, os.RemoveAll(temp)) })
+	parent, err := filepath.EvalSymlinks(temp)
 	removeMust(t, err)
 	root := filepath.Join(parent, "cell")
 	removeMust(t, trust.CreateInstallation(t.Context(), root, removeID))
@@ -296,6 +300,7 @@ func TestRemoveRefusals(t *testing.T) {
 				removeServiceRecord(t, root, "systemd-user")
 			case "start_no_service":
 				removeOpenOperation(t, root, "start")
+				removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
 			case "process":
 				removeWrite(t, root, "run/server.json", []byte("{"))
 			default:
@@ -1110,16 +1115,17 @@ func removeOutdate(t *testing.T, r RemoveRequest) {
 	t.Helper()
 	removeWrite(t, r.Root, "payload/handoff.json", []byte("{\"version\":1,\"revision\":3,\"generations\":{}}\n"))
 	before := removeSnapshot(t, r.Root)
-	if _, err := trust.Republish(t.Context(), r.Root, r.InstallationID); err != trust.ReasonInstallationOutdated || !maps.Equal(before, removeSnapshot(t, r.Root)) {
+	if _, err := trust.Republish(t.Context(), r.Root, r.InstallationID, func(context.Context) error { return nil }); err != trust.ReasonInstallationOutdated || !maps.Equal(before, removeSnapshot(t, r.Root)) {
 		t.Fatalf("the fixture's installation is not outdated: %v", err)
 	}
 }
 
 // A removal that finds a live PostgreSQL without its host ends it with the
-// programs of the generation that the service record binding.json names. If that
-// record is missing or damaged, it uses those of the generation that the
-// descriptor names.
+// selected generation's programs. A missing or damaged binding can still use
+// the generation named directly by a legacy descriptor.
 func TestRemoveStopsPostgres(t *testing.T) {
+	t.Run("activation_pairs", func(t *testing.T) { testRemoveStopPairs(t, removeLivePostgres) })
+	t.Run("foreign_activation_installation", testRemoveForeignActivationInstallation)
 	good := func(t *testing.T, d localcell.ServiceDescriptor) {
 		removeBinding(t, d.Root, bindingTestRecord(t, d.Payload.Generation))
 	}
@@ -1192,6 +1198,7 @@ func TestRemoveStopsPostgres(t *testing.T) {
 // The repair finds it and needs the programs then, so the service record counts
 // although nothing seems to be alive.
 func TestRemoveStopsUnseenPostgres(t *testing.T) {
+	t.Run("activation_pairs", func(t *testing.T) { testRemoveStopPairs(t, removeUnseenPostgres) })
 	for name, payload := range map[string]func(string) localcell.ServicePayload{
 		"entry": removeEntryPayload, "other_generation": removeOtherPayload,
 	} {
@@ -1393,11 +1400,40 @@ func TestRemoveForeignBinding(t *testing.T) {
 			})
 		}
 	})
+	t.Run("record_lock_precedes_binding", func(t *testing.T) {
+		for _, binding := range []removeForeign{nothing, {"missing", func(*testing.T, string) {}}} {
+			t.Run(binding.name, func(t *testing.T) {
+				r, manager, d := removeStopFixture(t)
+				removeDescribe(t, d, removeEntryPayload(r.Root))
+				pid := removeLivePostgres(t, r.Root)
+				binding.put(t, r.Root)
+				removeHeld(t, r.Root, removeMarker)
+				removeKept(t, r, RemoveBusy, RemoveResult{AccountID: "account"})
+				if !removeLives(t, pid) || !slices.Equal(manager.calls, []string{"inspect"}) {
+					t.Fatal("a removal without the record lock went on")
+				}
+			})
+		}
+	})
 }
 
 // A removal that has nothing to settle does not look at the record's name, and
 // what stands there goes with the installation.
 func TestRemoveIgnoresBinding(t *testing.T) {
+	t.Run("settled_record_without_repair", func(t *testing.T) {
+		r, _, d := removeStopFixture(t)
+		removeDescribe(t, d, removeEntryPayload(r.Root))
+		pairs, err := trust.ReadActivationPairs(r.Root, r.InstallationID)
+		removeMust(t, err)
+		removePairBinding(t, r.Root, pairs.Active)
+		checkJournal := watchRemovalJournal(t, r.Root)
+		bindingOpens := watchRemovalOpens(t, filepath.Join(r.Root, "service", servicebinding.FileName))
+		removeGone(t, r, "account")
+		checkJournal(0)
+		if got := bindingOpens(); got != 0 {
+			t.Fatalf("removal opened the binding %d times, want 0", got)
+		}
+	})
 	rows := append([]removeForeign{{"none", func(*testing.T, string) {}}}, removeForeignBindings()...)
 	for _, foreign := range rows {
 		t.Run("nothing_runs/"+foreign.name, func(t *testing.T) {
@@ -1661,14 +1697,15 @@ func TestRemoveBindingNotInstalled(t *testing.T) {
 	}
 }
 
+func removeMaintenanceFence(t *testing.T, root string) {
+	t.Helper()
+	removeJSON(t, root, "journal/maintenance.json", map[string]any{"generation": 1, "operation_id": "update-1", "since": "2026-01-01T00:00:00Z"})
+}
+
 // Some cells cannot be settled, whatever programs a removal has. A good record
 // changes none of these answers, and the next removal gives the same one.
 func TestRemoveUnsettled(t *testing.T) {
 	const previous = "linux:previous:1"
-	maintenance := func(t *testing.T, root string) {
-		t.Helper()
-		removeJSON(t, root, "journal/maintenance.json", map[string]any{"generation": 1, "operation_id": "update-1", "since": "2026-01-01T00:00:00Z"})
-	}
 	for _, row := range []struct {
 		name    string
 		put     func(t *testing.T, root string) []int // What has to live on.
@@ -1691,14 +1728,14 @@ func TestRemoveUnsettled(t *testing.T) {
 			return nil
 		}, RemoveFailed, false},
 		{"maintenance", func(t *testing.T, root string) []int {
-			maintenance(t, root)
+			removeMaintenanceFence(t, root)
 			return []int{removeLivePostgres(t, root)}
-		}, RemoveBusy, true},
+		}, RemoveUnfinished, false},
 		{"maintenance_and_nothing_alive", func(t *testing.T, root string) []int {
-			maintenance(t, root)
+			removeMaintenanceFence(t, root)
 			removeOpenOperation(t, root, "start")
 			return nil
-		}, RemoveFailed, true},
+		}, RemoveUnfinished, false},
 		{"unmatched_server", func(t *testing.T, root string) []int {
 			other := removeChild(t)
 			removeProcess(t, root, "server", other, "wrong")
@@ -1776,44 +1813,69 @@ func TestRemoveCancelledBeforeRepair(t *testing.T) {
 	}
 }
 
-// removeChosenContext ends at the first look that Remove, removeInspectService
-// or removeStopService takes at it after the manager was asked. Nothing looks at it between the read
-// of the record and that look, so it stands for a cancellation during the read.
+// removeChosenContext cancels after the selected read in chooseStopGeneration.
 type removeChosenContext struct {
 	context.Context
-	cancel  context.CancelFunc
-	manager *removeManager
+	cancel context.CancelFunc
+	read   func() bool
 }
 
 func (c removeChosenContext) Err() error {
 	var pc [1]uintptr
 	frame, _ := runtime.CallersFrames(pc[:runtime.Callers(2, pc[:])]).Next()
-	if len(c.manager.calls) != 0 && (strings.HasSuffix(frame.Function, "/install.Remove") || strings.HasSuffix(frame.Function, "/install.removeInspectService") || strings.HasSuffix(frame.Function, "/install.removeStopService")) {
+	if strings.HasSuffix(frame.Function, "/install.(*removeService).chooseStopGeneration") && c.read() {
 		c.cancel()
 	}
 	return c.Context.Err()
 }
 
+func removeCancelledSelection(t *testing.T, r RemoveRequest, wantJournal int) {
+	t.Helper()
+	parent := filepath.Dir(r.Root)
+	before := removeSnapshot(t, parent)
+	// The snapshots open both records too. Count only the opens during Remove.
+	binding := watchRemovalOpens(t, filepath.Join(r.Root, "service", servicebinding.FileName))
+	journal := watchRemovalOpens(t, filepath.Join(r.Root, removeHandoffJournal))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cut := removeChosenContext{Context: ctx, cancel: cancel, read: func() bool {
+		return binding() >= 1 && journal() >= wantJournal
+	}}
+	result, err := Remove(cut, r)
+	if err != RemoveCancelled || result != (RemoveResult{AccountID: "account"}) {
+		t.Fatalf("after selection, the removal gave %v with %+v, want cancelled with the account", err, result)
+	}
+	if gotBinding, gotJournal := binding(), journal(); gotBinding != 1 || gotJournal != wantJournal {
+		t.Fatalf("binding and activation journal opened %d and %d times, want 1 and %d", gotBinding, gotJournal, wantJournal)
+	}
+	if !maps.Equal(before, removeSnapshot(t, parent)) {
+		t.Fatal("the cancelled removal changed the tree")
+	}
+}
+
 func TestRemoveLateCancel(t *testing.T) {
 	for _, row := range []struct {
-		name     string
-		reason   RemoveReason
-		unusable bool
+		name        string
+		wantJournal int
+		put         func(*testing.T, RemoveRequest)
 	}{
-		{"dangling", RemoveBindingUnreadable, false},
-		{"missing", RemoveBusy, true},
+		{"foreign_binding", 0, func(t *testing.T, r RemoveRequest) {
+			removeBinding(t, r.Root, bindingTestRecord(t, bindingTestGeneration))
+			removeMust(t, os.Chmod(filepath.Join(r.Root, "service", servicebinding.FileName), 0644))
+		}},
+		{"damaged_binding", 0, func(t *testing.T, r RemoveRequest) { removeBinding(t, r.Root, []byte("{")) }},
+		{"journal", 1, func(t *testing.T, r RemoveRequest) {
+			pairs, err := trust.ReadActivationPairs(r.Root, r.InstallationID)
+			removeMust(t, err)
+			removePairBinding(t, r.Root, pairs.Active)
+		}},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			r, manager, d := removeStopFixture(t)
 			removeDescribe(t, d, removeEntryPayload(r.Root))
 			pid := removeLivePostgres(t, r.Root)
-			if row.name == "dangling" {
-				removeForeignBindings()[0].put(t, r.Root)
-			}
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			want := RemoveResult{AccountID: "account", BindingUnusable: row.unusable}
-			removeKeptContext(removeChosenContext{ctx, cancel, manager}, t, r, row.reason, want)
+			row.put(t, r)
+			removeCancelledSelection(t, r, row.wantJournal)
 			if !removeLives(t, pid) || !slices.Equal(manager.calls, []string{"inspect"}) {
 				t.Fatal("the refusal ended PostgreSQL or asked the manager to remove the unit")
 			}
@@ -1848,9 +1910,7 @@ func TestRemoveCancelledBeforeReconciliation(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			r, manager := state(t, row.entry)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			removeUnchanged(removeChosenContext{ctx, cancel, manager}, t, r, RemoveCancelled, "account")
+			removeCancelledSelection(t, r, 0)
 			if !slices.Equal(manager.calls, []string{"inspect"}) {
 				t.Fatalf("a cancelled removal asked the manager %q", manager.calls)
 			}

@@ -39,7 +39,7 @@ const (
 )
 
 func main() {
-	os.Exit(runServerEntry(nil, func() int {
+	os.Exit(runServerEntry(readServerProgramOrder(os.Args[1:]), func() int {
 		return run(os.Args[1:])
 	}))
 }

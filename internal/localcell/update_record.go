@@ -3,13 +3,13 @@ package localcell
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
-	"strings"
 	"time"
+
+	"github.com/witwave-ai/witself/internal/localcell/update"
 )
 
 var syncUpdateJournalDirectory = syncDirectory
@@ -50,21 +50,7 @@ func validUpdateSetIdentity(identity updateComponentSetIdentity, allowEmpty bool
 	if allowEmpty && identity == (updateComponentSetIdentity{}) {
 		return true
 	}
-	digest, err := hex.DecodeString(identity.ManifestDigest)
-	return err == nil && len(digest) == 32 && identity.ManifestDigest == strings.ToLower(identity.ManifestDigest) &&
-		identity.Sequence > 0 && safeUpdateLabel(identity.Channel, 64) && safeUpdateLabel(identity.Tag, 128)
-}
-
-func safeUpdateLabel(value string, limit int) bool {
-	if value == "" || len(value) > limit {
-		return false
-	}
-	for _, ch := range value {
-		if ch < 0x21 || ch > 0x7e || ch == '/' || ch == '\\' {
-			return false
-		}
-	}
-	return true
+	return update.ValidSet(update.Set(identity))
 }
 
 func validateUpdateRecord(record *updateRecord) error {
@@ -145,7 +131,8 @@ func (c *Cell) writeUpdateRecord(record *updateRecord) error {
 // a foreign, unsafe, torn or nonsequential prefix is never modified.
 func (c *Cell) appendUpdateJournalEntry(record *updateRecord, entry updateJournalEntry) error {
 	if c.authenticateUpdateRecord(record) != nil || entry.Operation != "update" ||
-		!validUpdateJournalStep(entry.Operation, entry.Step) || entry.Cause != "" || entry.State != "started" && entry.State != "done" {
+		!validUpdateJournalStep(entry.Operation, entry.Step) || entry.Cause != "" || entry.State != "started" && entry.State != "done" ||
+		entry.Step == "operation" && entry.State == "done" {
 		return errUpdatePartialState
 	}
 	progress, err := c.readUpdateJournal()
@@ -181,17 +168,33 @@ func (c *Cell) appendUpdateJournalEntry(record *updateRecord, entry updateJourna
 		c.authenticateUpdateRecord(record) != nil {
 		return errUpdatePartialState
 	}
+	_, err = writeUpdateJournalLine(f, entry)
+	if err != nil || syncFile(f) != nil || syncUpdateJournalDirectory(c.path("journal")) != nil {
+		return errUpdatePartialState
+	}
+	return nil
+}
+
+func (c *Cell) updateFenceAbsent() bool {
+	_, err := os.Lstat(c.path("journal", "maintenance.json"))
+	return errors.Is(err, os.ErrNotExist)
+}
+
+func writeUpdateJournalLine(f *os.File, entry updateJournalEntry) ([]byte, error) {
 	entry.At = time.Now().UTC()
 	data, err := json.Marshal(entry)
 	if err != nil {
-		return errUpdatePartialState
+		return nil, errUpdatePartialState
 	}
 	data = append(data, '\n')
-	n, err := f.Write(data)
-	if err != nil || n != len(data) || syncFile(f) != nil {
-		return errUpdatePartialState
+	if err := writeUpdateJournalBytes(f, data); err != nil {
+		return nil, err
 	}
-	if syncUpdateJournalDirectory(c.path("journal")) != nil {
+	return data, nil
+}
+
+func writeUpdateJournalBytes(f *os.File, data []byte) error {
+	if n, err := f.Write(data); err != nil || n != len(data) {
 		return errUpdatePartialState
 	}
 	return nil
@@ -269,13 +272,18 @@ func (c *Cell) readDerivedUpdateRecord(id string) (*updateRecord, bool, error) {
 	if err != nil || len(data) > 1<<20 {
 		return nil, false, errUpdatePartialState
 	}
+	record, err := decodeDerivedUpdateRecord(data, id)
+	return record, false, err
+}
+
+func decodeDerivedUpdateRecord(data []byte, id string) (*updateRecord, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	var record updateRecord
 	if err := decoder.Decode(&record); err != nil || decoder.Decode(new(any)) != io.EOF || validateUpdateRecord(&record) != nil || record.OperationID != id {
-		return nil, false, errUpdatePartialState
+		return nil, errUpdatePartialState
 	}
-	return &record, false, nil
+	return &record, nil
 }
 
 // reconcileUpdateRecord requires the root lock and re-reads the durable journal

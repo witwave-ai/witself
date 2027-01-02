@@ -138,6 +138,8 @@ cp "$RELEASE_FIXTURE/${url##*/}" "$destination"
 			name, value, _ := strings.Cut(entry, "=")
 			t.Setenv(name, value)
 		}
+		// HOME alone names the unit folder then, not the login that runs this test.
+		t.Setenv("XDG_CONFIG_HOME", "")
 		link := filepath.Join(root, "link")
 		if err := os.Symlink(filepath.Join(dir, "ws"), link); err != nil {
 			t.Fatal(err)

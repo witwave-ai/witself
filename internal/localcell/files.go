@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -368,27 +369,64 @@ func windowsPrivateTempName(name string) bool {
 	return ok && len(suffix) == 24 && strings.Trim(suffix, "0123456789abcdef") == ""
 }
 
+type atomicRecordPolicy struct {
+	invalid, create, persist error
+	beforeWrite              func(*os.File)
+	syncRecordDirectory      func(string) error
+}
+
 func writeAtomicBytesOnce(path string, data []byte, beforeRename func() error) error {
+	policy := atomicRecordPolicy{
+		invalid: errors.New("local cell record must be a regular file"),
+		create:  errors.New("cannot create local cell record"),
+		beforeWrite: func(f *os.File) {
+			if (filepath.Base(path) == "postgres.password" || filepath.Base(filepath.Dir(path)) == "credentials") && beforePasswordWrite != nil {
+				beforePasswordWrite(f)
+			}
+		},
+		persist: errors.New("cannot persist local cell record"),
+	}
+	return writeAtomicRecord(path, data, beforeRename, nil, policy)
+}
+
+// An update record supplies a hold check that also governs temporary cleanup.
+func writeAtomicRecord(path string, data []byte, beforeRename, check func() error, policy atomicRecordPolicy) error {
+	if check == nil {
+		check = func() error { return nil }
+	}
 	if err := validateWriteTarget(path); err != nil {
 		return err
 	}
 	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
-		return errors.New("local cell record must be a regular file")
+		return policy.invalid
+	}
+	if err := check(); err != nil {
+		return err
 	}
 	f, err := createPrivateTemp(filepath.Dir(path))
 	if err != nil {
-		return errors.New("cannot create local cell record")
+		return policy.create
 	}
-	defer func() { _ = removePrivateFile(f.Name()) }()
-	if (filepath.Base(path) == "postgres.password" || filepath.Base(filepath.Dir(path)) == "credentials") && beforePasswordWrite != nil {
-		beforePasswordWrite(f)
+	defer func() {
+		if check() == nil {
+			_ = removePrivateFile(f.Name())
+		}
+	}()
+	if policy.beforeWrite != nil {
+		policy.beforeWrite(f)
 	}
-	if _, err = f.Write(data); err == nil {
+	if err = check(); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = check()
+	}
+	if err == nil {
 		err = syncFile(f)
 	}
 	closeErr := f.Close()
 	if err != nil || closeErr != nil {
-		return errors.New("cannot persist local cell record")
+		return policy.persist
 	}
 	if beforeRename != nil {
 		if err := beforeRename(); err != nil {
@@ -401,8 +439,17 @@ func writeAtomicBytesOnce(path string, data []byte, beforeRename func() error) e
 	if err := validateWriteTarget(f.Name()); err != nil {
 		return err
 	}
+	if err := check(); err != nil {
+		return err
+	}
 	if err := publishPrivateFile(f.Name(), path); err != nil {
 		return &publishError{cause: err}
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	if policy.syncRecordDirectory != nil {
+		return policy.syncRecordDirectory(filepath.Dir(path))
 	}
 	return syncDirectory(filepath.Dir(path))
 }
@@ -515,7 +562,7 @@ func (p journalProgress) installComplete(manifests ...*Manifest) bool {
 // After trimming trailing crash zero-fill, only an empty tail, a JSON prefix, or
 // exactly one complete JSON value may be discarded, even at byte zero. Committed
 // records and all other corruption remain fail-closed.
-func (c *Cell) readJournal(ctx context.Context) (journalProgress, error) {
+func (c *Cell) readJournal(ctx context.Context, evidence ...*journalUpdateEvidence) (journalProgress, error) {
 	var progress journalProgress
 	invalid := errors.New("invalid local cell journal")
 	f, err := openRegular(ctx, c.path("journal", "operations.jsonl"), invalid, invalid, errors.New("cannot read local cell journal"))
@@ -530,7 +577,7 @@ func (c *Cell) readJournal(ctx context.Context) (journalProgress, error) {
 	}
 	defer func() { _ = f.Close() }()
 	observed, _ := f.Stat()
-	progress, err = parseJournalFile(f)
+	progress, err = parseJournalFile(f, evidence...)
 	progress.readFile = observed
 	if err == nil && progress.pending == nil {
 		progress.pending, err = c.cleanupInterruption(ctx)
@@ -547,25 +594,52 @@ func (c *Cell) readJournal(ctx context.Context) (journalProgress, error) {
 	return progress, err
 }
 
+type journalUpdateEvidence struct {
+	ctx         context.Context
+	history     map[string]bool // ID to closed, including earlier operations
+	lines       []string        // exact LF-terminated progress lines of the last update
+	closureID   string          // operation that wrote the most recent update closing line
+	closureLine string
+	closureEnd  int64  // position immediately after that line's LF
+	tail        string // bytes before trailing crash zero-fill
+	padding     int64
+	prefix      hash.Hash
+	compat      bool // historical private record helpers only
+}
+
+const journalUpdateProgressLimit = 18
+
 // parseJournalFile validates committed records and classifies repair eligibility
 // from the same bytes. Incompatible content need not be a parse error.
-func parseJournalFile(r io.Reader) (journalProgress, error) {
+func parseJournalFile(r io.Reader, evidence ...*journalUpdateEvidence) (journalProgress, error) {
 	var progress journalProgress
+	var detail *journalUpdateEvidence
+	if len(evidence) != 0 {
+		detail = evidence[0]
+	}
 	var matchedHeader bool
 	var lastUpdateStep string
 	reader := bufio.NewReaderSize(r, 64*1024)
 	for {
+		if detail != nil && detail.ctx != nil && detail.ctx.Err() != nil {
+			return progress, detail.ctx.Err()
+		}
 		line, readErr := reader.ReadSlice('\n')
 		if len(line) == 0 && errors.Is(readErr, io.EOF) {
 			break
 		}
+		tailBytes := int64(len(line))
 		if errors.Is(readErr, bufio.ErrBufferFull) && line[len(line)-1] == 0 {
 			// Keep the record-size bound, but consume arbitrary crash zero-fill
 			// without retaining it. A newline or non-NUL after it is corruption.
 			line = bytes.Clone(bytes.TrimRight(line, "\x00"))
 			for errors.Is(readErr, bufio.ErrBufferFull) {
+				if detail != nil && detail.ctx != nil && detail.ctx.Err() != nil {
+					return progress, detail.ctx.Err()
+				}
 				var padding []byte
 				padding, readErr = reader.ReadSlice('\n')
+				tailBytes += int64(len(padding))
 				if len(bytes.TrimRight(padding, "\x00")) != 0 {
 					return progress, errors.New("invalid local cell journal; manual recovery required")
 				}
@@ -584,10 +658,28 @@ func parseJournalFile(r io.Reader) (journalProgress, error) {
 			}
 			matchedHeader = checkpointTailCompatible(progress.pending, tail)
 			progress.tornTail = true
+			if detail != nil {
+				detail.tail = string(tail)
+				detail.padding = tailBytes - int64(len(tail))
+			}
 			break
 		}
-		entry, updateWire := decodeJournalUpdate(line)
-		if !updateWire {
+		entry, id, updateWire := decodeJournalUpdate(line)
+		compat := detail != nil && detail.compat
+		if updateWire && compat {
+			var legacy updateJournalEntry
+			decoder := json.NewDecoder(bytes.NewReader(line))
+			decoder.DisallowUnknownFields()
+			if decoder.Decode(&legacy) != nil || decoder.Decode(new(any)) != io.EOF {
+				return progress, errors.New("invalid local cell journal; manual recovery required")
+			}
+			entry = journalEntry{Operation: legacy.Operation, Step: legacy.Step, State: legacy.State, At: legacy.At}
+			id = legacy.UpdateID
+			needsID := entry.Operation == "update" && entry.Step == "operation" && entry.State == "started"
+			if needsID && !journalUpdateID(id) || !needsID && id != "" {
+				return progress, errUpdatePartialState
+			}
+		} else if !updateWire {
 			decoder := json.NewDecoder(bytes.NewReader(line))
 			decoder.DisallowUnknownFields()
 			if decoder.Decode(&entry) != nil || decoder.Decode(new(any)) != io.EOF {
@@ -615,21 +707,68 @@ func parseJournalFile(r io.Reader) (journalProgress, error) {
 			progress.pending = &Interruption{Operation: entry.Operation, Step: entry.Step}
 			progress.done = make(map[string]bool)
 			lastUpdateStep = ""
+			if detail != nil && update {
+				if !compat {
+					if detail.history == nil {
+						detail.history = make(map[string]bool)
+					}
+					if _, opened := detail.history[id]; opened {
+						return progress, errors.New("invalid local cell journal; manual recovery required")
+					}
+					detail.history[id] = false
+					detail.lines = nil
+				}
+				progress.updateID, progress.updateState, progress.updateMaxState, progress.updateComplete = id, "", "", false
+			}
 		} else if progress.pending != nil {
 			if entry.Operation != progress.pending.Operation {
 				return progress, errors.New("mismatched local cell journal operation")
+			}
+			end := entry.Step == "operation" && entry.State == "done"
+			if detail != nil && update && !compat && !end {
+				number := len(detail.lines)
+				if number >= journalUpdateProgressLimit {
+					return progress, errors.New("too many local cell update progress lines")
+				}
+				if stage != number/2 || entry.State != [...]string{"started", "done"}[number%2] {
+					return progress, errors.New("invalid local cell update progress pair")
+				}
 			}
 			if update && stage >= 0 {
 				prior := journalUpdateStage(lastUpdateStep)
 				if stage != prior && stage != prior+1 &&
 					(lastUpdateStep != "acknowledged" || entry.Step != "maintenance_requested") {
+					if compat {
+						return progress, errUpdatePartialState
+					}
 					return progress, errors.New("invalid local cell journal; manual recovery required")
 				}
 				lastUpdateStep = entry.Step
+				if detail != nil {
+					progress.updateState = updateState(entry.Step)
+					if stage > journalUpdateStage(string(progress.updateMaxState)) {
+						progress.updateMaxState = progress.updateState
+					}
+				}
+			}
+			if detail != nil && update {
+				if end {
+					if !compat {
+						if len(detail.lines) == journalUpdateProgressLimit-1 {
+							return progress, errors.New("invalid local cell update closing line")
+						}
+						detail.history[progress.updateID] = true
+						detail.closureID, detail.closureLine = progress.updateID, string(line)
+						detail.closureEnd = progress.durableBytes + int64(len(line))
+					}
+					progress.updateComplete = true
+				} else if !compat {
+					detail.lines = append(detail.lines, string(line))
+				}
 			}
 			progress.pending.Step = entry.Step
 			progress.done[entry.Step] = entry.State == "done"
-			if entry.Step == "operation" && entry.State == "done" {
+			if end {
 				progress.pending = nil
 				progress.done = nil
 			}
@@ -637,6 +776,9 @@ func parseJournalFile(r io.Reader) (journalProgress, error) {
 			return progress, errors.New("unfenced local cell journal step")
 		}
 		progress.durableBytes += int64(len(line))
+		if detail != nil && detail.prefix != nil {
+			_, _ = detail.prefix.Write(line)
+		}
 	}
 	progress.contentOK = (progress.pending == nil || checkpointLeftover(journalProgress{pending: progress.pending})) &&
 		(!progress.tornTail || matchedHeader)
@@ -646,12 +788,12 @@ func parseJournalFile(r io.Reader) (journalProgress, error) {
 // decodeJournalUpdate inspects the original keys before decoding can hide a
 // duplicate. Legacy lines keep the ordinary decoder and its historical grammar.
 // A malformed update line returns a zero entry with updateWire set.
-func decodeJournalUpdate(line []byte) (journalEntry, bool) {
+func decodeJournalUpdate(line []byte) (journalEntry, string, bool) {
 	var empty journalEntry
 	decoder := json.NewDecoder(bytes.NewReader(line))
 	open, err := decoder.Token()
 	if err != nil || open != json.Delim('{') {
-		return empty, false
+		return empty, "", false
 	}
 	fields := make(map[string]json.RawMessage, 5)
 	var updateWire, duplicate bool
@@ -659,11 +801,11 @@ func decodeJournalUpdate(line []byte) (journalEntry, bool) {
 		keyValue, err := decoder.Token()
 		key, isString := keyValue.(string)
 		if err != nil || !isString {
-			return empty, updateWire
+			return empty, "", updateWire
 		}
 		var value json.RawMessage
 		if decoder.Decode(&value) != nil {
-			return empty, updateWire
+			return empty, "", updateWire
 		}
 		if strings.EqualFold(key, "update_id") {
 			updateWire = true
@@ -680,28 +822,28 @@ func decodeJournalUpdate(line []byte) (journalEntry, bool) {
 		fields[key] = value
 	}
 	if !updateWire {
-		return empty, false
+		return empty, "", false
 	}
 	closeBrace, err := decoder.Token()
 	if err != nil || closeBrace != json.Delim('}') || duplicate || decoder.Decode(new(any)) != io.EOF {
-		return empty, true
+		return empty, "", true
 	}
 	var entry journalEntry
 	if json.Unmarshal(fields["operation"], &entry.Operation) != nil || entry.Operation != "update" ||
 		json.Unmarshal(fields["step"], &entry.Step) != nil ||
 		json.Unmarshal(fields["state"], &entry.State) != nil ||
 		json.Unmarshal(fields["at"], &entry.At) != nil {
-		return empty, true
+		return empty, "", true
 	}
+	var id string
 	if entry.Step == "operation" && entry.State == "started" {
-		var id string
 		if len(fields) != 5 || json.Unmarshal(fields["update_id"], &id) != nil || !journalUpdateID(id) {
-			return empty, true
+			return empty, "", true
 		}
 	} else if len(fields) != 4 {
-		return empty, true
+		return empty, "", true
 	}
-	return entry, true
+	return entry, id, true
 }
 
 func journalUpdateID(id string) bool {
@@ -842,107 +984,9 @@ type updateJournalEntry struct {
 	UpdateID  string    `json:"update_id,omitempty"`
 }
 
-// readUpdateJournal is reserved for private update helpers that track update
-// IDs and states for reconciliation.
+// readUpdateJournal preserves the view used by the older dark record helpers.
 func (c *Cell) readUpdateJournal() (journalProgress, error) {
-	var progress journalProgress
-	invalid := errors.New("invalid local cell journal")
-	f, err := openRegular(context.Background(), c.path("journal", "operations.jsonl"), invalid, invalid, errors.New("cannot read local cell journal"))
-	if errors.Is(err, os.ErrNotExist) {
-		progress.pending, err = c.cleanupInterruption(context.Background())
-		return progress, err
-	}
-	if err != nil {
-		return progress, err
-	}
-	defer func() { _ = f.Close() }()
-	reader := bufio.NewReaderSize(f, 64*1024)
-	for {
-		line, readErr := reader.ReadSlice('\n')
-		if len(line) == 0 && errors.Is(readErr, io.EOF) {
-			break
-		}
-		if errors.Is(readErr, bufio.ErrBufferFull) && line[len(line)-1] == 0 {
-			// Keep the record-size bound, but consume arbitrary crash zero-fill
-			// without retaining it. A newline or non-NUL after it is corruption.
-			line = bytes.Clone(bytes.TrimRight(line, "\x00"))
-			for errors.Is(readErr, bufio.ErrBufferFull) {
-				var padding []byte
-				padding, readErr = reader.ReadSlice('\n')
-				if len(bytes.TrimRight(padding, "\x00")) != 0 {
-					return progress, errors.New("invalid local cell journal; manual recovery required")
-				}
-			}
-		}
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return progress, errors.New("cannot read local cell journal; manual recovery required")
-		}
-		if errors.Is(readErr, io.EOF) {
-			tail := bytes.TrimRight(line, "\x00")
-			decoder := json.NewDecoder(bytes.NewReader(tail))
-			decodeErr := decoder.Decode(new(any))
-			if len(tail) != 0 && !errors.Is(decodeErr, io.ErrUnexpectedEOF) &&
-				(decodeErr != nil || decoder.Decode(new(any)) != io.EOF) {
-				return progress, errors.New("invalid local cell journal; manual recovery required")
-			}
-			progress.tornTail = true
-			break
-		}
-		var entry updateJournalEntry
-		decoder := json.NewDecoder(bytes.NewReader(line))
-		decoder.DisallowUnknownFields()
-		decodeErr := decoder.Decode(&entry)
-		if decodeErr != nil || decoder.Decode(new(any)) != io.EOF || (entry.State != "started" && entry.State != "done" && entry.State != "failed") || !validUpdateJournalStep(entry.Operation, entry.Step) || entry.At.IsZero() {
-			return progress, errors.New("invalid local cell journal; manual recovery required")
-		}
-		if entry.Step == "operation" && entry.State == "started" {
-			if progress.pending != nil {
-				return progress, errors.New("overlapping local cell journal operations")
-			}
-			progress.pending = &Interruption{Operation: entry.Operation, Step: entry.Step}
-			progress.done = make(map[string]bool)
-			if entry.Operation == "update" {
-				if !validUpdateOperationID(entry.UpdateID) {
-					return progress, errUpdatePartialState
-				}
-				progress.updateID, progress.updateState, progress.updateMaxState, progress.updateComplete = entry.UpdateID, "", "", false
-			} else if entry.UpdateID != "" {
-				return progress, errUpdatePartialState
-			}
-		} else if progress.pending != nil {
-			if entry.UpdateID != "" {
-				return progress, errUpdatePartialState
-			}
-			if entry.Operation != progress.pending.Operation {
-				return progress, errors.New("mismatched local cell journal operation")
-			}
-			progress.pending.Step = entry.Step
-			progress.done[entry.Step] = entry.State == "done"
-			if entry.Operation == "update" && updateState(entry.Step).valid() {
-				if !validUpdateJournalTransition(progress.updateState, updateState(entry.Step)) {
-					return progress, errUpdatePartialState
-				}
-				progress.updateState = updateState(entry.Step)
-				if updateStateIndex(progress.updateState) > updateStateIndex(progress.updateMaxState) {
-					progress.updateMaxState = progress.updateState
-				}
-			}
-			if entry.Step == "operation" && entry.State == "done" {
-				if entry.Operation == "update" {
-					progress.updateComplete = true
-				}
-				progress.pending = nil
-				progress.done = nil
-			}
-		} else {
-			return progress, errors.New("unfenced local cell journal step")
-		}
-		progress.durableBytes += int64(len(line))
-	}
-	if progress.pending == nil {
-		progress.pending, err = c.cleanupInterruption(context.Background())
-	}
-	return progress, err
+	return c.readJournal(context.Background(), &journalUpdateEvidence{compat: true})
 }
 
 func validUpdateJournalStep(operation, step string) bool {

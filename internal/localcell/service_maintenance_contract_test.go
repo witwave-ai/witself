@@ -148,7 +148,16 @@ var maintenanceHostShapePins = map[string]string{
 	"serviceStartupPhase": "type serviceStartupPhase uint8",
 }
 
+type maintenanceSchedulerSummary struct {
+	owners, callers map[string]int
+	failures        []string
+}
+
+// Keep all local failures and counts. Duplicate owners and unexpected
+// callers are still checked against the combined package inventory.
 func maintenanceHostSchedulerContract(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
 	var failures []string
 	owners, callers := map[string]int{}, map[string]int{}
 	protected := map[string]bool{"serviceMaintenanceObservation": true}
@@ -159,104 +168,117 @@ func maintenanceHostSchedulerContract(sources map[string]string) []string {
 		if !strings.HasSuffix(filename, ".go") || strings.HasSuffix(filename, "_test.go") {
 			continue
 		}
-		file, err := admissionReadOnlyParse(filename, strings.ReplaceAll(source, "\r\n", "\n"))
-		if err != nil {
+		p := row.admissionEntry(filename, strings.ReplaceAll(source, "\r\n", "\n"))
+		if p.err != nil {
 			failures = append(failures, filename+"_parse")
 			continue
 		}
-		for _, declaration := range file.Decls {
-			owner := "initializer"
-			var inspected ast.Node = declaration
-			if fn, ok := declaration.(*ast.FuncDecl); ok {
-				owner = fn.Name.Name
-				pin, expected := maintenanceHostSchedulerPins[owner]
-				canonical := "service_maintenance.go"
-				if supervisorPin, supervisorOwner := maintenanceHostSupervisorPins[owner]; supervisorOwner {
-					receiver := "supervisor"
-					if owner == "Run" {
-						receiver = "Cell"
+		p.schedulerOnce.Do(func() {
+			owners, callers := map[string]int{}, map[string]int{}
+			var failures []string
+			file := p.file
+			for _, declaration := range file.Decls {
+				owner := "initializer"
+				var inspected ast.Node = declaration
+				if fn, ok := declaration.(*ast.FuncDecl); ok {
+					owner = fn.Name.Name
+					pin, expected := maintenanceHostSchedulerPins[owner]
+					canonical := "service_maintenance.go"
+					if supervisorPin, supervisorOwner := maintenanceHostSupervisorPins[owner]; supervisorOwner {
+						receiver := "supervisor"
+						if owner == "Run" {
+							receiver = "Cell"
+						}
+						if filename == "service_supervisor.go" || updateReceiverName(fn) == receiver {
+							pin, expected, canonical = supervisorPin, true, "service_supervisor.go"
+						}
 					}
-					if filename == "service_supervisor.go" || updateReceiverName(fn) == receiver {
-						pin, expected, canonical = supervisorPin, true, "service_supervisor.go"
+					if expected {
+						owners[owner]++
+						if filename != canonical {
+							failures = append(failures, owner+"_file")
+						}
+						parsed, parseErr := row.parse("pin.go", "package localcell\n"+pin, 0)
+						if parseErr != nil || len(parsed.Decls) != 1 {
+							failures = append(failures, owner+"_pin_parse")
+						} else if admissionNodeText(fn) != admissionNodeText(parsed.Decls[0]) {
+							failures = append(failures, owner+"_body")
+						}
 					}
+					if filename == "service_maintenance.go" && !protected[owner] {
+						failures = append(failures, owner+"_unexpected_helper")
+					}
+					inspected = fn.Body
 				}
-				if expected {
-					owners[owner]++
-					if filename != canonical {
-						failures = append(failures, owner+"_file")
-					}
-					parsed, parseErr := parser.ParseFile(token.NewFileSet(), "pin.go", "package localcell\n"+pin, 0)
-					if parseErr != nil || len(parsed.Decls) != 1 {
-						failures = append(failures, owner+"_pin_parse")
-					} else if admissionNodeText(fn) != admissionNodeText(parsed.Decls[0]) {
-						failures = append(failures, owner+"_body")
-					}
-				}
-				if filename == "service_maintenance.go" && !protected[owner] {
-					failures = append(failures, owner+"_unexpected_helper")
-				}
-				inspected = fn.Body
-			}
-			if group, ok := declaration.(*ast.GenDecl); ok {
-				if filename == "service_maintenance.go" {
-					switch group.Tok {
-					case token.IMPORT:
-					case token.TYPE:
-						if len(group.Specs) != 1 || group.Specs[0].(*ast.TypeSpec).Name.Name != "serviceStartupPhase" {
+				if group, ok := declaration.(*ast.GenDecl); ok {
+					if filename == "service_maintenance.go" {
+						switch group.Tok {
+						case token.IMPORT:
+						case token.TYPE:
+							if len(group.Specs) != 1 || group.Specs[0].(*ast.TypeSpec).Name.Name != "serviceStartupPhase" {
+								failures = append(failures, "service_maintenance_declaration")
+							}
+						case token.CONST:
+							const phases = "package localcell; const (serviceStartupNone serviceStartupPhase = iota; serviceStartupReconcile; serviceStartupRepair; serviceStartupStop)"
+							parsed, parseErr := row.parse("phases.go", phases, 0)
+							if parseErr != nil || admissionNodeText(group) != admissionNodeText(parsed.Decls[0]) {
+								failures = append(failures, "service_maintenance_phase_shape")
+							}
+						default:
 							failures = append(failures, "service_maintenance_declaration")
 						}
-					case token.CONST:
-						const phases = "package localcell; const (serviceStartupNone serviceStartupPhase = iota; serviceStartupReconcile; serviceStartupRepair; serviceStartupStop)"
-						parsed, parseErr := parser.ParseFile(token.NewFileSet(), "phases.go", phases, 0)
-						if parseErr != nil || admissionNodeText(group) != admissionNodeText(parsed.Decls[0]) {
-							failures = append(failures, "service_maintenance_phase_shape")
-						}
-					default:
-						failures = append(failures, "service_maintenance_declaration")
 					}
-				}
-				for _, specification := range group.Specs {
-					typeSpec, isType := specification.(*ast.TypeSpec)
-					if !isType {
-						continue
-					}
-					if pin, expected := maintenanceHostShapePins[typeSpec.Name.Name]; expected {
-						owners[typeSpec.Name.Name]++
-						parsed, parseErr := parser.ParseFile(token.NewFileSet(), "shape.go", "package localcell\n"+pin, 0)
-						if parseErr != nil {
-							failures = append(failures, typeSpec.Name.Name+"_pin_parse")
-						} else if admissionNodeText(typeSpec) != admissionNodeText(parsed.Decls[0].(*ast.GenDecl).Specs[0]) {
-							failures = append(failures, typeSpec.Name.Name+"_shape")
+					for _, specification := range group.Specs {
+						typeSpec, isType := specification.(*ast.TypeSpec)
+						if !isType {
+							continue
 						}
-						canonical := "service_supervisor.go"
-						if typeSpec.Name.Name == "serviceStartupPhase" {
-							canonical = "service_maintenance.go"
-						}
-						if filename != canonical {
-							failures = append(failures, typeSpec.Name.Name+"_file")
+						if pin, expected := maintenanceHostShapePins[typeSpec.Name.Name]; expected {
+							owners[typeSpec.Name.Name]++
+							parsed, parseErr := row.parse("shape.go", "package localcell\n"+pin, 0)
+							if parseErr != nil {
+								failures = append(failures, typeSpec.Name.Name+"_pin_parse")
+							} else if admissionNodeText(typeSpec) != admissionNodeText(parsed.Decls[0].(*ast.GenDecl).Specs[0]) {
+								failures = append(failures, typeSpec.Name.Name+"_shape")
+							}
+							canonical := "service_supervisor.go"
+							if typeSpec.Name.Name == "serviceStartupPhase" {
+								canonical = "service_maintenance.go"
+							}
+							if filename != canonical {
+								failures = append(failures, typeSpec.Name.Name+"_file")
+							}
 						}
 					}
 				}
+				if inspected == nil {
+					continue
+				}
+				ast.Inspect(inspected, func(node ast.Node) bool {
+					name := ""
+					switch node := node.(type) {
+					case *ast.SelectorExpr:
+						name = node.Sel.Name
+					case *ast.Ident:
+						// The only free helper has an unbound package-function use.
+						if node.Name == "serviceMaintenanceOnly" && node.Obj == nil {
+							name = node.Name
+						}
+					}
+					if protected[name] {
+						callers[filename+"/"+owner+"/"+name]++
+					}
+					return true
+				})
 			}
-			if inspected == nil {
-				continue
-			}
-			ast.Inspect(inspected, func(node ast.Node) bool {
-				name := ""
-				switch node := node.(type) {
-				case *ast.SelectorExpr:
-					name = node.Sel.Name
-				case *ast.Ident:
-					// The only free helper has an unbound package-function use.
-					if node.Name == "serviceMaintenanceOnly" && node.Obj == nil {
-						name = node.Name
-					}
-				}
-				if protected[name] {
-					callers[filename+"/"+owner+"/"+name]++
-				}
-				return true
-			})
+			p.scheduler = &maintenanceSchedulerSummary{owners, callers, failures}
+		})
+		failures = append(failures, p.scheduler.failures...)
+		for owner, count := range p.scheduler.owners {
+			owners[owner] += count
+		}
+		for caller, count := range p.scheduler.callers {
+			callers[caller] += count
 		}
 	}
 	for owner := range maintenanceHostSchedulerPins {
@@ -423,6 +445,12 @@ func maintenanceHostHealthResultAndHold(fn *ast.FuncDecl) bool {
 }
 
 func maintenanceHostAdmissionContract(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
+	return row.maintenanceHostAdmissionContract(sources)
+}
+
+func (row *sourceParses) maintenanceHostAdmissionContract(sources map[string]string) []string {
 	var failures []string
 	owners := map[string]int{}
 	for filename, source := range sources {
@@ -440,7 +468,7 @@ func maintenanceHostAdmissionContract(sources map[string]string) []string {
 				}
 			}
 		}
-		file, err := admissionReadOnlyParse(filename, source)
+		file, err := row.admissionReadOnlyParse(filename, source)
 		if err != nil {
 			failures = append(failures, filename+"_parse")
 			continue
@@ -1674,10 +1702,12 @@ return c.readServiceDescriptor(ctx)
 }
 
 func TestServiceMaintenanceDescriptorReaderInventory(t *testing.T) {
+	var row sourceParses
+	defer row.close()
 	sources := admissionReadSources(t)
 	callers := map[string]int{}
 	for filename, source := range sources {
-		file, err := parser.ParseFile(token.NewFileSet(), filename, strings.ReplaceAll(source, "\r\n", "\n"), 0)
+		file, err := row.parse(filename, strings.ReplaceAll(source, "\r\n", "\n"), 0)
 		if err != nil {
 			t.Fatal("Descriptor caller inventory source did not parse")
 		}

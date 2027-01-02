@@ -21,6 +21,13 @@ import (
 	"github.com/witwave-ai/witself/internal/store"
 )
 
+func TestInstallerLayoutLeavesUpdateProofRoleAvailable(t *testing.T) {
+	bootstrap, err := credentialRole(credentialBootstrap)
+	if err != nil || bootstrap == updateProofRole || slices.Contains(installerRoleNames(), updateProofRole) {
+		t.Fatal("an installation layout uses the reserved update login")
+	}
+}
+
 func TestInstallerPrincipalsSelection(t *testing.T) {
 	t.Run("ExistingDataWithoutManifest", func(t *testing.T) {
 		cell, _ := unitCell(t)

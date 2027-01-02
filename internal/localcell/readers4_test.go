@@ -6,13 +6,12 @@ import (
 	"go/ast"
 	"go/build"
 	"go/importer"
-	"go/parser"
-	"go/token"
 	"go/types"
 	"maps"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -85,8 +84,19 @@ func TestReaders4RecoveryRecordBound(t *testing.T) {
 }
 
 // readers4Std type-checks standard packages from source, in process.
-var readers4Fset = token.NewFileSet()
-var readers4Std = importer.ForCompiler(readers4Fset, "source", nil)
+var readers4Fset = sourceFileSet
+var readers4Std = readers4Imports("source")
+
+// Both the compiler and source importers maintain mutable package maps.
+func readers4Imports(compiler string) types.Importer {
+	var mu sync.Mutex
+	standard := importer.ForCompiler(readers4Fset, compiler, nil)
+	return readers4Importer(func(path string) (*types.Package, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return standard.Import(path)
+	})
+}
 
 type readers4Importer func(string) (*types.Package, error)
 
@@ -100,11 +110,13 @@ var readers4Forbidden = []string{"os.ReadFile", "os.Open", "os.OpenFile", "local
 // directly or through a package variable declared as one; and the re-read's
 // call, opener, bound (postmaster's own), lease cut and ordinary failure cause.
 func readers4Contract(sources map[string]string) []string {
+	var parses sourceParses
+	defer parses.close()
 	failed, admit, files := map[string]bool{}, map[string]bool{}, []*ast.File{}
 	fail := func(key string, bad bool) { failed[key] = failed[key] || bad }
 	var lifecycle *ast.File
 	for _, name := range slices.Sorted(maps.Keys(sources)) {
-		file, err := parser.ParseFile(readers4Fset, name, sources[name], 0)
+		file, err := parses.parse(name, sources[name], 0)
 		if fail("types", err != nil); name == "lifecycle.go" {
 			lifecycle = file
 			for _, spec := range file.Imports {
@@ -204,6 +216,7 @@ func TestReaders4LifecycleSourceContract(t *testing.T) {
 	for _, name := range pkg.GoFiles {
 		data, readErr := os.ReadFile(name)
 		sources[name], err = strings.ReplaceAll(string(data), "\r\n", "\n"), errors.Join(err, readErr)
+		retainSource(name, sources[name])
 	}
 	if err != nil {
 		t.Fatal("cannot read lifecycle contract sources")

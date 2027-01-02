@@ -806,11 +806,11 @@ func TestServiceBindingFailures(t *testing.T) {
 			t.Fatal("the write did not fail")
 		}
 		requireInstallationPublishFixture(t, os.Chmod(dir, 0700))
-		got, err := Republish(t.Context(), c.root, testInstallationID)
+		got, err := Republish(t.Context(), c.root, testInstallationID, allowRepublish)
 		bindingTestRequire(t, got, err, RepublishResult{Right: true, BindingWritten: true, BindingMayHaveWritten: true, BindingDue: true}, nil)
 		bindingTestIs(t, c.root, c.advanced())
 		before := installationSnapshot(t, c.root)
-		got, err = Republish(t.Context(), c.root, testInstallationID)
+		got, err = Republish(t.Context(), c.root, testInstallationID, allowRepublish)
 		bindingTestRequire(t, got, err, RepublishResult{Right: true, BindingRight: true}, nil)
 		requireUnchangedInstallation(t, c.root, before)
 	})
@@ -885,7 +885,7 @@ func TestServiceBindingRefusedBefore(t *testing.T) {
 					bindingTestPut(t, root, servicebinding.FileName, bindingTestStale)
 				}
 				before := installationSnapshot(t, root)
-				got, err := Republish(t.Context(), root, row.id)
+				got, err := Republish(t.Context(), root, row.id, allowRepublish)
 				bindingTestRequire(t, got, err, RepublishResult{}, row.reason)
 				requireUnchangedInstallation(t, root, before)
 			}
@@ -992,20 +992,35 @@ func bindingSourceNames(files map[string]*ast.File) (spelled, importers []string
 	return slices.Compact(spelled), slices.Compact(importers)
 }
 
-// One function in trust writes the record and one function reaches it. Host
-// preparation has its own writer. The codec serves each of the private readers.
+// One function in trust writes the record for both repair and projection.
+// Host preparation has its own writer. The codec serves each private reader.
 func TestServiceBindingSource(t *testing.T) {
 	files := entrySourceFiles(t)
-	writer := []string{"binding_unix.go republishServiceBinding"}
+	writer := []string{"binding_unix.go writeServiceBindingRecord"}
 	users := func(files map[string]*ast.File) []string {
-		return slices.DeleteFunc(bindingSourceUsers(files, "writeJSONBytesRecord"), func(user string) bool { return !strings.HasPrefix(user, "binding_unix.go ") })
+		writers := append(bindingSourceUsers(files, "writePrivateRecord"), bindingSourceUsers(files, "writeJSONBytesRecord")...)
+		return slices.DeleteFunc(writers, func(user string) bool { return !strings.HasPrefix(user, "binding_unix.go ") })
 	}
 	if got := users(files); !slices.Equal(got, writer) {
 		t.Fatalf("B32 the record's write is used by %q", got)
 	}
+	if got := bindingSourceUsers(files, "writeGuardedPrivateRecord"); !slices.Equal(got, writer) {
+		t.Fatalf("B32 the guarded record's write is used by %q", got)
+	}
+	engineUsers := []string{"private_record.go writeGuardedPrivateRecord", "private_record.go writePrivateRecord"}
+	if got := bindingSourceUsers(files, "writePrivateRecordWithCheck"); !slices.Equal(got, engineUsers) {
+		t.Fatalf("B32 the private writer's shared implementation is used by %q", got)
+	}
 	caller := []string{"entry_unix.go republishInstallationEntry"}
 	if got := bindingSourceUsers(files, "republishServiceBinding"); !slices.Equal(got, caller) {
 		t.Fatalf("B32 the record's step is used by %q", got)
+	}
+	shared := []string{"binding_unix.go republishServiceBinding", "update_idle_names_linux.go updateSession.restoreIdleNames", "update_project_linux.go updateSession.projectServiceBinding"}
+	if got := bindingSourceUsers(files, "publishServiceBinding"); !slices.Equal(got, shared) {
+		t.Fatalf("B32 the shared writer is used by %q", got)
+	}
+	if got := bindingSourceUsers(files, "writeServiceBindingRecord"); !slices.Equal(got, []string{"binding_unix.go publishServiceBinding"}) {
+		t.Fatalf("B32 the record's private writer is used by %q", got)
 	}
 	extra := func(file, source string) map[string]*ast.File {
 		with := maps.Clone(files)
@@ -1015,7 +1030,13 @@ func TestServiceBindingSource(t *testing.T) {
 	if got := bindingSourceUsers(extra("other.go", "var step = republishServiceBinding"), "republishServiceBinding"); slices.Equal(got, caller) {
 		t.Fatal("B32 the check misses a second caller")
 	}
-	if got := users(extra("binding_unix.go", "func republishServiceBinding() { writeJSONBytesRecord() }\nfunc other() { writeJSONBytesRecord() }")); slices.Equal(got, writer) {
+	if got := bindingSourceUsers(extra("other.go", "var step = publishServiceBinding"), "publishServiceBinding"); slices.Equal(got, shared) {
+		t.Fatal("B32 the check misses an additional user of the shared writer")
+	}
+	if got := bindingSourceUsers(extra("other.go", "var step = writeGuardedPrivateRecord"), "writeGuardedPrivateRecord"); slices.Equal(got, writer) {
+		t.Fatal("B32 the check misses a caller of the guarded writer")
+	}
+	if got := users(extra("binding_unix.go", "func writeServiceBindingRecord() { writePrivateRecord() }\nfunc other() { writeJSONBytesRecord() }")); slices.Equal(got, writer) {
 		t.Fatal("B32 the check misses a second writer")
 	}
 
@@ -1064,11 +1085,22 @@ func TestServiceBindingSource(t *testing.T) {
 func TestServiceBindingProjectionReaders(t *testing.T) {
 	files := entrySourceFiles(t)
 	for reader, want := range map[string][]string{
-		"readInstallationEntry": {
-			"entry_unix.go installationEntryReferences", "entry_unix.go publishInstallationEntry",
-			"entry_unix.go republishInstallationEntry", "removal_unix.go Removal.checkEntries",
+		"expectInstallationEntry": {
+			"entry_unix.go writeInstallationEntry", "update_idle_names_linux.go updateSession.restoreIdleNames",
+			"update_project_linux.go updateSession.projectUpdateName",
 		},
-		"readServiceBinding": {"binding_unix.go judgeServiceBinding", "binding_unix.go serviceBindingReferences"},
+		"readInstallationEntry": {
+			"entry_unix.go expectInstallationEntry", "entry_unix.go installationEntryReferences", "entry_unix.go readRunningHostEntry",
+			"entry_unix.go republishInstallationEntry", "entry_unix.go writeInstallationEntry", "removal_unix.go Removal.checkEntries",
+			"update_idle_names_linux.go updateSession.readIdleNames", "update_names_linux.go readUpdateNames",
+			"update_project_linux.go updateSession.projectUpdateName",
+		},
+		"readServiceBinding": {
+			"binding_unix.go judgeServiceBinding", "binding_unix.go serviceBindingReferences",
+			"update_idle_names_linux.go expectIdleServiceBinding", "update_idle_names_linux.go readIdleServiceBinding",
+			"update_project_linux.go projectionBindingState",
+		},
+		"readRunningHostEntry": {"activation_pairs.go ReadRegistrationActivation", "host_start.go readHostStartRecords"},
 	} {
 		if got := slices.Compact(bindingSourceUsers(files, reader)); !slices.Equal(got, want) {
 			t.Fatalf("%s users %q, want %q", reader, got, want)
@@ -1129,8 +1161,13 @@ func TestRetireBindingAndEntryReferences(t *testing.T) {
 		{"binding_sticky", ReasonServiceBindingInvalid},
 		{"service_public", ReasonStateIO},
 		{"service_readonly", ReasonStateIO},
+		{"TT", ReasonGenerationReferenced},
+		{"TS", ReasonGenerationReferenced},
+		{"ST", ReasonGenerationReferenced},
+		{"SS", nil},
 		{"entry_only", ReasonGenerationReferenced},
 		{"entry_with_service", ReasonGenerationReferenced},
+		{"entry_wrong_member", ReasonGenerationReferenced},
 		{"entry_other", nil},
 		{"entry_absent", nil},
 		{"entry_bad_shape", ReasonEntryInvalid},
@@ -1147,6 +1184,18 @@ func TestRetireBindingAndEntryReferences(t *testing.T) {
 			binding := filepath.Join(dir, servicebinding.FileName)
 			entry := filepath.Join(root, installationEntryName)
 			switch row.name {
+			case "TT", "TS", "ST", "SS":
+				pair := bindingTestPair(t, root)
+				if row.name[0] == 'T' {
+					pair.Generation = first.Name
+					pair.ActivationRevision = claimJournal(t, root).Generations[first.Name].Revision
+				}
+				bindingTestPut(t, root, servicebinding.FileName, bindingTestEncode(t, pair))
+				generation := next
+				if row.name[1] == 'T' {
+					generation = first
+				}
+				retireFixtureEntry(t, root, installationEntryName, generation)
 			case "binding_only", "binding_cut":
 				retireFixtureBinding(t, root, first.Name)
 				retireFixtureEntry(t, root, installationEntryName, next)
@@ -1207,6 +1256,8 @@ func TestRetireBindingAndEntryReferences(t *testing.T) {
 				}
 			case "entry_bad_shape":
 				requireInstallationPublishFixture(t, os.Symlink("unknown", entry))
+			case "entry_wrong_member":
+				entryTestLink(t, root, installationEntryName, installationEntryText(first.Name, first.Host)+".other")
 			case "entry_file":
 				requireInstallationPublishFixture(t, os.WriteFile(entry, nil, 0600))
 			case "entry_dir":
@@ -1293,7 +1344,7 @@ func TestRetireSettlesBeforeProjectionReferences(t *testing.T) {
 	if err := RecheckGeneration(root, first); err != nil {
 		t.Fatalf("refused retirement did not preserve the complete payload: %v", err)
 	}
-	result, err := Republish(t.Context(), root, "lc_abcdefghijklmnop")
+	result, err := Republish(t.Context(), root, "lc_abcdefghijklmnop", allowRepublish)
 	if err != nil || !result.Written || !result.BindingWritten {
 		t.Fatalf("could not move the entry and binding after settlement: %v", err)
 	}

@@ -12,6 +12,17 @@ import (
 	"testing"
 )
 
+const startUpdateLineAdmissionStatement = `if err := c.updateLineAllows(ctx); err != nil { return err }`
+
+// The boot reconciliation answers as Repair does, so that a starting host waits.
+const linuxBootUpdateLineAdmissionStatement = `if runtime.GOOS == "linux" {
+ if err := c.updateLineAllows(ctx); errors.Is(err, ErrUpdateOpen) { return errMaintenanceFenceActive } else if err != nil { return err }
+}`
+
+const linuxStartUpdateLineAdmissionStatement = `if runtime.GOOS == "linux" {
+ ` + startUpdateLineAdmissionStatement + `
+}`
+
 // These independent pins include every legacy return before the new admission,
 // and the first guarded statement. They are not reconstructed from the owner.
 var maintenanceServiceAdmissionBoundaries = map[string]string{
@@ -39,9 +50,9 @@ if err == nil {
  return err
 }
 if !errors.Is(err, os.ErrNotExist) { return err }
-` + maintenanceReleasedAdmissionStatement + `
+` + maintenanceReleasedAdmissionStatement + "\n" + linuxStartUpdateLineAdmissionStatement + `
 if err := privateDir(c.path("service"), true); err != nil { return err }`,
-	"RepairService": `if err := c.SetServiceDesiredState(ctx, "stopped"); err != nil { return err }
+	"RepairService": `if err := c.setServiceDesiredStateForRemoval(ctx); err != nil { return err }
 if err := c.Repair(ctx); err != nil { return err }
 if err := c.stopServiceChildren(ctx); err != nil { return err }
 lock, err := c.own(ctx, false)
@@ -49,7 +60,7 @@ if err != nil { return err }
 defer func() { _ = lock.Close() }()
 d, err := c.serviceDescriptor(ctx)
 if err != nil { return err }
-` + maintenanceReleasedAdmissionStatement + `
+` + repairServiceAdmissionStatement + `
 d.Faulted, d.Revision, d.RepairRevision = false, d.Revision+1, d.RepairRevision+1`,
 	"reconcileServiceBootLocked": `boot, err := serviceBootID()
 if err != nil { return err }
@@ -59,7 +70,7 @@ var previous serviceBootRecord
 err = readJSON(ctx, c.path("service", "boot.json"), &previous)
 if err != nil && !errors.Is(err, os.ErrNotExist) { return err }
 if err == nil && (previous.InstallationID != d.InstallationID || previous.BootID == "") { return ErrServiceOwnershipConflict }
-` + maintenanceReleasedAdmissionStatement + `
+` + maintenanceReleasedAdmissionStatement + "\n" + linuxBootUpdateLineAdmissionStatement + `
 if previous.BootID != boot {
  if err := c.reconcileStartBoot(ctx, previous.BootID, boot); err != nil { return err }
 }`,
@@ -84,8 +95,16 @@ defer func() { _ = lock.Close() }()
 return c.deleteCheckpointLocked(ctx, options)`,
 }
 
+const repairServiceAdmissionStatement = `if guardedRemoval(ctx) {
+ c.serviceDescriptorBoundary("repair_acknowledgement", d)
+ if err := c.RemovalAllows(ctx); err != nil { return errors.Join(ErrServiceRemovalFailed, err) }
+} else if err := c.maintenanceFenceAllows(ctx, 0); err != nil { return err }`
+
 // maintenanceOwnerStatement is owner's admission (LC-LEASE-2C2).
 func maintenanceOwnerStatement(owner string) string {
+	if owner == "RepairService" {
+		return repairServiceAdmissionStatement
+	}
 	return map[bool]string{true: maintenanceReleasedAdmissionStatement, false: maintenanceAdmissionStatement}[owner == "Checkpoint" || owner == "DeleteCheckpoint" || owner == "PrepareService" || owner == "RepairService" || owner == "serviceMaintenanceObservation" || owner == "reconcileServiceBootLocked" || owner == "ServiceHealth"]
 }
 
@@ -115,9 +134,11 @@ const maintenanceBootWrapperDeclaration = `func (c *Cell) reconcileServiceBoot(c
 }`
 
 func maintenanceBootWrapper(fn *ast.FuncDecl) bool {
+	var row sourceParses
+	defer row.close()
 	bare := *fn
 	bare.Doc = nil
-	pin, err := admissionReadOnlyParse("service_boot.go", "package localcell\n"+maintenanceBootWrapperDeclaration)
+	pin, err := row.admissionReadOnlyParse("service_boot.go", "package localcell\n"+maintenanceBootWrapperDeclaration)
 	return err == nil && admissionNodeText(&bare) == admissionNodeText(pin.Decls[0]) && maintenanceServiceContinuousHold(fn)
 }
 
@@ -160,16 +181,19 @@ const servicePreparationAdmissionText = `func (c *Cell) AdmitServicePreparation(
 	if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
 		return err
 	}
+	` + startUpdateLineAdmissionStatement + `
 	return nil
 }`
 
 func servicePreparationAdmissionOwner(file string, fn *ast.FuncDecl) string {
+	var row sourceParses
+	defer row.close()
 	if file != "service_binding.go" {
 		return "file"
 	}
 	bare := *fn
 	bare.Doc = nil
-	pin, err := parser.ParseFile(token.NewFileSet(), "pin.go", "package localcell\n"+servicePreparationAdmissionText, 0)
+	pin, err := row.parse("pin.go", "package localcell\n"+servicePreparationAdmissionText, 0)
 	if err != nil || admissionNodeText(&bare) != admissionNodeText(pin.Decls[0]) {
 		return "declaration"
 	}
@@ -192,12 +216,14 @@ var repairMaintenanceAdmissionCallers = map[string]int{
 }
 
 func repairMaintenanceAdmissionOwner(file string, fn *ast.FuncDecl) string {
+	var row sourceParses
+	defer row.close()
 	if file != serviceRepairFile {
 		return "file"
 	}
 	bare := *fn
 	bare.Doc = nil
-	pin, err := parser.ParseFile(token.NewFileSet(), "pin.go", "package localcell\n"+repairMaintenanceAdmissionText, 0)
+	pin, err := row.parse("pin.go", "package localcell\n"+repairMaintenanceAdmissionText, 0)
 	if err != nil || admissionNodeText(&bare) != admissionNodeText(pin.Decls[0]) {
 		return "declaration"
 	}
@@ -357,6 +383,12 @@ func maintenanceServiceContinuousHold(fn *ast.FuncDecl) bool {
 
 // Inventory all production text independently of GOOS and build tags.
 func maintenanceServiceAdmissionOwnerInventory(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
+	return row.maintenanceServiceAdmissionOwnerInventory(sources)
+}
+
+func (row *sourceParses) maintenanceServiceAdmissionOwnerInventory(sources map[string]string) []string {
 	var failures []string
 	owners := map[string]int{}
 	for name, source := range sources {
@@ -374,7 +406,7 @@ func maintenanceServiceAdmissionOwnerInventory(sources map[string]string) []stri
 				}
 			}
 		}
-		file, err := admissionReadOnlyParse(name, source)
+		file, err := row.admissionReadOnlyParse(name, source)
 		if err != nil {
 			failures = append(failures, name+"_parse")
 			continue
@@ -404,11 +436,13 @@ func maintenanceServiceAdmissionOwnerInventory(sources map[string]string) []stri
 }
 
 func maintenanceServiceAdmissionContract(sources map[string]string) []string {
-	failures := maintenanceServiceAdmissionOwnerInventory(sources)
-	failures = append(failures, maintenanceTransitionContract(sources)...)
-	failures = append(failures, maintenanceHostAdmissionContract(sources)...)
-	failures = append(failures, maintenanceAdapterAdmissionContract(sources["service_windows_task.go"])...)
-	failures = append(failures, maintenanceUnixAdapterAdmissionContract(sources)...)
+	var row sourceParses
+	defer row.close()
+	failures := row.maintenanceServiceAdmissionOwnerInventory(sources)
+	failures = append(failures, row.maintenanceTransitionContract(sources)...)
+	failures = append(failures, row.maintenanceHostAdmissionContract(sources)...)
+	failures = append(failures, row.maintenanceAdapterAdmissionContract(sources["service_windows_task.go"])...)
+	failures = append(failures, row.maintenanceUnixAdapterAdmissionContract(sources)...)
 	totalReferences := 0
 	drillOwners, drillReferences := 0, 0
 	preparationOwners := 0
@@ -419,7 +453,7 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 		if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
-		file, err := admissionReadOnlyParse(name, strings.ReplaceAll(source, "\r\n", "\n"))
+		file, err := row.admissionReadOnlyParse(name, strings.ReplaceAll(source, "\r\n", "\n"))
 		if err != nil {
 			failures = append(failures, name+"_parse")
 			continue
@@ -455,13 +489,17 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			expectedReferences = 4
 		case "service_descriptor.go":
 			expectedReferences = 3
-		case "service_windows_task.go", "service_systemd_adapter.go":
+		case "service_systemd_adapter.go":
+			expectedReferences = 3
+		case "service_windows_task.go":
 			expectedReferences = 3
 		case "service_launchd.go":
 			expectedReferences = 2
 		case "service_binding.go", "service_boot.go", "service_health.go", "service_maintenance.go", "reinstall.go":
 			expectedReferences = 1
 		case "checkpoint.go":
+			expectedReferences = 2
+		case "update_writer.go":
 			expectedReferences = 2
 		case drillStartupAdmissionFile, serviceRepairFile:
 			expectedReferences = 1
@@ -526,7 +564,7 @@ func maintenanceServiceAdmissionContract(sources map[string]string) []string {
 			}
 		}
 	}
-	if totalReferences != 24 {
+	if totalReferences != 26 {
 		failures = append(failures, "global_count")
 	}
 	if drillOwners != 1 {
@@ -713,7 +751,12 @@ func serviceAdmissionInsert(source string, index int, text string) string {
 }
 
 func serviceAdmissionMutations(owner string) []admissionSourceMutation {
-	gateIndex := len(admissionStatements(maintenanceServiceAdmissionBoundaries[owner])) - 2
+	prefix := admissionStatements(maintenanceServiceAdmissionBoundaries[owner])
+	gateIndex := len(prefix) - 2
+	afterFirstEffect := len(prefix)
+	if owner == "PrepareService" || owner == "reconcileServiceBootLocked" {
+		gateIndex--
+	}
 	gate := admissionIndent(admissionStatements(maintenanceOwnerStatement(owner))[0])
 	replaceGate := func(text string) func(string) string {
 		return func(source string) string { return strings.Replace(source, gate, text, 1) }
@@ -755,7 +798,7 @@ func serviceAdmissionMutations(owner string) []admissionSourceMutation {
 		{"IgnoreError", "position", replaceGate("_ = c.maintenanceFenceAllows(0)")},
 		{"MoveGateBeforeOwn", "position", moveGate(ownIndex)},
 		{"MoveGateBeforeManifestOrBoot", "position", moveGate(manifestIndex)},
-		{"MoveGateAfterFirstEffect", "position", moveGate(gateIndex + 1)},
+		{"MoveGateAfterFirstEffect", "position", moveGate(len(prefix) - 1)},
 		{"EarlyReturnAtFunctionStart", "position", prepend("if c.cfg.Timeout > 0 { return nil }")},
 		{"EarlyReturnImmediatelyBeforeGate", "position", func(source string) string {
 			return serviceAdmissionInsert(source, gateIndex, "if c.cfg.Timeout > 0 { return nil }")
@@ -772,23 +815,23 @@ func serviceAdmissionMutations(owner string) []admissionSourceMutation {
 			return strings.Replace(source, admissionIndent(admissionStatements(`defer func() { _ = lock.Close() }()`)[0]), "", 1)
 		}},
 		{"EarlyCloseThenReacquire", "continuous_hold", func(source string) string {
-			return serviceAdmissionInsert(source, gateIndex+2, "_ = lock.Close(); lock, err = c.own(context.Background(), false); if err != nil { return err }")
+			return serviceAdmissionInsert(source, afterFirstEffect, "_ = lock.Close(); lock, err = c.own(context.Background(), false); if err != nil { return err }")
 		}},
 		{"AliasLock", "continuous_hold", func(source string) string {
-			return serviceAdmissionInsert(source, gateIndex+2, "otherLock := lock; _ = otherLock")
+			return serviceAdmissionInsert(source, afterFirstEffect, "otherLock := lock; _ = otherLock")
 		}},
 		{"AliasReceiver", "continuous_hold", func(source string) string {
-			return serviceAdmissionInsert(source, gateIndex+2, "otherCell := c; _ = otherCell")
+			return serviceAdmissionInsert(source, afterFirstEffect, "otherCell := c; _ = otherCell")
 		}},
-		{"LateReceiverRebind", "continuous_hold", func(source string) string { return serviceAdmissionInsert(source, gateIndex+2, "c = other") }},
+		{"LateReceiverRebind", "continuous_hold", func(source string) string { return serviceAdmissionInsert(source, afterFirstEffect, "c = other") }},
 		{"LateExtraGate", "reference_count", func(source string) string {
-			return serviceAdmissionInsert(source, gateIndex+2, maintenanceAdmissionStatement)
+			return serviceAdmissionInsert(source, afterFirstEffect, maintenanceAdmissionStatement)
 		}},
 		{"LateGoAdmission", "continuous_hold", func(source string) string {
-			return serviceAdmissionInsert(source, gateIndex+2, "go func() { _ = c.maintenanceFenceAllows(0) }()")
+			return serviceAdmissionInsert(source, afterFirstEffect, "go func() { _ = c.maintenanceFenceAllows(0) }()")
 		}},
 		{"LateDeferAdmission", "continuous_hold", func(source string) string {
-			return serviceAdmissionInsert(source, gateIndex+2, "defer func() { _ = c.maintenanceFenceAllows(0) }()")
+			return serviceAdmissionInsert(source, afterFirstEffect, "defer func() { _ = c.maintenanceFenceAllows(0) }()")
 		}},
 	}
 	if owner == "PrepareService" {
@@ -937,23 +980,9 @@ func serviceAdmissionApprovedOwners(t *testing.T) map[string]string {
 	result := make(map[string]string)
 	for owner, filename := range maintenanceServiceAdmissionFiles {
 		fn := serviceAdmissionFunction(t, filename, sources[filename], owner)
-		gate := admissionStatements(maintenanceOwnerStatement(owner))[0]
-		found := false
-		for index, statement := range fn.Body.List {
-			if admissionNodeText(statement) != gate {
-				continue
-			}
-			if index+1 >= len(fn.Body.List) {
-				t.Fatal("approved owner has no first guarded statement")
-			}
-			fn.Body.List = fn.Body.List[:index+2]
-			fn.Body.List = append(fn.Body.List, &ast.ReturnStmt{Results: []ast.Expr{ast.NewIdent("nil")}})
-			found = true
-			break
-		}
-		if !found {
-			t.Fatal("approved owner gate missing")
-		}
+		end := len(admissionStatements(maintenanceServiceAdmissionBoundaries[owner]))
+		fn.Body.List = fn.Body.List[:end]
+		fn.Body.List = append(fn.Body.List, &ast.ReturnStmt{Results: []ast.Expr{ast.NewIdent("nil")}})
 		result[owner] = admissionNodeText(fn)
 	}
 	return result

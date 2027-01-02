@@ -327,13 +327,21 @@ func inertRefusalFixture(t *testing.T) stagedHost {
 
 func stageHost(t *testing.T, binary string, alternate bool) (stagedHost, string) {
 	t.Helper()
-	return stageHostWithAlternate(t, binary, alternate, "")
+	if alternate {
+		fixture, successors := stageHostWithAlternate(t, binary, "", nil, "v1.2.4")
+		if len(successors) != 0 {
+			return fixture, filepath.Join(fixture.root, "payload", successors[0], "server", "server", "witself-server")
+		}
+		return fixture, ""
+	}
+	fixture, _ := stageHostWithAlternate(t, binary, "", nil)
+	return fixture, ""
 }
 
-func stageHostWithAlternate(t *testing.T, binary string, alternate bool, alternateBinary string) (stagedHost, string) {
+func stageHostWithAlternate(t *testing.T, binary, alternateBinary string, afterStage func(root, generation string), successorTags ...string) (stagedHost, []string) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
-		return inertRefusalFixture(t), ""
+		return inertRefusalFixture(t), nil
 	}
 	// The staged host binds a Unix socket below the installation root.
 	parent, err := os.MkdirTemp("/tmp", "lcsh-")
@@ -436,7 +444,7 @@ func stageHostWithAlternate(t *testing.T, binary string, alternate bool, alterna
 	writeStoppedDescriptor(t, fixture, localcell.ServicePayload{
 		Host: filepath.Join(root, "witself-service-host"), Generation: "lc_abcdefghijklmnop-1", Args: []string{},
 	})
-	result, err := trust.Republish(t.Context(), root, "lc_abcdefghijklmnop")
+	result, err := trust.Republish(t.Context(), root, "lc_abcdefghijklmnop", func(context.Context) error { return nil })
 	if err != nil || !result.Written || !result.BindingWritten {
 		t.Fatal("republication did not enroll the fixture entry and binding")
 	}
@@ -451,20 +459,24 @@ func stageHostWithAlternate(t *testing.T, binary string, alternate bool, alterna
 	}) {
 		t.Fatal("fixture binding does not name the activated row")
 	}
-	if alternate {
-		set.ReleaseSequence++
-		set.ReleaseTag = "v1.2.4"
-		if alternateBinary != "" {
-			image, err := os.ReadFile(alternateBinary)
-			if err != nil {
-				t.Fatal("could not read the alternate host fixture")
-			}
-			archives = hostArchives(t, &set, image)
+	if alternateBinary != "" {
+		image, err := os.ReadFile(alternateBinary)
+		if err != nil {
+			t.Fatal("could not read the alternate host fixture")
 		}
-		other := stage()
-		return fixture, filepath.Join(root, "payload", other.Name, "server", "server", "witself-server")
+		archives = hostArchives(t, &set, image)
 	}
-	return fixture, ""
+	var successors []string
+	for _, tag := range successorTags {
+		set.ReleaseSequence++
+		set.ReleaseTag = tag
+		name := stage().Name
+		successors = append(successors, name)
+		if afterStage != nil {
+			afterStage(root, name)
+		}
+	}
+	return fixture, successors
 }
 
 func writeStoppedDescriptor(t *testing.T, fixture stagedHost, payload localcell.ServicePayload) {

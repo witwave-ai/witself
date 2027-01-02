@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -52,7 +53,7 @@ func TestOpenHost(t *testing.T) {
 	}
 	start, err := open()
 	if err != nil || start.Config.Root != root || start.Config.Timeout != 60*time.Second || start.Admission != want ||
-		start.Entry != EntryPath(root) || start.Pair != wantPair {
+		start.Entry != EntryPath(root) || start.Pair != wantPair || start.Predecessor != (localcell.ServiceBindingPair{}) {
 		t.Fatal("open did not return the verified host and timeout")
 	}
 	defer func() { _ = start.Close() }()
@@ -218,7 +219,8 @@ func TestOpenHostRowRevision(t *testing.T) {
 		t.Fatal("open refused the fixture")
 	}
 	defer func() { _ = start.Close() }()
-	if start.Pair != (localcell.ServiceBindingPair{Generation: a.Generation, ActivationRevision: 7}) {
+	if start.Pair != (localcell.ServiceBindingPair{Generation: a.Generation, ActivationRevision: 7}) ||
+		start.Predecessor != (localcell.ServiceBindingPair{}) {
 		t.Fatal("open did not report the activation revision of its own row")
 	}
 }
@@ -279,7 +281,7 @@ func startTree(t *testing.T, root string) map[string]startEntry {
 
 func publishStartEntry(t *testing.T, root, member string) {
 	t.Helper()
-	if _, err := trust.Republish(t.Context(), root, fixtureInstallation); err != nil {
+	if _, err := trust.Republish(t.Context(), root, fixtureInstallation, func(context.Context) error { return nil }); err != nil {
 		t.Fatal("could not publish the fixture entry")
 	}
 	want, err := filepath.Rel(root, member)
@@ -456,6 +458,125 @@ func TestPrepareHost(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrepareUpdateAdmission(t *testing.T) {
+	for _, state := range []string{"line", "fence"} {
+		for _, site := range []string{"early", "binding", "descriptor"} {
+			t.Run(site+"/"+state, func(t *testing.T) {
+				root, want := startFixture(t)
+				writeStartManifest(t, root, want.InstallationID)
+				if site != "early" {
+					publishStartEntry(t, root, want.Host)
+				}
+				if site == "descriptor" {
+					// Retain the existing owner and operation holds while replaying
+					// only initial binding and descriptor publication.
+					requireFixtureOK(t, Prepare(t.Context(), root, want.InstallationID))
+					requireFixtureOK(t, os.RemoveAll(filepath.Join(root, "service")))
+				}
+				var before map[string]startEntry
+				cut := func() {
+					if before != nil {
+						t.Fatal("repeated the preparation cut")
+					}
+					writePrepareUpdate(t, root, state)
+					before = startTree(t, root)
+				}
+				var err error
+				switch site {
+				case "early":
+					cut()
+					err = Prepare(t.Context(), root, want.InstallationID)
+				case "binding":
+					ctx := cutPreparationContext{Context: t.Context(), cut: cut}
+					err = Prepare(&ctx, root, want.InstallationID)
+				case "descriptor":
+					err = prepareObservedGeneration(t.Context(), root, want.InstallationID, want.Generation, func(step string) error {
+						if step == "published" {
+							cut()
+						}
+						return nil
+					})
+				}
+				if before == nil {
+					t.Fatal("did not reach selected preparation cut")
+				}
+				if state == "line" && !errors.Is(err, localcell.ErrUpdateOpen) ||
+					state == "fence" && localcell.ClassifyCheckpointFailure(err).Class != "local_maintenance_fence_active" {
+					t.Fatalf("preparation admitted the %s at %s: %v", state, site, err)
+				}
+				if !maps.Equal(before, startTree(t, root)) {
+					t.Fatal("preparation changed the installation after the cut")
+				}
+			})
+		}
+	}
+	t.Run("existing/open", func(t *testing.T) {
+		root, want, cell := preparedHost(t)
+		requireFixtureOK(t, cell.SetServiceDesiredState(t.Context(), "running"))
+		raw, err := os.ReadFile(filepath.Join(root, "service", "descriptor.json"))
+		requireFixtureOK(t, err)
+		requireFixtureOK(t, os.WriteFile(filepath.Join(root, "service", "transition.json"), raw, 0o600))
+		writePrepareUpdate(t, root, "line")
+		before := startTree(t, root)
+		if err := Prepare(t.Context(), root, want.InstallationID); !errors.Is(err, localcell.ErrUpdateOpen) {
+			t.Fatalf("existing preparation admitted an open update: %v", err)
+		}
+		if !maps.Equal(before, startTree(t, root)) {
+			t.Fatal("existing preparation retired a transition during an update")
+		}
+	})
+	t.Run("torn", func(t *testing.T) {
+		root, want := startFixture(t)
+		writeStartManifest(t, root, want.InstallationID)
+		publishStartEntry(t, root, want.Host)
+		writePrepareUpdate(t, root, "torn")
+		before := startTree(t, root)
+		requireFixtureOK(t, Prepare(t.Context(), root, want.InstallationID))
+		requireStoppedPreparation(t, root, want.InstallationID, 1, preparationPair(t, root, want.Generation))
+		journal := filepath.Join(root, "journal", "operations.jsonl")
+		if before[journal] != startTree(t, root)[journal] {
+			t.Fatal("preparation changed the torn journal")
+		}
+	})
+}
+
+// The direct context check in the first-publication branch runs after early
+// admission and before the last admission under the lifetime lock.
+type cutPreparationContext struct {
+	context.Context
+	cut func()
+}
+
+func (ctx *cutPreparationContext) Err() error {
+	if ctx.cut != nil {
+		var pc [1]uintptr
+		frame, _ := runtime.CallersFrames(pc[:runtime.Callers(2, pc[:])]).Next()
+		if strings.HasSuffix(frame.Function, "/hostentry.prepareObservedGeneration") {
+			ctx.cut()
+			ctx.cut = nil
+		}
+	}
+	return ctx.Context.Err()
+}
+
+func writePrepareUpdate(t *testing.T, root, state string) {
+	t.Helper()
+	dir := filepath.Join(root, "journal")
+	requireFixtureOK(t, os.MkdirAll(dir, 0700))
+	name := "operations.jsonl"
+	var data string
+	switch state {
+	case "line":
+		data = `{"operation":"update","step":"operation","state":"started","at":"2026-01-01T00:00:00Z","update_id":"update-1"}` + "\n"
+	case "fence":
+		name = "maintenance.json"
+		data = `{"generation":1,"operation_id":"update-1","since":"2026-01-01T00:00:00Z"}` + "\n"
+	case "torn":
+		data = `{"operation":"update"`
+	}
+	requireFixtureOK(t, os.WriteFile(filepath.Join(dir, name), []byte(data), 0600))
 }
 
 func TestPrepareRefuses(t *testing.T) {

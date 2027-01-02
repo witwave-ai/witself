@@ -43,6 +43,21 @@ const (
 	ReasonServiceBindingWrite   Reason = "service_binding_write_failed"
 )
 
+type installationEntryKind int
+
+const (
+	installationEntryAbsent    installationEntryKind = iota
+	installationEntryValid                           // the owner's link, and its text has the shape
+	installationEntryShapeless                       // the owner's link with any other text
+	installationEntryForeign                         // anything else at the name
+)
+
+// The text is set for the owner's links only. A truncated text never has the shape.
+type installationEntryFound struct {
+	kind installationEntryKind
+	text string
+}
+
 func withWriterSession(ctx context.Context, root string, work func(*writerSession) error) (result error) {
 	if err := privateDirectory(root, false); err != nil {
 		return err
@@ -88,10 +103,13 @@ func admitWriterSession(ctx context.Context, s *writerSession) error {
 	if err != nil {
 		return err
 	}
+	return admitInstalledRows(journal, state)
+}
+
+// admitInstalledRows compares every journal row against the loaded trust state.
+func admitInstalledRows(journal HandoffJournal, state StateSnapshot) error {
 	for _, row := range journal.Generations {
-		installed, ok := state.Installed[row.StagingAnchor.Document]
-		if !ok || installedCommitment(installed) != row.StagingAnchor.Installed ||
-			state.RootSequence < installed.RootSequence || state.DelegationSequence < installed.DelegationSequence {
+		if !HandoffAnchorAdmitted(row.StagingAnchor, state) {
 			return ReasonInstallationRegressed
 		}
 	}

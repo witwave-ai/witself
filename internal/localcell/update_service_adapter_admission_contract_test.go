@@ -132,7 +132,13 @@ if err != nil { return nil, nil, windowsTaskError(ErrServiceOwnershipConflict, "
 return cell, func() { _ = lock.Close() }, nil`
 
 func maintenanceAdapterAdmissionContract(source string) []string {
-	file, err := admissionReadOnlyParse("service_windows_task.go", strings.ReplaceAll(source, "\r\n", "\n"))
+	var row sourceParses
+	defer row.close()
+	return row.maintenanceAdapterAdmissionContract(source)
+}
+
+func (row *sourceParses) maintenanceAdapterAdmissionContract(source string) []string {
+	file, err := row.admissionReadOnlyParse("service_windows_task.go", strings.ReplaceAll(source, "\r\n", "\n"))
 	if err != nil {
 		return []string{"adapter_parse"}
 	}
@@ -273,6 +279,7 @@ func TestWindowsTaskMaintenanceAdmissionSourceContract(t *testing.T) {
 	if err != nil {
 		t.Fatal("Cannot read adapter source")
 	}
+	retainSource("service_windows_task.go", string(raw))
 	for _, ending := range []string{"LF", "CRLF"} {
 		t.Run(ending, func(t *testing.T) {
 			source := strings.ReplaceAll(string(raw), "\r\n", "\n")

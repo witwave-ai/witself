@@ -48,6 +48,93 @@ func drillReservePlatformMap(t *testing.T, f *os.File, length uint64) drillFiema
 	return m
 }
 
+func TestUpdateReservePlatformVolume(t *testing.T) {
+	f, name := drillReservePlatformFile(t)
+	dir, err := os.Open(filepath.Dir(name))
+	drillAssert(t, err == nil, "cannot open the existing reserve parent")
+	defer func() { _ = dir.Close() }()
+	var volume unix.Statfs_t
+	drillAssert(t, unix.Fstatfs(int(dir.Fd()), &volume) == nil, "cannot read the reserve parent's block size")
+	block, err := updateReserveVolume(dir)
+	drillAssert(t, err == nil && block == uint64(volume.Frsize), "reserve preflight did not prove existing ext4")
+
+	t.Run("no_extent_inode", func(t *testing.T) {
+		fd := int(f.Fd())
+		flags, err := unix.IoctlGetUint32(fd, unix.FS_IOC_GETFLAGS)
+		drillAssert(t, err == nil && flags&drillReservePlatformExtents != 0, "the fixture must start with the extents flag")
+		drillAssert(t, unix.IoctlSetPointerInt(fd, unix.FS_IOC_SETFLAGS, int(flags&^drillReservePlatformExtents)) == nil,
+			"cannot clear the fixture's extents flag")
+		_, err = updateReserveVolume(f)
+		drillAssert(t, err == errUpdateReserveUnsupported, "reserve preflight admitted a non-extent inode")
+	})
+}
+
+func TestUpdateReservePlatformExtents(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		end  int64
+		tail bool
+	}{
+		{"empty", 0, false}, {"allocated", 1, false},
+		{"past_empty_eof", 0, true}, {"past_eof", 1, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f, _ := drillReservePlatformFile(t)
+			var volume unix.Statfs_t
+			fd := int(f.Fd())
+			drillAssert(t, unix.Fstatfs(fd, &volume) == nil && volume.Frsize > 0, "cannot read the fixture's block size")
+			block := int64(volume.Frsize)
+			end := row.end * block
+			if end != 0 {
+				drillAssert(t, unix.Fallocate(fd, 0, 0, end) == nil, "cannot allocate the fixture's proved prefix")
+			}
+			if row.tail {
+				drillAssert(t, unix.Fallocate(fd, unix.FALLOC_FL_KEEP_SIZE, end, block) == nil, "cannot allocate blocks past the fixture's EOF")
+			}
+			drillAssert(t, drillPlatformVerify(f, uint64(end)) == nil, "the original drill could not prove the requested range")
+			var want error
+			if row.tail {
+				want = errUpdateReserveInvalid
+			}
+			drillAssert(t, updateReserveExtent(f, uint64(end)) == want, "reserve proof misclassified allocated blocks past EOF")
+			if row.tail && end != 0 {
+				_, err := updateReserveAllocation(f, uint64(end), uint64(end+block))
+				drillAssert(t, err == errUpdateReserveInvalid, "reserve proof accepted retained extents beyond a nonzero EOF")
+			}
+		})
+	}
+}
+
+func TestUpdateReservePlatformRetained(t *testing.T) {
+	for _, row := range []struct {
+		name          string
+		offset, limit int64
+		valid         bool
+	}{
+		{"unwritten_prefix", 0, 2, true}, {"hole", 1, 2, false}, {"past_plan", 0, 0, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f, _ := drillReservePlatformFile(t)
+			fd := int(f.Fd())
+			var volume unix.Statfs_t
+			drillAssert(t, unix.Fstatfs(fd, &volume) == nil && volume.Frsize > 0, "cannot read the fixture's block size")
+			block := int64(volume.Frsize)
+			drillAssert(t, unix.Fallocate(fd, unix.FALLOC_FL_KEEP_SIZE, row.offset*block, block) == nil,
+				"cannot prepare an interrupted allocation")
+			info, err := f.Stat()
+			drillAssert(t, err == nil && info.Size() == 0, "the fixture's preallocation unexpectedly extended EOF")
+			allocated, err := updateReserveAllocation(f, 0, uint64(row.limit*block))
+			if !row.valid {
+				drillAssert(t, err == errUpdateReserveInvalid, "reserve proof accepted out-of-bounds or discontiguous retained extents")
+				return
+			}
+			drillAssert(t, err == nil && allocated == uint64(block), "reserve proof missed a retained unwritten prefix")
+			drillAssert(t, f.Truncate(0) == nil && f.Sync() == nil && updateReserveExtent(f, 0) == nil,
+				"truncation did not give back the retained prefix")
+		})
+	}
+}
+
 // drillReserveHeld holds the directory at name as a root until the row ends.
 func drillReserveHeld(t *testing.T, name string) *os.Root {
 	t.Helper()

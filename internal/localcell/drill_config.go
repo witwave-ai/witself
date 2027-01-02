@@ -166,17 +166,7 @@ type drillProfile struct {
 	main, hba, ident []byte
 }
 
-// renderDrillProfile takes the guard-selected port and a parsed marker.
-func renderDrillProfile(port uint16, marker drillMarker) (drillProfile, bool) {
-	parsed, ok := parseDrillMarker(string(marker))
-	if port == 0 || !ok || parsed != marker {
-		return drillProfile{}, false
-	}
-	main := fmt.Sprintf(`listen_addresses='%s'
-port=%d
-unix_socket_directories=''
-cluster_name='%s'
-ssl=off
+const drillPrivateSettings = `ssl=off
 external_pid_file=''
 logging_collector=off
 log_destination='stderr'
@@ -195,11 +185,23 @@ session_preload_libraries=''
 local_preload_libraries=''
 dynamic_library_path=''
 jit=off
-max_worker_processes=0
+`
+
+// renderDrillProfile takes the guard-selected port and a parsed marker.
+func renderDrillProfile(port uint16, marker drillMarker) (drillProfile, bool) {
+	parsed, ok := parseDrillMarker(string(marker))
+	if port == 0 || !ok || parsed != marker {
+		return drillProfile{}, false
+	}
+	main := fmt.Sprintf(`listen_addresses='%s'
+port=%d
+unix_socket_directories=''
+cluster_name='%s'
+%smax_worker_processes=0
 max_logical_replication_workers=0
 max_wal_senders=0
 autovacuum=off
-`, drillLoopback, port, marker)
+`, drillLoopback, port, marker, drillPrivateSettings)
 	hba := fmt.Sprintf("host all all %s/32 reject\nhost replication all %s/32 reject\n", drillLoopback, drillLoopback)
 	return drillProfile{main: []byte(main), hba: []byte(hba), ident: []byte{}}, true
 }

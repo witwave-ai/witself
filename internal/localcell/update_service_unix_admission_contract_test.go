@@ -2,7 +2,6 @@ package localcell
 
 import (
 	"go/ast"
-	"go/parser"
 	"go/token"
 	"slices"
 	"sort"
@@ -11,6 +10,7 @@ import (
 )
 
 const maintenanceUnixAdapterFence = `if err := cell.maintenanceFenceAllows(ctx, 0); err != nil { return err }`
+const systemdAdapterLine = `if err := cell.updateLineAllows(ctx); err != nil { return err }`
 
 const maintenanceUnixAdapterBlock = `cell, fresh, unlock, err := serviceAdapterAdmission(ctx, a.uid, d, a.ARTIFACT)
 if err != nil { return err }
@@ -29,7 +29,11 @@ var maintenanceUnixAdapterBoundaries = map[string]string{
 	"systemdUserAdapter": `if plan.RequiredPrivilege != "user" { return serviceSystemdError(ErrServiceOwnershipConflict, "apply:privilege", "not_user") }
 if _, err := a.Inspect(ctx, plan.Spec); err != nil { return err }
 d := plan.Spec
-` + strings.ReplaceAll(maintenanceUnixAdapterBlock, "ARTIFACT", "unitDir") + `
+cell, fresh, unlock, err := serviceAdapterAdmission(ctx, a.uid, d, a.unitDir)
+if err != nil { return err }
+defer unlock()
+` + maintenanceUnixAdapterFence + "\n" + systemdAdapterLine + `
+if !reflect.DeepEqual(fresh, d) { return serviceSystemdError(ErrServiceOwnershipConflict, "apply:descriptor", "stale_plan") }
 want, err := RenderSystemdUserUnit(d)`,
 	"launchdAgentAdapter": `if plan.RequiredPrivilege != "user" { return serviceSystemdError(ErrServiceOwnershipConflict, "apply:privilege", "not_user") }
 d := plan.Spec
@@ -46,7 +50,108 @@ cell, fresh, unlock, err := serviceAdapterRepairAdmission(ctx, a.uid, d, a.unitD
 if err != nil { return false, err }
 defer unlock()
 if err := cell.maintenanceFenceAllows(ctx, 0); err != nil { return false, err }
+if err := cell.updateLineAllows(ctx); err != nil { return false, err }
 if !reflect.DeepEqual(fresh, d) { return false, serviceSystemdError(ErrServiceOwnershipConflict, "enablement_repair:descriptor", "stale_plan") }`
+
+const systemdAdapterEffectDeclaration = `func (a *systemdUserAdapter) admitStartEffect(ctx context.Context, cell *Cell, effect string) error {
+ if a.beforeStartEffect != nil { a.beforeStartEffect(effect) }
+ if err := cell.maintenanceFenceAllows(ctx, 0); err != nil { return err }
+ return cell.updateLineAllows(ctx)
+}`
+
+var systemdAdapterEffectSites = map[string]map[string]string{
+	"Apply": {
+		"unit_directories":  `if err := a.inspectDirectories(true);`,
+		"unit_stage":        `_ = os.Remove(pending)`,
+		"unit_publish":      `if err := os.Link(pending, a.unitPath(d));`,
+		"unit_reload":       `if _, err := a.command(ctx, a.systemctl, "--user", "daemon-reload");`,
+		"unit_enable_start": `if _, err := a.command(ctx, a.systemctl, "--user", "enable", "--now", serviceUnitLabel(d));`,
+		"unit_enable_sync":  `if err := a.syncEnabled(d);`,
+	},
+	"RepairEnablement": {
+		"repair_directories": `switch err := os.Mkdir(filepath.Dir(link), 0o755);`,
+		"repair_enable":      `if err := os.Symlink(unit, link);`,
+		"repair_enable_sync": `if err := a.syncEnabled(d);`,
+	},
+}
+
+func systemdAdapterEffectCheck(owner, name string) string {
+	refusal := "err"
+	if owner == "RepairEnablement" {
+		refusal = "changed, err"
+		if name == "repair_directories" {
+			refusal = "false, err"
+		}
+	}
+	return admissionStatements(`if err := a.admitStartEffect(ctx, cell, "` + name + `"); err != nil { return ` + refusal + ` }`)[0]
+}
+
+func systemdAdapterEffectFailures(fn *ast.FuncDecl) []string {
+	sites := systemdAdapterEffectSites[fn.Name.Name]
+	var failures []string
+	for name, effect := range sites {
+		gate := systemdAdapterEffectCheck(fn.Name.Name, name)
+		occurrences, admitted := 0, 0
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			if block, ok := node.(*ast.BlockStmt); ok {
+				// Apply also retires the pending link after publication. The
+				// staging removal is the one in the outer block.
+				if name == "unit_stage" && block != fn.Body {
+					return true
+				}
+				for i, stmt := range block.List {
+					if !strings.HasPrefix(admissionNodeText(stmt), effect) {
+						continue
+					}
+					occurrences++
+					if i != 0 && admissionNodeText(block.List[i-1]) == gate {
+						admitted++
+					}
+				}
+			}
+			return true
+		})
+		if occurrences != 1 || admitted != 1 {
+			failures = append(failures, "systemd_"+name)
+		}
+	}
+	return failures
+}
+
+func TestSystemdStartEffectSourceContract(t *testing.T) {
+	const filename = "service_systemd_adapter.go"
+	sources := admissionReadSources(t)
+	for owner, sites := range systemdAdapterEffectSites {
+		for name := range sites {
+			t.Run(name, func(t *testing.T) {
+				original := serviceAdmissionFunction(t, filename, sources[filename], owner)
+				guard := systemdAdapterEffectCheck(owner, name)
+				for _, ending := range []string{"LF", "CRLF"} {
+					t.Run(ending, func(t *testing.T) {
+						input := serviceAdmissionClone(sources)
+						before := admissionNodeText(original)
+						stmt := admissionIndent(guard)
+						if name == "unit_publish" || name == "repair_directories" || name == "repair_enable" {
+							stmt = "\t" + strings.ReplaceAll(stmt, "\n", "\n\t")
+						}
+						after := strings.Replace(before, stmt, "", 1)
+						if after == before {
+							t.Fatal("Missing the named start effect guard")
+						}
+						input[filename] = admissionMutateFunction(t, sources[filename], owner, func(string) string { return after })
+						if ending == "CRLF" {
+							input[filename] = strings.ReplaceAll(strings.ReplaceAll(input[filename], "\r\n", "\n"), "\n", "\r\n")
+						}
+						mutated := serviceAdmissionFunction(t, filename, input[filename], owner)
+						if got := systemdAdapterEffectFailures(mutated); !slices.Equal(got, []string{"systemd_" + name}) {
+							t.Fatalf("Start effect failures = %v, want only %s", got, name)
+						}
+					})
+				}
+			})
+		}
+	}
+}
 
 func maintenanceSystemdRepair(fn *ast.FuncDecl) bool {
 	return fn.Name.Name == "RepairEnablement" && updateReceiverName(fn) == "systemdUserAdapter"
@@ -133,6 +238,8 @@ func maintenanceUnixAdapterAdmissionOwner(filename string, fn *ast.FuncDecl) str
 			switch node.Sel.Name {
 			case "maintenanceFenceAllows":
 				counts["fence"]++
+			case "updateLineAllows", "admitStartEffect":
+				counts[node.Sel.Name]++
 			case "own", "ownExisting":
 				valid = false
 			}
@@ -147,7 +254,12 @@ func maintenanceUnixAdapterAdmissionOwner(filename string, fn *ast.FuncDecl) str
 		}
 		return true
 	})
-	if !valid || counts["cell"] != 2 || counts["fresh"] != 2 || counts["unlock"] != 2 || counts["helper"] != 1 || counts["fence"] != 1 || counts["defer"] != 1 {
+	late, line := 0, 0
+	if receiverName == "systemdUserAdapter" {
+		late, line = len(systemdAdapterEffectSites[fn.Name.Name]), 1
+	}
+	if !valid || counts["cell"] != 2+late+line || counts["fresh"] != 2 || counts["unlock"] != 2 || counts["helper"] != 1 || counts["fence"] != 1 || counts["defer"] != 1 ||
+		counts["updateLineAllows"] != line || counts["admitStartEffect"] != late {
 		return "continuous_hold"
 	}
 	return ""
@@ -181,15 +293,21 @@ if !reflect.DeepEqual(windowsTaskImmutable(fresh), windowsTaskImmutable(d)) {
 return cell, fresh, func() { _ = lock.Close() }, nil`
 
 func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
+	return row.maintenanceUnixAdapterAdmissionContract(sources)
+}
+
+func (row *sourceParses) maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string {
 	var failures []string
 	for receiver, filename := range maintenanceUnixAdapterFiles {
-		file, err := parser.ParseFile(token.NewFileSet(), filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
+		file, err := row.parse(filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
 		if err != nil {
 			failures = append(failures, receiver+"_parse")
 			continue
 		}
 		methods := map[string]*ast.FuncDecl{}
-		owners, repairs := 0, 0
+		owners, repairs, startEffects := 0, 0, 0
 		for _, declaration := range file.Decls {
 			fn, ok := declaration.(*ast.FuncDecl)
 			if !ok {
@@ -204,6 +322,16 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 			if updateReceiverName(fn) == receiver {
 				methods[fn.Name.Name] = fn
 			}
+			if fn.Name.Name == "admitStartEffect" && updateReceiverName(fn) == receiver && receiver == "systemdUserAdapter" {
+				startEffects++
+				bare := *fn
+				bare.Doc = nil
+				pin, err := row.admissionReadOnlyParse(filename, "package localcell\n"+systemdAdapterEffectDeclaration)
+				if err != nil || admissionNodeText(&bare) != admissionNodeText(pin.Decls[0]) {
+					failures = append(failures, "systemd_effect_declaration")
+				}
+				continue
+			}
 			if fn.Name.Name == "Apply" && updateReceiverName(fn) == receiver {
 				owners++
 				if invariant := maintenanceUnixAdapterAdmissionOwner(filename, fn); invariant != "" {
@@ -212,6 +340,9 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 				if len(updateOrdinaryAdmissions(filename, fn)) != 1 {
 					failures = append(failures, receiver+"_admission")
 				}
+				if receiver == "systemdUserAdapter" {
+					failures = append(failures, systemdAdapterEffectFailures(fn)...)
+				}
 				continue
 			}
 			if maintenanceSystemdRepair(fn) {
@@ -219,12 +350,21 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 				if maintenanceUnixAdapterAdmissionOwner(filename, fn) != "" || len(updateOrdinaryAdmissions(filename, fn)) != 1 {
 					failures = append(failures, receiver+"_repair_admission")
 				}
+				failures = append(failures, systemdAdapterEffectFailures(fn)...)
 				continue
 			}
-			removalOwner := fn.Name.Name == "Remove" && updateReceiverName(fn) == receiver && maintenanceRemovalAdmissionOwner(filename, fn) == ""
+			removalOwner := receiver == "launchdAgentAdapter" && fn.Name.Name == "Remove" && updateReceiverName(fn) == receiver &&
+				maintenanceRemovalAdmissionOwner(filename, fn) == ""
 			ast.Inspect(fn, func(node ast.Node) bool {
-				if selector, ok := node.(*ast.SelectorExpr); ok && selector.Sel.Name == "maintenanceFenceAllows" && !removalOwner {
-					failures = append(failures, receiver+"_unexpected_fence")
+				if selector, ok := node.(*ast.SelectorExpr); ok {
+					switch selector.Sel.Name {
+					case "maintenanceFenceAllows":
+						if !removalOwner {
+							failures = append(failures, receiver+"_unexpected_fence")
+						}
+					case "updateLineAllows", "admitStartEffect":
+						failures = append(failures, receiver+"_unexpected_start_effect")
+					}
 				}
 				if identifier, ok := node.(*ast.Ident); ok && (identifier.Name == "serviceAdapterAdmission" || identifier.Name == "serviceAdapterRepairAdmission") {
 					failures = append(failures, receiver+"_unexpected_helper")
@@ -238,6 +378,9 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 		wantRepairs := 0
 		if receiver == "systemdUserAdapter" {
 			wantRepairs = 1
+			if startEffects != 1 {
+				failures = append(failures, "systemd_effect_owner_count")
+			}
 		}
 		if repairs != wantRepairs {
 			failures = append(failures, receiver+"_repair_owner_count")
@@ -280,7 +423,7 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 		}
 		visit("Apply")
 	}
-	file, err := parser.ParseFile(token.NewFileSet(), "service_adapter_admission.go", strings.ReplaceAll(sources["service_adapter_admission.go"], "\r\n", "\n"), 0)
+	file, err := row.parse("service_adapter_admission.go", strings.ReplaceAll(sources["service_adapter_admission.go"], "\r\n", "\n"), 0)
 	if err != nil {
 		failures = append(failures, "helper_parse")
 	} else {
@@ -318,6 +461,8 @@ func maintenanceUnixAdapterAdmissionContract(sources map[string]string) []string
 }
 
 func unixServiceDescriptorOwnerSourceContract(t *testing.T) {
+	var row sourceParses
+	defer row.close()
 	t.Helper()
 	sources := admissionReadSources(t)
 	for _, ending := range []string{"LF", "CRLF"} {
@@ -341,7 +486,7 @@ func unixServiceDescriptorOwnerSourceContract(t *testing.T) {
 				if ending == "CRLF" {
 					source = strings.ReplaceAll(source, "\n", "\r\n")
 				}
-				file, err := parser.ParseFile(token.NewFileSet(), filename, source, 0)
+				file, err := row.parse(filename, source, 0)
 				if err != nil {
 					t.Fatal("Descriptor source could not parse")
 				}
@@ -608,9 +753,11 @@ if cut := serviceAdapterReadFailure(ctx, err, nil); cut != nil { return cut }`,
 }
 
 func serviceAdapterCutGuardContract(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
 	sites := map[string][]string{}
 	for _, filename := range maintenanceUnixAdapterFiles {
-		file, err := parser.ParseFile(token.NewFileSet(), filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
+		file, err := row.parse(filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
 		if err != nil {
 			return []string{filename + ":parse"}
 		}
@@ -702,17 +849,21 @@ const serviceUnixDrainGuards = `if err := a.drain(ctx, d); err != nil { return s
 if err := cell.exitServiceHostForRemoval(ctx); err != nil { return serviceAdapterReadFailure(ctx, err, serviceSystemdError(ErrServiceRemovalFailed, "remove:host_exit", "host_exit_failed")) }`
 
 var serviceAdapterDrainGuards = map[string]string{
-	"service_systemd_adapter.go:systemdUserAdapter.Remove": serviceUnixDrainGuards,
-	"service_launchd.go:launchdAgentAdapter.Remove":        serviceUnixDrainGuards,
+	"service_systemd_adapter.go:systemdUserAdapter.Remove": strings.Replace(serviceUnixDrainGuards,
+		`if err := cell.exitServiceHostForRemoval(ctx); err != nil { return`,
+		`if err := cell.exitServiceHostForRemoval(ctx); err != nil { if errors.Is(err, ErrRemovalBlocked) { return err }; return`, 1),
+	"service_launchd.go:launchdAgentAdapter.Remove": serviceUnixDrainGuards,
 	"service_windows_task.go:windowsLogonTaskAdapter.Remove": `if err := a.drain(ctx, d); err != nil { return serviceAdapterReadFailure(ctx, err, windowsTaskError(ErrServiceRemovalFailed, "remove:host_exit", 0, "host_exit_failed")) }
 if err := cell.exitServiceHostForRemoval(ctx); err != nil { return serviceAdapterReadFailure(ctx, err, windowsTaskError(ErrServiceRemovalFailed, "remove:host_exit", 0, "host_exit_failed")) }`,
 }
 
 func serviceAdapterDrainGuardContract(sources map[string]string) []string {
+	var row sourceParses
+	defer row.close()
 	var failures []string
 	for key, want := range serviceAdapterDrainGuards {
 		filename, declaration, _ := strings.Cut(key, ":")
-		file, err := parser.ParseFile(token.NewFileSet(), filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
+		file, err := row.parse(filename, strings.ReplaceAll(sources[filename], "\r\n", "\n"), 0)
 		if err != nil {
 			return []string{filename + ":parse"}
 		}
@@ -741,6 +892,7 @@ func TestServiceAdapterDrainGuardSourceContract(t *testing.T) {
 	sources := admissionReadSources(t)
 	const systemd, launchd, task = "service_systemd_adapter.go", "service_launchd.go", "service_windows_task.go"
 	const hook, builtin = "if err := a.drain(ctx, d); err != nil {", "if err := cell.exitServiceHostForRemoval(ctx); err != nil {"
+	const removalCause = "\n\t\t\tif errors.Is(err, ErrRemovalBlocked) {\n\t\t\t\treturn err\n\t\t\t}"
 	const kept, typeOnly = "\n\t\t\treturn serviceAdapterReadFailure(ctx, err, ", "\n\t\t\treturn serviceReadFailure(err, "
 	for _, fixture := range []struct{ name, filename, old, replacement, invariant string }{
 		{"none", "", "", "", ""},
@@ -749,10 +901,11 @@ func TestServiceAdapterDrainGuardSourceContract(t *testing.T) {
 		{"task_builtin_runs_on", task, builtin, "if err := cell.exitServiceHostForRemoval(ctx); err != nil && !serviceContextLeaseCut(ctx, err) {", "windowsLogonTaskAdapter.Remove"},
 		{"systemd_hook_runs_on", systemd, hook, "if err := a.drain(ctx, d); err != nil && !serviceContextLeaseCut(ctx, err) {", "systemdUserAdapter.Remove"},
 		{"systemd_builtin_detached", systemd, builtin, "if err := cell.exitServiceHostForRemoval(context.Background()); err != nil {", "systemdUserAdapter.Remove"},
-		{"systemd_builtin_type_only", systemd, builtin + kept, builtin + typeOnly, "systemdUserAdapter.Remove"},
+		{"systemd_builtin_type_only", systemd, builtin + removalCause + kept, builtin + removalCause + typeOnly, "systemdUserAdapter.Remove"},
 		{"launchd_builtin_type_only", launchd, builtin + kept, builtin + typeOnly, "launchdAgentAdapter.Remove"},
 		{"task_builtin_type_only", task, builtin + kept, builtin + typeOnly, "windowsLogonTaskAdapter.Remove"},
-		{"systemd_builtin_fixed", systemd, builtin + kept + "serviceSystemdError(", builtin + "\n\t\t\treturn (serviceSystemdError(", "systemdUserAdapter.Remove"},
+		{"systemd_builtin_fixed", systemd, builtin + removalCause + kept + "serviceSystemdError(", builtin + removalCause + "\n\t\t\treturn (serviceSystemdError(", "systemdUserAdapter.Remove"},
+		{"systemd_builtin_hides_removal_blocker", systemd, builtin + removalCause, builtin, "systemdUserAdapter.Remove"},
 		{"systemd_builtin_removed", systemd, builtin, "if false {", "systemdUserAdapter.Remove"},
 	} {
 		for _, ending := range []string{"LF", "CRLF"} {

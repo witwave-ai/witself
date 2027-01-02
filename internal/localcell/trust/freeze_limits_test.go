@@ -351,7 +351,7 @@ func freezeTrustHistory(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			freezeWriteRecord(t, root, name, tc.data)
-			records, err := readHostStartRecords(root, handoffV2TestName, ReadChannelReceipt)
+			records, err := readHostStartRecords(root, handoffV2TestName, ReadChannelReceipt, false)
 			freezeRequireReason(t, err, tc.want)
 			if tc.want == "" && records.state.FormatVersion != 1 {
 				t.Fatal("disk reader did not return the original trust history format")

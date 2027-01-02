@@ -29,6 +29,14 @@ import (
 // 107 bytes.
 func repairFixture(t *testing.T) string {
 	t.Helper()
+	root, _ := repairFixtureWithSuccessor(t)
+	return root
+}
+
+func repairFixtureAdmit(context.Context) error { return nil }
+
+func repairFixtureWithSuccessor(t *testing.T) (string, func() localcell.ServicePayload) {
+	t.Helper()
 	for _, name := range []string{"WITSELF_HOME", "DSH_HOME"} {
 		t.Setenv(name, t.TempDir())
 	}
@@ -46,8 +54,8 @@ func repairFixture(t *testing.T) string {
 	removeManifest(t, root, removeID)
 	removeWrite(t, root, ".owner.lock", nil)
 	removeWrite(t, root, "run/operation.lock", nil)
-	removeStage(t, root)
-	_, err = trust.Republish(t.Context(), root, removeID)
+	_, activateNext := removeStageWithSuccessor(t, root, nil)
+	_, err = trust.Republish(t.Context(), root, removeID, repairFixtureAdmit)
 	removeMust(t, err)
 	removeMust(t, serviceDefaults().prepare(t.Context(), root, removeID))
 	removeWrite(t, root, "pg/PG_VERSION", []byte("16\n"))
@@ -62,7 +70,7 @@ func repairFixture(t *testing.T) string {
 		journal = append(append(journal, raw...), '\n')
 	}
 	removeWrite(t, root, "journal/operations.jsonl", journal)
-	return root
+	return root, activateNext
 }
 
 // repairFault records a fault as a host would have left it: the mark, or five
@@ -132,6 +140,23 @@ func repairStart(t *testing.T, root string) (reached bool, err error) {
 }
 
 func TestRepairStopProgramsFromBinding(t *testing.T) {
+	t.Run("skipped_previous", func(t *testing.T) {
+		root, activateNext := repairFixtureWithSuccessor(t)
+		activateNext()
+		repairFault(t, root, "running", true)
+		alive := repairEntryLive(t, root)
+		// A missing database marker skips republication but leaves fault repair
+		// to judge whether it can stop the recorded process.
+		repairEntryGone(t, root, "pg/PG_VERSION")
+		before := removeSnapshot(t, root)
+		got := Repair(t.Context(), root)
+		if got.Reason != RepairBinariesUnavailable || got.Entry.Cause != RepairCauseIncomplete || got.MayHaveChanged {
+			t.Fatalf("repair should refuse stop programs with the previous binding: %+v", got)
+		}
+		if !alive() || !maps.Equal(before, removeSnapshot(t, root)) {
+			t.Fatal("refused repair stopped a process or changed the installation")
+		}
+	})
 	for _, row := range []struct {
 		name, binding          string
 		generationMember, live bool

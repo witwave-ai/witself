@@ -229,6 +229,19 @@ func (c managedPublicationChange) observe(current []byte) managedPublicationOutc
 	return managedConflicting
 }
 
+func (c managedPublicationChange) compare(current []byte, err error) UpdatePublicationCheck {
+	switch {
+	case err != nil:
+		return UpdatePublicationUnreadable
+	case (current == nil) == (c.previous == nil) && bytes.Equal(current, c.previous):
+		return UpdatePublicationOld
+	case bytes.Equal(current, c.next):
+		return UpdatePublicationNew
+	default:
+		return UpdatePublicationOther
+	}
+}
+
 type managedPublicationPoint uint8
 
 const (
@@ -239,33 +252,56 @@ const (
 	managedRenamed
 	managedDirectorySynced
 	managedRenameReady
+	managedWritten // This checkpoint and those following it are update-only.
+	managedClosed
+	managedDirectoryOpened
+	managedReopened
 )
 
 // Observation and interruption seams are local to a single call.
 type managedPublicationProbe struct {
 	pendingStat func(string) (os.FileInfo, error)
 	at          func(managedPublicationPoint) error
+	write       func(*os.File, []byte) (int, error)
+	checkHolds  func() error
+	holdErr     error
+	update      bool
+
+	beforeRename      func() error
+	finalCheck        func() error
+	rename            func(*os.Root, string, string) error
+	priorIdentity     *[2]uint64
+	publishedIdentity *UpdateFileIdentity
+	publishedPin      **os.File
 }
 
 func (p managedPublicationProbe) reach(point managedPublicationPoint) error {
-	if p.at != nil {
+	if p.at != nil && (p.update || point < managedWritten) {
 		return p.at(point)
 	}
 	return nil
 }
 
-func (t *managedRecordTarget) removePending(identity os.FileInfo) error {
+func (p *managedPublicationProbe) revalidateHolds() error {
+	if p.checkHolds == nil {
+		return nil
+	}
+	p.holdErr = p.checkHolds()
+	return p.holdErr
+}
+
+func (t *managedRecordTarget) checkPending(identity os.FileInfo) error {
 	if err := t.checkDirectory(); err != nil {
 		return err
 	}
 	info, err := managedPendingInfo(t.dir.Lstat, t.pending)
-	if err != nil || info == nil || !os.SameFile(identity, info) || t.dir.Remove(t.pending) != nil {
+	if err != nil || info == nil || !os.SameFile(identity, info) {
 		return ReasonStateIO
 	}
 	return nil
 }
 
-func (t *managedRecordTarget) createPending(probe managedPublicationProbe) (*os.File, os.FileInfo, error) {
+func (t *managedRecordTarget) createPending(probe *managedPublicationProbe) (*os.File, os.FileInfo, error) {
 	if err := t.checkDirectory(); err != nil {
 		return nil, nil, err
 	}
@@ -292,11 +328,20 @@ func (t *managedRecordTarget) createPending(probe managedPublicationProbe) (*os.
 		return nil, nil, err
 	}
 	if old != nil {
-		if err := t.removePending(old); err != nil {
+		if err := t.checkPending(old); err != nil {
 			return nil, nil, err
+		}
+		if err := probe.revalidateHolds(); err != nil {
+			return nil, nil, err
+		}
+		if t.dir.Remove(t.pending) != nil {
+			return nil, nil, ReasonStateIO
 		}
 	}
 	if err := t.checkDirectory(); err != nil {
+		return nil, nil, err
+	}
+	if err := probe.revalidateHolds(); err != nil {
 		return nil, nil, err
 	}
 	f, err := t.dir.OpenFile(t.pending, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
@@ -323,7 +368,7 @@ func (t *managedRecordTarget) verifySource(f *os.File, identity os.FileInfo, nam
 	return nil
 }
 
-func (t *managedRecordTarget) syncDirectory() error {
+func (t *managedRecordTarget) syncDirectory(stages *UpdatePublicationStages, probe *managedPublicationProbe) error {
 	dir, err := t.dir.Open(".")
 	if err != nil {
 		return ReasonStateIO
@@ -333,32 +378,55 @@ func (t *managedRecordTarget) syncDirectory() error {
 		_ = dir.Close()
 		return ReasonStateIO
 	}
+	stages.ParentOpened = true
+	if err := probe.reach(managedDirectoryOpened); err != nil {
+		_ = dir.Close()
+		return err
+	}
+	if err := probe.revalidateHolds(); err != nil {
+		_ = dir.Close()
+		return err
+	}
 	syncErr := dir.Sync()
-	closeErr := dir.Close()
-	if syncErr != nil || closeErr != nil {
+	stages.ParentSynced = syncErr == nil
+	if closeErr := dir.Close(); syncErr != nil || closeErr != nil {
 		return ReasonStateIO
 	}
 	return nil
 }
 
-func (t *managedRecordTarget) afterFailure(change managedPublicationChange, renamed bool, identity os.FileInfo) managedPublicationOutcome {
-	current, _, err := t.read()
+func (t *managedRecordTarget) afterFailure(change managedPublicationChange, stages *UpdatePublicationStages, identity os.FileInfo, probe *managedPublicationProbe) managedPublicationOutcome {
+	current, named, err := t.read()
+	if stages.Check == 0 {
+		stages.Check = change.compare(current, err)
+		stages.Reopened = !stages.Renamed && stages.Check == UpdatePublicationOld
+		if stages.Renamed && stages.Check == UpdatePublicationNew && !os.SameFile(identity, named) {
+			stages.Check = UpdatePublicationUnreadable
+		}
+	}
 	if err != nil {
 		return managedInconclusive
 	}
-	if renamed && bytes.Equal(current, change.next) {
+	if stages.Renamed && bytes.Equal(current, change.next) {
 		return managedPublishedWithError
 	}
 	observed := change.observe(current)
-	if !renamed && identity != nil && observed == managedUnchanged {
-		_ = t.removePending(identity)
+	if probe.holdErr == nil && !stages.RenameTried && !stages.Renamed && identity != nil && observed == managedUnchanged &&
+		t.checkPending(identity) == nil && probe.revalidateHolds() == nil {
+		_ = t.dir.Remove(t.pending)
 	}
 	return observed
 }
 
 // publish attempts one replacement. The outcome describes visible bytes,
 // while the error still belongs to the original attempt.
-func (t *managedRecordTarget) publish(change managedPublicationChange, probe managedPublicationProbe) (outcome managedPublicationOutcome, result error) {
+func (t *managedRecordTarget) publish(change managedPublicationChange, probe managedPublicationProbe, exact bool) (outcome managedPublicationOutcome, stages UpdatePublicationStages, err error) {
+	probe.update = exact
+	outcome, err = t.publishRecord(change, probe, exact, &stages)
+	return outcome, stages, err
+}
+
+func (t *managedRecordTarget) publishRecord(change managedPublicationChange, probe managedPublicationProbe, exact bool, stages *UpdatePublicationStages) (outcome managedPublicationOutcome, result error) {
 	if len(change.next) == 0 || len(change.next) > maxStateBytes || len(change.previous) > maxStateBytes {
 		return managedInconclusive, ReasonStateInvalid
 	}
@@ -366,6 +434,15 @@ func (t *managedRecordTarget) publish(change managedPublicationChange, probe man
 	current, prior, err := t.read()
 	if err != nil {
 		return managedInconclusive, err
+	}
+	if exact && change.compare(current, nil) != UpdatePublicationOld {
+		return managedConflicting, ReasonStateInvalid
+	}
+	if probe.priorIdentity != nil {
+		info, err := unixPrivateRecordInfo(prior)
+		if err != nil || [2]uint64(info.identity[:2]) != *probe.priorIdentity {
+			return managedConflicting, ReasonStateInvalid
+		}
 	}
 	switch observed := change.observe(current); observed {
 	case managedPublished, managedSatisfied:
@@ -375,15 +452,23 @@ func (t *managedRecordTarget) publish(change managedPublicationChange, probe man
 		return observed, ReasonStateIO
 	}
 
-	source, identity, err := t.createPending(probe)
-	renamed := false
+	stages.Attempted = true
+	source, identity, err := t.createPending(&probe)
+	pin := source
 	defer func() {
 		if result != nil {
-			outcome = t.afterFailure(change, renamed, identity)
+			outcome = t.afterFailure(change, stages, identity, &probe)
 		}
-		if source != nil && source.Close() != nil && result == nil {
-			result = ReasonStateIO
-			outcome = t.afterFailure(change, renamed, identity)
+		if source != nil {
+			closeErr := source.Close()
+			stages.Closed = closeErr == nil && result == nil
+			if closeErr != nil && result == nil {
+				result = ReasonStateIO
+				outcome = t.afterFailure(change, stages, identity, &probe)
+			}
+		}
+		if pin != nil && pin != source {
+			_ = pin.Close()
 		}
 	}()
 	if err != nil {
@@ -392,14 +477,53 @@ func (t *managedRecordTarget) publish(change managedPublicationChange, probe man
 	if err := probe.reach(managedCreated); err != nil {
 		return managedInconclusive, err
 	}
-	if n, err := source.Write(change.next); err != nil || n != len(change.next) {
+	write := probe.write
+	if write == nil {
+		write = (*os.File).Write
+	}
+	if err := probe.revalidateHolds(); err != nil {
+		return managedInconclusive, err
+	}
+	n, err := write(source, change.next)
+	stages.FullWrite = n == len(change.next)
+	stages.PartialWrite = n > 0 && !stages.FullWrite
+	if err != nil || !stages.FullWrite {
 		return managedInconclusive, ReasonStateIO
+	}
+	if err := probe.reach(managedWritten); err != nil {
+		return managedInconclusive, err
+	}
+	if err := probe.revalidateHolds(); err != nil {
+		return managedInconclusive, err
 	}
 	if source.Sync() != nil {
 		return managedInconclusive, ReasonStateIO
 	}
+	stages.FileSynced = true
 	if err := probe.reach(managedSourceSynced); err != nil {
 		return managedInconclusive, err
+	}
+	if exact {
+		pin, err = openInventoryFile(t.dir, t.pending)
+		if err != nil || t.verifySource(pin, identity, t.pending, len(change.next)) != nil {
+			return managedInconclusive, ReasonStateIO
+		}
+		if probe.publishedIdentity != nil {
+			info, err := unixPrivateRecordInfo(identity)
+			if err != nil {
+				return managedInconclusive, err
+			}
+			*probe.publishedIdentity = UpdateFileIdentity{Device: info.identity[0], Inode: info.identity[1]}
+		}
+		err = source.Close()
+		source = nil
+		if err != nil {
+			return managedInconclusive, ReasonStateIO
+		}
+		stages.Closed = true
+		if err := probe.reach(managedClosed); err != nil {
+			return managedInconclusive, err
+		}
 	}
 	if err := probe.reach(managedBeforeRename); err != nil {
 		return managedInconclusive, err
@@ -409,30 +533,81 @@ func (t *managedRecordTarget) publish(change managedPublicationChange, probe man
 		(prior == nil) != (target == nil) || (prior != nil && !os.SameFile(prior, target)) {
 		return managedInconclusive, ReasonStateIO
 	}
-	if err := t.verifySource(source, identity, t.pending, len(change.next)); err != nil {
+	if err := t.verifySource(pin, identity, t.pending, len(change.next)); err != nil {
 		return managedInconclusive, err
 	}
 	if err := probe.reach(managedRenameReady); err != nil {
 		return managedInconclusive, err
 	}
-	if t.dir.Rename(t.pending, t.name) != nil {
+	if err := probe.revalidateHolds(); err != nil {
+		return managedInconclusive, err
+	}
+	rename := probe.rename
+	if rename == nil {
+		rename = (*os.Root).Rename
+	}
+	if probe.beforeRename != nil {
+		if err := probe.beforeRename(); err != nil {
+			return managedInconclusive, err
+		}
+		held, err := io.ReadAll(io.NewSectionReader(pin, 0, int64(len(change.next))+1))
+		if err != nil || !bytes.Equal(held, change.next) {
+			return managedInconclusive, ReasonStateIO
+		}
+		if err := t.verifySource(pin, identity, t.pending, len(change.next)); err != nil {
+			return managedInconclusive, err
+		}
+	}
+	if probe.priorIdentity != nil {
+		current, named, err := t.read()
+		if err != nil || named == nil || !os.SameFile(prior, named) || !bytes.Equal(current, change.previous) {
+			return managedInconclusive, ReasonStateIO
+		}
+		if err := probe.revalidateHolds(); err != nil {
+			return managedInconclusive, err
+		}
+	}
+	// The switch's liveness check must immediately precede the rename.
+	if probe.finalCheck != nil {
+		if err := probe.finalCheck(); err != nil {
+			return managedInconclusive, err
+		}
+	}
+	stages.RenameTried = exact
+	if rename(t.dir, t.pending, t.name) != nil {
 		return managedInconclusive, ReasonStateIO
 	}
-	renamed = true
+	stages.Renamed = true
 	if err := probe.reach(managedRenamed); err != nil {
 		return managedInconclusive, err
 	}
-	if err := t.verifySource(source, identity, t.name, len(change.next)); err != nil {
+	if err := t.verifySource(pin, identity, t.name, len(change.next)); err != nil {
 		return managedInconclusive, err
 	}
-	if err := t.syncDirectory(); err != nil {
+	if err := t.syncDirectory(stages, &probe); err != nil {
 		return managedInconclusive, err
 	}
 	if err := probe.reach(managedDirectorySynced); err != nil {
 		return managedInconclusive, err
 	}
-	if err := t.verifySource(source, identity, t.name, len(change.next)); err != nil {
-		return managedInconclusive, err
+	if !exact {
+		return managedPublished, t.verifySource(pin, identity, t.name, len(change.next))
+	}
+	current, named, err := t.read()
+	stages.Check = change.compare(current, err)
+	if err == nil && (named == nil || !os.SameFile(identity, named)) {
+		stages.Check = UpdatePublicationUnreadable
+	}
+	if stages.Check != UpdatePublicationNew {
+		return managedInconclusive, ReasonStateIO
+	}
+	stages.Reopened = true
+	if err := probe.reach(managedReopened); err != nil {
+		return managedPublished, err
+	}
+	if probe.publishedPin != nil {
+		// The independent read must compare while this inode is still pinned.
+		*probe.publishedPin, pin = pin, nil
 	}
 	return managedPublished, nil
 }

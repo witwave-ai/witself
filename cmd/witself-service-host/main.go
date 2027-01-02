@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,7 @@ import (
 )
 
 func main() {
+	localcell.DispatchUpdateProcessHelper(context.Background())
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 

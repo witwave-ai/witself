@@ -122,6 +122,13 @@ func recordRegistration(ctx context.Context, d localcell.ServiceDescriptor, adap
 		return false, err
 	}
 	defer func() { _ = owner.Close() }()
+	cell, err := localcell.New(localcell.Config{Root: root})
+	if err != nil {
+		return false, ServiceConflict
+	}
+	if err := cell.AdmitServiceRegistration(ctx); err != nil {
+		return false, err
+	}
 	dir, err := os.OpenFile(filepath.Join(root, "service"), os.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return false, ServiceRegistrationFailed

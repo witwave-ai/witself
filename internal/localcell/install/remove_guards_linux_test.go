@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,52 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell"
 	"github.com/witwave-ai/witself/internal/localcell/trust"
 )
+
+func TestRemoveUpdateAdmissionOrder(t *testing.T) {
+	source := bytes.ReplaceAll(fixtureBytes(t, "remove_linux.go"), []byte("\r\n"), []byte("\n"))
+	t.Run("WithGuardedRemoval", func(t *testing.T) {
+		want := []byte(`if err := removal.HoldRecord(ctx); err != nil {
+		return result, removeLockError(ctx, err)
+	}
+	ctx = localcell.WithGuardedRemoval(ctx)
+	if service.repair {`)
+		if bytes.Count(source, []byte("localcell.WithGuardedRemoval(")) != 1 || !bytes.Contains(source, want) {
+			t.Fatal("WithGuardedRemoval must follow successful HoldRecord before stop-program selection")
+		}
+	})
+	t.Run("RemovalAllows", func(t *testing.T) {
+		want := []byte(`if err = removeUnregistered(ctx, cell, root, &service); err == nil {
+			if blocked := cell.RemovalAllows(ctx); blocked != nil {
+				err = removeLockError(ctx, blocked)
+			}
+		}`)
+		guard := bytes.Index(source, want)
+		sync := bytes.Index(source, []byte("if syncRemovedUnit(service.record) != nil"))
+		if bytes.Count(source, []byte("cell.RemovalAllows(")) != 1 || guard < 0 || sync < guard {
+			t.Fatal("RemovalAllows must follow successful removeUnregistered before syncRemovedUnit")
+		}
+	})
+	t.Run("RemovalBegun", func(t *testing.T) {
+		want := []byte(`	} else {
+		err = RemoveFailed
+	}
+	if err == nil && service.resume != nil {
+		begun, markErr := cell.RemovalBegun(ctx)
+		if markErr != nil || !begun || last.Interrupted == nil || *last.Interrupted != *service.resume {
+			err = RemoveUnfinished
+		}
+	}
+	if ctx.Err() != nil {
+		return result, RemoveCancelled
+	}`)
+		removeBody, _, _ := bytes.Cut(source, []byte("\nfunc syncRemovedUnit("))
+		guard := bytes.Index(removeBody, want)
+		admission := bytes.Index(removeBody, []byte("cell.RemovalAllows(ctx)"))
+		if bytes.Count(removeBody, []byte("cell.RemovalBegun(")) != 1 || admission < 0 || guard < admission {
+			t.Fatal("RemovalBegun must follow the final admission block before checking cancellation")
+		}
+	})
+}
 
 func TestRemoveLastGuards(t *testing.T) {
 	for _, change := range []string{"cell_lock", "inspect_error", "foreground"} {
@@ -64,6 +111,107 @@ func TestRemoveLastGuards(t *testing.T) {
 				if checked || err != RemoveFailed || !maps.Equal(before, removeSnapshot(t, r.Root)) {
 					t.Fatalf("foreground rewrite during unregister admitted deletion: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestRemoveFinalUpdateAdmission(t *testing.T) {
+	for _, row := range []struct {
+		name, protection string
+		registered       bool
+		want             error
+	}{
+		{name: "line_before_first_effect", protection: "line", want: RemoveUnfinished},
+		{name: "fence_before_first_effect", protection: "fence", want: RemoveUnfinished},
+		{name: "line_after_unregister", protection: "line", registered: true, want: RemoveFailed},
+		{name: "fence_after_unregister", protection: "fence", registered: true, want: RemoveFailed},
+		{name: "torn_opener", protection: "torn"},
+		{name: "healthy", registered: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r, manager := removeFixture(t)
+			removeServiceRecord(t, r.Root, "systemd-user")
+			removeWrite(t, r.Root, "pg/PG_VERSION", []byte("16\n"))
+			removeWrite(t, r.Root, "pg/base/1", []byte("data"))
+			unit, link := recordedUnit(t, r)
+			removeMust(t, os.MkdirAll(filepath.Dir(link), 0700))
+			manager.registered = row.registered
+			want := []string{"inspect", "inspect"}
+			if row.registered {
+				removeWrite(t, filepath.Dir(unit), filepath.Base(unit), []byte("owned unit"))
+				removeMust(t, os.Symlink(unit, link))
+				manager.onRemove = func(localcell.ServiceDescriptor) {
+					removeMust(t, os.Remove(link))
+					removeMust(t, os.Remove(unit))
+				}
+				want = []string{"inspect", "remove", "inspect"}
+			}
+			var atGuard map[string]removeEntry
+			manager.onInspect = func() {
+				if !slices.Equal(manager.calls, want) {
+					return
+				}
+				switch row.protection {
+				case "line":
+					removeOpenOperation(t, r.Root, "update")
+				case "fence":
+					removeMaintenanceFence(t, r.Root)
+				case "torn":
+					removeWrite(t, r.Root, "journal/operations.jsonl", []byte(`{"operation":"update","step":"operation"`))
+				}
+				atGuard = removeSnapshot(t, filepath.Dir(r.Root))
+			}
+			originalSync, originalOpen := removeSyncDir, removeOpen
+			t.Cleanup(func() { removeSyncDir, removeOpen = originalSync, originalOpen })
+			var effects []string
+			removeSyncDir = func(dir *os.File) error {
+				effects = append(effects, "sync:"+filepath.Base(dir.Name()))
+				return originalSync(dir)
+			}
+			removeOpen = func(root string) (*trust.Removal, error) {
+				removal, err := originalOpen(root)
+				if err == nil {
+					removeReplaceCallback(t, removal, "before", func(step int) error {
+						effects = append(effects, fmt.Sprintf("delete:%d", step))
+						return nil
+					})
+				}
+				return removal, err
+			}
+			got, err := Remove(t.Context(), r)
+			if atGuard == nil || !slices.Equal(manager.calls, want) || got != (RemoveResult{AccountID: "account"}) {
+				t.Fatalf("removal did not reach its last inspection in order: calls=%v result=%+v", manager.calls, got)
+			}
+			if row.want != nil {
+				if err != row.want || len(effects) != 0 || !maps.Equal(atGuard, removeSnapshot(t, filepath.Dir(r.Root))) {
+					t.Fatalf("last admission returned %v, want %v with no subsequent effect; effects=%v", err, row.want, effects)
+				}
+				return
+			}
+			wantEffects := []string{"sync:default.target.wants", "sync:user",
+				"delete:1", "delete:2", "delete:3", "delete:4", "delete:5", "delete:6", "delete:7", "delete:8", "delete:9"}
+			_, statErr := os.Lstat(r.Root)
+			if err != nil || !errors.Is(statErr, os.ErrNotExist) || !slices.Equal(effects, wantEffects) {
+				t.Fatalf("removal returned %v, root gone=%t, effects=%v; want %v", err, errors.Is(statErr, os.ErrNotExist), effects, wantEffects)
+			}
+		})
+	}
+}
+
+func TestRemoveMarkedUpdateAdmission(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("locked=%t", busy), func(t *testing.T) {
+			r, _ := removeFixture(t)
+			// The descriptor and PG_VERSION have gone, but deletion of the
+			// data directory was interrupted.
+			removeWrite(t, r.Root, "pg/base/1", []byte("data"))
+			removeOpenOperation(t, r.Root, "update")
+			if busy {
+				removeHeld(t, r.Root, ".owner.lock")
+				removeUnchanged(t.Context(), t, r, RemoveBusy, "account")
+			} else {
+				removeGone(t, r, "account")
 			}
 		})
 	}

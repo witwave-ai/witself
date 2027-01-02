@@ -36,6 +36,8 @@ func TestUpdateOrdinaryStartupEffects(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			clearServerRuntimeEnvironment(t)
+			const foreignOrder = "foreign order"
+			t.Setenv(serverOrderEnv, foreignOrder)
 			root, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
 				t.Fatal("could not resolve the private fixture directory")
@@ -135,7 +137,7 @@ func TestUpdateOrdinaryStartupEffects(t *testing.T) {
 				return channel, nil
 			}
 			wantCapacity := ordinaryCapacityCounts{attempts: 1, commits: 1}
-			status, output := captureMigrationStartup(t, serverStartup{
+			startup := serverStartup{
 				runtimeSetup: func() {
 					stages = append(stages, "runtime_setup")
 					checkSpool("runtime_setup", false)
@@ -166,7 +168,16 @@ func TestUpdateOrdinaryStartupEffects(t *testing.T) {
 					}
 					return nil
 				},
+			}
+			var output string
+			status := runServerEntry(readServerProgramOrder([]string{"serve"}), func() int {
+				status, captured := captureMigrationStartup(t, startup)
+				output = captured
+				return status
 			})
+			if os.Getenv(serverOrderEnv) != foreignOrder {
+				t.Fatal("ordinary server startup changed the foreign order")
+			}
 			checkSpool("after return", true)
 
 			wantStages := []string{"runtime_setup", "before_shutdown", "factory", "wait_release"}

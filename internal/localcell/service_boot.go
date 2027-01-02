@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"runtime"
 	"strings"
 )
 
@@ -43,6 +44,14 @@ func (c *Cell) reconcileServiceBootLocked(ctx context.Context) error {
 	}
 	if err := c.maintenanceFenceAllows(ctx, 0); err != nil {
 		return err
+	}
+	if runtime.GOOS == "linux" {
+		// The host keeps its startup and waits for the update, as at Repair.
+		if err := c.updateLineAllows(ctx); errors.Is(err, ErrUpdateOpen) {
+			return errMaintenanceFenceActive
+		} else if err != nil {
+			return err
+		}
 	}
 	if previous.BootID != boot {
 		if err := c.reconcileStartBoot(ctx, previous.BootID, boot); err != nil {

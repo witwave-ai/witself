@@ -169,6 +169,69 @@ func TestServiceDescriptorInterruptedTransitionFailsClosed(t *testing.T) {
 	}
 }
 
+func plantServiceRemovalBlock(t *testing.T, c *Cell, cause error) {
+	t.Helper()
+	if cause == errMaintenanceFenceActive {
+		updateTestFence(t, c)
+		return
+	}
+	path := c.path("journal", "operations.jsonl")
+	current, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("could not read the earlier journal prefix")
+	}
+	if err := testWriteFile(path, append(current, journalUpdateTestOpen(journalUpdateTestID)...), 0o600); err != nil {
+		t.Fatal("could not plant an open update line")
+	}
+}
+
+func TestRepairServiceRemovalCheck(t *testing.T) {
+	for _, stage := range []string{"removal_stopped", "repair_acknowledgement"} {
+		for _, block := range []struct {
+			name  string
+			cause error
+		}{{"open_line", ErrUpdateOpen}, {"fence", errMaintenanceFenceActive}} {
+			t.Run(stage+"/"+block.name, func(t *testing.T) {
+				c, d := serviceMaintenanceCell(t, true)
+				d.Faulted = true
+				serviceTransitionSeed(t, c, d)
+				var before map[string]serviceMaintenanceEntry
+				c.observeServiceDescriptor = func(point string, _ ServiceDescriptor) {
+					if point != stage {
+						return
+					}
+					if before != nil {
+						t.Fatal("repair reached the admission more than once")
+					}
+					held, err := unixServiceContender(t, c).own(t.Context(), false)
+					if held != nil {
+						_ = held.Close()
+					}
+					if !errors.Is(err, ErrLocked) {
+						t.Fatal("repair admission escaped its operation lock")
+					}
+					plantServiceRemovalBlock(t, c, block.cause)
+					before = serviceMaintenanceSnapshot(t, c)
+				}
+				err := c.RepairService(WithGuardedRemoval(t.Context()))
+				if before == nil {
+					t.Fatal("repair never reached the selected admission")
+				}
+				serviceMaintenanceUnchanged(t, c, before)
+				late := stage == "repair_acknowledgement"
+				if !errors.Is(err, ErrRemovalBlocked) || !errors.Is(err, block.cause) || errors.Is(err, ErrServiceRemovalFailed) != late {
+					t.Fatalf("repair admission returned %v", err)
+				}
+				if late {
+					d.DesiredState, d.Revision = "stopped", d.Revision+1
+				}
+				serviceMaintenanceDescriptorBytes(t, c, d)
+				serviceMaintenanceReleased(t, c)
+			})
+		}
+	}
+}
+
 func TestServiceOwnerAndHostIdentityRefusals(t *testing.T) {
 	for _, tc := range []struct {
 		uid       string

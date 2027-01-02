@@ -2,11 +2,15 @@ package trust
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -433,4 +437,258 @@ func TestHandoffWriterBytesRefused(t *testing.T) {
 	if err != ReasonStateIO || observed != 0 {
 		t.Fatal("session write: a refused name must not be observed or published")
 	}
+}
+
+func TestHandoffBridgeAnchors(t *testing.T) {
+	installed := InstalledRecord{RootSequence: 3, DelegationSequence: 7}
+	anchor := HandoffAnchor{Document: strings.Repeat("a", 64), Installed: installedCommitment(installed)}
+	state := StateSnapshot{
+		RootSequence: 3, DelegationSequence: 7,
+		Installed: map[string]InstalledRecord{anchor.Document: installed},
+	}
+	if !HandoffAnchorPresent(anchor) || !HandoffAnchorAdmitted(anchor, state) {
+		t.Fatal("anchors at the exact floors were refused")
+	}
+	for _, test := range []struct {
+		name string
+		edit func(*HandoffAnchor, *StateSnapshot)
+	}{
+		{"document_anchor", func(a *HandoffAnchor, _ *StateSnapshot) { a.Document = strings.Repeat("b", 64) }},
+		{"installed_anchor", func(a *HandoffAnchor, _ *StateSnapshot) { a.Installed = strings.Repeat("c", 64) }},
+		{"installed_record", func(a *HandoffAnchor, s *StateSnapshot) {
+			r := s.Installed[a.Document]
+			r.ReleaseTag = "changed"
+			s.Installed[a.Document] = r
+		}},
+		{"root_floor", func(_ *HandoffAnchor, s *StateSnapshot) { s.RootSequence-- }},
+		{"delegation_floor", func(_ *HandoffAnchor, s *StateSnapshot) { s.DelegationSequence-- }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			badAnchor, badState := anchor, state
+			badState.Installed = maps.Clone(state.Installed)
+			test.edit(&badAnchor, &badState)
+			if !HandoffAnchorPresent(badAnchor) || HandoffAnchorAdmitted(badAnchor, badState) {
+				t.Fatal("changed anchor evidence admitted")
+			}
+		})
+	}
+	t.Run("document_format", func(t *testing.T) {
+		bad := anchor
+		bad.Document = strings.ToUpper(bad.Document)
+		if HandoffAnchorPresent(bad) {
+			t.Fatal("malformed document anchor accepted")
+		}
+	})
+	t.Run("installed_format", func(t *testing.T) {
+		bad := anchor
+		bad.Installed = bad.Installed[:63]
+		if HandoffAnchorPresent(bad) {
+			t.Fatal("malformed installed anchor accepted")
+		}
+	})
+	t.Run("missing_record", func(t *testing.T) {
+		bad := HandoffAnchor{Document: strings.Repeat("b", 64), Installed: installedCommitment(InstalledRecord{})}
+		if HandoffAnchorAdmitted(bad, state) {
+			t.Fatal("absence of an installed record admitted as the zero record")
+		}
+	})
+}
+
+func bridgeTestJournal(t *testing.T) HandoffJournal {
+	t.Helper()
+	anchor := HandoffAnchor{Document: bridgeTestDigest("a"), Installed: bridgeTestDigest("b")}
+	active := bridgeTestReceipt(bridgeTestFirst)
+	active.Args = []string{"<first>"}
+	binding := strings.Repeat("c", 64)
+	older := bridgeTestReceipt(bridgeTestSecond)
+	older.Args = nil
+	b, err := encodeHandoffJournal(HandoffJournal{Version: 2, Revision: 9, Generations: map[string]HandoffRecord{
+		bridgeTestFirst: {
+			State: "activated", Revision: 5, Receipt: active, UpdateBinding: &binding, StagingAnchor: anchor,
+			Predecessor: &HandoffPredecessor{Generation: bridgeTestSecond, Revision: 2},
+		},
+		bridgeTestSecond: {
+			State: "superseded", Revision: 2, Receipt: older, Predecessor: &HandoffPredecessor{}, StagingAnchor: anchor,
+		},
+	}})
+	if err != nil {
+		t.Fatal("bridge fixture could not be encoded")
+	}
+	j, err := decodeHandoffJournal(b)
+	if err != nil {
+		t.Fatal("bridge fixture was refused")
+	}
+	return j
+}
+
+func TestHandoffBridgeCanonical(t *testing.T) {
+	canonical := func(t *testing.T, j HandoffJournal) string {
+		t.Helper()
+		got, err := HandoffCanonical(j)
+		if err != nil {
+			t.Fatal("valid journal did not yield canonical bytes")
+		}
+		return got
+	}
+	remaining := func(t *testing.T, image, source, target string) string {
+		t.Helper()
+		got, err := HandoffRemaining(image, source, target)
+		if err != nil {
+			t.Fatal("valid image did not yield its remaining rows")
+		}
+		return got
+	}
+	j := bridgeTestJournal(t)
+	all := canonical(t, j)
+	other := remaining(t, all, bridgeTestFirst, "")
+
+	t.Run("exclude_source", func(t *testing.T) {
+		changed := bridgeTestJournal(t)
+		changed.Revision++
+		changed.Generations[bridgeTestFirst].Receipt.Args[0] = ""
+		changedAll := canonical(t, changed)
+		if changedAll == all {
+			t.Fatal("full image omitted participant or journal revision")
+		}
+		if remaining(t, changedAll, bridgeTestFirst, "") != other {
+			t.Fatal("remaining rows included the source or journal revision")
+		}
+	})
+	t.Run("exclude_target", func(t *testing.T) {
+		neither := remaining(t, all, bridgeTestFirst, bridgeTestSecond)
+		changed := bridgeTestJournal(t)
+		changed.Generations[bridgeTestSecond].Receipt.Args = []string{""}
+		if remaining(t, canonical(t, changed), bridgeTestFirst, bridgeTestSecond) != neither {
+			t.Fatal("remaining rows included the target")
+		}
+	})
+	t.Run("preserve_arguments", func(t *testing.T) {
+		changed := bridgeTestJournal(t)
+		changed.Generations[bridgeTestSecond].Receipt.Args = []string{}
+		if remaining(t, canonical(t, changed), bridgeTestFirst, "") == other {
+			t.Fatal("remaining rows collapsed null and empty receipt arguments")
+		}
+	})
+	t.Run("canonical_order", func(t *testing.T) {
+		var outer map[string]json.RawMessage
+		if json.Unmarshal([]byte(all), &outer) != nil || remaining(t, all, "", "") != string(outer["generations"]) {
+			t.Fatal("remaining rows differ from the canonical row bytes")
+		}
+	})
+	t.Run("validate_complete_image", func(t *testing.T) {
+		changed := bridgeTestJournal(t)
+		delete(changed.Generations, bridgeTestFirst)
+		if got, err := HandoffCanonical(changed); err != ReasonStateInvalid || got != "" {
+			t.Fatal("invalid full image committed")
+		}
+	})
+	t.Run("detached", func(t *testing.T) {
+		changed := bridgeTestJournal(t)
+		image := canonical(t, changed)
+		row := changed.Generations[bridgeTestFirst]
+		row.Receipt.Args[0] = "changed"
+		row.Receipt.Identity.Size++
+		*row.Predecessor = HandoffPredecessor{}
+		*row.UpdateBinding = strings.Repeat("d", 64)
+		delete(changed.Generations, bridgeTestSecond)
+		if image != all || other != remaining(t, image, bridgeTestFirst, "") {
+			t.Fatal("encoded evidence changed with the source")
+		}
+	})
+}
+
+func TestHandoffBridgeSignedHost(t *testing.T) {
+	document, err := os.ReadFile(filepath.Join("testdata", "vectors", "positive-built-dist.json"))
+	if err != nil {
+		t.Fatal("signed fixture unavailable")
+	}
+	set, err := ParseComponentSet(document)
+	if err != nil {
+		t.Fatal("signed fixture could not be parsed")
+	}
+	g, err := generationMetadata(set, set.Platforms[0].Components, digestBytes(document), "linux", "amd64")
+	if err != nil {
+		t.Fatal("signed fixture metadata could not be projected")
+	}
+	member, err := HandoffSignedHost(g)
+	sum := sha256.Sum256(document)
+	wantAnchor := hex.EncodeToString(sum[:])
+	wantName := "stable-1-" + wantAnchor[:16]
+	data := sha256.Sum256([]byte("data"))
+	want := HandoffHostMember{
+		Generation: wantName, Document: wantAnchor, Path: "bin/service_host",
+		Role: "service_host", Digest: hex.EncodeToString(data[:]), Size: 4,
+	}
+	if err != nil || member != want {
+		t.Fatal("entry evidence differs from the signed fixture")
+	}
+	t.Run("host_path", func(t *testing.T) {
+		g.Host += "-other"
+		if _, err := HandoffSignedHost(g); err != ReasonGenerationInvalid {
+			t.Fatal("signed member accepted against a different host path")
+		}
+	})
+}
+
+func TestHandoffBridgeReceipt(t *testing.T) {
+	root := t.TempDir()
+	member := HandoffHostMember{Generation: bridgeTestFirst, Path: "bin/host", Role: "service_host", Size: 4, Digest: strings.Repeat("f", 64)}
+	receipt := ActivationReceipt{
+		Version: 1, Generation: bridgeTestFirst,
+		Host:     filepath.Join(root, "payload", bridgeTestFirst, "service_host", "bin", "host"),
+		Identity: HostIdentity{Size: 4, Digest: member.Digest},
+	}
+	if !HandoffReceiptMatches(root, &receipt, member) {
+		t.Fatal("exact receipt with null arguments refused")
+	}
+	receipt.Args = []string{}
+	if !HandoffReceiptMatches(root, &receipt, member) {
+		t.Fatal("exact receipt with empty arguments refused")
+	}
+	for _, test := range []struct {
+		name string
+		edit func(*ActivationReceipt)
+	}{
+		{"arguments", func(r *ActivationReceipt) { r.Args = []string{""} }},
+		{"path", func(r *ActivationReceipt) { r.Host += "-other" }},
+		{"size", func(r *ActivationReceipt) { r.Identity.Size++ }},
+		{"digest", func(r *ActivationReceipt) { r.Identity.Digest = strings.Repeat("e", 64) }},
+		{"version", func(r *ActivationReceipt) { r.Version++ }},
+		{"generation", func(r *ActivationReceipt) {
+			r.Generation = bridgeTestSecond
+			r.Host = filepath.Join(root, "payload", r.Generation, "service_host", "bin", "host")
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bad := receipt
+			test.edit(&bad)
+			if HandoffReceiptMatches(root, &bad, member) {
+				t.Fatal("receipt with different executable evidence accepted")
+			}
+		})
+	}
+}
+
+func TestHandoffReceiptIdentity(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) {
+		receipt := bridgeTestReceipt(bridgeTestFirst)
+		wire := `{"version":1,"generation":"stable-1-aaaaaaaaaaaaaaaa","host":"bin/host","args":["serve","--quiet"],` +
+			`"identity":{"device":7,"inode":13,"size":42,"digest":"` + bridgeTestDigest("9") + `"},"activated_at":"2026-12-01T02:03:04Z"}`
+		digest := sha256.Sum256([]byte(wire))
+		if HandoffReceiptIdentity(receipt) != hex.EncodeToString(digest[:]) {
+			t.Fatal("receipt identity changed from SHA-256 over legacy JSON")
+		}
+	})
+	t.Run("missing", func(t *testing.T) {
+		if HandoffReceiptIdentity(nil) != "" {
+			t.Fatal("absent receipt has an identity")
+		}
+	})
+	t.Run("unencodable", func(t *testing.T) {
+		receipt := bridgeTestReceipt(bridgeTestFirst)
+		receipt.ActivatedAt = time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)
+		if HandoffReceiptIdentity(receipt) != "" {
+			t.Fatal("unencodable receipt has an identity")
+		}
+	})
 }

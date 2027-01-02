@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -59,12 +60,73 @@ func TestManifestAtomicPublishInterruptionPreservesOld(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(observed, before) {
 		t.Fatal("interrupted publication replaced the durable manifest")
 	}
+	if pending, err := filepath.Glob(c.path(".pending-*")); err != nil || len(pending) != 0 {
+		t.Fatal("ordinary interrupted publication left its temporary record")
+	}
 	if err := writeAtomic(c.path("manifest.json"), &after, nil); err != nil {
 		t.Fatal(err)
 	}
 	observed, err = readManifest(t.Context(), c.cfg.Root)
 	if err != nil || !reflect.DeepEqual(observed, &after) {
 		t.Fatal("successful atomic publication did not replace the manifest")
+	}
+}
+
+func TestAtomicRecordRevalidatesEachEffect(t *testing.T) {
+	const next = "record bytes"
+	for _, row := range []struct {
+		name        string
+		check       int
+		pendingSize int64
+		fileSynced  bool
+		final       bool
+	}{
+		{"temporary_creation", 1, -1, false, false},
+		{"temporary_write", 2, 0, false, false},
+		{"file_sync", 3, int64(len(next)), false, false},
+		{"rename", 4, int64(len(next)), true, false},
+		{"directory_sync", 5, -1, true, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			root := testPrivateRoot(t)
+			path := filepath.Join(root, "record")
+			original := syncFile
+			t.Cleanup(func() { syncFile = original })
+			fileSynced := false
+			syncFile = func(f *os.File) error {
+				fileSynced = true
+				return original(f)
+			}
+			refused := errors.New("effect check refused")
+			checks := 0
+			check := func() error {
+				checks++
+				if checks < row.check {
+					return nil
+				}
+				return refused
+			}
+			if err := writeAtomicRecord(path, []byte(next), nil, check, atomicRecordPolicy{persist: errInterrupted}); err == nil || checks < row.check {
+				t.Fatal("writer did not refuse at the named effect check")
+			}
+			if fileSynced != row.fileSynced {
+				t.Fatal("file sync crossed the refused effect check")
+			}
+			pending, err := filepath.Glob(filepath.Join(root, ".pending-*"))
+			if err != nil || row.pendingSize < 0 && len(pending) != 0 || row.pendingSize >= 0 && len(pending) != 1 {
+				t.Fatal("temporary creation, publication or cleanup crossed the refused effect check")
+			}
+			if row.pendingSize >= 0 {
+				info, err := os.Lstat(pending[0])
+				if err != nil || info.Size() != row.pendingSize {
+					t.Fatal("temporary data changed across the refused effect check")
+				}
+			}
+			if data, err := os.ReadFile(path); row.final && (err != nil || string(data) != next) ||
+				!row.final && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("rename crossed the refused effect check")
+			}
+		})
 	}
 }
 
@@ -156,6 +218,151 @@ func TestJournalInterruptionRepairPreservesDataAndRepeats(t *testing.T) {
 	data, err := os.ReadFile(dataPath)
 	if err != nil || string(data) != retained {
 		t.Fatal("Repair deleted or modified retained PostgreSQL data")
+	}
+}
+
+func TestContextualUpdateJournalProgressPairs(t *testing.T) {
+	open := journalUpdateTestOpen(journalUpdateTestID)
+	start := journalUpdateTestStep("prepared", "started")
+	end := journalUpdateTestStep("operation", "done")
+	full := strings.TrimSuffix(journalUpdateTestClosed(), end)
+	next := journalUpdateTestOpen("next-update") + start
+	for _, row := range []struct {
+		name, prefix, line, refusal string
+		retained                    int
+	}{
+		{"nineteenth", full, journalUpdateTestStep("committed", "started"), "too many local cell update progress lines", 18},
+		{"done_without_start", open, journalUpdateTestStep("prepared", "done"), "invalid local cell update progress pair", 0},
+		{"pair_out_of_order", open + start, journalUpdateTestStep("maintenance_requested", "done"), "invalid local cell update progress pair", 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			// A closer and another opener cannot hide the bad line in history.
+			input := row.prefix + row.line + end + next
+			var detail journalUpdateEvidence
+			progress, err := parseJournalFile(strings.NewReader(input), &detail)
+			if err == nil || err.Error() != row.refusal {
+				t.Fatal("contextual reader did not return the fixed progress refusal")
+			}
+			if progress.durableBytes != int64(len(row.prefix)) || len(detail.lines) != row.retained || detail.history[journalUpdateTestID] {
+				t.Fatal("contextual reader kept a bad line or advanced beyond it")
+			}
+			for _, legacy := range []*journalUpdateEvidence{nil, {compat: true}} {
+				progress, err := parseJournalFile(strings.NewReader(input), legacy)
+				if err != nil || progress.durableBytes != int64(len(input)) || progress.pending == nil || progress.pending.Step != "prepared" {
+					t.Fatal("a legacy reader lost an existing accepted sequence")
+				}
+			}
+		})
+	}
+	t.Run("bound_per_operation", func(t *testing.T) {
+		var detail journalUpdateEvidence
+		progress, err := parseJournalFile(strings.NewReader(full+end), &detail)
+		if err != nil || progress.pending != nil || len(detail.lines) != 18 || !detail.history[journalUpdateTestID] {
+			t.Fatal("contextual reader lost a closed operation with exactly eighteen lines")
+		}
+		var following journalUpdateEvidence
+		progress, err = parseJournalFile(strings.NewReader(full+end+next), &following)
+		if err != nil || progress.pending == nil || len(following.lines) != 1 || following.lines[0] != start ||
+			!following.history[journalUpdateTestID] || following.history["next-update"] {
+			t.Fatal("the next operation did not get its own progress limit")
+		}
+	})
+}
+
+func TestContextualUpdateJournalLegacyCorpus(t *testing.T) {
+	open := journalUpdateTestOpen(journalUpdateTestID)
+	closed := journalUpdateTestClosed()
+	oldOpen := journalUpdateTestLine("start", "operation", "started", "")
+	withCause := journalUpdateTestLine("update", "prepared", "done", `,"cause":""`)
+	for _, row := range []struct{ name, input, releasedError, compatError string }{
+		{"closed_history", closed, "", ""},
+		{"legacy_after_close", closed + oldOpen, "", ""},
+		{"closed_with_zero_fill", closed + strings.Repeat("\x00", 64), "", ""},
+		{"partial_step", open + `{"operation":"update","step":`, "", ""},
+		{"done_first", open + journalUpdateTestStep("prepared", "done"), "", ""},
+		{"mismatched_step", open + journalUpdateTestLine("start", "postgres", "done", ""), journalUpdateMismatch, journalUpdateMismatch},
+		{"overlap", open + oldOpen, "overlapping local cell journal operations", "overlapping local cell journal operations"},
+		{"corrupt_suffix", open + "{,}", journalUpdateInvalid, journalUpdateInvalid},
+		{"compat_cause", open + withCause, journalUpdateInvalid, ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			compat := journalUpdateEvidence{compat: true}
+			released, releasedErr := parseJournalFile(strings.NewReader(row.input))
+			private, privateErr := parseJournalFile(strings.NewReader(row.input), &compat)
+			for i, check := range []struct {
+				err     error
+				message string
+			}{{releasedErr, row.releasedError}, {privateErr, row.compatError}} {
+				if (check.err == nil) != (check.message == "") || check.err != nil && check.err.Error() != check.message {
+					t.Fatalf("legacy reader %d changed its acceptance or refusal", i)
+				}
+			}
+			if row.releasedError == row.compatError && (private.durableBytes != released.durableBytes ||
+				private.tornTail != released.tornTail || private.contentOK != released.contentOK ||
+				!reflect.DeepEqual(private.pending, released.pending) || !reflect.DeepEqual(private.done, released.done)) {
+				t.Fatal("legacy readers disagree on the shared corpus")
+			}
+		})
+	}
+}
+
+func TestContextualUpdateJournalClosingCounts(t *testing.T) {
+	end := journalUpdateTestStep("operation", "done")
+	for _, row := range []struct {
+		name  string
+		lines int
+	}{
+		{"empty_abort", 0},
+		{"last_abort", 16},
+		{"incomplete_commit", 17},
+		{"complete_commit", 18},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			prefix := journalUpdateTestPrefix(row.lines)
+			var detail journalUpdateEvidence
+			progress, err := parseJournalFile(strings.NewReader(prefix+end), &detail)
+			if row.lines == 17 {
+				if err == nil || err.Error() != "invalid local cell update closing line" {
+					t.Fatal("contextual reader accepted a close at progress line 17")
+				}
+				if progress.durableBytes != int64(len(prefix)) || detail.closureLine != "" || detail.history[journalUpdateTestID] {
+					t.Fatal("contextual reader retained a refused close")
+				}
+			} else if err != nil || progress.pending != nil || detail.closureLine != end ||
+				detail.closureID != journalUpdateTestID || detail.closureEnd != int64(len(prefix+end)) {
+				t.Fatal("contextual reader lost an admissible close")
+			}
+			legacy, err := parseJournalFile(strings.NewReader(prefix + end))
+			if err != nil || legacy.pending != nil || legacy.durableBytes != int64(len(prefix+end)) {
+				t.Fatal("released reader lost an existing accepted close")
+			}
+		})
+	}
+}
+
+func TestContextualUpdateJournalClosureOwnership(t *testing.T) {
+	const end = `{"state":"done","step":"operation","operation":"update","at":"2026-01-02T03:04:05.123Z"}` + "\n"
+	history := journalUpdateTestOpen(journalUpdateTestID) + end
+	ordinary := journalUpdateTestLine("start", "operation", "started", "") + journalUpdateTestLine("start", "operation", "done", "")
+	newOpen := history + ordinary + journalUpdateTestOpen("newer")
+	newClose := journalUpdateTestStep("operation", "done")
+	for _, row := range []struct {
+		name, input, id, close string
+		end                    int
+	}{
+		{"after_ordinary_close", history + ordinary, journalUpdateTestID, end, len(history)},
+		{"after_next_opener", newOpen, journalUpdateTestID, end, len(history)},
+		{"after_next_close", newOpen + newClose, "newer", newClose, len(newOpen + newClose)},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			var detail journalUpdateEvidence
+			if _, err := parseJournalFile(strings.NewReader(row.input), &detail); err != nil {
+				t.Fatal(err)
+			}
+			if detail.closureID != row.id || detail.closureLine != row.close || detail.closureEnd != int64(row.end) {
+				t.Fatal("closing bytes or owner did not follow the parsed update close")
+			}
+		})
 	}
 }
 

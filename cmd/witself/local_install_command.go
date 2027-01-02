@@ -31,7 +31,11 @@ type localCellActions struct {
 	load            func() (*local.Config, error)
 	remove          func(context.Context, install.RemoveRequest) (install.RemoveResult, error)
 	deleteIf        func(string, func(local.Account) bool) error
+	// updateStatus is empty until the update command ships.
+	updateStatus func(ctx context.Context, root, installation string, busy bool) localStatusUpdate
 }
+
+type localStatusUpdate struct{ operation, outcome, reason, message string }
 
 type localInstallResult struct {
 	installationID, accountID, realmID, operatorID, agentID string
@@ -58,6 +62,9 @@ type localCellReceipt struct {
 	AdmittedAt      string `json:"admitted_at,omitempty"`
 	SignInExpiresAt string `json:"sign_in_expires_at,omitempty"`
 	SignIn          string `json:"sign_in,omitempty"`
+	UpdateOperation string `json:"update_operation,omitempty"`
+	UpdateOutcome   string `json:"update_outcome,omitempty"`
+	UpdateReason    string `json:"update_reason,omitempty"`
 	Message         string `json:"message,omitempty"`
 	note            string // Follows any message.
 }
@@ -408,6 +415,10 @@ func localStatusCommand(ctx context.Context, args []string, a localCellActions, 
 	}
 	r := localCellReceipt{Operation: "status"}
 	s, err := a.status(ctx, *root)
+	if a.updateStatus != nil && (err == nil || errors.Is(err, install.StatusUnreadable)) {
+		last := a.updateStatus(ctx, *root, s.InstallationID, s.State == "busy")
+		r.UpdateOperation, r.UpdateOutcome, r.UpdateReason, r.note = last.operation, last.outcome, last.reason, last.message
+	}
 	if err != nil {
 		return r.statusError(out, err)
 	}
@@ -572,8 +583,8 @@ const localRemoveFaultAdvice = "A service host of this installation is still run
 // ending it by hand is a way out that needs no other command. The number can
 // belong to another program by now, so both texts say to make sure first.
 const (
-	localRemoveBindingRepairAdvice = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Run witself local repair, then run this command again. If this command then says the same, make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
-	localRemoveBindingAdvice       = "PostgreSQL of this installation may still be running. The record binding.json, which names the programs that stop it, is missing or damaged. Nothing was changed. Make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
+	localRemoveBindingRepairAdvice = "PostgreSQL of this installation may still be running. The record binding.json is missing or damaged. It is one of the records removal uses to choose the programs that stop PostgreSQL. Nothing was changed. Run witself local repair, then run this command again. If this command then says the same, make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
+	localRemoveBindingAdvice       = "PostgreSQL of this installation may still be running. The record binding.json is missing or damaged. It is one of the records removal uses to choose the programs that stop PostgreSQL. Nothing was changed. Make sure that the PostgreSQL process is this installation's, end it by hand, and then run this command again."
 )
 
 // Without the manager, removal sees only the unit folders this login searches.
@@ -593,7 +604,7 @@ var localServiceMessages = map[install.ServiceReason]string{
 	install.ServiceManagerUnavailable:  "The systemd user manager is unavailable. You can run witself local start in the foreground. You can remove a cell without the manager if it was never registered or its unit files are gone.",
 	install.ServiceRegistrationFailed:  "Registration could not be confirmed. The unit may already exist.",
 	install.ServiceExecFailed:          "The service host could not be launched.",
-	install.ServiceRegisteredUnhealthy: "The unit is registered, but its host did not become healthy.",
+	install.ServiceRegisteredUnhealthy: "Witself could not confirm the host's health.",
 	install.ServiceStatusUnavailable:   "The unit is registered, but the current endpoint could not be confirmed. Check witself local status before signing in.",
 }
 

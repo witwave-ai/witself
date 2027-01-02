@@ -12,9 +12,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// The entry is a symbolic link directly below the root whose text names the
-// activated generation's service host. It is never a selection: the journal
-// alone says which generation is activated.
+// The entry is a symbolic link directly below the root. After a committed
+// switch it may still name the previous service host. The journal selects the
+// activated generation.
 //
 // The leaf repeats hostentry.BinaryName (internal/localcell/hostentry/mapping.go:16),
 // because that package imports this one.
@@ -22,25 +22,6 @@ const (
 	installationEntryName      = "witself-service-host"
 	installationEntryTemporary = ".witself-service-host.next"
 )
-
-// One byte more than ValidPath allows, so a longer text cannot look complete.
-const installationEntryBuffer = 1024 + 1
-
-type installationEntryKind int
-
-const (
-	installationEntryAbsent    installationEntryKind = iota
-	installationEntryValid                           // the owner's link, and its text has the shape
-	installationEntryShapeless                       // the owner's link with any other text
-	installationEntryForeign                         // anything else at the name
-)
-
-// The text is set for the owner's links only. A text that fills the buffer is
-// cut there and never has the shape.
-type installationEntryFound struct {
-	kind installationEntryKind
-	text string
-}
 
 func (f installationEntryFound) link() bool {
 	return f.kind == installationEntryValid || f.kind == installationEntryShapeless
@@ -81,19 +62,29 @@ func readInstallationEntry(root *os.File, leaf string) (installationEntryFound, 
 		found.kind = installationEntryForeign
 		return found, nil
 	}
-	buffer := make([]byte, installationEntryBuffer)
-	n, err := unix.Readlinkat(int(root.Fd()), leaf, buffer)
+	// Compare the full text even when it exceeds the length ValidPath accepts.
+	var buffer [unix.PathMax + 1]byte
+	n, err := unix.Readlinkat(int(root.Fd()), leaf, buffer[:])
 	if errors.Is(err, unix.ENOENT) {
 		return found, nil
 	}
-	if err != nil {
+	if err != nil || n == len(buffer) {
 		return found, ReasonStateIO
 	}
 	found.kind, found.text = installationEntryShapeless, string(buffer[:n])
-	if n < len(buffer) && installationEntryShape(found.text) {
+	if installationEntryShape(found.text) {
 		found.kind = installationEntryValid
 	}
 	return found, nil
+}
+
+func readRunningHostEntry(root string) (installationEntryFound, error) {
+	dir, err := openInstallationRoot(root)
+	if err != nil {
+		return installationEntryFound{}, err
+	}
+	defer func() { _ = dir.Close() }()
+	return readInstallationEntry(dir, installationEntryName)
 }
 
 func installationEntryReferences(s *writerSession, generation string) error {
@@ -115,6 +106,21 @@ func installationEntryReferences(s *writerSession, generation string) error {
 // publishInstallationEntry replaces what the caller expects at the leaf, or
 // nothing when expected is nil, with a link of the given text.
 func publishInstallationEntry(ctx context.Context, s *writerSession, expected *string, text string) (RepublishResult, error) {
+	return writeInstallationEntry(ctx, s, expected, text, nil)
+}
+
+func expectInstallationEntry(dir *os.File, leaf string, text *string) error {
+	found, err := readInstallationEntry(dir, leaf)
+	if err != nil {
+		return err
+	}
+	if text == nil && found.kind != installationEntryAbsent || text != nil && (!found.link() || found.text != *text) {
+		return ReasonEntryInvalid
+	}
+	return nil
+}
+
+func writeInstallationEntry(ctx context.Context, s *writerSession, expected *string, text string, before func(string) error) (RepublishResult, error) {
 	var result RepublishResult
 	if ctx.Err() != nil {
 		return result, ReasonStateIO
@@ -122,12 +128,14 @@ func publishInstallationEntry(ctx context.Context, s *writerSession, expected *s
 	if !installationEntryShape(text) {
 		return result, ReasonEntryInvalid
 	}
-	found, err := readInstallationEntry(s.dir, installationEntryName)
-	if err != nil {
+	if err := expectInstallationEntry(s.dir, installationEntryName, expected); err != nil {
 		return result, err
 	}
-	if expected == nil && found.kind != installationEntryAbsent || expected != nil && (!found.link() || found.text != *expected) {
-		return result, ReasonEntryInvalid
+	check := func(step string) error {
+		if err := s.before(ctx, step); err != nil || before == nil {
+			return err
+		}
+		return before(step)
 	}
 	left, err := readInstallationEntry(s.dir, installationEntryTemporary)
 	if err != nil {
@@ -139,39 +147,53 @@ func publishInstallationEntry(ctx context.Context, s *writerSession, expected *s
 	}
 	root := int(s.dir.Fd())
 	if left.link() {
-		if err := s.before(ctx, "entry clear"); err != nil {
+		if err := check("entry clear"); err != nil {
 			return result, err
+		}
+		if before != nil {
+			if err := expectInstallationEntry(s.dir, installationEntryTemporary, &left.text); err != nil {
+				return result, err
+			}
 		}
 		result.MayHaveWritten = true
 		if unix.Unlinkat(root, installationEntryTemporary, 0) != nil {
 			return result, ReasonStateIO
 		}
 	}
-	if err := s.before(ctx, "entry link"); err != nil {
+	if err := check("entry link"); err != nil {
 		return result, err
 	}
 	result.MayHaveWritten = true
 	if unix.Symlinkat(text, root, installationEntryTemporary) != nil {
 		return result, ReasonStateIO
 	}
-	if err := s.before(ctx, "entry rename"); err != nil {
+	if err := check("entry rename"); err != nil {
 		return result, err
+	}
+	if before != nil {
+		if err := expectInstallationEntry(s.dir, installationEntryName, expected); err != nil {
+			return result, err
+		}
+		if err := expectInstallationEntry(s.dir, installationEntryTemporary, &text); err != nil {
+			return result, err
+		}
 	}
 	if unix.Renameat(root, installationEntryTemporary, root, installationEntryName) != nil {
 		return result, ReasonStateIO
 	}
-	if err := s.before(ctx, "entry sync"); err != nil {
+	if err := check("entry sync"); err != nil {
 		return result, err
 	}
 	if s.dir.Sync() != nil {
 		return result, ReasonStateIO
 	}
-	found, err = readInstallationEntry(s.dir, installationEntryName)
-	if err != nil {
-		return result, err
+	if before != nil {
+		if err := check("entry readback"); err != nil {
+			return result, err
+		}
 	}
-	if !found.link() || found.text != text {
-		return result, ReasonEntryInvalid
+	if err := expectInstallationEntry(s.dir, installationEntryName, &text); err != nil {
+		return result, err
 	}
 	result.Written = true
 	return result, nil
@@ -193,11 +215,12 @@ func publishInstallationEntry(ctx context.Context, s *writerSession, expected *s
 // The result says whether the entry and the record were right or were written,
 // whether a write of either may have happened, and which name refused. An error
 // alone does not say that nothing was written; the result does. A cancelled
-// context is answered before anything is looked at, and again before each of the
-// two is written. A cancellation does not stop a write that has begun.
-func Republish(ctx context.Context, root, id string) (RepublishResult, error) {
+// context is answered before anything is looked at. The caller's check must
+// admit the republication inside the session before its first look and again
+// before each publication step.
+func Republish(ctx context.Context, root, id string, check func(context.Context) error) (RepublishResult, error) {
 	var result RepublishResult
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || check == nil {
 		return result, ReasonStateIO
 	}
 	err := withWriterSession(ctx, root, func(s *writerSession) error {
@@ -207,8 +230,11 @@ func Republish(ctx context.Context, root, id string) (RepublishResult, error) {
 		if err := admitWriterSession(ctx, s); err != nil {
 			return err
 		}
+		if err := check(ctx); err != nil {
+			return err
+		}
 		var err error
-		result, err = republishInstallationEntry(ctx, s)
+		result, err = republishInstallationEntry(ctx, s, check)
 		return err
 	})
 	return republishOutcome(result, err), err
@@ -235,8 +261,9 @@ func republishOutcome(result RepublishResult, err error) RepublishResult {
 // The record service/binding.json is looked at twice. The first look stands
 // before the entry's first change and only refuses, so that a name in the way or
 // a failed read leaves everything as it was. The second one decides, after the
-// entry is right.
-func republishInstallationEntry(ctx context.Context, s *writerSession) (RepublishResult, error) {
+// entry is right. Republish supplies its check. The lower-level writer fixtures
+// exercise the step directly in their own session.
+func republishInstallationEntry(ctx context.Context, s *writerSession, checks ...func(context.Context) error) (RepublishResult, error) {
 	var result RepublishResult
 	journal, err := loadHandoff(s.root)
 	if err != nil {
@@ -269,7 +296,7 @@ func republishInstallationEntry(ctx context.Context, s *writerSession) (Republis
 		return result, ReasonEntryInvalid
 	}
 	right := found.link() && found.text == text
-	_, _, err = judgeServiceBinding(s.root, active, revision)
+	_, bindingNext, err := judgeServiceBinding(s.root, active, revision)
 	if err == ReasonServiceBindingInvalid {
 		result.Leaf = ServiceBindingLeaf
 		return result, err
@@ -285,7 +312,18 @@ func republishInstallationEntry(ctx context.Context, s *writerSession) (Republis
 		if found.link() {
 			expected = &found.text
 		}
+		if len(checks) != 0 {
+			if err := checks[0](ctx); err != nil {
+				return result, err
+			}
+		}
 		if result, err = publishInstallationEntry(ctx, s, expected, text); err != nil {
+			return result, err
+		}
+	}
+	if len(checks) != 0 {
+		if err := checks[0](ctx); err != nil {
+			result.BindingDue, result.BindingRefused = bindingNext != nil, true
 			return result, err
 		}
 	}

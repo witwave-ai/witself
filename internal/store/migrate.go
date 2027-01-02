@@ -114,13 +114,8 @@ func (s *Store) MigrateContext(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if current >= 51 {
-		if _, err := s.finalizeAvatarLockedLayerDigestMigration(ctx); err != nil {
-			if canceled := migrationContextError(ctx, "verify"); canceled != nil {
-				return canceled
-			}
-			return fmt.Errorf("finalize avatar locked-layer digests: %w", err)
-		}
+	if _, err := s.runMigrationRepairs(ctx, current); err != nil {
+		return err
 	}
 	return migrationContextError(ctx, "verify")
 }
@@ -130,6 +125,16 @@ func (s *Store) MigrateContext(ctx context.Context) error {
 // to the database. The dedicated connection is intentional: PostgreSQL
 // session advisory locks are owned by a connection, not a transaction.
 func migrateSchemaWithAdvisoryLock(ctx context.Context, db *sql.DB, target int64) (current int64, retErr error) {
+	return withMigrationAdvisoryLock(ctx, db, func() (int64, error) {
+		goose.SetBaseFS(migrationsFS)
+		if err := goose.SetDialect("postgres"); err != nil {
+			return 0, fmt.Errorf("goose dialect: %w", err)
+		}
+		return migrateCore(ctx, db, target, applyMigrationsContext)
+	})
+}
+
+func withMigrationAdvisoryLock(ctx context.Context, db *sql.DB, run func() (int64, error)) (current int64, retErr error) {
 	lockConn, err := db.Conn(ctx)
 	if err != nil {
 		if canceled := migrationContextError(ctx, "advisory lock"); canceled != nil {
@@ -165,10 +170,10 @@ func migrateSchemaWithAdvisoryLock(ctx context.Context, db *sql.DB, target int64
 		}
 	}()
 
-	goose.SetBaseFS(migrationsFS)
-	if err := goose.SetDialect("postgres"); err != nil {
-		return 0, fmt.Errorf("goose dialect: %w", err)
-	}
+	return run()
+}
+
+func migrateCore(ctx context.Context, db *sql.DB, target int64, apply func(context.Context, *sql.DB) error) (int64, error) {
 	state, err := inspectMigrationPreflightState(ctx, db, target)
 	if err != nil {
 		if canceled := migrationContextError(ctx, "preflight"); canceled != nil {
@@ -182,13 +187,13 @@ func migrateSchemaWithAdvisoryLock(ctx context.Context, db *sql.DB, target int64
 	if err := validateMigrationPreflight(state); err != nil {
 		return 0, err
 	}
-	if err := applyMigrationsContext(ctx, db); err != nil {
+	if err := apply(ctx, db); err != nil {
 		if errors.Is(err, ErrMigrationWaitCanceled) {
 			return 0, err
 		}
 		return 0, fmt.Errorf("apply migrations: %w", err)
 	}
-	current, err = goose.GetDBVersionContext(ctx, db)
+	current, err := goose.GetDBVersionContext(ctx, db)
 	if err != nil {
 		if canceled := migrationContextError(ctx, "verify"); canceled != nil {
 			return 0, canceled

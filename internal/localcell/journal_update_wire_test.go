@@ -48,11 +48,15 @@ func journalUpdateTestStep(step, state string) string {
 }
 
 func journalUpdateTestClosed() string {
+	return journalUpdateTestPrefix(2*len(journalUpdateTestSteps)) + journalUpdateTestStep("operation", "done")
+}
+
+func journalUpdateTestPrefix(lines int) string {
 	history := journalUpdateTestOpen(journalUpdateTestID)
-	for _, step := range journalUpdateTestSteps {
-		history += journalUpdateTestStep(step, "started") + journalUpdateTestStep(step, "done")
+	for i := range lines {
+		history += journalUpdateTestStep(journalUpdateTestSteps[i/2], [...]string{"started", "done"}[i%2])
 	}
-	return history + journalUpdateTestStep("operation", "done")
+	return history
 }
 
 func assertJournalUpdateProgress(t *testing.T, progress journalProgress, operation, step string, durable int, torn, contentOK bool) {
@@ -376,7 +380,7 @@ type journalUpdateHistory struct {
 }
 
 func journalUpdateHistories() []journalUpdateHistory {
-	open := journalUpdateTestOpen(journalUpdateTestID) + journalUpdateTestStep("prepared", "done")
+	open := journalUpdateTestPrefix(2)
 	closed := journalUpdateTestClosed()
 	return []journalUpdateHistory{
 		{name: "open", journal: open, pending: "update"},
@@ -793,6 +797,20 @@ func TestJournalUpdateAdmission(t *testing.T) {
 		journalUpdateHistories()[0].plant(t, c)
 		journalUpdateSeedLock(t, c)
 		before := journalUpdateSnapshotFields(t, c)
+		if runtime.GOOS == "linux" {
+			t.Setenv("WITSELF_RUNTIME", "local")
+			// Only Linux has an update that a first service could write over.
+			host, err := os.Executable()
+			if err != nil {
+				t.Fatal("fixture executable unavailable")
+			}
+			descriptor := ServiceDescriptor{Adapter: "foreground", Payload: ServicePayload{Host: host, Args: []string{"run", "--root", c.cfg.Root}}}
+			if err := c.PrepareService(t.Context(), descriptor); err != ErrUpdateOpen {
+				t.Fatalf("first service publication beside an open update returned %v", err)
+			}
+			journalUpdateAssertSnapshot(t, c, before)
+			return
+		}
 		d := prepareSupervisorTest(t, c)
 		if d.DesiredState != "running" || d.Revision != 1 {
 			t.Fatal("open journal changed initial service publication")
@@ -1093,7 +1111,19 @@ func TestJournalUpdateSupervisor(t *testing.T) {
 			before := journalUpdateSnapshotFields(t, c)
 			h, _, starts, stops, _ := supervisorTestHooks()
 			ticks, repairs := make(chan time.Time), make(chan error, 8)
-			h.ticks, h.reconcile = ticks, c.reconcileServiceBoot
+			// On Linux the open line already stops the boot reconciliation, before Repair.
+			holds := repairs
+			if runtime.GOOS == "linux" {
+				holds = make(chan error, 8)
+			}
+			h.ticks = ticks
+			h.reconcile = func(ctx context.Context) error {
+				err := c.reconcileServiceBoot(ctx)
+				if err != nil {
+					holds <- err
+				}
+				return err
+			}
 			h.repair = func(ctx context.Context) error {
 				err := c.Repair(ctx)
 				repairs <- err
@@ -1104,15 +1134,15 @@ func TestJournalUpdateSupervisor(t *testing.T) {
 				return c.stopServiceChildren(ctx)
 			}
 			ctx, cancel, done := journalUpdateRunHost(t, c, &h)
-			awaitRepair := func() {
+			awaitHold := func() {
 				t.Helper()
 				select {
-				case err := <-repairs:
+				case err := <-holds:
 					if err != errMaintenanceFenceActive {
-						t.Fatal("startup Repair did not return bare maintenance refusal")
+						t.Fatal("startup did not return the bare maintenance refusal")
 					}
 				case <-ctx.Done():
-					t.Fatal("startup did not enter Repair")
+					t.Fatal("startup did not reach the open update")
 				}
 			}
 			awaitBusy := func() {
@@ -1122,8 +1152,8 @@ func TestJournalUpdateSupervisor(t *testing.T) {
 					t.Fatal("unfinished startup did not project busy")
 				}
 			}
-			awaitRepair()
-			awaitRepair()
+			awaitHold()
+			awaitHold()
 			awaitBusy()
 			for range 3 {
 				select {
@@ -1131,7 +1161,7 @@ func TestJournalUpdateSupervisor(t *testing.T) {
 				case <-ctx.Done():
 					t.Fatal("host did not receive controlled tick")
 				}
-				awaitRepair()
+				awaitHold()
 				awaitBusy()
 			}
 			if state, err := c.serviceHostLeaseHeld(ctx); err != nil || !state {
@@ -1157,7 +1187,7 @@ func TestJournalUpdateSupervisor(t *testing.T) {
 			default:
 				t.Fatal("shutdown omitted Repair observation")
 			}
-			if *starts != 0 || *stops != 1 || len(repairs) != 0 {
+			if *starts != 0 || *stops != 1 || len(repairs) != 0 || len(holds) != 0 {
 				t.Fatal("startup advanced phases or repeated work outside controlled ticks")
 			}
 			journalUpdateAssertDescriptor(t, c, d)

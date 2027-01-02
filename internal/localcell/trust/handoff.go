@@ -263,15 +263,9 @@ func writeProducedRecord(dir, name, prefix string, produce func() ([]byte, error
 func loadHandoff(root string) (HandoffJournal, error) {
 	var j HandoffJournal
 	err := withPrivateRecordBytes(filepath.Join(root, "payload"), "handoff.json", func(b []byte) error {
-		if handoffVersionProbe(b) {
-			return ReasonInstallationOutdated
-		}
-		loaded, decErr := decodeHandoffJournal(b)
-		if decErr != nil {
-			return decErr
-		}
-		j = loaded
-		return nil
+		var err error
+		j, err = decodeInstalledHandoff(b)
+		return err
 	})
 	if errors.Is(err, os.ErrNotExist) {
 		return HandoffJournal{}, ReasonInstallationInvalid
@@ -280,6 +274,13 @@ func loadHandoff(root string) (HandoffJournal, error) {
 		return HandoffJournal{}, err
 	}
 	return j, nil
+}
+
+func decodeInstalledHandoff(b []byte) (HandoffJournal, error) {
+	if handoffVersionProbe(b) {
+		return HandoffJournal{}, ReasonInstallationOutdated
+	}
+	return decodeHandoffJournal(b)
 }
 
 func saveHandoff(ctx context.Context, s *writerSession, j *HandoffJournal) error {

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -313,6 +315,27 @@ func assertRecordTestOrder(t *testing.T, events []string, wanted ...string) {
 			t.Fatal("required operation ordering absent")
 		}
 		last = found
+	}
+}
+
+func TestGuardedPrivateRecordEffects(t *testing.T) {
+	for _, row := range []struct{ stage, effect string }{
+		{"temporary", "create-private-temp"}, {"write", "write"}, {"sync temporary", "sync"},
+		{"rename", "publish"}, {"sync", "complete"},
+	} {
+		t.Run(strings.ReplaceAll(row.stage, " ", "-"), func(t *testing.T) {
+			ops := newRecordTestOps()
+			check := func(stage string) error {
+				if stage == row.stage+" "+recordTestName {
+					return ReasonStateIO
+				}
+				return nil
+			}
+			err := writeGuardedPrivateRecord(ops, recordTestName, recordTestTemp, []byte("next record"), check)
+			if slices.Contains(ops.events, row.effect) || err != ReasonStateIO {
+				t.Fatalf("refused %s reached its effect or lost the error", row.stage)
+			}
+		})
 	}
 }
 
