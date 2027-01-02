@@ -26,12 +26,12 @@ func TestOrdinaryWriterAdvice(t *testing.T) {
 		t.Run(row.name, func(t *testing.T) {
 			c, _ := unitCell(t)
 			if row.journal != "" {
-				if err := os.WriteFile(c.path("journal", "operations.jsonl"), []byte(row.journal), 0o600); err != nil {
+				if err := testWriteFile(c.path("journal", "operations.jsonl"), []byte(row.journal), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if row.fence != "" {
-				if err := os.WriteFile(c.path("journal", "maintenance.json"), []byte(row.fence), 0o600); err != nil {
+				if err := testWriteFile(c.path("journal", "maintenance.json"), []byte(row.fence), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}

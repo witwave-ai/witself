@@ -295,11 +295,13 @@ func TestServiceAdapterRemovalSourceContract(t *testing.T) {
 	for _, ending := range []string{"LF", "CRLF"} {
 		t.Run(ending, func(t *testing.T) {
 			input := serviceAdmissionClone(sources)
-			useEnding := func(source string) string { return source }
-			if ending == "CRLF" {
-				useEnding = func(source string) string {
-					return strings.ReplaceAll(strings.ReplaceAll(source, "\r\n", "\n"), "\n", "\r\n")
+			// A Windows checkout has CRLF on disk.
+			useEnding := func(source string) string {
+				source = strings.ReplaceAll(source, "\r\n", "\n")
+				if ending == "CRLF" {
+					source = strings.ReplaceAll(source, "\n", "\r\n")
 				}
+				return source
 			}
 			for filename, source := range input {
 				input[filename] = useEnding(source)
