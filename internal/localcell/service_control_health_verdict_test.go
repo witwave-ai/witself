@@ -71,6 +71,8 @@ func serviceHealthVerdictClass(verdict error) string {
 		return "deferred"
 	case verdict == nil:
 		return "nil"
+	case verdict.Error() == "localcell: service_control_unavailable: transport:deadline":
+		return "transport_deadline"
 	default:
 		return "other"
 	}
@@ -144,6 +146,8 @@ func TestServiceHealthVerdictClass(t *testing.T) {
 		{"deferred", errServiceControlDeferred, "deferred"},
 		{"nil", nil, "nil"},
 		{"other", context.Canceled, "other"},
+		{"transport_deadline", serviceControlTransportError(context.DeadlineExceeded), "transport_deadline"},
+		{"other_transport", serviceControlTransportError(errors.New("synthetic transport failure")), "other"},
 		{"wrapped_unhealthy", errors.Join(context.Canceled, errServiceUnhealthy), "unhealthy"},
 		{"wrapped_deferred", errors.Join(context.Canceled, errServiceControlDeferred), "deferred"},
 	} {
@@ -186,7 +190,23 @@ func TestServiceHealthVerdictSourceContractMutations(t *testing.T) {
 		{"missing_state_check", true, "\tif o.state != \"backoff\" {\n\t\tfields = append(fields, \"state\")\n\t}\n", ""},
 		{"old_fatal", false, `t.Error(serviceHealthVerdictReport(fields, observed))`, `t.Error("host bound expiry lost unhealthy verdict, stop, or backoff")`},
 		{"raw_error", true, "serviceHealthVerdictClass(observed.verdict))", "observed.verdict.Error())"},
-		{"caller_floor", false, "floor = 2 * time.Second", "floor = time.Second"},
+		{"caller_floor", false, "floor = 10 * time.Second", "floor = time.Second"},
+		{"old_caller_floor", false, "floor = 10 * time.Second", "floor = 2 * time.Second"},
+		{"caller_share", false, "callerBound = hostBound / 10", "callerBound = hostBound / 50"},
+		{"caller_sleep", false, "\t\t\t\t<-ctx.Done()\n\t\t\t\tif tighter {\n", "\t\t\t\ttime.Sleep(2 * callerBound)\n\t\t\t\tif tighter {\n"},
+		{"caller_hook_ends_at_once", false, "\t\t\t\t\ttime.Sleep(callerBound / 4)\n", ""},
+		{"caller_hook_time_read_early", false, "\t\t\t\t\ttime.Sleep(callerBound / 4)\n\t\t\t\t\telapsed = time.Since(start)\n", "\t\t\t\t\telapsed = time.Since(start)\n\t\t\t\t\ttime.Sleep(callerBound / 4)\n"},
+		{"caller_bound_unproven", false, "} else if !bounded || granted > callerBound {", "} else if !bounded {"},
+		{"caller_bound_as_host_bound", false, "granted > callerBound", "granted > hostBound"},
+		{"caller_hook_unproven", false, "} else if !bounded || granted > callerBound {", "} else if granted > callerBound {"},
+		{"caller_host_bound_unchecked", false, "elapsed <= granted || elapsed >= hostBound", "elapsed <= granted"},
+		{"caller_hook_wait_unchecked", false, "elapsed <= granted || elapsed >= hostBound", "elapsed >= hostBound"},
+		{"caller_raw_error", false, `t.Logf("caller bound verdict class=%s", serviceHealthVerdictClass(verdict))`, `t.Logf("caller bound verdict class=%s", verdict)`},
+		{"caller_class_removed", false, "\t\t\t\t\tt.Logf(\"caller bound verdict class=%s\", serviceHealthVerdictClass(verdict))\n", ""},
+		{"transport_class_as_text", true, `return "transport_deadline"`, "return verdict.Error()"},
+		{"old_no_verdict_floor", false, "serviceHealthMeasuredBound(t, 12*time.Second)", "serviceHealthMeasuredBound(t, time.Second)"},
+		{"no_verdict_share", false, "client.cfg.Timeout = hostBound / 4", "client.cfg.Timeout = hostBound / 50"},
+		{"no_verdict_raw_error", false, `t.Logf("no verdict expiry class=%s", serviceHealthVerdictClass(err))`, `t.Logf("no verdict expiry class=%s", err)`},
 		{"tolerance_removed", true, "o.elapsed < o.hostBound-o.hostBound/serviceHealthVerdictEarlyCutDivisor", "o.elapsed < o.hostBound"},
 		{"half_bound_tolerance", true, "const serviceHealthVerdictEarlyCutDivisor = 10", "const serviceHealthVerdictEarlyCutDivisor = 2"},
 		{"wrong_side_tolerance", true, "o.elapsed < o.hostBound-o.hostBound/serviceHealthVerdictEarlyCutDivisor", "o.elapsed < o.hostBound+o.hostBound/serviceHealthVerdictEarlyCutDivisor"},
@@ -282,7 +302,7 @@ func serviceHealthVerdictSourceContract(healthSource, verdictSource []byte) stri
 		return "host verdict early cut divisor is not ten"
 	}
 	rowNodes := make(map[string]bool)
-	var host *ast.BlockStmt
+	var caller, host *ast.BlockStmt
 	hostBranches := 0
 	ast.Inspect(row.Body, func(node ast.Node) bool {
 		if node == nil {
@@ -290,6 +310,7 @@ func serviceHealthVerdictSourceContract(healthSource, verdictSource []byte) stri
 		}
 		rowNodes[nodeText(node)] = true
 		if conditional, ok := node.(*ast.IfStmt); ok && nodeText(conditional.Cond) == "tighter" && conditional.Else != nil {
+			caller = conditional.Body
 			host, _ = conditional.Else.(*ast.BlockStmt)
 			hostBranches++
 		}
@@ -303,6 +324,12 @@ func serviceHealthVerdictSourceContract(healthSource, verdictSource []byte) stri
 	}
 	if host == nil || hostBranches != 1 {
 		return "host verdict diagnostic branch is missing"
+	}
+	if reason := serviceControlCallerBoundSourceContract(row, caller, nodeText); reason != "" {
+		return reason
+	}
+	if reason := serviceControlNoVerdictSourceContract(function(health, "TestServiceControlNoVerdictClassification"), nodeText); reason != "" {
+		return reason
 	}
 	conditions := []struct{ predicate, field string }{
 		{"!errors.Is(o.verdict, errServiceUnhealthy)", "verdict"},
@@ -350,18 +377,20 @@ func serviceHealthVerdictSourceContract(healthSource, verdictSource []byte) stri
 	if len(host.List) != len(hostAnchors) || !serviceHealthVerdictStatementAnchors(host.List, hostAnchors, nodeText) {
 		return "host verdict collection-to-report flow changed"
 	}
-	// Pin classification to predicates and literal returns, never error text.
+	// Pin classification to predicates and literal returns. One predicate compares
+	// a fixed error text, but no class ever returns error text.
 	if len(classifier.Body.List) != 1 {
 		return "host verdict class is not closed"
 	}
 	classSwitch, ok := classifier.Body.List[0].(*ast.SwitchStmt)
-	if !ok || classSwitch.Init != nil || classSwitch.Tag != nil || len(classSwitch.Body.List) != 4 {
+	if !ok || classSwitch.Init != nil || classSwitch.Tag != nil || len(classSwitch.Body.List) != 5 {
 		return "host verdict class is not closed"
 	}
 	for index, expected := range []struct{ condition, class string }{
 		{"errors.Is(verdict, errServiceUnhealthy)", "unhealthy"},
 		{"errors.Is(verdict, errServiceControlDeferred)", "deferred"},
 		{"verdict == nil", "nil"},
+		{`verdict.Error() == "localcell: service_control_unavailable: transport:deadline"`, "transport_deadline"},
 		{"", "other"},
 	} {
 		clause, ok := classSwitch.Body.List[index].(*ast.CaseClause)
@@ -374,6 +403,90 @@ func serviceHealthVerdictSourceContract(healthSource, verdictSource []byte) stri
 			}
 		} else if len(clause.List) != 1 || nodeText(clause.List[0]) != expected.condition {
 			return "host verdict class is not closed"
+		}
+	}
+	return ""
+}
+
+// Pin what lets the caller's row survive a pause of the machine and still prove
+// the caller's bound: its share of the host bound, the one hook that ends on the
+// expiry itself, and the checks of the answer and of the time the hook was given.
+func serviceControlCallerBoundSourceContract(row *ast.FuncDecl, caller *ast.BlockStmt, nodeText func(ast.Node) string) string {
+	var shares, hooks []string
+	ast.Inspect(row.Body, func(node ast.Node) bool {
+		assign, ok := node.(*ast.AssignStmt)
+		if !ok || len(assign.Lhs) != 1 {
+			return true
+		}
+		switch nodeText(assign.Lhs[0]) {
+		case "callerBound":
+			shares = append(shares, nodeText(assign))
+		case "s.hooks.health":
+			hooks = append(hooks, strings.ReplaceAll(nodeText(assign), "\n\n", "\n"))
+		}
+		return true
+	})
+	if !reflect.DeepEqual(shares, []string{"callerBound := 10 * hostBound", "callerBound = hostBound / 10"}) {
+		return "caller bound share of the host bound changed"
+	}
+	const expiry = `s.hooks.health = func(ctx context.Context) error {
+	serviceHealthStep(ctx, "health_database")
+	start := time.Now()
+	deadline, limited := ctx.Deadline()
+	granted, bounded = deadline.Sub(start), limited
+	<-ctx.Done()
+	if tighter {
+		time.Sleep(callerBound / 4)
+		elapsed = time.Since(start)
+		return nil
+	}
+	elapsed = time.Since(start)
+	return ctx.Err()
+}`
+	if !reflect.DeepEqual(hooks, []string{expiry}) {
+		return "caller bound hook does not end on the expiry itself"
+	}
+	checks := []string{
+		`if !errors.Is(verdict, errServiceControlDeferred) || verdict.Error() != "localcell: service_control_deferred" {
+	t.Logf("caller bound verdict class=%s", serviceHealthVerdictClass(verdict))
+	t.Error("caller bound expiry was not deferred")
+}`,
+		`if granted == 0 {
+	t.Error("caller bound ended before the healthy hook began")
+} else if !bounded || granted > callerBound {
+	t.Error("healthy hook was not limited by the caller bound")
+} else if elapsed <= granted || elapsed >= hostBound {
+	t.Error("healthy hook did not complete between caller and host bounds")
+}`,
+	}
+	if caller == nil || !serviceHealthVerdictStatementAnchors(caller.List, checks, nodeText) {
+		return "caller bound proof or its diagnostic changed"
+	}
+	return ""
+}
+
+// The stages without a reply wait three caller bounds and have one as slack.
+func serviceControlNoVerdictSourceContract(row *ast.FuncDecl, nodeText func(ast.Node) string) string {
+	if row == nil {
+		return "no verdict row is missing"
+	}
+	nodes := make(map[string]int)
+	ast.Inspect(row.Body, func(node ast.Node) bool {
+		if node != nil {
+			nodes[nodeText(node)]++
+		}
+		return true
+	})
+	for _, statement := range []string{
+		"hostBound := serviceHealthMeasuredBound(t, 12*time.Second)",
+		"client.cfg.Timeout = hostBound / 4",
+		`if !errors.Is(err, errServiceControlDeferred) || err.Error() != "localcell: service_control_deferred" {
+	t.Logf("no verdict expiry class=%s", serviceHealthVerdictClass(err))
+	t.Fatal("no-verdict expiry was not classified as deferred")
+}`,
+	} {
+		if nodes[statement] != 1 {
+			return "no verdict slack or its diagnostic changed"
 		}
 	}
 	return ""
@@ -398,7 +511,7 @@ func serviceHealthVerdictFloorFlow(row *ast.FuncDecl, nodeText func(ast.Node) st
 	})
 	floorAnchors := []string{
 		"floor := serviceHealthVerdictFloor",
-		"if tighter {\n\tfloor = 2 * time.Second\n}",
+		"if tighter {\n\tfloor = 10 * time.Second\n}",
 		"hostBound := serviceHealthMeasuredBound(t, floor)",
 		`if hostBound < serviceHealthVerdictFloor {
 	t.Fatalf("host bound below floor host_bound_ms=%d floor_ms=%d", hostBound.Milliseconds(), serviceHealthVerdictFloor.Milliseconds())

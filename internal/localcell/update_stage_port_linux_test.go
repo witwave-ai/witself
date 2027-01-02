@@ -1247,6 +1247,107 @@ func testCommitTargetWithCommandSwitch(t *testing.T, cut string, process int) {
 	}
 }
 
+// A session that has published the trust record and S can still settle the
+// handoff record, so the run that failed behind S aborts under its own holds.
+func TestReconcileAfterProvedStage(t *testing.T) {
+	needManagedInstallation(t)
+	f := newRealStageTargetFixture(t)
+	prepareCopyStageColdSource(t, f.cell)
+	work, operation, _, _, _ := updateCancellationContexts(t)
+	updateHoldCheck(t, withCopiedStageTargetPlan(work, operation, t, f,
+		func(session trust.UpdateSession, req run.StageTargetRequest, input *updatePreparationInput) {
+			prepareJoinedSwitchPlan(t, session, req, input)
+		},
+		func(session trust.UpdateSession, scope *updateCommandScope, local port.Local, req run.StageTargetRequest, _ commandCopyFixture) {
+			late, decided := errors.New("late staging error"), errors.New("abort reached")
+			publish := session.PublishStage
+			session.PublishStage = func(observed trust.UpdateObservation, anchor trust.HandoffAnchor, read func() (map[string]update.StageMember, error)) (trust.UpdateSwitchResult, error) {
+				result, err := publish(observed, anchor, read)
+				updateHoldCheck(t, err)
+				return result, late
+			}
+			staged, err := run.StageCandidate(work, session, local, req)
+			if err != late || staged.Publication.Outcome != trust.UpdateSwitchReplaced || !scope.store.hold.PublicationAttempted() {
+				t.Fatalf("staging did not return its late error beside a proved S: %v", err)
+			}
+			local.Normalize, local.ReadSwitch = scope.normalizeCommandOpening, scope.readCommandSwitch
+			local.Forward = func(context.Context, port.Subject, update.NextFacts, port.Shortage, func(port.Switch) (update.HandoffSelection, error)) (port.Forwarded, error) {
+				return port.Forwarded{Step: update.NextRecordAbort}, nil
+			}
+			local.DecideAbort = func(ctx context.Context, subject port.Subject, judge func(port.Switch) (update.HandoffSelection, error)) error {
+				seen, err := scope.readCommandSwitch(ctx, subject)
+				updateHoldCheck(t, err)
+				selection, err := judge(seen)
+				updateHoldCheck(t, err)
+				if selection.Meaning != update.HandoffOwnStaged {
+					t.Errorf("the abort was given the meaning %v, want the update's own staged row", selection.Meaning)
+				}
+				return decided
+			}
+			if _, err := run.Reconcile(operation, local, session); err != decided {
+				t.Errorf("reconciliation behind a proved S ended with %v, want %v", err, decided)
+			}
+		}))
+}
+
+// The run of a publication that is not proved takes no further step. The mark
+// on the pair alone stops reconciliation at its first reading.
+func TestReconcileAfterUnprovedPublication(t *testing.T) {
+	for _, row := range []struct {
+		name, record string
+		want         trust.UpdatePublicationRecord
+	}{
+		{"trust_record", "trust/trust-state.json", 0},
+		{"handoff_record", "payload/handoff.json", trust.UpdatePublicationHandoff},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			f := newRealStageTargetFixture(t)
+			normalizeTestPG(t, f.cell)
+			work, operation, _, _, _ := updateCancellationContexts(t)
+			refused := errors.New("hold check refused once")
+			record := f.cell.path(filepath.FromSlash(row.record))
+			var before []byte
+			cut := false
+			outer := f.withOperation(operation, t, func(hold *UpdateHold) trust.UpdateOperationPair {
+				return &stageTargetCutPair{UpdateHold: hold, cut: func() error {
+					if before == nil || cut || bytes.Equal(before, updateEventTestRead(t, record)) {
+						return nil
+					}
+					cut = true
+					return refused
+				}}
+			}, func(session trust.UpdateSession, store *updateStore, local port.Local, req run.StageTargetRequest) error {
+				before = updateEventTestRead(t, record)
+				result, err := run.StageTarget(work, session, local, req)
+				if err == nil || !cut {
+					t.Fatalf("the refused check did not stop the publication: cut=%t, err=%v", cut, err)
+				}
+				if got := result.Publication; got.Publication.Record != row.want || got.Outcome != trust.UpdateSwitchUnproved {
+					t.Errorf("publication has record %d and outcome %v, want record %d, unproved", got.Publication.Record, got.Outcome, row.want)
+				}
+				// The session refuses by itself now. Without it only the mark is left to refuse.
+				store.cold.hostSession = updateColdTestHost(func(context.Context, string) error { return nil })
+				scope := &updateCommandScope{store: store, ctx: operation}
+				local.Normalize = scope.normalizeCommandOpening
+				observed := 0
+				session.Observe = func() (trust.UpdateObservation, error) {
+					observed++
+					return trust.UpdateObservation{}, errors.New("observation reached")
+				}
+				tree := updateHoldTree(t, f.cell)
+				if _, err := run.Reconcile(operation, local, session); err == nil || observed != 0 {
+					t.Errorf("reconciliation got past its first reading: observations=%d, err=%v", observed, err)
+				}
+				updateHoldUnchanged(t, f.cell, tree)
+				return nil
+			})
+			if outer == nil {
+				t.Error("the session ended without the error of its refused check")
+			}
+		})
+	}
+}
+
 func prepareJoinedSwitchPlan(t *testing.T, session trust.UpdateSession, req run.StageTargetRequest, input *updatePreparationInput) {
 	t.Helper()
 	before, err := session.ReadUpdateSelection(req.First)

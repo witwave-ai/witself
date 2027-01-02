@@ -324,9 +324,14 @@ func localRepairPending(got install.RepairResult) string {
 	return "There is no fault. " + drops + "It then requests running and starts the cell in this terminal."
 }
 
-// localRepairStopHost puts the foreground host first: a recorded unit does not
-// prove that it runs this host, and a repair never asks the service manager.
+// localRepairStopHost says that a repair never asks the service manager.
 func localRepairStopHost(got install.RepairResult) string {
+	return localRepairStopAdvice(got, ". This command did not ask the service manager, so check the unit first. ")
+}
+
+// localRepairStopAdvice puts the foreground host first: a recorded unit does
+// not prove that it runs this host. The text after follows the unit's name.
+func localRepairStopAdvice(got install.RepairResult, after string) string {
 	const (
 		foreground = "If witself local start runs it in a terminal, press Ctrl-C there. " +
 			"If witself local start runs it without a terminal, have the program that started it end that host with a normal SIGTERM. "
@@ -334,8 +339,7 @@ func localRepairStopHost(got install.RepairResult) string {
 	)
 	switch got.Registration {
 	case install.RepairRegistered:
-		return foreground + "Only if the recorded unit runs this installation's host instead, run systemctl --user stop " + got.Unit +
-			". This command did not ask the service manager, so check the unit first. " + again
+		return foreground + "Only if the recorded unit runs this installation's host instead, run systemctl --user stop " + got.Unit + after + again
 	case install.RepairUnregistered:
 		return foreground + again
 	}

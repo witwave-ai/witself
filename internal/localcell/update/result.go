@@ -101,6 +101,12 @@ const (
 	ReasonFileSystemNotSupported  ResultReason = "file_system_not_supported"
 )
 
+// ReasonPlatformNotSupported says that this program's system has no service host.
+const ReasonPlatformNotSupported ResultReason = "platform_not_supported"
+
+// ReasonNotInstalled says that no installation record stands at this root.
+const ReasonNotInstalled ResultReason = "not_installed"
+
 // ReasonStepFailed says that a step of an open update failed in a good hold.
 const ReasonStepFailed ResultReason = "step_failed"
 
@@ -128,7 +134,8 @@ func ResultReasonFits(token ResultToken, reason ResultReason) bool {
 			ReasonOperationMismatch, ReasonUpdateCommitted, ReasonReleasePairNotSupported,
 			ReasonDevelopmentBuild, ReasonSetNotAccepted, ReasonCellNeverStarted, ReasonCellDiffers,
 			ReasonHistoryMissing, ReasonNamesNotOurs, ReasonLeftoverUnexplained, ReasonNotEnoughSpace,
-			ReasonFileSystemNotSupported, ReasonProcessesNotVisible, ReasonBusy, ReasonStopped:
+			ReasonFileSystemNotSupported, ReasonProcessesNotVisible, ReasonBusy, ReasonStopped,
+			ReasonPlatformNotSupported, ReasonNotInstalled:
 			return true
 		}
 	case ResultNotUpdated, ResultNotUpdatedNotReady:
@@ -205,22 +212,3 @@ func FinalUpdateResult(command ResultCommand, journal JournalResultObservation, 
 		return ResultUnfinished, false
 	}
 }
-
-// StatusAdvice identifies the applicable status-table reason. Adapters
-// supply the words and choose the appropriate host or registration variant.
-type StatusAdvice uint8
-
-// UpdateAdviceNone also covers a replaced or unreadable installation, where
-// recovery advice about the original installation would be misleading.
-const (
-	UpdateAdviceNone StatusAdvice = iota
-	UpdateAdviceRunningOrBusyHost
-	UpdateAdviceUncleanSource
-	UpdateAdviceUnknownSourceCensus
-	UpdateAdviceOldHostPendingUpdate
-	UpdateAdviceHeldIntent
-	UpdateAdviceForwardSettlement
-	UpdateAdviceStoppedSettlement
-	UpdateAdviceUnclassifiable
-	UpdateAdviceMarkedRemoval
-)

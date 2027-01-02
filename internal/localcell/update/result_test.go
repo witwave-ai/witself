@@ -54,7 +54,7 @@ func TestResultWords(t *testing.T) {
 			"ResultRefused":            "refused",
 			"ResultUnfinished":         "unfinished",
 		}},
-		{"ResultReason", 28, map[string]string{
+		{"ResultReason", 30, map[string]string{
 			"ReasonDevelopmentBuild":        "development_build",
 			"ReasonSetNotAccepted":          "set_not_accepted",
 			"ReasonAlreadyInstalled":        "already_installed",
@@ -83,6 +83,8 @@ func TestResultWords(t *testing.T) {
 			"ReasonSettlementUnfinished":    "settlement_unfinished",
 			"ReasonDataHeld":                "data_held",
 			"ReasonProcessAlive":            "process_alive",
+			"ReasonPlatformNotSupported":    "platform_not_supported",
+			"ReasonNotInstalled":            "not_installed",
 		}},
 	} {
 		t.Run(table.typeName, func(t *testing.T) {
@@ -127,14 +129,14 @@ func TestResultReasonFits(t *testing.T) {
 		"cell_never_started", "cell_differs", "history_missing", "names_not_ours", "leftover_unexplained",
 		"not_enough_space", "file_system_not_supported", "processes_not_visible", "busy", "stopped",
 		"step_failed", "discarded", "activation_pending", "settlement_unfinished", "data_held",
-		"lock_lost", "records_not_readable", "process_alive", "state_unclear",
-		"", "other",
+		"lock_lost", "records_not_readable", "process_alive", "state_unclear", "platform_not_supported",
+		"not_installed", "", "other",
 	}
 	type pair struct {
 		outcome ResultToken
 		reason  ResultReason
 	}
-	// M640 point 10.
+	// Every pair of an outcome and a reason that a command may answer.
 	pairs := map[pair]bool{
 		{"refused", "already_installed"}:               true,
 		{"refused", "target_not_newer"}:                true,
@@ -155,6 +157,8 @@ func TestResultReasonFits(t *testing.T) {
 		{"refused", "processes_not_visible"}:           true,
 		{"refused", "busy"}:                            true,
 		{"refused", "stopped"}:                         true,
+		{"refused", "platform_not_supported"}:          true,
+		{"refused", "not_installed"}:                   true,
 		{"not_updated", "step_failed"}:                 true,
 		{"not_updated", "stopped"}:                     true,
 		{"not_updated", "discarded"}:                   true,
@@ -183,8 +187,8 @@ func TestResultReasonFits(t *testing.T) {
 			}
 		}
 	}
-	if asked != 9*30 || found != 34 || len(pairs) != 34 {
-		t.Fatalf("asked %d pairs and found %d of %d, want 270 and 34 of 34", asked, found, len(pairs))
+	if asked != 9*32 || found != 36 || len(pairs) != 36 {
+		t.Fatalf("asked %d pairs and found %d of %d, want 288 and 36 of 36", asked, found, len(pairs))
 	}
 }
 
@@ -383,28 +387,5 @@ func TestFinalUpdateResultRules(t *testing.T) {
 				t.Fatalf("result = (%q, %t), want (%q, %t)", got, success, tc.want, tc.success)
 			}
 		})
-	}
-}
-
-func TestUpdateStatusAdviceReasons(t *testing.T) {
-	reasons := [...]StatusAdvice{
-		UpdateAdviceNone,
-		UpdateAdviceRunningOrBusyHost,
-		UpdateAdviceUncleanSource,
-		UpdateAdviceUnknownSourceCensus,
-		UpdateAdviceOldHostPendingUpdate,
-		UpdateAdviceHeldIntent,
-		UpdateAdviceForwardSettlement,
-		UpdateAdviceStoppedSettlement,
-		UpdateAdviceUnclassifiable,
-		UpdateAdviceMarkedRemoval,
-	}
-	if len(reasons) != 10 {
-		t.Fatalf("status advice has %d reasons, want 10 including no advice", len(reasons))
-	}
-	for i, reason := range reasons {
-		if reason != StatusAdvice(i) {
-			t.Fatalf("status advice row %d has reason %d", i, reason)
-		}
 	}
 }

@@ -315,18 +315,7 @@ func (l updateCutLab) recover(t *testing.T, req updateCutRequest, bound int) (in
 // each actual effect. The generated source and test binary are temporary.
 func buildUpdateCutBinary(t *testing.T, omitEffect string) string {
 	t.Helper()
-	dir := t.TempDir()
-	files := make(map[string]string)
-	edit := func(name string, transform func(string) string) {
-		t.Helper()
-		path, err := filepath.Abs(name)
-		removeMust(t, err)
-		body := strings.ReplaceAll(string(fixtureBytes(t, path)), "\r\n", "\n")
-		output := filepath.Join(dir, filepath.Base(path))
-		fixtureWrite(t, output, []byte(transform(body)))
-		files[path] = output
-	}
-	edit("../trust/entry_unix.go", func(body string) string {
+	return buildUpdateCutOverlay(t, true, []updateCutEdit{{path: "../trust/entry_unix.go", edit: func(body string) string {
 		for _, site := range []struct{ call, label string }{
 			{"unix.Unlinkat(root, installationEntryTemporary, 0)", "entry_clear"},
 			{"unix.Symlinkat(text, root, installationEntryTemporary)", "entry_link"},
@@ -346,16 +335,47 @@ func buildUpdateCutBinary(t *testing.T, omitEffect string) string {
 		return body + "\nvar UpdateCutObserve func(string, func() error) error\n" +
 			"func updateCutObserve(name string, run func() error) error {\n" +
 			" if UpdateCutObserve != nil { return UpdateCutObserve(name, run) }; return run()\n}\n"
-	})
-	edit("update_cut_linux_amd64_test.go", func(body string) string {
+	}}, {path: "update_cut_linux_amd64_test.go", edit: func(body string) string {
 		return body + "\nfunc init() { updateCutAttach = func(effect updateCutEffect) { trust.UpdateCutObserve = effect } }\n"
-	})
+	}}})
+}
+
+// One file of the compiler overlay. An added file must not stand on disk, and
+// its edit gets an empty text.
+type updateCutEdit struct {
+	path string
+	add  bool
+	edit func(string) string
+}
+
+// Two packages can have files of one name, so each output carries its number.
+func buildUpdateCutOverlay(t *testing.T, race bool, edits []updateCutEdit) string {
+	t.Helper()
+	dir := t.TempDir()
+	files := make(map[string]string)
+	for number, edit := range edits {
+		path, err := filepath.Abs(edit.path)
+		removeMust(t, err)
+		var body string
+		if !edit.add {
+			body = strings.ReplaceAll(string(fixtureBytes(t, path)), "\r\n", "\n")
+		} else if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("the new file of the overlay stands on disk")
+		}
+		output := filepath.Join(dir, fmt.Sprintf("%02d_%s", number, filepath.Base(path)))
+		fixtureWrite(t, output, []byte(edit.edit(body)))
+		files[path] = output
+	}
 	raw, err := json.Marshal(map[string]any{"Replace": files})
 	removeMust(t, err)
 	overlay := filepath.Join(dir, "overlay.json")
 	fixtureWrite(t, overlay, raw)
 	binary := filepath.Join(dir, "cut.test")
-	cmd := exec.CommandContext(t.Context(), "go", "test", "-race", "-c", "-overlay="+overlay, "-o", binary, ".")
+	args := []string{"test", "-c", "-overlay=" + overlay, "-o", binary}
+	if race {
+		args = append(args, "-race")
+	}
+	cmd := exec.CommandContext(t.Context(), "go", append(args, ".")...)
 	for _, name := range []string{"PATH", "HOME", "GOCACHE", "GOMODCACHE", "GOPATH", "TMPDIR"} {
 		if value, ok := os.LookupEnv(name); ok {
 			cmd.Env = append(cmd.Env, name+"="+value)
@@ -363,7 +383,7 @@ func buildUpdateCutBinary(t *testing.T, omitEffect string) string {
 	}
 	cmd.Env = append(cmd.Env, "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "GOMAXPROCS=4")
 	if cmd.Run() != nil {
-		t.Fatal("cannot build publication test binary")
+		t.Fatal("cannot build the test binary with its overlay")
 	}
 	return binary
 }
@@ -586,6 +606,9 @@ func TestUpdateCutInstalledHandoff(t *testing.T) {
 	pair := newUpdatePair(t)
 	t.Run("database_row", func(t *testing.T) {
 		testUpdatePictureDatabaseRow(t, pair.root, pair.binaries.PostgresDir)
+	})
+	t.Run("database_grant", func(t *testing.T) {
+		testUpdatePictureDatabaseGrant(t, pair.root, pair.binaries.PostgresDir)
 	})
 	old := takeUpdatePicture(t, pair.root, pair.binaries.PostgresDir)
 	successor := pair.stage(t.Context(), t)

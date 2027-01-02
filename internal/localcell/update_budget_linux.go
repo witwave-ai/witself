@@ -87,7 +87,7 @@ func (s *updateCommandScope) measureUpdateBudgetWith(ctx context.Context, instal
 	return result, nil
 }
 
-const updateMeasuredOperationPeak = 0 // Order 36 measures this on a real cell.
+const updateMeasuredOperationPeak = 0 // Not measured on a real cell yet; the plan adds nothing for it.
 
 type updateStageBudget struct {
 	revision, rows, trust, folders, inventory, target, binding, movements uint64

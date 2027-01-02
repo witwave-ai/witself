@@ -351,7 +351,12 @@ func TestServiceControlCallerBoundYieldsActualHost(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			floor := serviceHealthVerdictFloor
 			if tighter {
-				floor = 2 * time.Second
+				// The hook ends a quarter after one caller bound and the client
+				// waits four, so only a pause of more than two and a half caller
+				// bounds can hide the answer. A pause of one caller bound before
+				// the hook begins also ends the row, and has its own text. This
+				// floor makes a caller bound one second.
+				floor = 10 * time.Second
 			}
 			hostBound := serviceHealthMeasuredBound(t, floor)
 			if hostBound < serviceHealthVerdictFloor {
@@ -379,18 +384,22 @@ func TestServiceControlCallerBoundYieldsActualHost(t *testing.T) {
 			if err != nil {
 				t.Fatal("cannot snapshot caller bound record")
 			}
-			var elapsed time.Duration
+			var granted, elapsed time.Duration
+			bounded := false
 			s.hooks.health = func(ctx context.Context) error {
 				serviceHealthStep(ctx, "health_database")
 				start := time.Now()
+				deadline, limited := ctx.Deadline()
+				granted, bounded = deadline.Sub(start), limited
+				<-ctx.Done()
 				if tighter {
 					// A healthy, context-unaware substep finishes after the caller
-					// gives up but comfortably inside the host's tolerance.
-					time.Sleep(2 * callerBound)
+					// gives up. Waiting for that event first, not for a second
+					// timer, keeps the order certain when the machine pauses.
+					time.Sleep(callerBound / 4)
 					elapsed = time.Since(start)
 					return nil
 				}
-				<-ctx.Done()
 				elapsed = time.Since(start)
 				return ctx.Err()
 			}
@@ -421,7 +430,19 @@ func TestServiceControlCallerBoundYieldsActualHost(t *testing.T) {
 			}
 			if tighter {
 				if !errors.Is(verdict, errServiceControlDeferred) || verdict.Error() != "localcell: service_control_deferred" {
-					t.Error("caller bound expiry became an unhealthy verdict instead of deferred")
+					t.Logf("caller bound verdict class=%s", serviceHealthVerdictClass(verdict))
+					t.Error("caller bound expiry was not deferred")
+				}
+				// The server's own limit of three caller bounds also ends in a
+				// deferral. Only the time the hook was given shows that the
+				// caller's bound cut it; a pause can shorten that, never extend it.
+				if granted == 0 {
+					t.Error("caller bound ended before the healthy hook began")
+				} else if !bounded || granted > callerBound {
+					t.Error("healthy hook was not limited by the caller bound")
+				} else if elapsed <= granted || elapsed >= hostBound {
+					// The supervisor waits for a hook that ignores its context.
+					t.Error("healthy hook did not complete between caller and host bounds")
 				}
 				if *stops != 0 || !s.running || !reflect.DeepEqual(s.status, beforeStatus) || !reflect.DeepEqual(s.record, beforeRecord) {
 					t.Error("caller bound expiry stopped or changed the healthy supervisor")
@@ -434,9 +455,6 @@ func TestServiceControlCallerBoundYieldsActualHost(t *testing.T) {
 				data, readErr := os.ReadFile(stderr.Name())
 				if readErr != nil || len(data) != 0 {
 					t.Error("caller bound yield emitted a host failure receipt")
-				}
-				if elapsed <= callerBound || elapsed >= hostBound {
-					t.Error("healthy hook did not complete between caller and host bounds")
 				}
 			} else {
 				observed := serviceHealthVerdictObservation{
@@ -463,7 +481,10 @@ func TestServiceControlCallerBoundYieldsActualHost(t *testing.T) {
 func TestServiceControlNoVerdictClassification(t *testing.T) {
 	for _, stage := range []string{"queue", "decision", "cancelled_reply", "unhealthy", "other_failure"} {
 		t.Run(stage, func(t *testing.T) {
-			hostBound := serviceHealthMeasuredBound(t, time.Second)
+			// Without a reply the server answers after three caller bounds and
+			// the client gives up after four, so a pause of one caller bound can
+			// hide the answer. This floor makes that bound three seconds.
+			hostBound := serviceHealthMeasuredBound(t, 12*time.Second)
 			cell, commands := serviceHealthControlFixture(t, hostBound)
 			client := &Cell{cfg: cell.cfg}
 			client.cfg.Timeout = hostBound / 4
@@ -508,6 +529,7 @@ func TestServiceControlNoVerdictClassification(t *testing.T) {
 				}
 			default:
 				if !errors.Is(err, errServiceControlDeferred) || err.Error() != "localcell: service_control_deferred" {
+					t.Logf("no verdict expiry class=%s", serviceHealthVerdictClass(err))
 					t.Fatal("no-verdict expiry was not classified as deferred")
 				}
 			}

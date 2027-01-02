@@ -2976,6 +2976,8 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 	// payload and trust paths for its scoped handoff and trust records.
 	hostForbidden := append(slices.Clone(updateAbortStagingEntries), `"claims"`, `"tickets"`, `"build"`, `"sweep"`, `".handoff.lock"`)
 	storeForbidden := append(slices.Clone(hostForbidden), `"payload"`, `"trust"`)
+	// The driver of a new update stages and switches. What recovers after it must not.
+	runForbidden := append(slices.Clone(storeForbidden), "StageTarget", "recordStageStep", "StageCandidate", "MigrateTarget", "CommitTarget")
 	// The retained reference is proved against the journal inventory, which reads
 	// the staging records and changes none.
 	reads := map[string][]string{"finishCommandForward": {`"tickets"`, "readUpdateStageMembers"}}
@@ -2985,7 +2987,9 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 		roots     [][]string
 	}{
 		{"decision", "./update", storeForbidden, [][]string{{"nextAbort", "NextRecordAbort", "NextSettleRemainder"}, {"nextSettlement", "nextAbort", "NextDisposeReserve"}}},
-		{"run", "./update/run", storeForbidden, [][]string{{"reconcile", "DecideAbort", "BackOut", "DisposeAbortReserve"}}},
+		{"run", "./update/run", runForbidden, [][]string{
+			{"reconcile", "DecideAbort", "BackOut", "DisposeAbortReserve"}, {"Reconcile", "reconcile"}, {"RecoverStart", "reconcile"},
+		}},
 		{"store", ".", storeForbidden, [][]string{
 			{"decideCommandAbort", "withCommandAbortStep", "decideUpdateAbort"},
 			{"backOutCommandAbort", "withCommandAbortStep", "backOutUpdate"},
@@ -3021,27 +3025,38 @@ func TestUpdateAbortStagingReachability(t *testing.T) {
 			}
 		})
 	}
-	t.Run("reconcile_with_staging", func(t *testing.T) {
-		const dir, file = "./update/run", "reconcile.go"
-		const root = "func reconcile(ctx context.Context, calls reconcileCalls) (Reconciled, error) {"
-		data, err := os.ReadFile(filepath.Join(dir, file))
-		if err != nil {
-			t.Fatal(err)
-		}
-		source := strings.ReplaceAll(string(data), "\r\n", "\n")
-		if strings.Count(source, root) != 1 {
-			t.Fatal("reversal must match the reconcile declaration")
-		}
-		mutant := strings.Replace(source, "import (", "import (\n\t\"github.com/witwave-ai/witself/internal/localcell/trust\"", 1)
-		mutant = strings.Replace(mutant, root, root+"\n\t_, _ = (trust.UpdateSession{}).PublishStage(trust.UpdateObservation{}, trust.HandoffAnchor{}, nil)", 1)
-		for _, ending := range []string{"\n", "\r\n"} {
-			index := indexUpdateAbortSources(updateAbortTypedSources(t, dir, referencesEnding(map[string]string{file: mutant}, ending)))
-			_, effects := index.reachable("reconcile", storeForbidden)
-			if !slices.Equal(effects, []string{"PublishStage"}) {
-				t.Fatalf("reconcile with line ending %q reached %v, want only PublishStage", ending, effects)
+	for _, row := range []struct{ name, imported, call, effect string }{
+		{"reconcile_with_staging", "trust", "_, _ = (trust.UpdateSession{}).PublishStage(trust.UpdateObservation{}, trust.HandoffAnchor{}, nil)", "PublishStage"},
+		{"reconcile_with_target", "", "_ = StageTarget", "StageTarget"},
+		{"reconcile_with_stage_step", "", "_ = recordStageStep", "recordStageStep"},
+		{"reconcile_with_candidate", "", "_ = StageCandidate", "StageCandidate"},
+		{"reconcile_with_migration", "", "_ = MigrateTarget", "MigrateTarget"},
+		{"reconcile_with_commit", "", "_ = CommitTarget", "CommitTarget"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			const dir, file = "./update/run", "reconcile.go"
+			const root = "func reconcile(ctx context.Context, calls reconcileCalls) (Reconciled, error) {"
+			data, err := os.ReadFile(filepath.Join(dir, file))
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-	})
+			source := strings.ReplaceAll(string(data), "\r\n", "\n")
+			if strings.Count(source, root) != 1 {
+				t.Fatal("reversal must match the reconcile declaration")
+			}
+			mutant := strings.Replace(source, root, root+"\n\t"+row.call, 1)
+			if row.imported != "" {
+				mutant = strings.Replace(mutant, "import (", "import (\n\t\"github.com/witwave-ai/witself/internal/localcell/"+row.imported+"\"", 1)
+			}
+			for _, ending := range []string{"\n", "\r\n"} {
+				index := indexUpdateAbortSources(updateAbortTypedSources(t, dir, referencesEnding(map[string]string{file: mutant}, ending)))
+				_, effects := index.reachable("reconcile", runForbidden)
+				if !slices.Equal(effects, []string{row.effect}) {
+					t.Fatalf("reconcile with line ending %q reached %v, want only %s", ending, effects, row.effect)
+				}
+			}
+		})
+	}
 	const effect = "settleUpdateStageOpener"
 	sources := admissionReadSources(t)
 	for _, row := range []struct {
