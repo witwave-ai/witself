@@ -131,20 +131,26 @@ func discardUpdate(work context.Context, root, operationID, confirmation string)
 
 func applyUpdate(work context.Context, root string, request run.ApplyRequest) (entered bool, result run.ApplyResult, err error) {
 	entered, err = withHeldUpdate(work, root, "", run.ReplacedRelease, func(work, operation context.Context, local port.Local, session trust.UpdateSession) (callErr error) {
-		request.ReadRegistration = func(ctx context.Context) (string, string, error) {
-			if err := ctx.Err(); err != nil {
-				return "", "", err
-			}
-			observation, err := session.Observe()
-			if err != nil {
-				return "", "", err
-			}
-			return updateRegistration(observation.Root, observation.InstallationID)(ctx)
-		}
+		request.ReadRegistration = sessionRegistration(session)
 		result, callErr = run.Apply(work, operation, local, session, request)
 		return callErr
 	})
 	return entered, result, err
+}
+
+// sessionRegistration reads the registration of the installation that the
+// session holds.
+func sessionRegistration(session trust.UpdateSession) func(context.Context) (string, string, error) {
+	return func(ctx context.Context) (string, string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		observation, err := session.Observe()
+		if err != nil {
+			return "", "", err
+		}
+		return updateRegistration(observation.Root, observation.InstallationID)(ctx)
+	}
 }
 
 func updateRegistration(root, id string) func(context.Context) (string, string, error) {

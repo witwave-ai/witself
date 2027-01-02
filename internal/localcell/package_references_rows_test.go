@@ -2059,7 +2059,7 @@ func TestUpdateHoldEntriesHaveNoProductionCallers(t *testing.T) {
 					case "InstallationHold":
 						referenced = path != record && id != retainedHoldType
 					case "UpdateSession":
-						commandSession := path == updateInstallFile && slices.Contains([]string{updateInstallHolder, "updateGenerationConfig", "recoverUpdate", "applyUpdate", "discardUpdate"}, owner)
+						commandSession := path == updateInstallFile && slices.Contains([]string{updateInstallHolder, "updateGenerationConfig", "recoverUpdate", "applyUpdate", "discardUpdate", "sessionRegistration"}, owner)
 						referenced = !commandSession && (path != session || owner != "WithUpdateSession" && owner != "UpdateSession") &&
 							!updateStageRunReference(path, owner, id.Name) && (path != updateStageCandidateFile || owner != "StageCandidate") &&
 							(path != updateRunCandidateFile || owner != "MigrateTarget") &&
@@ -2498,6 +2498,63 @@ func TestUpdateInputProductionReferenceRows(t *testing.T) {
 	}
 }
 
+// updateHeldCallIssue pins what the three callers of the holding helper hand
+// on. Both contexts have one type, and only the source shows an exchange.
+func updateHeldCallIssue(function *ast.FuncDecl) string {
+	step, contexts := "", []string{"work", "operation"}
+	switch function.Name.Name {
+	case "recoverUpdate":
+		step, contexts = "run.Reconcile", contexts[1:]
+	case "discardUpdate":
+		step = "run.DiscardAndAbort"
+	case "applyUpdate":
+		step = "run.Apply"
+	default:
+		return ""
+	}
+	calls := func(node ast.Node, name string) (found []*ast.CallExpr) {
+		ast.Inspect(node, func(node ast.Node) bool {
+			if call, ok := node.(*ast.CallExpr); ok && types.ExprString(call.Fun) == name {
+				found = append(found, call)
+			}
+			return true
+		})
+		return found
+	}
+	held := calls(function, updateInstallHolder)
+	if len(held) != 1 || len(held[0].Args) != 5 {
+		return "does not call the holding helper once"
+	}
+	if types.ExprString(held[0].Args[3]) != "run.ReplacedRelease" {
+		return "does not look up the replaced release"
+	}
+	callback, ok := held[0].Args[4].(*ast.FuncLit)
+	if !ok {
+		return "does not hand on a function literal"
+	}
+	var names []string
+	for _, field := range callback.Type.Params.List {
+		for _, name := range field.Names {
+			names = append(names, name.Name)
+		}
+	}
+	// Without a name for WORK, the step would take the caller's own context.
+	unnamed := len(contexts) == 1 && len(names) > 0 && names[0] == "_"
+	if len(names) < 2 || names[0] != "work" && !unnamed || names[1] != "operation" {
+		return "does not name its contexts work and operation"
+	}
+	steps := calls(callback, step)
+	if len(steps) != 1 || len(steps[0].Args) < len(contexts) {
+		return "does not call its step once"
+	}
+	for i, want := range contexts {
+		if types.ExprString(steps[0].Args[i]) != want {
+			return "does not hand its step the right contexts"
+		}
+	}
+	return ""
+}
+
 func checkUpdateSelectionReferences(report func(string, ...any), fset *token.FileSet, path string, file *ast.File) {
 	const session = "internal/localcell/trust/update_session_linux.go"
 	const bridge = "internal/localcell/trust/handoff_bridge.go"
@@ -2518,6 +2575,11 @@ func checkUpdateSelectionReferences(report func(string, ...any), fset *token.Fil
 				checkPrivateProbeInitializer(report, fset, node, "update selection")
 			}
 			function, isFunction := node.(*ast.FuncDecl)
+			if isFunction && path == updateInstallFile {
+				if issue := updateHeldCallIssue(function); issue != "" {
+					report("%s: %s %s", fset.PositionFor(function.Pos(), false), owner, issue)
+				}
+			}
 			wiring := map[*ast.Ident]bool{}
 			ast.Inspect(node, func(node ast.Node) bool {
 				if literal, ok := node.(*ast.CompositeLit); ok && path == session && owner == "WithUpdateSession" {
@@ -2623,6 +2685,10 @@ func selectionSessionWiring(literal *ast.CompositeLit, allowed map[*ast.Ident]bo
 }
 
 func TestUpdateSelectionProductionReferenceRows(t *testing.T) {
+	held := func(caller, lookup, contexts, step string) string {
+		return "package install; import \"" + updateRunPackage + "\"; func " + caller + "() { " + updateInstallHolder +
+			"(work, root, id, " + lookup + ", func(" + contexts + " context.Context) { " + step + " }) }"
+	}
 	for _, row := range []struct {
 		name, path, source, refusal string
 	}{
@@ -2686,6 +2752,32 @@ func TestUpdateSelectionProductionReferenceRows(t *testing.T) {
 		{"shipped_install_holder", "internal/localcell/install/service_linux_amd64.go",
 			"package install; func command() { _ = " + updateInstallHolder + " }",
 			"production reference to " + updateInstallHolder + " in command"},
+		{"held_recover_lookup", updateInstallFile, held("recoverUpdate", "idle", "_, operation", "run.Reconcile(operation)"),
+			"recoverUpdate does not look up the replaced release"},
+		{"held_recover_names", updateInstallFile, held("recoverUpdate", "run.ReplacedRelease", "operation, work", "run.Reconcile(operation)"),
+			"recoverUpdate does not name its contexts work and operation"},
+		{"held_recover_work", updateInstallFile, held("recoverUpdate", "run.ReplacedRelease", "_, operation", "run.Reconcile(work)"),
+			"recoverUpdate does not hand its step the right contexts"},
+		{"held_recover_second_scope", updateInstallFile,
+			held("recoverUpdate", "run.ReplacedRelease", "_, operation", "run.Reconcile(operation); "+updateInstallHolder+"()"),
+			"recoverUpdate does not call the holding helper once"},
+		{"held_recover_second_step", updateInstallFile,
+			held("recoverUpdate", "run.ReplacedRelease", "_, operation", "run.Reconcile(operation); run.Reconcile(work)"),
+			"recoverUpdate does not call its step once"},
+		{"held_discard_lookup", updateInstallFile, held("discardUpdate", "idle", "work, operation", "run.DiscardAndAbort(work, operation)"),
+			"discardUpdate does not look up the replaced release"},
+		{"held_discard_names", updateInstallFile, held("discardUpdate", "run.ReplacedRelease", "operation, work", "run.DiscardAndAbort(work, operation)"),
+			"discardUpdate does not name its contexts work and operation"},
+		{"held_discard_unnamed_work", updateInstallFile, held("discardUpdate", "run.ReplacedRelease", "_, operation", "run.DiscardAndAbort(work, operation)"),
+			"discardUpdate does not name its contexts work and operation"},
+		{"held_discard_exchange", updateInstallFile, held("discardUpdate", "run.ReplacedRelease", "work, operation", "run.DiscardAndAbort(operation, work)"),
+			"discardUpdate does not hand its step the right contexts"},
+		{"held_apply_lookup", updateInstallFile, held("applyUpdate", "idle", "work, operation", "run.Apply(work, operation)"),
+			"applyUpdate does not look up the replaced release"},
+		{"held_apply_names", updateInstallFile, held("applyUpdate", "run.ReplacedRelease", "operation, work", "run.Apply(work, operation)"),
+			"applyUpdate does not name its contexts work and operation"},
+		{"held_apply_exchange", updateInstallFile, held("applyUpdate", "run.ReplacedRelease", "work, operation", "run.Apply(operation, work)"),
+			"applyUpdate does not hand its step the right contexts"},
 		{"host_method_value", "internal/localcell/trust/update_host_linux.go",
 			"//go:build plan9\n\npackage trust; func withUpdateHost(s *updateSession) { _ = s.readUpdateSelection }",
 			"production reference to readUpdateSelection in withUpdateHost"},
@@ -4153,6 +4245,7 @@ func TestUpdateCommandReferenceFixtures(t *testing.T) {
 		{"install_other_file", "internal/localcell/install/other_linux.go", heldScope + "}", "command update entry reference"},
 		{"install_saved_method", updateInstallFile, heldScopes + "_ = cell.WithCommandUpdate }", "command update entry reference"},
 		{"install_extra_call", updateInstallFile, heldScopes + "cell.WithCommandUpdate() }", "command update entry count"},
+		{"install_outer_cell", updateInstallFile, "var outer *Cell\n" + heldScopes + "outer.WithCommandUpdate() }", "command update entry reference"},
 		{"install_missing_call", updateInstallFile, heldScope + "}", "command update entry count"},
 		{"ordinary_call", "internal/localcell/start.go", "func use(c *Cell) { c.WithCommandUpdate() }", "command update entry reference"},
 		{"saved_method", updateCommandTest, "func use(c *Cell) { _ = c.WithCommandUpdate }", "command update entry reference"},

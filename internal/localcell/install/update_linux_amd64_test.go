@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -149,6 +150,12 @@ func TestHeldUpdateDriverRefusals(t *testing.T) {
 		if !entered || err == nil || err.Error() != "update discard refused" ||
 			discarded.Opening.Operation != update.NextNoOperation || reconciled != (run.Reconciled{}) {
 			t.Fatalf("idle discard did not return its refusal without reconciliation: entered=%t, err=%v", entered, err)
+		}
+		// Every discard refusal has the same text. Only its private admission
+		// shows that the two words were granted.
+		if refusal := reflect.ValueOf(err); refusal.Kind() != reflect.Struct ||
+			refusal.FieldByName("admission").Uint() != uint64(update.DiscardNothingToDiscard) {
+			t.Fatalf("idle discard was refused for another reason than nothing to discard: %#v", err)
 		}
 	})
 	if !maps.Equal(before, removeSnapshot(t, root)) {
@@ -322,22 +329,50 @@ func TestHeldUpdatePrograms(t *testing.T) {
 	}
 }
 
+func TestHeldUpdateLookupError(t *testing.T) {
+	root, _, _ := updateFixture(t, false)
+	before := removeSnapshot(t, root)
+	failure := errors.New("fixture lookup error")
+	called := false
+	entered, err := withHeldUpdate(t.Context(), root, "",
+		func(context.Context, port.Local) (string, bool, error) { return "", false, failure },
+		func(context.Context, context.Context, port.Local, trust.UpdateSession) error {
+			called = true
+			return nil
+		})
+	if entered || called || err != failure {
+		t.Fatalf("failed release lookup did not stop before the callback: entered=%t, called=%t, err=%v", entered, called, err)
+	}
+	if !maps.Equal(before, removeSnapshot(t, root)) {
+		t.Fatal("failed release lookup changed the installation")
+	}
+	checkUpdateLocksReleased(t, root, "")
+}
+
 func TestUpdateGenerationConfig(t *testing.T) {
 	root, source, activated := updateFixture(t, true)
+	failure := errors.New("fixture observation error")
 	for _, row := range []struct {
 		name, active, generation, want string
 		open                           bool
+		failure                        error
 	}{
 		{name: "source", active: activated, generation: source, want: source, open: true},
 		{name: "activated", active: activated, want: activated},
 		{name: "neither"},
+		{name: "observe_error", active: activated, failure: failure},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			session := trust.UpdateSession{Observe: func() (trust.UpdateObservation, error) {
-				return trust.UpdateObservation{Activated: row.active}, nil
+				return trust.UpdateObservation{Activated: row.active}, row.failure
 			}}
 			cfg, err := updateGenerationConfig(root, session, row.generation, row.open)
-			removeMust(t, err)
+			if err != row.failure {
+				t.Fatalf("configuration error = %v, want %v", err, row.failure)
+			}
+			if err != nil {
+				return
+			}
 			if cfg.Root != root || cfg.Timeout != 60*time.Second {
 				t.Fatal("configuration dropped the root or per-step limit")
 			}
@@ -373,6 +408,40 @@ func TestHeldUpdateTwoScopes(t *testing.T) {
 		})
 	if !entered || err != nil {
 		t.Fatalf("working scope could not enter and finish after the reading scope: entered=%t, err=%v", entered, err)
+	}
+}
+
+func TestHeldUpdateEndsOperation(t *testing.T) {
+	root, _, _ := updateFixture(t, false)
+	var held context.Context
+	entered, err := withHeldUpdate(t.Context(), root, "", run.ReplacedRelease,
+		func(_, operation context.Context, _ port.Local, _ trust.UpdateSession) error {
+			held = operation
+			return operation.Err()
+		})
+	if !entered || err != nil {
+		t.Fatalf("callback did not receive a live operation context: entered=%t, err=%v", entered, err)
+	}
+	if !errors.Is(held.Err(), context.Canceled) {
+		t.Fatal("the operation context outlived the holds")
+	}
+}
+
+func TestSessionRegistration(t *testing.T) {
+	root, _, _ := updateFixture(t, false)
+	repairRecorded(t, root)
+	dir := filepath.Join(filepath.Dir(root), "systemd", "user")
+	want := unitPaths{filepath.Join(dir, removeUnit), filepath.Join(dir, "default.target.wants", removeUnit)}
+	entered, err := withHeldUpdate(t.Context(), root, "", run.ReplacedRelease,
+		func(work, _ context.Context, _ port.Local, session trust.UpdateSession) error {
+			unit, link, err := sessionRegistration(session)(work)
+			if unit != want.unit || link != want.link || err != nil {
+				t.Errorf("held session did not read its own registration: paths match=%t, err=%v", unit == want.unit && link == want.link, err)
+			}
+			return nil
+		})
+	if !entered || err != nil {
+		t.Fatalf("registration read spoiled the held update: entered=%t, err=%v", entered, err)
 	}
 }
 

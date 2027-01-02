@@ -12,6 +12,20 @@ import (
 	"github.com/witwave-ai/witself/internal/localcell/update/port"
 )
 
+// heldStepInputs gives a port and a session that differ from empty ones.
+func heldStepInputs() (local port.Local, session trust.UpdateSession) {
+	local.Normalize = func(context.Context, port.Subject) (port.Opening, error) { return port.Opening{}, nil }
+	session.Observe = func() (trust.UpdateObservation, error) { return trust.UpdateObservation{}, nil }
+	return local, session
+}
+
+func checkHeldStepInputs(t *testing.T, local port.Local, session trust.UpdateSession) {
+	t.Helper()
+	if local.Normalize == nil || session.Observe == nil {
+		t.Errorf("step lost an input of its caller: port=%t, session=%t", local.Normalize != nil, session.Observe != nil)
+	}
+}
+
 func TestApplyAdmission(t *testing.T) {
 	refusal := &update.Refusal{Token: update.ResultRefused, Reason: update.ReasonCellDiffers}
 	admissionErr := errors.New("fixture admission error")
@@ -44,13 +58,14 @@ func TestApplyAdmission(t *testing.T) {
 				},
 			}
 			var calls []string
-			var local port.Local
+			local, session := heldStepInputs()
 			local.Normalize = func(context.Context, port.Subject) (port.Opening, error) {
 				calls = append(calls, "normalize")
 				return port.Opening{}, nil
 			}
-			admit := func(ctx context.Context, _ port.Local, _ trust.UpdateSession, given admissionRequest) (admissionAnswer, error) {
+			admit := func(ctx context.Context, local port.Local, session trust.UpdateSession, given admissionRequest) (admissionAnswer, error) {
 				calls = append(calls, "admit")
+				checkHeldStepInputs(t, local, session)
 				if ctx != work {
 					t.Error("admission did not receive WORK")
 				}
@@ -68,14 +83,15 @@ func TestApplyAdmission(t *testing.T) {
 				return admissionAnswer{kind: row.answer}, row.admissionErr
 			}
 			settled := Reconciled{NamesMoved: true}
-			recovery := func(ctx context.Context, _ port.Local, _ trust.UpdateSession) (Reconciled, error) {
+			recovery := func(ctx context.Context, local port.Local, session trust.UpdateSession) (Reconciled, error) {
 				calls = append(calls, "reconcile")
+				checkHeldStepInputs(t, local, session)
 				if ctx != operation || ctx.Err() != nil {
 					t.Error("reconciliation did not receive live OPERATION")
 				}
 				return settled, row.recoverErr
 			}
-			got, err := apply(work, operation, local, trust.UpdateSession{}, request, admit, recovery)
+			got, err := apply(work, operation, local, session, request, admit, recovery)
 			wantCalls := []string{"admit"}
 			want := ApplyResult{Kind: row.want}
 			wantErr := row.admissionErr
@@ -138,8 +154,9 @@ func TestDiscardAndAbort(t *testing.T) {
 			request := DiscardRequest{Operation: "operation", Confirmation: "discard-pending-update"}
 			var calls []string
 			discarded := DiscardResult{Opening: row.opening, Read: row.read}
-			discard := func(w, op context.Context, _ port.Local, _ trust.UpdateSession, given DiscardRequest) (DiscardResult, error) {
+			discard := func(w, op context.Context, local port.Local, session trust.UpdateSession, given DiscardRequest) (DiscardResult, error) {
 				calls = append(calls, "discard")
+				checkHeldStepInputs(t, local, session)
 				if w != work || op != operation || given != request {
 					t.Error("discard received different contexts or consent words")
 				}
@@ -147,14 +164,16 @@ func TestDiscardAndAbort(t *testing.T) {
 				return discarded, row.discardErr
 			}
 			reconciled := Reconciled{Selection: update.NextDiscarded}
-			recovery := func(ctx context.Context, _ port.Local, _ trust.UpdateSession) (Reconciled, error) {
+			recovery := func(ctx context.Context, local port.Local, session trust.UpdateSession) (Reconciled, error) {
 				calls = append(calls, "reconcile")
+				checkHeldStepInputs(t, local, session)
 				if ctx != operation || ctx.Err() != nil {
 					t.Error("abort recovery did not receive live OPERATION")
 				}
 				return reconciled, row.recoverErr
 			}
-			got, after, err := discardAndAbort(work, operation, port.Local{}, trust.UpdateSession{}, request, discard, recovery)
+			local, session := heldStepInputs()
+			got, after, err := discardAndAbort(work, operation, local, session, request, discard, recovery)
 			wantCalls := []string{"discard"}
 			want := Reconciled{}
 			if row.wantRecover {
