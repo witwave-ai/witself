@@ -630,6 +630,20 @@ func TestUpdateProcessLinkCandidate(t *testing.T) {
 	updateHoldCheck(t, channel.SendAnswer(ctx, answer))
 }
 
+// updateProcessTestInherited names the descriptors that this test program got
+// from whoever started it. GitHub's runner leaves two pipes open, and every
+// child inherits them. The product opens nothing before this is read.
+var updateProcessTestInherited = func() map[string]string {
+	inherited := map[string]string{}
+	entries, _ := os.ReadDir("/proc/self/fd")
+	for _, entry := range entries {
+		if target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name())); err == nil && (len(entry.Name()) > 1 || entry.Name() > "3") {
+			inherited[entry.Name()] = target
+		}
+	}
+	return inherited
+}()
+
 func checkUpdateProcessFiles(t *testing.T, pid int, socket string) {
 	t.Helper()
 	dir := filepath.Join("/proc", strconv.Itoa(pid), "fd")
@@ -646,6 +660,8 @@ func checkUpdateProcessFiles(t *testing.T, pid int, socket string) {
 			// Standard descriptors.
 		case target == "anon_inode:[eventpoll]" || target == "anon_inode:[eventfd]" || strings.HasPrefix(target, "/sys/fs/cgroup/"):
 			// The Go runtime's own files, the CPU limit of its group among them.
+		case updateProcessTestInherited[entry.Name()] == target:
+			// Open before the first test began.
 		default:
 			t.Errorf("candidate inherited an unexpected descriptor at %s: %s", entry.Name(), target)
 		}
