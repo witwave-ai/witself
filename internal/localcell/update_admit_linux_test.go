@@ -895,7 +895,12 @@ func TestAdmitUpdateColdVolumeBeforeSync(t *testing.T) {
 	} else if namespace == parent {
 		t.Fatal("mount fixture did not enter its own namespace")
 	}
-	updateHoldCheck(t, unix.Mount("", "/", "", unix.MS_PRIVATE|unix.MS_REC, ""))
+	err = unix.Mount("", "/", "", unix.MS_PRIVATE|unix.MS_REC, "")
+	if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+		// Ubuntu's AppArmor gives the new namespace, but no right to mount in it.
+		t.Skip("isolated mount namespace unavailable")
+	}
+	updateHoldCheck(t, err)
 
 	withColdAdmissionScope(t, seedUpdateColdAdmissionJournal(t), func(c *Cell, scope *updateCommandScope) {
 		requireUpdateBudgetTestVolume(t, scope)
