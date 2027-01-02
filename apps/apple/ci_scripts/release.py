@@ -33,6 +33,8 @@ class App:
     workflow: str
     tags: str  # what its beta tags begin with
     uploaded: int  # the highest build number of 0.1.0 that did not come from a beta tag
+    old_tags: str = ""  # what the tags of its first betas of 0.1.0 began with; no new one is made
+    old_betas: int = 0  # the last sequence they used, which the new name goes on from
 
     @property
     def launch_test(self):
@@ -41,12 +43,13 @@ class App:
 
 # Xcode Cloud knows one ci_scripts folder in a repository and looks for it beside the project, so
 # both projects are in apps/apple and both apps' builds run these files.
-# HQ's tags begin like WitSelf's, which puts them under the same protections on GitHub and under
-# the same exceptions in the product's release tooling. No tag can be taken for the other app's:
-# after "witself-ios-" comes a digit in one and "hq-" in the other.
-WITSELF = App("WitSelf", "ai.witwave.witself", "WitSelf TestFlight", "witself-ios-", 2)
+# Every app's tags begin with "witself-ios-", which puts them under the same protections on GitHub
+# and under the same exceptions in the product's release tooling. The app's own name follows, so no
+# tag can be taken for the other app's. WitSelf is the companion app; its tags had no name at first.
+WITSELF = App("WitSelf", "ai.witwave.witself", "WitSelf TestFlight", "witself-ios-companion-", 2,
+              old_tags="witself-ios-0.1.0-beta.", old_betas=8)
 HQ = App("WitSelfHQ", "ai.witwave.witself.hq", "WitSelf HQ TestFlight", "witself-ios-hq-", 1)
-APPS = (HQ, WITSELF)  # the longer beginning first
+APPS = (WITSELF, HQ)
 
 
 def require(condition, reason):
@@ -73,21 +76,17 @@ def app_settings(app):
     return release["buildSettings"]
 
 
-def owner(tag):
-    """The app whose tags begin like this one, or None."""
-    return next((app for app in APPS if tag.startswith(app.tags)), None)
-
-
 def app_of(tag):
-    app = owner(tag)
+    app = next((app for app in APPS if tag.startswith(app.tags)), None)
     require(app and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*", tag[len(app.tags):]),
-            "expected witself-ios-X.Y.Z-beta.N or witself-ios-hq-X.Y.Z-beta.N with a positive sequence")
+            "expected witself-ios-companion-X.Y.Z-beta.N or witself-ios-hq-X.Y.Z-beta.N with a positive sequence")
     return app
 
 
 def check_tag(app, tag, settings):
-    version = tag[len(app.tags):].split("-")[0]  # Already validated by app_of.
+    version, _, sequence = tag[len(app.tags):].partition("-beta.")  # Already validated by app_of.
     require(version == settings["MARKETING_VERSION"], "tag differs from the Release version")
+    require(version != "0.1.0" or int(sequence) > app.old_betas, f"raise the sequence above {app.old_betas}")
     require(settings["PRODUCT_BUNDLE_IDENTIFIER"] == app.bundle, "wrong Release bundle identifier")
     require(settings["TARGETED_DEVICE_FAMILY"] == "1,2", "expected both iPhone and iPad")
     return version
@@ -183,7 +182,8 @@ def check_ci(sha):
 def check_candidate(app, tag, sha):
     require(not command("git", "status", "--porcelain", "--untracked-files=normal"), "use a clean checkout")
     # An annotated tag is listed twice: its own object, then its commit under the name with ^{}.
-    listed = command("git", "ls-remote", REMOTE, MAIN, TAGS + app.tags + "*")
+    beginnings = tuple(TAGS + beginning for beginning in (app.tags, app.old_tags) if beginning)
+    listed = command("git", "ls-remote", REMOTE, MAIN, *(beginning + "*" for beginning in beginnings))
     refs = {}
     for line in listed.splitlines():
         name, _, ref = line.partition("\t")
@@ -199,8 +199,7 @@ def check_candidate(app, tag, sha):
     require(sha in command("git", "rev-list", "--first-parent", upstream).split(),
             "HEAD is not a commit of upstream main")
     # A beta never goes backwards: every tag issued for this app so far is part of this one.
-    for ref in sorted(name for name in refs if name.startswith(TAGS)
-                      and owner(name[len(TAGS):]) == app and not name.endswith("^{}")):
+    for ref in sorted(name for name in refs if name.startswith(beginnings) and not name.endswith("^{}")):
         earlier = refs.get(ref + "^{}", refs[ref])
         require(holds("git", "cat-file", "-e", earlier + "^{commit}"),
                 f"{ref[len(TAGS):]} is not in this checkout; fetch upstream main first")
