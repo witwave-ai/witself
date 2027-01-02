@@ -33,12 +33,12 @@ struct DemoOptions: Equatable, Sendable {
         case "off": return ProgressSource.none
         case "arrives": return .rehearsal(.arrives)
         case "recovers": return .rehearsal(.recovers)
-        case "offline": return .rehearsal(.fails(.offline))
-        case "slow": return .rehearsal(.fails(.slow))
-        case "unavailable": return .rehearsal(.fails(.unavailable))
-        case "damaged": return .rehearsal(.fails(.damaged))
-        case "needs-update": return .rehearsal(.fails(.needsUpdate))
-        case "old": return .rehearsal(.fails(.old(.now.addingTimeInterval(-3 * 86_400))))
+        case "offline": return .rehearsal(.fails(.notConnectedToInternet))
+        case "slow": return .rehearsal(.fails(.timedOut))
+        case "unavailable": return .rehearsal(.fails(.cannotFindHost))
+        case "damaged": return .rehearsal(.damaged)
+        case "needs-update": return .rehearsal(.needsUpdate)
+        case "old": return .rehearsal(.old)
         default:
             #if DEBUG
             if let address = URL(string: name), address.scheme == "https" {

@@ -105,6 +105,8 @@ struct ProgressReport: Decodable, Equatable, Sendable {
             && releaseDays.allSatisfy { counts.contains($0.releases) }
             && inOrder(days.map(\.day)) && inOrder(releaseDays.map(\.day))
             && !through.isBefore(last)
+            // The day it ends on is the day it was made, in some time zone.
+            && (-2...2).contains { through.adding(days: $0) == CalendarDay(generatedAt) }
             && (1...366).contains(partsDays)
             && parts.count <= 20 && Set(parts.map(\.name)).count == parts.count
             && parts.allSatisfy { isName($0.name, atMost: 60) && counts.contains($0.changes) }

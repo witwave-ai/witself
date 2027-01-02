@@ -15,7 +15,13 @@ enum ProgressSource: Equatable, Sendable {
         case arrives
         /// No connection at first, newer numbers when asked again.
         case recovers
-        case fails(FeedTrouble)
+        case fails(URLError.Code)
+        /// A file with a number no count can have.
+        case damaged
+        /// A file of a later form.
+        case needsUpdate
+        /// The same numbers as ever, at once called old.
+        case old
     }
 
     static let gitHub = ProgressSource.live(
@@ -40,13 +46,24 @@ enum ProgressSource: Equatable, Sendable {
         case .live(let address):
             return try await Self.fetch(address, tag: tag)
         case .rehearsal(let rehearsal):
-            try await Task.sleep(for: .seconds(1.5))
+            // A test first looks seconds after the launch: the longer wait
+            // leaves it the time to see that the app is asking.
+            try await Task.sleep(for: .seconds(rehearsal == .arrives ? 10 : 1.5))
             switch rehearsal {
-            case .fails(let trouble): throw trouble
-            case .recovers where turn == 0: throw FeedTrouble.offline
+            case .fails(let code): throw URLError(code)
+            case .recovers where turn == 0: throw URLError(.notConnectedToInternet)
             case .recovers, .arrives: return try Self.rehearsed()
+            case .damaged: return try Self.rehearsed { $0["changes"] = -1 }
+            case .needsUpdate: return try Self.rehearsed { $0["schema"] = "witself.progress.v2" }
+            case .old: return .unchanged
             }
         }
+    }
+
+    /// Numbers older than this, in seconds, are no longer called current: the
+    /// repository renews them many times a day.
+    var oldAge: TimeInterval {
+        self == .rehearsal(.old) ? 0 : 26 * 3_600
     }
 
     // MARK: GitHub
@@ -88,7 +105,7 @@ enum ProgressSource: Equatable, Sendable {
     // MARK: Rehearsal
 
     /// The built-in numbers and one change more, read as a file from GitHub is.
-    private static func rehearsed() throws -> Answer {
+    private static func rehearsed(_ spoil: (inout [String: Any]) -> Void = { _ in }) throws -> Answer {
         guard var document = try JSONSerialization.jsonObject(with: ProgressReport.bundledFile) as? [String: Any],
               let changes = document["changes"] as? Int,
               let latest = document["latest"] as? [[String: Any]] else { throw FeedTrouble.damaged }
@@ -96,6 +113,7 @@ enum ProgressSource: Equatable, Sendable {
         document["changes"] = changes + 1
         document["generated_at"] = now
         document["latest"] = [["at": now, "kind": "change", "title": "A change made up for a rehearsal"]] + latest
+        spoil(&document)
         let file = try JSONSerialization.data(withJSONObject: document)
         return .new(try ProgressReport(json: file), file: file, tag: nil)
     }

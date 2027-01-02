@@ -6,6 +6,8 @@ import SwiftUI
 struct ContentView: View {
     @Environment(\.scenePhase) private var phase
     @State private var feed = ProgressFeed(source: DemoOptions.launch.source)
+    /// Whether somebody asked for newer numbers and waits for the outcome.
+    @State private var isAwaited = false
     private let options = DemoOptions.launch
 
     var body: some View {
@@ -18,7 +20,10 @@ struct ContentView: View {
                 trouble: feed.trouble,
                 checkedAt: feed.checkedAt
             ) {
+                isAwaited = true
                 await feed.refresh()
+                isAwaited = false
+                say(feed.trouble?.title(now: options.now ?? .now) ?? "The numbers are up to date")
             }
         }
         .background {
@@ -38,11 +43,17 @@ struct ContentView: View {
                 feed.pause()
             }
         }
+        // Who asked hears the outcome above, also when it is the same again.
         .onChange(of: feed.trouble) { _, trouble in
-            if let trouble {
-                AccessibilityNotification.Announcement(trouble.title(now: options.now ?? .now)).post()
+            if let trouble, !isAwaited {
+                say(trouble.title(now: options.now ?? .now))
             }
         }
+    }
+
+    /// Tells VoiceOver, without moving its place on the screen.
+    private func say(_ words: String) {
+        AccessibilityNotification.Announcement(words).post()
     }
 }
 

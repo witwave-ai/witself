@@ -35,16 +35,18 @@ The screen is never empty and never waits for the network
 (`Sources/Feed/ProgressFeed.swift`). It opens with the newest numbers the
 device has: the last file it received or, if newer, the one built into the
 app. It asks for newer ones when it opens or comes back to the screen, every five
-minutes while it is open, when the connection returns, and on a pull down.
+minutes while it is open (every minute after a trouble), when the connection
+returns, and on a pull down.
 While somebody waits for an answer, the pill beside the title says
 "Updating…".
 
 When the numbers do not come, the ones on screen stay. A notice says what is
 wrong, how old they are, and offers to try again: no connection, no answer
 in time, GitHub not answering, a damaged file, a file for a newer app, or a
-file nobody has renewed for 26 hours. A passing trouble is tried three times
-first. The notice goes away by itself once a check succeeds. A file is
-checked before it is shown, and never replaces a newer one.
+file nobody has renewed for 26 hours. A trouble that may pass is first tried
+again, up to three times within about twelve seconds. The notice goes away
+by itself once a check succeeds. A file is checked before it is shown, and
+never replaces a newer one.
 
 To bring the built-in file up to date, run this from this folder with the
 whole history fetched:

@@ -26,12 +26,13 @@ enum FeedTrouble: Error, Equatable, Sendable {
             self = trouble
         case let error as URLError:
             switch error.code {
-            case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff, .callIsActive,
-                 .cannotFindHost, .dnsLookupFailed:
+            case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff, .callIsActive:
                 self = .offline
             case .timedOut:
                 self = .slow
             default:
+                // Also where GitHub's name is not found: that happens for a
+                // moment on a network just joined, with a connection.
                 self = .unavailable
             }
         case ProgressReport.Unreadable.schema:
