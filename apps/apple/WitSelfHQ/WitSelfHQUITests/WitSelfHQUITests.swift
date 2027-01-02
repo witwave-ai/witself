@@ -1,7 +1,8 @@
 import XCTest
 
-/// The Progress screen shows the report the build was made with, so these
-/// tests look for the shape of its numbers, never for one number.
+/// The tests ask no network: the Progress screen shows the report the build
+/// was made with, or rehearses an answer. They look for the shape of its
+/// numbers, never for one number.
 final class WitSelfHQUITests: XCTestCase {
     /// The same name as in the WitSelf app, for a release check to require.
     @MainActor
@@ -107,6 +108,75 @@ final class WitSelfHQUITests: XCTestCase {
         assertValue(of: element("progress.weeks", in: app), matches: "[0-9,]+ lines changed, week of .*")
     }
 
+    /// The screen opens with the numbers it has, says that it is asking, and
+    /// takes the newer ones over when they arrive.
+    @MainActor
+    func testNewerNumbersArrive() {
+        continueAfterFailure = false
+        let still = launchApp()
+        let before = count(element("progress.changes", in: still))
+        XCTAssertFalse(element("progress.checked", in: still).exists)
+        still.terminate()
+
+        let app = launchApp(feed: "arrives")
+        XCTAssertTrue(element("progress.updating", in: app).waitForExistence(timeout: 8))
+        XCTAssertTrue(element("progress.last", in: app).waitForExistence(timeout: 30))
+        XCTAssertEqual(count(element("progress.changes", in: app)), before + 1)
+        XCTAssertTrue(element("progress.checked", in: app).exists)
+        XCTAssertFalse(element("progress.notice", in: app).exists)
+    }
+
+    /// Without a connection the numbers stay, the screen says why, and "Try
+    /// again" brings the newer ones once there is an answer.
+    @MainActor
+    func testNoConnectionThenTryAgain() {
+        continueAfterFailure = false
+        let app = launchApp(feed: "recovers")
+        let notice = element("progress.notice", in: app)
+        XCTAssertTrue(notice.waitForExistence(timeout: 10))
+        XCTAssertTrue(notice.label.hasPrefix("No internet connection"), notice.label)
+        let window = app.windows.firstMatch.frame
+        assertOnScreen(notice, in: window)
+        let before = count(element("progress.changes", in: app))
+        for card in ["progress.days", "progress.weeks", "progress.parts", "progress.latest"] {
+            XCTAssertTrue(element(card, in: app).exists)
+        }
+
+        let retry = element("progress.retry", in: app)
+        assertOnScreen(retry, in: window)
+        retry.tap()
+        XCTAssertTrue(notice.waitForNonExistence(timeout: 10))
+        XCTAssertEqual(count(element("progress.changes", in: app)), before + 1)
+    }
+
+    /// Every trouble is told from the others and leaves the numbers on screen,
+    /// also at the largest text size. The damaged file and the one for a newer
+    /// app are real files, read as GitHub's are.
+    @MainActor
+    func testEveryTroubleKeepsTheNumbers() {
+        continueAfterFailure = false
+        let troubles = [
+            "slow": "GitHub is taking too long", "unavailable": "GitHub is not answering",
+            "damaged": "The new numbers arrived damaged", "needs-update": "The new numbers need a newer app",
+            "old": "No new numbers since",
+        ]
+        let still = launchApp()
+        let before = count(element("progress.changes", in: still))
+        still.terminate()
+        for (feed, words) in troubles.sorted(by: { $0.key < $1.key }) {
+            let app = launchApp(textSize: "UICTContentSizeCategoryAccessibilityXXXL", feed: feed)
+            let notice = element("progress.notice", in: app)
+            // One that may pass is tried again before it is shown.
+            XCTAssertTrue(notice.waitForExistence(timeout: 20), feed)
+            XCTAssertTrue(notice.label.hasPrefix(words), notice.label)
+            let window = app.windows.firstMatch.frame
+            assertOnScreen(notice, in: window)
+            assertOnScreen(element("progress.retry", in: app), in: window)
+            XCTAssertEqual(count(element("progress.changes", in: app)), before, feed)
+            app.terminate()
+        }
+    }
+
     /// At the largest text size the app takes, nothing leaves the window.
     @MainActor
     func testLargeText() {
@@ -130,16 +200,27 @@ final class WitSelfHQUITests: XCTestCase {
     /// Launches in US English at the standard text size, whatever the device
     /// is set to.
     @MainActor
-    private func launchApp(now: String? = nil, textSize: String = "UICTContentSizeCategoryL") -> XCUIApplication {
+    private func launchApp(
+        now: String? = nil,
+        textSize: String = "UICTContentSizeCategoryL",
+        feed: String = "off"
+    ) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"]
-        app.launchArguments += ["-UIPreferredContentSizeCategoryName", textSize]
+        app.launchArguments += ["-UIPreferredContentSizeCategoryName", textSize, "-WSDemoFeed", feed]
         if let now {
             app.launchArguments += ["-WSDemoNow", now]
         }
         app.launch()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
         return app
+    }
+
+    /// The number an element reads out.
+    @MainActor
+    private func count(_ element: XCUIElement) -> Int {
+        XCTAssertTrue(element.waitForExistence(timeout: 5))
+        return Int((element.value as? String ?? "").replacing(",", with: "")) ?? -1
     }
 
     @MainActor

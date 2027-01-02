@@ -57,6 +57,7 @@ struct DaysCard: View {
 
     private var squares: some View {
         let columns = columns
+        let lead = lead
         return Canvas { context, _ in
             for (index, week) in history.weeks.enumerated() {
                 for (row, day) in week.days.enumerated() {
@@ -69,7 +70,7 @@ struct DaysCard: View {
                     )
                     let shape = Path(roundedRect: square, cornerRadius: corner, style: .continuous)
                     context.fill(shape, with: .color(Theme.ramp[day.level]))
-                    if day.day == chosen ?? history.last?.day {
+                    if day.day == lead?.day {
                         context.stroke(shape, with: .color(Theme.ink), lineWidth: 1.5 * unit)
                     }
                 }
@@ -105,16 +106,22 @@ struct DaysCard: View {
         history.weeks.flatMap(\.days).compactMap { $0 }
     }
 
-    /// The chosen day, or the last one, in what the colours stand for.
+    /// The chosen day, or the last one: also where newer numbers have moved
+    /// the chosen one off the chart.
+    private var lead: WorkHistory.Day? {
+        days.first { $0.day == chosen } ?? history.last
+    }
+
+    /// That day in what the colours stand for.
     private var reading: String {
-        guard let day = days.first(where: { $0.day == chosen }) ?? history.last else { return "" }
+        guard let day = lead else { return "" }
         let lines = WorkHistory.rounded(day.lines)
         return "\(day.day.monthAndDay(short: true)): \(lines.formatted()) \(lines == 1 ? "line" : "lines")"
     }
 
     private func move(by step: Int) {
         let days = days
-        guard let place = days.firstIndex(where: { $0.day == chosen ?? history.last?.day }),
+        guard let place = days.firstIndex(where: { $0.day == lead?.day }),
               days.indices.contains(place + step) else { return }
         chosen = days[place + step].day
     }

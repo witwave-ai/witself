@@ -21,16 +21,35 @@ Witself repository.
 On a phone held upright it is one narrow column. In any wider window, such as
 a tablet, every card spans the window and the list of the latest is longer.
 
-It is read-only. It has no account, no server and no network access, and
-nothing in it is private: every number comes from the public repository, and
-the app names no person.
+It is read-only. It has no account and no key, and nothing in it is private:
+every number comes from the public repository, and the app names no person.
 
 ## Where the numbers come from
 
 `progress/make_progress.py` reads the repository's history and its list of
-releases and writes `progress.json`, which is built into the app. The foot of
-the screen says how old it is. To bring it up to date, run this from this
-folder with the whole history fetched:
+releases and writes `progress.json`. The newest one is the only file on the
+repository's branch `hq-progress`, and the app reads it from
+`raw.githubusercontent.com`. That is the app's only network access.
+
+The screen is never empty and never waits for the network
+(`Sources/Feed/ProgressFeed.swift`). It opens with the newest numbers the
+device has: the last file it received or, if newer, the one built into the
+app. It asks for newer ones when it opens or comes back to the screen, every five
+minutes while it is open (every minute after a trouble), when the connection
+returns, and on a pull down.
+While somebody waits for an answer, the pill beside the title says
+"Updating…".
+
+When the numbers do not come, the ones on screen stay. A notice says what is
+wrong, how old they are, and offers to try again: no connection, no answer
+in time, GitHub not answering, a damaged file, a file for a newer app, or a
+file nobody has renewed for 26 hours. A trouble that may pass is first tried
+again, up to three times within about twelve seconds. The notice goes away
+by itself once a check succeeds. A file is checked before it is shown, and
+never replaces a newer one.
+
+To bring the built-in file up to date, run this from this folder with the
+whole history fetched:
 
 ```sh
 gh api --paginate 'repos/witwave-ai/witself/releases?per_page=100' \
@@ -49,19 +68,23 @@ off. The script's tests run in its folder with `python3 -B -m unittest`.
 Open `WitSelfHQ.xcodeproj` and run the shared **WitSelfHQ** scheme. Its
 UI tests start the app on an iPhone or iPad simulator, upright and sideways,
 read what the charts tell VoiceOver, tap a week, set the clock to another
-year, and try the largest text size. They hold for any `progress.json`.
+year, try the largest text size, and rehearse an answer and every trouble
+without a network. They hold for any `progress.json`.
 
 `make check-apple` does not build this app yet: run its tests by hand, on an
 iPhone and on an iPad simulator, before a merge.
 
-`-WSDemoNow 2027-01-01T22:45:00Z` as a launch argument pins the clock, for
-tests and screenshots.
+Launch arguments for tests and screenshots: `-WSDemoNow 2027-01-01T22:45:00Z`
+pins the clock, and `-WSDemoFeed off` asks nobody for newer numbers.
+`arrives`, `recovers`, `offline`, `slow`, `unavailable`, `damaged`,
+`needs-update` and `old` in place of `off` rehearse an answer or a trouble.
 
 ## Source layout
 
 New Swift files go under `WitSelfHQ/Sources/`, which the project registers
 as a file-system-synchronized group: `Model` (the report, its weeks, the words
-for a moment, launch arguments), `Theme` (the colours) and one folder per
+for a moment, launch arguments), `Feed` (newer numbers and what can keep them
+away), `Theme` (the colours) and one folder per
 screen.
 
 The look is the WitSelf app's. The project compiles eleven of that app's
