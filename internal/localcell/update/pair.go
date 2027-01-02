@@ -98,6 +98,12 @@ type productionPairRow struct {
 	Channel, Tag string
 }
 
+// production holds the pairs that install this build's own release. A program of
+// another release never admits them. A row cannot name its target's digest,
+// because that digest is taken over a document that names this program.
+// docs/release-and-build.md says where the values come from, and when a release
+// needs a row.
+//
 // A row names one target tag: the release check refuses every later release, a
 // security release too, until the rows name its own tag with new evidence or are
 // taken out, which costs nothing because a stale row admits no update.

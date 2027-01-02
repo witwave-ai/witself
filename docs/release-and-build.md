@@ -955,6 +955,135 @@ a commit of their own. The files then carry the normal tag identity. Compare
 the commit with `main` as well as checking the tag. Only the external
 signature protects against these changes.
 
+### Releases that offer an update
+
+#### What a pair is
+
+An update of a local cell installs the release of the program that runs the
+update. That program admits only the pairs in its own list, `production` in
+[`internal/localcell/update/pair.go`](../internal/localcell/update/pair.go).
+Each row of the list is one pair: the older release N, which is installed, and
+the new release B, which carries the row.
+
+- The row stands in B only. N's program never reads it and need not know that
+  B exists.
+- The row names B by channel and tag. It cannot name the digest of B's set.
+  That digest is taken over a document which names the archives, and one
+  archive holds the program with the row. The update takes the digest and the
+  sequence from the set that it has verified.
+- The row names N exactly, with the digest of its set. So N's set must be
+  signed and public before anybody can write the row. The first set that is
+  ever published can only be a source.
+- The row is committed before B's tag. Nobody can add one afterwards.
+
+| Value | Where it comes from |
+|---|---|
+| `Source` | N's public `component-set.json`: the SHA-256 of the file, and the channel, release sequence and tag in it |
+| `Target` | Stays empty. A row that fills it admits no update |
+| `Channel` | `stable` |
+| `Tag` | B's tag |
+| `OldestSourceSequence` | N's release sequence |
+| `Platform` | `linux` and `amd64` |
+| `EligibleSourceSchemas` | One entry. Core is the schema target in N's public `component-set.json`. Sync is `SyncSchemaVersion` at N's commit. No signed file names it, so the update compares it with its private copy of the database |
+| `TargetSchemas` | `SchemaVersion` and `SyncSchemaVersion` of `internal/store` in B's tree |
+| `PostgreSQLMajor` | 16 |
+| `SourceMinMinor` | The minor version of the component `postgresql` in N's set |
+| `TargetMinMinor` | `current_minor` in `scripts/build-postgres16-linux.json` in B's tree |
+| `LayoutVersion` | The constant in `internal/localcell` in B's tree |
+| `PrincipalLayoutVersion` | The constant in `internal/localcell` in B's tree |
+| `MigrationDigest` | Empty if both schema versions and the list of data repairs are the same in N and B. Otherwise the digest that `DescribeMigration` in `internal/store` gives for the range |
+
+**Who writes a row, and when.** The author of a release that is to offer an
+update writes it, in a change of its own, after N's set is public and after
+the last other change of the release. A later change needs a new run of the
+whole update with the candidate, because the receipt of that run names the
+commit. Another person reads the values again from N's published files.
+
+**When a row goes away.** The first change after B's tag takes B's rows out.
+They admit nothing in a later release, but the next tag is refused while they
+stand, and the next migration turns `TestUpdatePairsFitThisBuild` red. The
+author of the next release writes new rows with new evidence. A public release
+that was a source before keeps a row in the new list as long as it is
+supported. So a release has no row only when there is no such source.
+
+**What a release without a row means.** Let C be the release after B. It needs
+its own rows, N to C and B to C, each with its own run. If C leaves out the
+row N to C, a person on N must first update with B's program and B's set. If C
+leaves out both, nobody can update to C. Nobody loses anything: the cell stays
+on its release.
+
+**Before the first pair.** All of this is true before the first row is
+written:
+
+- `witself local update` can be called. With an empty list it refuses and
+  changes nothing. It has its own word for a missing installation. `witself
+  update` names the local cells that it leaves alone, and a starting host
+  finishes an interrupted update or takes it back.
+- The whole update has run on a real cell and was interrupted at every step,
+  also during the recovery.
+- CI runs these native tests, or the owner's run of them is a written,
+  required step before every merge that touches the update.
+- The peak of the working space has been measured on a real cell. The owner
+  has decided on the number, and `updateMeasuredOperationPeak` has it.
+- The native tests have passed on ext4. xfs is refused until they have passed
+  there too.
+- The tests of every sync of files and folders pass. Tests with a real loss of
+  power for each file system may come later.
+- Released programs of N have started, served and handed over before and after
+  the commit of an update.
+- A refusal because of a kept checkpoint names the checkpoint. The record of
+  the database move needs no program of N.
+- The release checks ask for the pairs before the tag and again before the set
+  is signed, with a receipt for the candidate and one for B's final document.
+- It is decided what a person can do when neither database folder is the
+  proved one, and whether a removal may end an update that the evidence cannot
+  classify. If that takes a command, the command exists.
+- Beside its refusal `handoff_transition_invalid` the service host tells the
+  person to run `witself local status` with the same root.
+- N's set is signed and public, from a commit that was fixed before. An
+  installation from it with N's own program has passed.
+- N and B have the same schema versions, migration files, data repairs and
+  layouts, and B's PostgreSQL is not older. A check compares the migration
+  files and the data repairs, because equal version numbers do not show a
+  changed file.
+- The owner has decided how long the former database and the former release
+  are kept, who may delete them, and who keeps the keys of the clients.
+- The guide for a person is published.
+
+Five more conditions come later:
+
+- Before B's tag: the whole run has passed with the real N and the candidate of
+  B, on a host that was named for it before. The candidate carries the row.
+- Before B's set is public: one real run on a disposable cell with both sets
+  signed under the compiled root, and one real restart of the computer after
+  the opening record of an update is written and before its fence stands.
+- Before the first pair with a migration: tests show that the update refuses
+  wrong migration records, and that it recovers from a stop between two
+  migration files. Until then the check before the tag refuses such a row.
+- Before the third pair: an update can reuse the staging claims that finished
+  updates left behind.
+- Before a fourth release is offered as an update: old releases below
+  `payload/` can be removed. A cell has room for four.
+
+**What changes with the first row.** The change that adds it also does this:
+
+- `TestAdmitProductionPairEmpty` wants exactly the rows that the release
+  offers, with their source and target tags written by hand.
+- Every sentence that no release offers a pair yet goes away: in the help of
+  `witself local update`, in the [command reference](cli-command-surface.md),
+  in the guide, and in the comment of `Apply` in
+  `internal/localcell/update/run`.
+- The line that `witself update` prints for each registered cell, and its
+  section in the command reference, get the sentence "To update the cell, run
+  witself local update apply with the component set of this program's
+  release." Before that they do not name the command, because it always
+  refuses.
+- A new check refuses a list from which a supported public source release has
+  disappeared.
+- The entry of the update in the feature catalog changes.
+- The sentence "No such set is published yet." in the command reference is
+  gone by then. It goes away with N's set.
+
 ## Release Artifacts
 
 Current releases include the tenant CLI/MCP binary `witself` (with `ws` as an
