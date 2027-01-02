@@ -106,10 +106,21 @@ func (f updateProcessFixture) read(t *testing.T, want updatePermitState) updateP
 }
 
 type updateProcessEffect struct {
-	PID                   int
-	Arguments, Env, Clean bool
-	Proof                 bool
-	Program               bool
+	PID            int
+	Arguments, Env bool
+	Proof          bool
+	Program        bool
+	Private        map[string]string // Open pipes and files of the cell, by descriptor.
+}
+
+// clean leaves out what the test program itself was started with.
+func (e updateProcessEffect) clean() bool {
+	for name, target := range e.Private {
+		if updateProcessTestInherited[name] != target {
+			return false
+		}
+	}
+	return true
 }
 
 // This is the image that receives the grant. The test waits until it records
@@ -124,7 +135,7 @@ func TestUpdateProcessCandidate(t *testing.T) {
 	}
 	entries, err := os.ReadDir("/proc/self/fd")
 	updateHoldCheck(t, err)
-	clean := true
+	private := map[string]string{}
 	for _, entry := range entries {
 		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
 		if errors.Is(err, os.ErrNotExist) {
@@ -132,12 +143,12 @@ func TestUpdateProcessCandidate(t *testing.T) {
 		}
 		updateHoldCheck(t, err)
 		if strings.HasPrefix(target, "pipe:") || strings.HasPrefix(target, filepath.Dir(marker)+"/") {
-			clean = false
+			private[entry.Name()] = target
 		}
 	}
 	observation := updateProcessEffect{
 		PID: os.Getpid(), Arguments: slices.Equal(os.Args[1:], []string{"-test.run=^TestUpdateProcessCandidate$", "--", updateProcessTestArg}),
-		Env: len(os.Environ()) == 2 && os.Getenv("LOCALCELL_UPDATE_TEST_VALUE") == "program-environment", Clean: clean,
+		Env: len(os.Environ()) == 2 && os.Getenv("LOCALCELL_UPDATE_TEST_VALUE") == "program-environment", Private: private,
 		Program: os.Args[0] == filepath.Join(filepath.Dir(marker), "candidate"),
 	}
 	if len(os.Args) == 5 && os.Args[4] == "read-proof" {
@@ -243,7 +254,7 @@ func TestUpdateProcessVerified(t *testing.T) {
 	if effect.PID != p.PID || !effect.Arguments || !effect.Env {
 		t.Fatal("candidate did not receive the exact private grant")
 	}
-	if !effect.Clean {
+	if !effect.clean() {
 		t.Fatal("candidate inherited a private pipe or an update lock descriptor")
 	}
 	for _, name := range []string{"intent", "bound", "permission"} {

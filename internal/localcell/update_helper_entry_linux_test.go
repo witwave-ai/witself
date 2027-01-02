@@ -64,7 +64,7 @@ func checkRealUpdateHelperExec(t *testing.T, binary string, f updateProcessFixtu
 	if !effect.Arguments {
 		t.Fatal("admitted program did not receive the whole argument tail in order")
 	}
-	if !effect.Env || !effect.Clean {
+	if !effect.Env || !effect.clean() {
 		t.Fatal("admitted program did not receive the private environment and closed helper pipes")
 	}
 }
