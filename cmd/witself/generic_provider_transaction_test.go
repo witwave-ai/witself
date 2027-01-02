@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -12,8 +13,29 @@ import (
 	"github.com/witwave-ai/witself/internal/transcriptcapture"
 )
 
+// hookModeOfInstall is the hook mode that a plain install records on this system.
+func hookModeOfInstall(runtimeName string) string {
+	if supportsTranscriptHooks(runtimeName) {
+		return transcriptcapture.HookModeUser
+	}
+	return transcriptcapture.HookModeNone
+}
+
+// skipRefusedRuntime skips a runtime that install refuses on this system, with
+// the product's own reason. TestCursorInstallOnlyWhereSupported checks the refusal.
+func skipRefusedRuntime(t *testing.T, runtimeName string) {
+	t.Helper()
+	if err := validateIntegrationInstallPlatform(runtimeName, runtime.GOOS); err != nil {
+		t.Skip(err)
+	}
+}
+
 func genericTransactionConfig(fixture genericProviderTestFixture) transcriptcapture.Config {
 	cfg := fixture.cfg
+	// Install refuses Cursor on Windows, and a Cursor record needs user hooks.
+	if validateIntegrationInstallPlatform(cfg.Runtime, runtime.GOOS) == nil {
+		cfg.HookMode = hookModeOfInstall(cfg.Runtime)
+	}
 	cfg.SchemaVersion = transcriptcapture.SchemaVersion
 	cfg.InstalledAt = time.Date(2026, 7, 22, 12, 0, 0, 0, time.UTC)
 	return cfg
@@ -22,6 +44,7 @@ func genericTransactionConfig(fixture genericProviderTestFixture) transcriptcapt
 func TestGenericProviderTransactionRecoversInterruptedFirstInstall(t *testing.T) {
 	for _, runtimeName := range genericProviderTestRuntimes {
 		t.Run(runtimeName, func(t *testing.T) {
+			skipRefusedRuntime(t, runtimeName)
 			fixture := newGenericProviderTestFixture(t, runtimeName)
 			before := fixture.seedNonTargetConfig(t)
 			desired := genericTransactionConfig(fixture)
@@ -123,13 +146,16 @@ func TestGenericProviderTransactionRecoversExactHooksAcrossCommitBoundaries(t *t
 				boundary = "enriched-final-config-before-journal-clear"
 			}
 			t.Run(tc.name+"/"+boundary, func(t *testing.T) {
+				skipRefusedRuntime(t, tc.runtime)
 				if tc.hookMode == transcriptcapture.HookModeManaged && !supportsManagedHooks(tc.runtime) {
 					t.Skip("managed hooks are not supported on this platform")
 				}
 				fixture := newGenericProviderTestFixture(t, tc.runtime)
 				before := fixture.seedNonTargetConfig(t)
 				desired := genericTransactionConfig(fixture)
-				desired.HookMode = tc.hookMode
+				if tc.hookMode == transcriptcapture.HookModeManaged {
+					desired.HookMode = tc.hookMode
+				}
 				if err := planRuntimeHooksOwned(&desired, nil); err != nil {
 					t.Fatal(err)
 				}
@@ -195,7 +221,7 @@ func TestGenericProviderTransactionRecoversExactHooksAcrossCommitBoundaries(t *t
 
 func TestGenericProviderTransactionNeverAdoptsMarkerShapeWithoutExactPlan(t *testing.T) {
 	t.Run("user", func(t *testing.T) {
-		fixture := newGenericProviderTestFixture(t, transcriptcapture.RuntimeClaudeCode)
+		fixture := newGenericProviderTestFixture(t, curatorTestRuntime(runtime.GOOS))
 		fixture.seedNonTargetConfig(t)
 		desired := genericTransactionConfig(fixture)
 		if err := planRuntimeHooksOwned(&desired, nil); err != nil {
@@ -310,6 +336,7 @@ func TestGenericProviderTransactionNeverAdoptsMarkerShapeWithoutExactPlan(t *tes
 func TestGenericProviderTransactionRecoversInterruptedRebindAfterRemove(t *testing.T) {
 	for _, runtimeName := range genericProviderTestRuntimes {
 		t.Run(runtimeName, func(t *testing.T) {
+			skipRefusedRuntime(t, runtimeName)
 			fixture := newGenericProviderTestFixture(t, runtimeName)
 			before := fixture.seedNonTargetConfig(t)
 			previous := genericTransactionConfig(fixture)
@@ -376,6 +403,7 @@ func TestGenericProviderTransactionRecoversInterruptedRebindAfterRemove(t *testi
 func TestGenericProviderUninstallTransactionRollsBackBeforeCommit(t *testing.T) {
 	for _, runtimeName := range genericProviderTestRuntimes {
 		t.Run(runtimeName, func(t *testing.T) {
+			skipRefusedRuntime(t, runtimeName)
 			fixture := newGenericProviderTestFixture(t, runtimeName)
 			before := fixture.seedNonTargetConfig(t)
 			cfg := genericTransactionConfig(fixture)
@@ -473,6 +501,146 @@ func TestGenericProviderUninstallTransactionRollsForwardAfterCommit(t *testing.T
 				t.Fatalf("uninstall roll-forward journal remains: %v", err)
 			}
 		})
+	}
+}
+
+// A program built from source older than v0.0.203 records user hooks for Claude Code and Grok Build also on Windows.
+func TestUninstallFinishesAfterInterruptedUninstallOfOldUserHooks(t *testing.T) {
+	for _, runtimeName := range []string{transcriptcapture.RuntimeClaudeCode, transcriptcapture.RuntimeGrokBuild} {
+		for _, cut := range []string{"before-hooks", "after-mcp"} {
+			t.Run(runtimeName+"/"+cut, func(t *testing.T) {
+				fixture := newGenericProviderTestFixture(t, runtimeName)
+				before := fixture.seedNonTargetConfig(t)
+				cfg := genericTransactionConfig(fixture)
+				cfg.HookMode = transcriptcapture.HookModeUser
+				if err := registerGenericMCP(fixture.cli, cfg, nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := installRuntimeMemoryRoutingInstructionsAt(runtimeName, cfg.RuntimeWorkspace); err != nil {
+					t.Fatal(err)
+				}
+				hooks, err := userHooksOptionsFromConfig(cfg, cfg.MCPCommand)
+				if err != nil {
+					t.Fatal(err)
+				}
+				installed, err := transcriptcapture.InstallOwnedHooks(hooks, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.HookConfigPath = installed.Path
+				if err := transcriptcapture.SaveConfig(cfg); err != nil {
+					t.Fatal(err)
+				}
+				_, _, providerBefore, err := inspectGenericMCP(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := beginGenericProviderUninstallTransaction(cfg, cfg, providerBefore); err != nil {
+					t.Fatal(err)
+				}
+				if cut == "after-mcp" {
+					if _, err := removeRuntimeHooksOwned(cfg); err != nil {
+						t.Fatal(err)
+					}
+					if err := removeGenericMCPUnchecked(fixture.cli, cfg); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				requireUninstallLeavesNothing(t, cfg, installed.Path, before)
+			})
+		}
+	}
+}
+
+func requireUninstallLeavesNothing(t *testing.T, cfg transcriptcapture.Config, hookPath string, before genericMCPConfigSnapshot) {
+	t.Helper()
+	_, stderr, code := captureCLIOutput(t, func() int { return uninstallCmd([]string{cfg.Runtime}) })
+	if code != 0 {
+		t.Fatalf("uninstall = %d: %s", code, stderr)
+	}
+	if raw, err := os.ReadFile(hookPath); !errors.Is(err, os.ErrNotExist) &&
+		(err != nil || strings.Contains(string(raw), "transcript hook --runtime")) {
+		t.Fatalf("old hooks remain: %s, %v", raw, err)
+	}
+	_, exists, after, err := inspectGenericMCP(cfg)
+	if err != nil || exists || after.nonTarget != before.nonTarget {
+		t.Fatalf("provider after uninstall: exists=%t non-target-preserved=%t err=%v", exists, after.nonTarget == before.nonTarget, err)
+	}
+	if _, err := transcriptcapture.LoadConfig(cfg.Runtime); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("integration record remains: %v", err)
+	}
+	if _, err := loadGenericProviderTransactionJournal(cfg.Runtime); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("transaction journal remains: %v", err)
+	}
+}
+
+// Every install here is cut after its record was saved. The hooks are those of the old record, of the new one, or missing.
+func TestUninstallRemovesUserHooksAfterInterruptedInstall(t *testing.T) {
+	for _, runtimeName := range []string{transcriptcapture.RuntimeClaudeCode, transcriptcapture.RuntimeGrokBuild} {
+		for _, test := range []struct {
+			name              string
+			hookMode          string
+			replaces, hooksIn bool
+		}{
+			{"this program replaces an old record", hookModeOfInstall(runtimeName), true, false},
+			{"old program before its hooks", transcriptcapture.HookModeUser, false, false},
+			{"old program after its hooks", transcriptcapture.HookModeUser, false, true},
+			{"old program replaces its record before its hooks", transcriptcapture.HookModeUser, true, false},
+			{"old program replaces its record after its hooks", transcriptcapture.HookModeUser, true, true},
+		} {
+			t.Run(runtimeName+"/"+test.name, func(t *testing.T) {
+				fixture := newGenericProviderTestFixture(t, runtimeName)
+				before := fixture.seedNonTargetConfig(t)
+				old := genericTransactionConfig(fixture)
+				old.HookMode = transcriptcapture.HookModeUser
+				oldHooks, err := userHooksOptionsFromConfig(old, old.MCPCommand)
+				if err != nil {
+					t.Fatal(err)
+				}
+				old.HookConfigPath = oldHooks.ConfigPath
+				var previous *transcriptcapture.Config
+				var previousHooks *transcriptcapture.UserHooksOptions
+				if test.replaces {
+					if err := registerGenericMCP(fixture.cli, old, nil); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := transcriptcapture.InstallOwnedHooks(oldHooks, nil); err != nil {
+						t.Fatal(err)
+					}
+					if err := transcriptcapture.SaveConfig(old); err != nil {
+						t.Fatal(err)
+					}
+					previous, previousHooks = &old, &oldHooks
+				}
+				desired := old
+				desired.Agent, desired.AgentID, desired.AgentName = "provider-rebound-bot", "agent_provider_rebound", "provider-rebound-bot"
+				if desired.HookMode = test.hookMode; desired.HookMode == transcriptcapture.HookModeNone {
+					desired.HookConfigPath = ""
+				}
+				preflight, err := prepareGenericMCPInstallSnapshot(fixture.cli, desired, previous)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := beginGenericProviderInstallTransaction(previous, previous, desired, desired, preflight); err != nil {
+					t.Fatal(err)
+				}
+				if err := transcriptcapture.SaveConfig(desired); err != nil {
+					t.Fatal(err)
+				}
+				if test.hooksIn {
+					hooks, err := userHooksOptionsFromConfig(desired, desired.MCPCommand)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := transcriptcapture.InstallOwnedHooks(hooks, previousHooks); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				requireUninstallLeavesNothing(t, desired, oldHooks.ConfigPath, before)
+			})
+		}
 	}
 }
 

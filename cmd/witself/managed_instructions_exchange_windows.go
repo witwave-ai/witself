@@ -73,6 +73,10 @@ func exchangeManagedInstructionFiles(first, second string) error {
 	if firstInfo.IsDir() || secondInfo.IsDir() {
 		return errors.New("managed-instruction Windows exchange supports regular files only")
 	}
+	// Windows refuses to replace a read-only file with a bare "Access is denied".
+	if secondInfo.Mode().Perm()&0o200 == 0 {
+		return fmt.Errorf("the file is read-only; clear its read-only attribute and try again (%w)", os.ErrPermission)
+	}
 
 	preservationPath, err := vacantManagedInstructionWindowsPath(directory)
 	if err != nil {
@@ -88,6 +92,14 @@ func exchangeManagedInstructionFiles(first, second string) error {
 	replaceErr := replaceManagedInstructionWindowsFileCall(second, first, preservationPath)
 	if managedInstructionWindowsAfterReplaceForTest != nil {
 		managedInstructionWindowsAfterReplaceForTest(second, first, preservationPath, replaceErr)
+	}
+	// Where both files are as they were, nothing was preserved: the caller removes its staged file.
+	unchanged := func() bool {
+		firstNow, firstErr := inspectManagedInstructionWindowsPath(first, firstInfo)
+		secondNow, secondErr := inspectManagedInstructionWindowsPath(second, secondInfo)
+		backupNow, backupErr := inspectManagedInstructionWindowsPath(preservationPath, secondInfo)
+		return errors.Join(firstErr, secondErr, backupErr) == nil &&
+			firstNow.matches && secondNow.matches && !backupNow.exists
 	}
 
 	firstState, err := inspectManagedInstructionWindowsPath(first, firstInfo)
@@ -142,7 +154,13 @@ func exchangeManagedInstructionFiles(first, second string) error {
 				cause = errors.Join(cause, fmt.Errorf("restore shared Windows instruction path: %w", restoreErr))
 			}
 		}
+		if unchanged() {
+			return fmt.Errorf("the file was put back as it was: %w", cause)
+		}
 		return managedInstructionWindowsExchangeFailure(cause, first, second, preservationPath)
+	}
+	if replaceErr != nil && unchanged() {
+		return fmt.Errorf("the file was left as it was: %w", replaceErr)
 	}
 
 	// A concurrent writer may have replaced second after ReplaceFileW returned.

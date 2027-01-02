@@ -203,7 +203,7 @@ expect_pin_guard() {
     fail:*) grep -Fq 'roll-train: ERROR:' "$TEST_ROOT/output" || fail "$label failed without a guard diagnostic" ;;
     *) fail "$label was rejected by the live-version guard" ;;
   esac
-  if grep -Ev '^kubectl --context witself-' "$TEST_LOG" | grep -q .; then
+  if grep -Eqv '^(kubectl --context witself-|$)' "$TEST_LOG"; then
     fail "$label reached a command outside the fixture live reads"
   fi
 }

@@ -78,14 +78,12 @@ func TestListAgentVaultKeyEnrollmentStateIDsIsBoundedAndValueFree(t *testing.T) 
 		t.Setenv("WITSELF_HOME", home)
 		parent := filepath.Join(home, "keys", "accounts", "default", "realms", "default",
 			"agents", "scott", "enrollments")
-		if err := os.MkdirAll(parent, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectories(t, home, agentVaultKeyEnrollmentDirectories(home, parent))
 		alphabet := "abcdefghijklmnopqrstuvwxyz234567"
 		for index := 0; index < MaxAgentVaultKeyEnrollmentStates+1; index++ {
 			requestID := "enr_" + strings.Repeat("a", 14) +
 				string(alphabet[index/len(alphabet)]) + string(alphabet[index%len(alphabet)])
-			if err := os.Mkdir(filepath.Join(parent, requestID), 0o700); err != nil {
+			if err := makePrivateStoreDirectory(filepath.Join(parent, requestID)); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -99,9 +97,7 @@ func TestListAgentVaultKeyEnrollmentStateIDsIsBoundedAndValueFree(t *testing.T) 
 		t.Setenv("WITSELF_HOME", home)
 		parent := filepath.Join(home, "keys", "accounts", "default", "realms", "default",
 			"agents", "scott", "enrollments")
-		if err := os.MkdirAll(filepath.Join(parent, "not-an-enrollment"), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectories(t, home, agentVaultKeyEnrollmentDirectories(home, filepath.Join(parent, "not-an-enrollment")))
 		if _, err := ListAgentVaultKeyEnrollmentStateIDs("default", "default", "scott"); !errors.Is(err, ErrAgentVaultKeyEnrollmentUnsafe) {
 			t.Fatalf("unknown entry error = %v, want unsafe", err)
 		}
@@ -344,7 +340,7 @@ func TestAgentVaultKeyEnrollmentRejectsSymlinksAndUnsafeModes(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("WITSELF_HOME", home)
 		outside := t.TempDir()
-		if err := os.Mkdir(filepath.Join(home, "keys"), 0o700); err != nil {
+		if err := makePrivateStoreDirectory(filepath.Join(home, "keys")); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(outside, filepath.Join(home, "keys", "accounts")); err != nil {
@@ -407,9 +403,7 @@ func TestAgentVaultKeyEnrollmentRejectsSymlinksAndUnsafeModes(t *testing.T) {
 			t.Fatal(err)
 		}
 		directory, _ := AgentVaultKeyEnrollmentPath("default", "default", "scott", localEnrollmentRequestID)
-		if err := os.Chmod(filepath.Join(directory, agentVaultKeyEnrollmentPrivateFile), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		makeAccountProvisionTestPathReadable(t, filepath.Join(directory, agentVaultKeyEnrollmentPrivateFile))
 		if _, err := ReadAgentVaultKeyEnrollmentState("default", "default", "scott", localEnrollmentRequestID); !errors.Is(err, ErrAgentVaultKeyEnrollmentUnsafe) {
 			t.Fatalf("unsafe mode read error = %v", err)
 		}
@@ -469,7 +463,7 @@ func TestAgentVaultKeyEnrollmentRejectsCorruptionAndCrossScopeCopy(t *testing.T)
 		target, _ := AgentVaultKeyEnrollmentPath("default", "default", "bob", localEnrollmentRequestID)
 		makeLocalEnrollmentDirectories(t, home, target)
 		raw, _ := os.ReadFile(filepath.Join(source, agentVaultKeyEnrollmentPrivateFile))
-		if err := os.WriteFile(filepath.Join(target, agentVaultKeyEnrollmentPrivateFile), raw, 0o600); err != nil {
+		if err := writeAccountProvisionPrivateTestFile(filepath.Join(target, agentVaultKeyEnrollmentPrivateFile), raw); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := ReadAgentVaultKeyEnrollmentState("default", "default", "bob", localEnrollmentRequestID); !errors.Is(err, ErrAgentVaultKeyEnrollmentInvalid) {
@@ -514,34 +508,15 @@ func newLocalEnrollmentMaterialWithExistingSecrets(t testing.TB, recipient *seal
 
 func assertLocalEnrollmentPrivateLayout(t testing.TB, home, directory, path string) {
 	t.Helper()
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Mode()&os.ModeSymlink != 0 {
-		t.Fatalf("state file mode = %v, want regular 0600", info.Mode())
-	}
+	assertAccountProvisionPrivateTestPath(t, path, false)
 	for _, component := range agentVaultKeyEnrollmentDirectories(home, directory) {
-		info, err := os.Lstat(component)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !privateAgentVaultKeyEnrollmentDirectory(info) {
-			t.Fatalf("directory %q mode = %v, want real 0700", component, info.Mode())
-		}
+		assertAccountProvisionPrivateTestPath(t, component, true)
 	}
 }
 
 func makeLocalEnrollmentDirectories(t testing.TB, home, directory string) {
 	t.Helper()
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range agentVaultKeyEnrollmentDirectories(home, directory) {
-		if err := os.Chmod(path, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
+	makeStoreTestDirectories(t, home, agentVaultKeyEnrollmentDirectories(home, directory))
 }
 
 func differentJSONByte(value byte) byte {

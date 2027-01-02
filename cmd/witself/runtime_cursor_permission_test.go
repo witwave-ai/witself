@@ -59,7 +59,7 @@ func TestCursorMCPPermissionMergeIsIdempotentAndPreservesUserConfig(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o640 {
+	if !integrationFileModeMatches(info.Mode(), 0o640) {
 		t.Fatalf("merged mode = %04o", info.Mode().Perm())
 	}
 
@@ -77,7 +77,7 @@ func TestCursorMCPPermissionMergeIsIdempotentAndPreservesUserConfig(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o640 {
+	if !integrationFileModeMatches(info.Mode(), 0o640) {
 		t.Fatalf("restored mode = %04o", info.Mode().Perm())
 	}
 }

@@ -16,9 +16,7 @@ func TestDeleteUppercaseFlatNeighbour(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			link := os.Link
 			if kind == "symlink" {
-				if runtime.GOOS == "windows" {
-					t.Skip("symbolic links require a privilege")
-				}
+				needLinks(t)
 				link = os.Symlink
 			}
 			home := configTestHome(t)

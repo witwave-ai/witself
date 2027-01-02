@@ -10,6 +10,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// lockFileBusy reports that another process has the lock file or its marker
+// open, or that the file is deleted and its name is not free yet.
+func lockFileBusy(err error) bool {
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
 const windowsFileDeleteChild windows.ACCESS_MASK = 0x00000040
 
 var windowsUntrustedWriteMask = windows.ACCESS_MASK(windows.GENERIC_WRITE) |
@@ -55,7 +61,7 @@ func trustedPathIdentity(path string, info os.FileInfo) bool {
 		_ = windows.CloseHandle(handle)
 		return false
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	var handleInfo windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &handleInfo); err != nil ||
 		handleInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -145,7 +151,7 @@ func processRunning(pid int) (running, known bool) {
 			return false, false
 		}
 	}
-	defer windows.CloseHandle(handle)
+	defer func() { _ = windows.CloseHandle(handle) }()
 	result, err := windows.WaitForSingleObject(handle, 0)
 	if err != nil {
 		return false, false

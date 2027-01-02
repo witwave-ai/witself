@@ -558,6 +558,11 @@ func restoreGenericProviderUninstallState(journal genericProviderTransactionJour
 	if err := validateGenericInstalledTopology(cfg); err != nil {
 		return err
 	}
+	if !supportsTranscriptHooks(cfg.Runtime) {
+		// An old record can name hooks that are no longer installed on this platform. They are back in
+		// place now, and the uninstall that the person asks for removes them.
+		return nil
+	}
 	return verifyRuntimeHooksOwned(cfg)
 }
 
@@ -772,6 +777,11 @@ func recoverGenericProviderDesiredState(journal genericProviderTransactionJourna
 	}
 	if err := validateGenericInstalledTopology(*desired); err != nil {
 		return err
+	}
+	if !supportsTranscriptHooks(desired.Runtime) {
+		// An old record can name hooks that install no longer makes on this platform. The install or
+		// uninstall that the person asks for removes them.
+		return nil
 	}
 	return verifyRuntimeHooksOwned(*desired)
 }

@@ -28,7 +28,11 @@ const factList = 'before sign-in: fact list stops cleanly';
 const selfShow = 'before sign-in: self show stops cleanly';
 const installClaude = 'before sign-in: install claude stops cleanly';
 const removal = 'after removing it, it is gone';
-// The steps of the lab's install test in the order they run. The second value names the only system that has the step.
+// "witself update" exists since this version. Its steps are in a record exactly when the version updated from knew the command, so that
+// the records of earlier runs stay good.
+const firstWithUpdate = '0.0.349';
+// The steps of the lab's install test in the order they run. The second value names the only system that has the step, the third the
+// lowest version that a run with this step can update from.
 const stepList = [
   [cleanStart],
   [installation],
@@ -41,10 +45,12 @@ const stepList = [
   [factList],
   [selfShow],
   [installClaude],
+  ['witself update says it is up to date', null, firstWithUpdate],
   ['installing twice works'],
   ['a version that does not exist is refused'],
   ['and the installed one still works'],
   ['an older version can be installed'],
+  ['witself update brings the newest version', null, firstWithUpdate],
   ['updating from the older version works'],
   ['the installer leaves nothing extra behind'],
   ['one entry in PATH, not several', 'windows'],
@@ -66,7 +72,8 @@ const noteList = [
   ['claude-folder-left-after-removal', 'After the program was removed, a .claude folder it had made was still there, without Claude Code.', removal, 'windows'],
 ];
 
-export const stepsOf = family => stepList.filter(([, only]) => !only || only === family).map(([name]) => name);
+export const stepsOf = (family, older) =>
+  stepList.filter(([, only, first]) => (!only || only === family) && (!first || !isLower(older, first))).map(([name]) => name);
 export const notesOf = family => noteList.filter(([, , , only]) => !only || only === family).map(([code]) => code);
 
 const families = {
@@ -269,7 +276,7 @@ export function checkRecord(record, version, now) {
   // a kept text: then its end is not the end of the run, and its commit and its test may be others too.
   if (finished - started > longestRun) fail(`${where[4]}.annotations.finished is more than an hour after started`);
 
-  const steps = stepsOf(familyName);
+  const steps = stepsOf(familyName, older);
   const passed = inOrder(predicate.passedTests, steps, 'predicate.passedTests');
   const failed = inOrder(predicate.failedTests, steps, 'predicate.failedTests');
   const warned = inOrder(predicate.warnedTests, notesOf(familyName), 'predicate.warnedTests');
@@ -327,7 +334,7 @@ export function prepare({version, record, output, now, gh = runGitHub}) {
     if (checked.started < time(release.published_at, `the publication of ${name}`)) fail(`the run started before ${name} was published`);
   }
   // The same proof the release itself demands of its archives, see scripts/verify-release-artifact-contract.sh.
-  const [commit] = matching(ask('the release has no commit', 'api', `repos/${repository}/commits/tags/v${version}`, '--jq', '.sha').trim(), /^[0-9a-f]{40}$/, 'the commit of the release', 'a commit');
+  const [commit] = matching(ask('the release has no commit', 'api', `repos/${repository}/commits/refs/tags/v${version}`, '--jq', '.sha').trim(), /^[0-9a-f]{40}$/, 'the commit of the release', 'a commit');
   const directory = mkdtempSync(join(tmpdir(), 'lab-test-record-'));
   try {
     const path = join(directory, checked.archive.name);

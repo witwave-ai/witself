@@ -27,11 +27,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 )
 
 // namePattern: lowercase letters, digits, hyphens. No underscore — so a raw
@@ -232,10 +235,15 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	b, err := os.ReadFile(p)
+	file, err := openSettingsFile(p)
 	if errors.Is(err, os.ErrNotExist) {
 		return &Config{Accounts: map[string]Account{}}, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = file.Close() }()
+	b, err := io.ReadAll(file)
 	if err != nil {
 		return nil, err
 	}
@@ -253,7 +261,7 @@ func Load() (*Config, error) {
 }
 
 func write(cfg *Config) error {
-	return writeWithRename(cfg, os.Rename)
+	return writeWithRename(cfg, replacePrivateStoreFile)
 }
 
 // writeWithRename exposes the commit boundary to tests without replacing a
@@ -273,23 +281,163 @@ func writeWithRename(cfg *Config, rename func(string, string) error) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(p), ".config-*.tmp")
-	if err != nil {
-		return err
+	create := os.CreateTemp
+	if keepsPrivateFiles(filepath.Dir(p)) {
+		create = createAccountProvisionPrivateTemp
 	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := tmp.Write(append(b, '\n')); err != nil {
+	_, err = replaceFile(p, ".config-*.tmp", append(b, '\n'), create, rename)
+	return err
+}
+
+// replaceFile writes and flushes a temporary file beside path, then renames it
+// over path. refused means that the temporary file could not be created or
+// renamed, as opposed to a failure to write, flush or close it.
+func replaceFile(path, pattern string, raw []byte, create func(string, string) (*os.File, error), rename func(string, string) error) (refused bool, err error) {
+	tmp, err := create(filepath.Dir(path), pattern)
+	if err != nil {
+		return true, err
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Truncate(tmp.Name(), 0) // The folder can forbid the removal.
+		}
+		_ = os.Remove(tmp.Name())
+	}()
+	if _, err := tmp.Write(raw); err != nil {
 		_ = tmp.Close()
-		return err
+		return false, err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		return false, err
 	}
 	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	err = rename(tmp.Name(), path)
+	return err != nil, err
+}
+
+// writeTokenFile replaces path. Where the folder is closed or the file is a
+// mount of its own, it writes into the file, but never after another failure:
+// on a full disk that would lose the old token as well.
+func writeTokenFile(path, token string, create func(string, string) (*os.File, error), rename func(string, string) error) error {
+	raw := []byte(token + "\n")
+	refused, err := replaceFile(path, ".account-token-*.tmp", raw, create, rename)
+	if refused {
+		if info, statErr := os.Lstat(path); statErr == nil && info.Mode().IsRegular() {
+			err = overwriteFile(path, raw)
+		}
+	}
+	return err
+}
+
+func overwriteFile(path string, raw []byte) error {
+	file, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
 		return err
 	}
-	return rename(tmp.Name(), p)
+	if _, err = file.Write(raw); err == nil {
+		err = file.Truncate(int64(len(raw)))
+	}
+	return finishTokenFile(file, err)
+}
+
+// ErrTokenNotFlushed means that the file holds the whole token. To show the
+// token as well would only make a second copy.
+var ErrTokenNotFlushed = errors.New("the file holds the token, but the disk has not confirmed it")
+
+// Variables, so that a test can let a flush fail, and can see which function
+// made a temporary file: only on Windows does the file itself show that.
+var (
+	syncTokenFile          = (*os.File).Sync
+	syncTokenFolder        = syncAccountProvisionJournalDirectory
+	createPrivateTokenTemp = createAccountProvisionPrivateTemp
+)
+
+// finishTokenFile flushes a regular file, unless writing it failed, and closes
+// it. Some file systems cannot flush and say so, and a network file system can
+// say only here that a write did not fit.
+func finishTokenFile(file *os.File, err error) error {
+	var flushErr error
+	if info, statErr := file.Stat(); err == nil && statErr == nil && info.Mode().IsRegular() {
+		flushErr = syncTokenFile(file)
+	}
+	err = errors.Join(err, file.Close())
+	if err != nil || flushErr == nil || errors.Is(flushErr, os.ErrPermission) ||
+		errors.Is(flushErr, errors.ErrUnsupported) || errors.Is(flushErr, syscall.EINVAL) {
+		return err
+	}
+	if didNotFit(flushErr) {
+		return flushErr
+	}
+	return fmt.Errorf("%w: %w", ErrTokenNotFlushed, flushErr)
+}
+
+// didNotFit reports whether a flush failed because the disk or the quota is
+// full. Windows has its own numbers: handle 39, disk 112, quota 1295.
+func didNotFit(err error) bool {
+	var number syscall.Errno
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) ||
+		runtime.GOOS == "windows" && errors.As(err, &number) && (number == 39 || number == 112 || number == 1295)
+}
+
+// WriteTokenFile writes a one-time token as os.WriteFile does, and flushes it.
+// The file that is there stays: others can hold it open or have it mounted, and
+// it has its own owner, access list and links. Without "create", Linux would
+// not apply fs.protected_regular in a folder such as /tmp. An error of the
+// folder is not reported, because the file holds the token by then.
+func WriteTokenFile(path, token string) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(token + "\n")
+	err = finishTokenFile(file, err)
+	if resolved, linkErr := filepath.EvalSymlinks(path); linkErr == nil {
+		path = resolved
+	}
+	_ = syncTokenFolder(filepath.Dir(path))
+	return err
+}
+
+// writeOwnerToken replaces a regular file, and on purpose also one of mode
+// 0400: the folder is the program's own, and the old token is revoked. It
+// writes through a link or a pipe, which stay. It also flushes the folders that
+// MkdirAll may have just made, up to the parent of the state folder. An error of
+// that is not reported: everybody reads the new token by then.
+func writeOwnerToken(path, token string) error {
+	dir := filepath.Dir(path)
+	if err := makeTokenFolders(dir); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err == nil && !info.Mode().IsRegular() {
+		return WriteTokenFile(path, token)
+	}
+	// On Windows a file of os.CreateTemp takes over what its folder lets others
+	// read. It never replaces a file that can have rights of its own.
+	create := os.CreateTemp
+	if err == nil || keepsPrivateFiles(dir) {
+		create = createPrivateTokenTemp
+	}
+	// The new file also belongs to the owner of the old one. Root can run this
+	// for a person, for example in a container.
+	err = writeTokenFile(path, token, func(dir, pattern string) (*os.File, error) {
+		tmp, err := create(dir, pattern)
+		if err == nil && info != nil {
+			keepFileOwner(tmp, info)
+		}
+		return tmp, err
+	}, os.Rename)
+	if err != nil {
+		return err
+	}
+	for range 5 { // the account's folder, accounts, tokens, the state folder and its parent
+		_ = syncTokenFolder(dir)
+		dir = filepath.Dir(dir)
+	}
+	return nil
 }
 
 func validateLocalName(name string) error {
@@ -348,18 +496,23 @@ func Save(name string, acct Account, operatorToken string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(tp), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(tp, []byte(operatorToken+"\n"), 0o600); err != nil {
-		return err
+	// A token that only the disk has not confirmed gets its binding as well.
+	tokenErr := writeOwnerToken(tp, operatorToken)
+	if tokenErr != nil && !errors.Is(tokenErr, ErrTokenNotFlushed) {
+		return tokenErr
 	}
 	cfg, err := Load()
 	if err != nil {
 		return err
 	}
 	cfg.Accounts[name] = acct
-	return write(cfg)
+	if err := write(cfg); err != nil {
+		return err
+	}
+	if home, err := root(); err == nil {
+		_ = syncTokenFolder(home)
+	}
+	return tokenErr
 }
 
 // RefreshHostedToken replaces the stored token for an EXISTING binding — the
@@ -383,10 +536,7 @@ func RefreshHostedToken(name, accountID, operatorToken string) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(tp), 0o700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(tp, []byte(operatorToken+"\n"), 0o600); err != nil {
+	if err := writeOwnerToken(tp, operatorToken); err != nil {
 		return err
 	}
 	// A legacy flat file would now be stale; reads prefer the new path, but

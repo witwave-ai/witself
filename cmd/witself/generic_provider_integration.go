@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	runtimepkg "runtime"
 	"slices"
@@ -1012,7 +1011,7 @@ func removeGenericMCPUnchecked(runtimeCLI string, cfg transcriptcapture.Config) 
 func runGenericProviderCLI(runtimeCLI string, cfg transcriptcapture.Config, timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, runtimeCLI, args...)
+	cmd := providerCommandContext(ctx, runtimeCLI, args...)
 	cmd.Env = genericProviderCommandEnvironment(os.Environ(), cfg)
 	// Avoid project-local provider configuration shadowing the exact
 	// home-scoped binding that Witself owns and has locked. This also contains

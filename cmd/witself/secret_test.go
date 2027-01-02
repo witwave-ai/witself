@@ -484,7 +484,7 @@ func TestSecretCLIEncryptsBeforeHTTPAndRevealsLocally(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Stat(keyPath); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(keyPath); err != nil || !integrationFileModeMatches(info.Mode(), 0o600) {
 		t.Fatalf("key file = %v / %v", info, err)
 	}
 

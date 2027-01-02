@@ -14,7 +14,7 @@ func TestOwnedUserHooksRejectDifferentIdentityHomeExecutableAndMixedMarkers(t *t
 	t.Setenv("HOME", home)
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
 	opts, err := DefaultUserHooksOptions(
-		RuntimeClaudeCode, ModeRaw, "/usr/local/bin/witself",
+		RuntimeClaudeCode, ModeRaw, absolutePath("/usr/local/bin/witself"),
 		"default", "default", "scott", "home", filepath.Join(home, ".witself"),
 	)
 	if err != nil {
@@ -30,7 +30,7 @@ func TestOwnedUserHooksRejectDifferentIdentityHomeExecutableAndMixedMarkers(t *t
 	tests := map[string]func(*UserHooksOptions){
 		"identity":   func(value *UserHooksOptions) { value.Agent = "other-agent" },
 		"home":       func(value *UserHooksOptions) { value.WitselfHome = filepath.Join(home, "other-home") },
-		"executable": func(value *UserHooksOptions) { value.Executable = "/opt/other/witself" },
+		"executable": func(value *UserHooksOptions) { value.Executable = absolutePath("/opt/other/witself") },
 	}
 	for name, mutate := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -89,13 +89,13 @@ func TestOwnedGrokHooksRequireDurableOrExactLegacyBinding(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("GROK_HOME", filepath.Join(home, ".grok"))
 	if _, err := InstallHooksWithWitselfHome(
-		RuntimeGrokBuild, ModeRaw, "/usr/local/bin/witself",
+		RuntimeGrokBuild, ModeRaw, absolutePath("/usr/local/bin/witself"),
 		"default", "default", "scott", "home", filepath.Join(home, ".witself"),
 	); err != nil {
 		t.Fatal(err)
 	}
 	opts, err := DefaultUserHooksOptions(
-		RuntimeGrokBuild, ModeRaw, "/usr/local/bin/witself",
+		RuntimeGrokBuild, ModeRaw, absolutePath("/usr/local/bin/witself"),
 		"default", "default", "scott", "home", filepath.Join(home, ".witself"),
 	)
 	if err != nil {
@@ -120,7 +120,7 @@ func TestOwnedUserHookCASRejectsEditImmediatelyBeforeRemoval(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
 	opts, err := DefaultUserHooksOptions(
-		RuntimeClaudeCode, ModeRaw, "/usr/local/bin/witself",
+		RuntimeClaudeCode, ModeRaw, absolutePath("/usr/local/bin/witself"),
 		"default", "default", "scott", "home", filepath.Join(home, ".witself"),
 	)
 	if err != nil {
@@ -177,7 +177,7 @@ func TestOwnedManagedHooksPinDirectoryRunnerAndDigests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw = bytes.Replace(raw, []byte(enterpriseDir), []byte(foreignDir), 1)
+	raw = bytes.Replace(raw, []byte(tomlTestQuote(enterpriseDir)), []byte(tomlTestQuote(foreignDir)), 1)
 	if err := os.WriteFile(ownership.PolicyPath, raw, 0o644); err != nil {
 		t.Fatal(err)
 	}

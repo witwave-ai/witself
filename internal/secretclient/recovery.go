@@ -90,6 +90,8 @@ func (s *Service) ImportVaultKeyRecovery(ctx context.Context, artifact, passphra
 	return key.Metadata(), nil
 }
 
+// installRecoveredVaultKeyEpoch creates the epoch also when the key is readable:
+// an earlier import may have left it there without a flush.
 func installRecoveredVaultKeyEpoch(s *Service, key *sealed.AgentVaultKey) error {
 	current, err := local.ReadAgentVaultKeyEpoch(s.accountName, s.realmName, s.agentName, key.ID(), key.Version())
 	if err == nil {
@@ -97,9 +99,7 @@ func installRecoveredVaultKeyEpoch(s *Service, key *sealed.AgentVaultKey) error 
 		if current.Fingerprint() != key.Fingerprint() || current.Algorithm() != key.Algorithm() {
 			return ErrKeyMismatch
 		}
-		return nil
-	}
-	if !errors.Is(err, local.ErrAgentVaultKeyUnavailable) {
+	} else if !errors.Is(err, local.ErrAgentVaultKeyUnavailable) {
 		return ErrOperation
 	}
 	if err := local.CreateAgentVaultKeyEpoch(s.accountName, s.realmName, s.agentName, key); err != nil &&

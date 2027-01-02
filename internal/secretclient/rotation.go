@@ -174,6 +174,10 @@ func (s *Service) CancelVaultKeyRotation(ctx context.Context, rotationID string)
 		rotation, err = remote.getVaultKeyRotation(ctx, intent.RotationID)
 		if errors.Is(err, client.ErrNotFound) && preparedIntent {
 			rotation, err = remote.getOpenVaultKeyRotation(ctx)
+			if err == nil && rotation == nil && rotationID == "" {
+				// The prepared run never started. The next rotation uses its intent.
+				return nil, nil
+			}
 			if err != nil || rotation == nil {
 				return nil, ErrOperation
 			}

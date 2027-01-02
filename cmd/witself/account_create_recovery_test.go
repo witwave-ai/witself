@@ -3,11 +3,14 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -561,6 +564,241 @@ func TestAccountCreateResumesCredentialBeforeLocalSave(t *testing.T) {
 		)
 	}
 	assertAccountCreateSaved(t, home)
+}
+
+// The cell has consumed the bootstrap, so no later run can get a token again.
+func TestAccountCreatePrintsTokenIfJournalFails(t *testing.T) {
+	s := newTokenOutputServer(t)
+	path, err := local.AccountProvisionJournalPath("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.answering = func() {
+		if err := os.Remove(path); err != nil {
+			t.Error(err)
+		}
+	}
+	stdout, stderr, code := capturePlanCLI(t, func() int {
+		return accountCreate(accountCreateTestArgs(s.url, "invite-private"))
+	})
+	if code != 1 || stdout != accountCreateTestOperatorToken+"\n" {
+		t.Errorf("exit %d and stdout of %d bytes, want exit 1 and the token once", code, len(stdout))
+	}
+	if strings.Contains(stderr, "logged in") {
+		t.Error("reported a login whose token is not saved")
+	}
+	if !strings.Contains(stderr, "witself: saving resumable account credential: ") ||
+		!strings.HasSuffix(stderr, "\n    the server gives this token only once; put this token in a file and save it with\n"+
+			"    `witself account adopt --id "+accountCreateTestAccountID+" --token-file FILE --name NEW --endpoint "+s.url+"`:\n") {
+		t.Errorf("missing advice:\n%s", stderr)
+	}
+}
+
+// The cell can have used the bootstrap although its answer was lost. Then it
+// refuses the same command, and only a recovery gives a new token.
+func TestAccountCreateLoginFailureAdvice(t *testing.T) {
+	const code = "123-456-789"
+	signups, recovery := 0, ""
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/accounts":
+			var body struct {
+				ProvisionID string `json:"provision_id"`
+				Email       string `json:"email"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error("could not decode signup")
+			}
+			if signups++; signups > 1 { // As internal/server answers, through the control plane.
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":"provision request is no longer safely replayable"}`))
+				return
+			}
+			writeAccountCreateTestResponse(w, server.URL, body.ProvisionID, body.Email, 1)
+		case "/v1/auth/bootstrap":
+			if recovery != code {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			writeAccountCreateBootstrapResponse(w)
+		case "/v1/accounts/" + accountCreateTestAccountID + ":recover":
+			var body struct{ Code string }
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error("could not decode recovery")
+			}
+			if recovery = body.Code; recovery == "" {
+				_, _ = w.Write([]byte("{}"))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"account_id": accountCreateTestAccountID, "email": "owner@example.com",
+				"bootstrap_token": "witself_boot_accountCreateRecovery", "cell": map[string]string{"endpoint": server.URL},
+			})
+		default:
+			t.Error("unexpected request")
+		}
+	}))
+	t.Cleanup(server.Close)
+	privateAccountCreateTestHome(t)
+	args := accountCreateTestArgs(server.URL, "invite-private")
+	stdout, stderr, exit := capturePlanCLI(t, func() int { return accountCreate(args) })
+	command := "witself account recover --id " + accountCreateTestAccountID + " --name default --endpoint " + server.URL
+	if exit != 1 || stdout != "" || !strings.HasSuffix(stderr, "witself: account created but login failed: login failed: 502 Bad Gateway\n"+
+		"    the signup is saved for retry; rerun the same account create command\n"+
+		"    if that answers \"conflict\" or \"no longer safely replayable\", confirm the e-mail address and use\n"+
+		"    `"+command+"`\n") {
+		t.Errorf("exit %d, unexpected messages:\n%s", exit, stderr)
+	}
+	if _, stderr, exit := capturePlanCLI(t, func() int { return accountCreate(args) }); exit != 1 || !strings.Contains(stderr, "no longer safely replayable") {
+		t.Errorf("exit %d, the second answer is not the one of the advice:\n%s", exit, stderr)
+	}
+	recoverArgs := strings.Fields(command)[1:]
+	for _, args := range [][]string{recoverArgs, append(recoverArgs, "--code", code)} {
+		if stdout, stderr, exit := capturePlanCLI(t, func() int { return run(args) }); exit != 0 || stdout != "" {
+			t.Errorf("exit %d, the advised command failed:\n%s", exit, stderr)
+		}
+	}
+	if _, acct, token, err := local.Resolve("default"); err != nil || acct.ID != accountCreateTestAccountID || token != accountCreateTestOperatorToken {
+		t.Error("the recovery did not save the account")
+	}
+}
+
+// The code is spent by then, so the advice must work with the printed token.
+func TestAccountRecoverWithoutNameAdvice(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cell := map[string]any{"cell": map[string]string{"endpoint": server.URL}}
+		switch r.URL.Path {
+		case "/v1/accounts/" + accountCreateTestAccountID + ":recover":
+			cell["account_id"], cell["bootstrap_token"] = accountCreateTestAccountID, "witself_boot_accountCreateRecovery"
+			_ = json.NewEncoder(w).Encode(cell)
+		case "/v1/auth/bootstrap":
+			writeAccountCreateBootstrapResponse(w)
+		case "/v1/directory/" + accountCreateTestAccountID:
+			_ = json.NewEncoder(w).Encode(cell)
+		case "/v1/account":
+			_, _ = fmt.Fprintf(w, `{"account":{"id":%q}}`, accountCreateTestAccountID)
+		default:
+			t.Error("unexpected request")
+		}
+	}))
+	t.Cleanup(server.Close)
+	privateAccountCreateTestHome(t)
+	stdout, stderr, code := capturePlanCLI(t, func() int {
+		return run([]string{"account", "recover", "--id", accountCreateTestAccountID, "--code", "123-456-789", "--endpoint", server.URL})
+	})
+	command := "witself account adopt --id " + accountCreateTestAccountID + " --token-file FILE --name NEW --endpoint " + server.URL
+	if code != 0 || stdout != accountCreateTestOperatorToken+"\n" || stderr != "witself: saving recovered token: no local account binds this id\n"+
+		"    the old owner tokens are revoked; put this new one in a file and save it with\n    `"+command+"`:\n" {
+		t.Errorf("exit %d, stdout of %d bytes, stderr\n%s", code, len(stdout), stderr)
+	}
+	file := filepath.Join(t.TempDir(), "token")
+	liMust(t, os.WriteFile(file, []byte(stdout), 0o600))
+	args := strings.Fields(command)[1:]
+	args[slices.Index(args, "FILE")], args[slices.Index(args, "NEW")] = file, "new"
+	if _, stderr, code := capturePlanCLI(t, func() int { return run(args) }); code != 0 {
+		t.Errorf("exit %d, the advised command failed:\n%s", code, stderr)
+	}
+}
+
+func TestAccountCommandsNameOtherControlPlane(t *testing.T) {
+	for endpoint, want := range map[string]string{
+		defaultControlPlane:             "",
+		defaultControlPlane + "/":       "",
+		"https://other.example.com/x y": " --endpoint " + shellWord("https://other.example.com/x y", runtime.GOOS),
+	} {
+		_, stderr, _ := capturePlanCLI(t, func() int {
+			return printAdoptableToken("saving", errors.New("synthetic failure"), "put it", accountCreateTestAccountID, endpoint, "synthetic")
+		})
+		if !strings.HasSuffix(stderr, " --name NEW"+want+"`:\n") {
+			t.Errorf("%s: unexpected command in\n%s", endpoint, stderr)
+		}
+	}
+}
+
+func TestAccountCreateLocalSaveFailureAdvice(t *testing.T) {
+	const advice = "    the signup is saved for retry; rerun the same account create command\n"
+	unsafeStorageAdvice := "    in the folder HOME, config.json needs mode 0600, and the folders tokens, tokens/accounts and tokens/accounts/default mode 0700\n"
+	if runtime.GOOS == "windows" {
+		unsafeStorageAdvice = "    only you may have access to the folder HOME and to what is in it\n"
+	}
+	unsafeStorageAdvice += "    change that, and the same account create command finishes the signup\n"
+	for _, tc := range []struct {
+		name   string
+		err    error
+		advice string
+	}{
+		{"storage", errors.New("synthetic failure"), advice},
+		{"unsafe", fmt.Errorf("%w synthetic failure", local.ErrAccountProvisionJournalUnsafe), unsafeStorageAdvice},
+		{"settings-lock", fmt.Errorf("%w synthetic failure", local.ErrSettingsLock), ""},
+		{"name-taken", fmt.Errorf("%w synthetic failure", local.ErrNameTaken), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTokenOutputServer(t)
+			args := accountCreateTestArgs(s.url, "invite-private")
+			for _, action := range []string{"saving local account", "resume saving local account"} {
+				stdout, stderr, code := capturePlanCLI(t, func() int {
+					return accountCreateWithSave(t.Context(), args, func(string, local.Account, string) error { return tc.err })
+				})
+				if code != 1 || stdout != "" || strings.Contains(stderr, accountCreateTestOperatorToken) {
+					t.Errorf("%s: exit %d, or the token on a stream", action, code)
+				}
+				want := "witself: " + action + ": " + tc.err.Error() + "\n" + strings.ReplaceAll(tc.advice, "HOME", s.home)
+				if !strings.HasSuffix(stderr, want) {
+					t.Errorf("%s: unexpected messages:\n%s", action, stderr)
+				}
+			}
+			requests := s.requests.Load()
+			if code := accountCreate(args); code != 0 || s.requests.Load() != requests {
+				t.Errorf("the next run ended with %d after %d more requests", code, s.requests.Load()-requests)
+			}
+			assertAccountCreateSaved(t, s.home)
+		})
+	}
+}
+
+// Another create can finish the same signup, or a forget and a new signup can
+// take its place, before this one saves. Its record is gone in both cases.
+func TestAccountCreateRecordGoneAdvice(t *testing.T) {
+	for _, mode := range []string{"fresh", "resume"} {
+		for _, action := range []string{"finished", "new-record"} {
+			t.Run(mode+"/"+action, func(t *testing.T) {
+				s := newTokenOutputServer(t)
+				args := accountCreateTestArgs(s.url, "invite-private")
+				if mode == "resume" {
+					_, _, code := capturePlanCLI(t, func() int {
+						return accountCreateWithSave(t.Context(), args, func(string, local.Account, string) error { return errors.New("synthetic failure") })
+					})
+					if code != 1 {
+						t.Fatalf("exit %d", code)
+					}
+				}
+				var failure error
+				save := func(name string, acct local.Account, operator string) error {
+					record, err := local.ReadAccountProvisionJournal(name)
+					liMust(t, err)
+					liMust(t, local.SaveProvisionedAccountDurable(name, acct, operator))
+					liMust(t, local.DeleteAccountProvisionJournal(name, record.RequestFingerprint, record.ProvisionID, acct.ID, operator))
+					if action == "new-record" {
+						liMust(t, local.Delete(name))
+						_, _, err := local.BeginAccountProvisionJournal(name, record.RequestFingerprint)
+						liMust(t, err)
+					}
+					failure = local.SaveProvisionedAccountDurable(name, acct, operator)
+					return failure
+				}
+				stdout, stderr, code := capturePlanCLI(t, func() int { return accountCreateWithSave(t.Context(), args, save) })
+				if failure == nil || code != 1 || stdout != "" {
+					t.Fatalf("save returned %v, exit %d, stdout of %d bytes", failure, code, len(stdout))
+				}
+				if !strings.HasSuffix(stderr, "saving local account: "+failure.Error()+"\n") {
+					t.Errorf("advice without a record:\n%s", stderr)
+				}
+			})
+		}
+	}
 }
 
 func TestAccountCreateRejectsConflictingPendingRequest(t *testing.T) {

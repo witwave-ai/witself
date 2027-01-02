@@ -3,11 +3,14 @@ package secretclient
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -90,6 +93,37 @@ func TestReconcileVaultKeyStateMachine(t *testing.T) {
 			t.Fatal("local key changed during registration")
 		}
 	})
+
+	for name, test := range map[string]struct {
+		sameID bool
+		want   error
+	}{
+		"another key under the canonical name fails":       {false, ErrOperation},
+		"another key with the same id and version differs": {true, ErrKeyMismatch},
+	} {
+		t.Run(name, func(t *testing.T) {
+			service := newTestService(t, newFakeRemote())
+			localKey, other := generateKey(t), generateKey(t)
+			createLocalKey(t, localKey)
+			if test.sameID {
+				other = keyWithID(t, other, localKey.ID())
+			}
+			createVaultKeyEpoch(t, other)
+			var paths [2]string
+			for i, key := range []*sealed.AgentVaultKey{other, localKey} {
+				var err error
+				if paths[i], err = local.AgentVaultKeyEpochPath(testAccountName, testRealmName, testAgentName, key.ID(), key.Version()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Rename(paths[0], paths[1]); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := service.ReconcileVaultKey(ctx); !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+		})
+	}
 
 	t.Run("backend only fails closed without local creation", func(t *testing.T) {
 		remote := newFakeRemote()
@@ -401,7 +435,9 @@ func TestCreateRetryReusesDurableExactSealedRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows reports no such mode; there the store itself refuses a journal
+	// that is not private, and the retry below reads this one back.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("journal mode = %v, want 0600", info.Mode().Perm())
 	}
 
@@ -980,7 +1016,9 @@ func TestCreateJournalCorruptionFailsClosed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		// The store makes the record private; only its bytes are broken here.
+		if err := local.CreateSecretCreateJournal(testAccountName, testRealmName, testAgentName, hash,
+			[]byte(`{"request":{}}`)); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(path, []byte(`{"request":`), 0o600); err != nil {
@@ -1772,6 +1810,28 @@ func generateKey(t *testing.T) *sealed.AgentVaultKey {
 		t.Fatal(err)
 	}
 	return key
+}
+
+// keyWithID puts another id into the record of the key. No code of the product
+// makes such a key.
+func keyWithID(t *testing.T, key *sealed.AgentVaultKey, id string) *sealed.AgentVaultKey {
+	t.Helper()
+	encoded, err := sealed.EncodeAgentVaultKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix, payload, _ := bytes.Cut(encoded, []byte(":"))
+	record, err := base64.RawURLEncoding.DecodeString(string(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	record = bytes.Replace(record[:len(record)-sha256.Size], []byte(key.ID()), []byte(id), 1)
+	checksum := sha256.Sum256(record)
+	changed, err := sealed.ParseAgentVaultKey([]byte(string(prefix) + ":" + base64.RawURLEncoding.EncodeToString(append(record, checksum[:]...))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return changed
 }
 
 func bindingFor(key *sealed.AgentVaultKey, identity client.SelfIdentity) *client.VaultKeyBinding {

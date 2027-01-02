@@ -190,10 +190,13 @@ not bypass this prerequisite: the CLI still resolves the selected local account
 binding (the default account or `--account`) and fails closed if it is absent or
 does not match.
 
-Creation uses `O_CREATE|O_EXCL`; a concurrent loser re-reads the winning file
-and verifies it against the server binding before proceeding.
+Creation writes and flushes the whole record under a temporary name and publishes
+it with a hard link that never replaces a file; the folder is flushed before the
+key counts as stored. A concurrent loser re-reads the winning file and verifies
+it against the server binding before proceeding.
 Directories are `0700`, the file is `0600`, writes are flushed, and neither
-read nor creation follows a final-path symlink. A pre-existing malformed,
+read nor creation follows a final-path symlink. On Windows the same files and
+folders allow only the user, SYSTEM and Administrators. A pre-existing malformed,
 non-regular, or overly permissive key file fails closed and is never replaced.
 
 Rotation writes its value-free, checksummed `intent.state` after the target
@@ -485,10 +488,16 @@ witself vault key rotate (--recovery-out FILE|--accept-unrecoverable-key-loss) [
 witself vault key rotation status|cancel [ROTATION_ID] [agent connection flags]
 ```
 
-`enroll begin` displays its one-time pairing secret only on `/dev/tty`, and
-`enroll approve` reads it there with hidden input. Recovery export/import and
+`enroll begin` displays its one-time pairing secret only on the controlling
+terminal, which is `/dev/tty` or, on Windows, the console of the process, and
+`enroll approve` reads it there with hidden input. On Windows all these commands
+refuse a console that nobody can see, as under a tool that starts programs
+without a window. Recovery export/import and
 artifact-backed rotation read the passphrase with hidden TTY input; export and
-rotation require confirmation. `inspect`
+rotation require confirmation. On Windows, export and rotation write the artifact
+only to a folder on a local NTFS drive, and a file is read only if nobody but the
+user, SYSTEM and Administrators has rights on it. Copy an artifact from a USB
+stick into your own profile before you import it. `inspect`
 is offline and returns public artifact metadata without decrypting or
 connecting. No pairing secret or passphrase is accepted through argv,
 environment variables, stdin/pipes, JSON, or MCP. The recovery artifact is

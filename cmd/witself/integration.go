@@ -16,6 +16,7 @@ import (
 	runtimepkg "runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/witwave-ai/witself/internal/client"
@@ -55,6 +56,7 @@ var (
 	saveRuntimeIntegrationConfig     = transcriptcapture.SaveConfig
 	finalizeRuntimeIntegrationConfig = transcriptcapture.SaveConfig
 	removeRuntimeIntegrationConfig   = transcriptcapture.RemoveConfig
+	writeTokenOutput                 = local.WriteTokenFile
 )
 
 var errSavedAccountTokenFile = errors.New("this token file belongs to a saved account")
@@ -67,8 +69,63 @@ func tokenOutputOwner(path string) (string, error) {
 	return tokenPathOwner(path, true)
 }
 
+// checkNewTokenOutput keeps a command that has no account to save into out of
+// every saved account, before it asks the server for a token. The descriptor of
+// a deleted file still counts for the folder that held it.
+func checkNewTokenOutput(command, out string) error {
+	switch owner, err := tokenOutputOwner(out); {
+	case err != nil:
+		return tokenOutputRefused(err)
+	case owner != "":
+		return tokenOutputError(command, owner)
+	}
+	return tryTokenOutput(out)
+}
+
+// tryTokenOutput refuses a path that cannot be written, before the server makes
+// its one-time token. It only asks: to make or open the file would wake a
+// program that waits for the token, and to remove it again could remove the
+// token of another command. Only the write can say what a link to nothing gives.
+func tryTokenOutput(out string) error {
+	info, err := os.Stat(out)
+	_, linkErr := os.Lstat(out)
+	absent := errors.Is(err, os.ErrNotExist)
+	switch {
+	case out == "" || absent && linkErr == nil || err == nil && !info.Mode().IsRegular() && !info.IsDir():
+		return nil
+	case err == nil && info.IsDir():
+		err = &os.PathError{Op: "open", Path: out, Err: syscall.EISDIR}
+	case err == nil || absent:
+		err = askTokenOutput(out, absent)
+	}
+	if err != nil {
+		return tokenOutputRefused(err)
+	}
+	return nil
+}
+
+// signupMakesFolder reports whether the signup makes the folder of this file
+// itself before it writes the file.
+func signupMakesFolder(out string) bool {
+	dir, err := filepath.Abs(filepath.Dir(out))
+	home, homeErr := local.Home()
+	if err != nil || homeErr != nil {
+		return false
+	}
+	home, err = filepath.Abs(home)
+	return err == nil && (dir == home || dir == filepath.Join(home, "tokens"))
+}
+
+// writeNewTokenOutput asks again: a link can change while the server answers.
+func writeNewTokenOutput(out, token string) error {
+	if owner, err := tokenOutputOwner(out); err != nil || owner != "" {
+		return errTokenOutputChanged
+	}
+	return writeTokenOutput(out, token)
+}
+
 // Follow links on both sides. Input paths can become persistent integration
-// settings, while --out is used literally by MkdirAll and WriteFile.
+// settings, while --out is used literally by MkdirAll and WriteTokenFile.
 func tokenPathOwner(path string, output bool) (string, error) {
 	if path == "" {
 		return "", nil
@@ -1978,28 +2035,36 @@ func installCmdWithRefusal(args []string, refusal *string) int {
 	if memoryRouting.managed {
 		fmt.Printf("memory routing: %s (managed)\n", memoryRouting.path)
 	}
-	if useManagedHooks {
-		if memoryRouting.managed {
-			fmt.Printf("next: restart %s and start a new task to load the managed memory-routing instructions; managed hooks require no per-hook review\n", memoryRouting.displayName)
-		} else {
-			fmt.Printf("next: restart %s; managed hooks require no per-hook review\n", runtime)
-		}
-	} else if runtime == transcriptcapture.RuntimeCodex {
-		fmt.Println("next: open /hooks in Codex once to review and trust the installed command hook; then start a new Codex task (or restart Codex) to load the managed memory-routing instructions")
-	} else if runtime == transcriptcapture.RuntimeOpenClaw {
-		fmt.Println("next: start a new OpenClaw task to load the managed memory-routing instructions and guided MCP fallback")
-	} else if runtime == transcriptcapture.RuntimeAntigravity {
-		fmt.Println("next: refresh MCP servers in Antigravity (or run /mcp in agy), then start a new task to load the managed plugin rule and guided MCP fallback")
-	} else if runtime == transcriptcapture.RuntimeCopilot {
-		fmt.Println("next: start a new GitHub Copilot CLI session to load the managed instructions and guided MCP fallback")
-	} else if runtime == transcriptcapture.RuntimeDSH {
-		fmt.Println("next: start a new DeepSeek Harness session to mount the patched MCP client and hook bridge and load the managed instructions and guided MCP fallback")
-	} else if memoryRouting.managed {
-		fmt.Printf("next: restart %s and start a new task to load the managed memory-routing instructions; global user hooks require no project trust\n", memoryRouting.displayName)
-	} else {
-		fmt.Printf("next: restart %s; global user hooks require no project trust\n", runtime)
-	}
+	fmt.Println("next: " + installNextStep(runtime, runtimepkg.GOOS, useManagedHooks, memoryRouting))
 	return 0
+}
+
+// installNextStep says what the person does after an install. It speaks of hooks only where the platform has them.
+func installNextStep(runtime, platform string, managedHooks bool, memoryRouting runtimeMemoryRoutingSnapshot) string {
+	bridge, userHooks := "", ""
+	if supportsTranscriptHooksForPlatform(runtime, platform) {
+		bridge, userHooks = " and hook bridge", "; global user hooks require no project trust"
+	}
+	restart := "restart " + runtime
+	if memoryRouting.managed {
+		restart = "restart " + memoryRouting.displayName + " and start a new task to load the managed memory-routing instructions"
+	}
+	switch {
+	case managedHooks:
+		return restart + "; managed hooks require no per-hook review"
+	case runtime == transcriptcapture.RuntimeCodex:
+		return "open /hooks in Codex once to review and trust the installed command hook; then start a new Codex task (or restart Codex) to load the managed memory-routing instructions"
+	case runtime == transcriptcapture.RuntimeOpenClaw:
+		return "start a new OpenClaw task to load the managed memory-routing instructions and guided MCP fallback"
+	case runtime == transcriptcapture.RuntimeAntigravity:
+		return "refresh MCP servers in Antigravity (or run /mcp in agy), then start a new task to load the managed plugin rule and guided MCP fallback"
+	case runtime == transcriptcapture.RuntimeCopilot:
+		return "start a new GitHub Copilot CLI session to load the managed instructions and guided MCP fallback"
+	case runtime == transcriptcapture.RuntimeDSH:
+		return "start a new DeepSeek Harness session to mount the patched MCP client" + bridge + " and load the managed instructions and guided MCP fallback"
+	default:
+		return restart + userHooks
+	}
 }
 
 func validateIntegrationInstallPlatform(runtimeName, platform string) error {
@@ -4153,7 +4218,7 @@ func detectRuntimeVersionWithEnvironment(runtimeName, runtimeCLI string, environ
 	// separate: GUI-backed CLIs such as Cursor can emit unrelated diagnostics
 	// there before printing their real semantic version on stdout.
 	args := []string{"--version"}
-	cmd := exec.CommandContext(ctx, runtimeCLI, args...)
+	cmd := providerCommandContext(ctx, runtimeCLI, args...)
 	if runtimeName == transcriptcapture.RuntimeOpenClaw && environment != nil {
 		cmd = openClawCommandContext(ctx, runtimeCLI, environment, args...)
 	}
@@ -4311,7 +4376,7 @@ func findRuntimeCLIWithEnvironment(runtime string, environment map[string]string
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
-		cmd := exec.CommandContext(ctx, candidatePath, probeArgs...)
+		cmd := providerCommandContext(ctx, candidatePath, probeArgs...)
 		if runtime == transcriptcapture.RuntimeOpenClaw && environment != nil {
 			cmd = openClawCommandContext(ctx, candidatePath, environment, probeArgs...)
 		}
@@ -4465,7 +4530,7 @@ func unregisterMCP(runtime, runtimeCLI string) error {
 func runLegacyProviderCLI(runtimeCLI string, timeout time.Duration, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, runtimeCLI, args...)
+	cmd := providerCommandContext(ctx, runtimeCLI, args...)
 	cleanup, err := isolateProviderCLIWorkingDirectory(cmd, "provider")
 	if err != nil {
 		return nil, err

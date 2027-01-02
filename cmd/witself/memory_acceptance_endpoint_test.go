@@ -71,8 +71,8 @@ func TestAcceptancePeerFileEndpoint(t *testing.T) {
 	writeGuardAgent(t, cfg, routed.subject)
 	mustRun := func(t *testing.T, args ...string) {
 		t.Helper()
-		if _, _, code := capturePlanCLI(t, func() int { return run(args) }); code != 0 {
-			t.Fatalf("%s exit %d", args[0], code)
+		if _, stderr, code := capturePlanCLI(t, func() int { return run(args) }); code != 0 {
+			t.Fatalf("%s exit %d: %s", args[0], code, stderr)
 		}
 	}
 	mustRun(t, "install", cfg.Runtime, "--user-hooks")

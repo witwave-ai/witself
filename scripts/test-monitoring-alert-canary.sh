@@ -424,7 +424,7 @@ grep -Fq 'evidence path was created concurrently; refusing overwrite' "$work_dir
 [ "$(cat "$work_dir/output/evidence.json")" = racer-owned-evidence ]
 [ -e "$work_dir/state/rule-deleted" ]
 [ ! -e "$work_dir/state/rule.json" ]
-if find "$work_dir/output" -maxdepth 1 -name '.witself-monitoring-canary.*' -print -quit | grep -q .; then
+if [ -n "$(find "$work_dir/output" -maxdepth 1 -name '.witself-monitoring-canary.*' -print -quit)" ]; then
   echo "monitoring canary left private evidence staging behind" >&2
   exit 1
 fi

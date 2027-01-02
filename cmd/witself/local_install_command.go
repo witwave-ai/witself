@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 
@@ -202,7 +203,7 @@ func localPhysicalDirectory(path string) (string, error) {
 		info, err := os.Lstat(next)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
-			dir, missing = next, true
+			dir, missing = filepath.Join(localLongNames(dir), part), true
 		case err != nil:
 			return "", err
 		case info.Mode()&os.ModeSymlink != 0:
@@ -225,7 +226,21 @@ func localPhysicalDirectory(path string) (string, error) {
 			dir = next
 		}
 	}
-	return dir, nil
+	if missing {
+		return dir, nil
+	}
+	return localLongNames(dir), nil
+}
+
+// localLongNames spells an existing directory without the short names, such as
+// RUNNER~1, that Windows also accepts. Otherwise one directory has two paths.
+func localLongNames(dir string) string {
+	if runtime.GOOS == "windows" {
+		if long, err := filepath.EvalSymlinks(dir); err == nil {
+			return long
+		}
+	}
+	return dir
 }
 
 func localHomeInsideInstallation(root string) (bool, error) {

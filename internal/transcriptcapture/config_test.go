@@ -5,9 +5,18 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	goruntime "runtime"
 	"strings"
 	"testing"
 )
+
+// absolutePath returns a Unix path as an absolute path of this system.
+func absolutePath(path string) string {
+	if goruntime.GOOS == "windows" {
+		return filepath.FromSlash("C:" + path)
+	}
+	return path
+}
 
 func TestSupportedRuntimesOrderAndMutationIsolation(t *testing.T) {
 	want := []string{
@@ -65,12 +74,12 @@ func TestCopilotConfigRequiresAndRoundTripsOwnedUserBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	configRoot := "/Users/test/.copilot"
+	configRoot := absolutePath("/Users/test/.copilot")
 	cfg := Config{
 		Runtime:              RuntimeCopilot,
 		RuntimeVersion:       "1.0.73",
-		RuntimeCLICommand:    "/opt/homebrew/bin/copilot",
-		MCPCommand:           "/opt/homebrew/bin/witself",
+		RuntimeCLICommand:    absolutePath("/opt/homebrew/bin/copilot"),
+		MCPCommand:           absolutePath("/opt/homebrew/bin/witself"),
 		MCPEnvironment:       map[string]string{"WITSELF_HOME": witselfHome},
 		RuntimeConfigRoot:    configRoot,
 		RuntimeMCPConfigPath: filepath.Join(configRoot, "mcp-config.json"),
@@ -108,8 +117,8 @@ func TestCopilotConfigRequiresAndRoundTripsOwnedUserBinding(t *testing.T) {
 		{"extra env", func(value *Config) { value.MCPEnvironment["PATH"] = "/bin" }, "only WITSELF_HOME"},
 		{"relative home", func(value *Config) { value.MCPEnvironment["WITSELF_HOME"] = "relative" }, "clean absolute"},
 		{"config path", func(value *Config) { value.RuntimeMCPConfigPath = filepath.Join(configRoot, "other.json") }, "canonical Copilot MCP config"},
-		{"workspace", func(value *Config) { value.RuntimeWorkspace = "/tmp/work" }, "not supported"},
-		{"plugin", func(value *Config) { value.RuntimePluginPath = "/tmp/plugin" }, "not supported"},
+		{"workspace", func(value *Config) { value.RuntimeWorkspace = absolutePath("/tmp/work") }, "not supported"},
+		{"plugin", func(value *Config) { value.RuntimePluginPath = absolutePath("/tmp/plugin") }, "not supported"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -148,12 +157,12 @@ func TestDSHConfigRequiresAndRoundTripsOwnedPatchBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	configRoot := filepath.Join(string(filepath.Separator)+"Users", "test", ".dsh")
+	configRoot := absolutePath("/Users/test/.dsh")
 	cfg := Config{
 		Runtime:              RuntimeDSH,
 		RuntimeVersion:       "0.1.5-rc.1",
-		RuntimeCLICommand:    filepath.Join(string(filepath.Separator)+"opt", "homebrew", "bin", "dsh"),
-		MCPCommand:           filepath.Join(string(filepath.Separator)+"opt", "homebrew", "bin", "witself"),
+		RuntimeCLICommand:    absolutePath("/opt/homebrew/bin/dsh"),
+		MCPCommand:           absolutePath("/opt/homebrew/bin/witself"),
 		MCPEnvironment:       map[string]string{"DSH_HOME": configRoot, "WITSELF_HOME": witselfHome},
 		RuntimeConfigRoot:    configRoot,
 		RuntimeMCPConfigPath: filepath.Join(configRoot, "cordis.patch.yml"),
@@ -250,13 +259,13 @@ func TestDSHConfigRequiresAndRoundTripsOwnedPatchBinding(t *testing.T) {
 		{"relative home", func(value *Config) { value.MCPEnvironment["WITSELF_HOME"] = "relative" }, "clean absolute"},
 		{"missing dsh home", func(value *Config) { delete(value.MCPEnvironment, "DSH_HOME") }, "exactly DSH_HOME and WITSELF_HOME"},
 		{"foreign dsh home", func(value *Config) {
-			value.MCPEnvironment["DSH_HOME"] = filepath.Join(string(filepath.Separator)+"Users", "other", ".dsh")
+			value.MCPEnvironment["DSH_HOME"] = absolutePath("/Users/other/.dsh")
 		}, "must equal runtime_config_root"},
 		{"patch path", func(value *Config) {
 			value.RuntimeMCPConfigPath = filepath.Join(configRoot, "settings.yaml")
 		}, "canonical DeepSeek Harness home patch file"},
-		{"workspace", func(value *Config) { value.RuntimeWorkspace = "/tmp/work" }, "not supported"},
-		{"plugin", func(value *Config) { value.RuntimePluginPath = "/tmp/plugin" }, "not supported"},
+		{"workspace", func(value *Config) { value.RuntimeWorkspace = absolutePath("/tmp/work") }, "not supported"},
+		{"plugin", func(value *Config) { value.RuntimePluginPath = absolutePath("/tmp/plugin") }, "not supported"},
 		{"connect timeout", func(value *Config) { value.MCPConnectTimeoutSeconds = 30 }, "not supported"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -347,16 +356,16 @@ func TestOpenClawConfigRequiresAndRoundTripsNoHookBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := Config{
-		Runtime: RuntimeOpenClaw, RuntimeCLICommand: "/usr/local/bin/openclaw",
-		MCPCommand: "/usr/local/bin/witself",
+		Runtime: RuntimeOpenClaw, RuntimeCLICommand: absolutePath("/usr/local/bin/openclaw"),
+		MCPCommand: absolutePath("/usr/local/bin/witself"),
 		MCPEnvironment: map[string]string{
-			"WITSELF_HOME":         "/Users/test/.witself",
-			"OPENCLAW_CONFIG_PATH": "/Users/test/.openclaw/openclaw.json",
-			"OPENCLAW_STATE_DIR":   "/Users/test/.openclaw",
+			"WITSELF_HOME":         absolutePath("/Users/test/.witself"),
+			"OPENCLAW_CONFIG_PATH": absolutePath("/Users/test/.openclaw/openclaw.json"),
+			"OPENCLAW_STATE_DIR":   absolutePath("/Users/test/.openclaw"),
 			"OPENCLAW_PROFILE":     "work",
 		},
 		MCPConnectTimeoutSeconds: 60,
-		RuntimeWorkspace:         "/Users/test/.openclaw/workspace", RuntimeAgentID: "main",
+		RuntimeWorkspace:         absolutePath("/Users/test/.openclaw/workspace"), RuntimeAgentID: "main",
 		CaptureMode: ModeMessages, HookMode: HookModeNone,
 		Account: "default", Realm: "default", Agent: "scott",
 		AgentID: "agt_1", AgentName: "scott", Location: loc,
@@ -382,22 +391,22 @@ func TestOpenClawConfigRequiresAndRoundTripsNoHookBinding(t *testing.T) {
 	if err := SaveConfig(cfg); err == nil || !strings.Contains(err.Error(), "clean absolute") {
 		t.Fatalf("relative MCP command error = %v", err)
 	}
-	cfg.MCPCommand = "/usr/local/bin/witself"
+	cfg.MCPCommand = absolutePath("/usr/local/bin/witself")
 	cfg.RuntimeWorkspace = ""
 	if err := SaveConfig(cfg); err == nil || !strings.Contains(err.Error(), "runtime_workspace is required") {
 		t.Fatalf("missing runtime workspace error = %v", err)
 	}
-	cfg.RuntimeWorkspace = "/Users/test/.openclaw/workspace"
+	cfg.RuntimeWorkspace = absolutePath("/Users/test/.openclaw/workspace")
 	cfg.HookMode = HookModeUser
 	if err := SaveConfig(cfg); err == nil || !strings.Contains(err.Error(), "hook_mode must be none") {
 		t.Fatalf("OpenClaw user hook mode error = %v", err)
 	}
 	cfg.HookMode = HookModeNone
-	cfg.MCPEnvironment = map[string]string{"OPENCLAW_STATE_DIR": "/Users/test/.openclaw"}
+	cfg.MCPEnvironment = map[string]string{"OPENCLAW_STATE_DIR": absolutePath("/Users/test/.openclaw")}
 	if err := SaveConfig(cfg); err == nil || !strings.Contains(err.Error(), "WITSELF_HOME is required") {
 		t.Fatalf("missing WITSELF_HOME environment error = %v", err)
 	}
-	cfg.MCPEnvironment = map[string]string{"WITSELF_HOME": "/Users/test/.witself", "OPENAI_API_KEY": "secret"}
+	cfg.MCPEnvironment = map[string]string{"WITSELF_HOME": absolutePath("/Users/test/.witself"), "OPENAI_API_KEY": "secret"}
 	if err := SaveConfig(cfg); err == nil || !strings.Contains(err.Error(), "is not allowed") {
 		t.Fatalf("foreign environment key error = %v", err)
 	}
@@ -405,7 +414,7 @@ func TestOpenClawConfigRequiresAndRoundTripsNoHookBinding(t *testing.T) {
 	if err := SaveConfig(cfg); err == nil || !strings.Contains(err.Error(), "clean absolute") {
 		t.Fatalf("relative WITSELF_HOME error = %v", err)
 	}
-	cfg.MCPEnvironment = map[string]string{"WITSELF_HOME": "/Users/test/.witself"}
+	cfg.MCPEnvironment = map[string]string{"WITSELF_HOME": absolutePath("/Users/test/.witself")}
 	cfg.MCPConnectTimeoutSeconds = 0
 	if err := SaveConfig(cfg); err == nil || !strings.Contains(err.Error(), "mcp_connect_timeout_seconds") {
 		t.Fatalf("missing MCP connect timeout error = %v", err)
@@ -413,8 +422,8 @@ func TestOpenClawConfigRequiresAndRoundTripsNoHookBinding(t *testing.T) {
 	cfg.MCPConnectTimeoutSeconds = 60
 	for _, profile := range []string{"-work", "work.profile", "work profile", strings.Repeat("a", 65)} {
 		cfg.MCPEnvironment = map[string]string{
-			"WITSELF_HOME": "/Users/test/.witself", "OPENCLAW_STATE_DIR": "/Users/test/.openclaw-work",
-			"OPENCLAW_CONFIG_PATH": "/Users/test/.openclaw-work/openclaw.json", "OPENCLAW_PROFILE": profile,
+			"WITSELF_HOME": absolutePath("/Users/test/.witself"), "OPENCLAW_STATE_DIR": absolutePath("/Users/test/.openclaw-work"),
+			"OPENCLAW_CONFIG_PATH": absolutePath("/Users/test/.openclaw-work/openclaw.json"), "OPENCLAW_PROFILE": profile,
 		}
 		if err := SaveConfig(cfg); err == nil || !strings.Contains(err.Error(), "OPENCLAW_PROFILE is invalid") {
 			t.Errorf("profile %q validation error = %v", profile, err)
@@ -430,11 +439,11 @@ func TestAntigravityConfigRequiresAndRoundTripsOwnedPluginBinding(t *testing.T) 
 		t.Fatal(err)
 	}
 	digest := strings.Repeat("a", 64)
-	configRoot := "/Users/test/.gemini/config"
+	configRoot := absolutePath("/Users/test/.gemini/config")
 	cfg := Config{
 		Runtime: RuntimeAntigravity, RuntimeVersion: "1.1.1",
-		RuntimeCLICommand:    "/Users/test/.local/bin/agy",
-		MCPCommand:           "/usr/local/bin/witself",
+		RuntimeCLICommand:    absolutePath("/Users/test/.local/bin/agy"),
+		MCPCommand:           absolutePath("/usr/local/bin/witself"),
 		MCPEnvironment:       map[string]string{"WITSELF_HOME": witselfHome},
 		RuntimeConfigRoot:    configRoot,
 		RuntimeMCPConfigPath: filepath.Join(configRoot, "mcp_config.json"),
@@ -502,7 +511,7 @@ func TestAntigravityConfigRequiresAndRoundTripsOwnedPluginBinding(t *testing.T) 
 		{"plugin path", func(value *Config) { value.RuntimePluginPath = filepath.Join(configRoot, "plugins", "other") }, "collision-resistant Witself-managed plugin"},
 		{"digest", func(value *Config) { value.RuntimePluginDigest = "ABC" }, "lowercase SHA-256"},
 		{"source", func(value *Config) { value.RuntimePluginSource = filepath.Join(witselfHome, "other") }, "digest-addressed"},
-		{"workspace", func(value *Config) { value.RuntimeWorkspace = "/tmp/work" }, "not supported"},
+		{"workspace", func(value *Config) { value.RuntimeWorkspace = absolutePath("/tmp/work") }, "not supported"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

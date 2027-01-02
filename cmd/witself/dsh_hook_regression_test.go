@@ -13,7 +13,7 @@ import (
 func dshHookUpgradeConfig(t *testing.T, previous transcriptcapture.Config) transcriptcapture.Config {
 	t.Helper()
 	desired := previous
-	desired.HookMode = transcriptcapture.HookModeUser
+	desired.HookMode = hookModeOfInstall(transcriptcapture.RuntimeDSH)
 	if err := planRuntimeHooksOwned(&desired, &previous); err != nil {
 		t.Fatal(err)
 	}
@@ -21,6 +21,7 @@ func dshHookUpgradeConfig(t *testing.T, previous transcriptcapture.Config) trans
 }
 
 func TestDSHRefusedHookWritePreservesRollbackOwnership(t *testing.T) {
+	skipWithoutDSHHooks(t)
 	previous := installedDSHTestBinding(t, "")
 	t.Setenv("DSH_HOME", previous.RuntimeConfigRoot)
 	desired := dshHookUpgradeConfig(t, previous)
@@ -62,13 +63,17 @@ func TestDSHHookPlanUsesCanonicalSymlinkHome(t *testing.T) {
 	if err := os.MkdirAll(cfg.RuntimeConfigRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	root := cfg.RuntimeConfigRoot
 	alias := filepath.Join(t.TempDir(), "dsh-link")
-	if err := os.Symlink(cfg.RuntimeConfigRoot, alias); err != nil {
+	if err := os.Symlink(root, alias); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("DSH_HOME", alias)
 	if err := configureDSHBinding(&cfg, cfg.RuntimeCLICommand, cfg.MCPCommand); err != nil {
 		t.Fatal(err)
+	}
+	if cfg.RuntimeConfigRoot != root {
+		t.Fatalf("binding root = %s, want the target of the link, %s", cfg.RuntimeConfigRoot, root)
 	}
 	desired := dshHookUpgradeConfig(t, cfg)
 	if _, err := dshManagedPatchBlock(desired); err != nil {
@@ -83,6 +88,7 @@ func TestDSHHookPlanUsesCanonicalSymlinkHome(t *testing.T) {
 }
 
 func TestDSHRefusedFirstHookWriteClearsRollbackJournal(t *testing.T) {
+	skipWithoutDSHHooks(t)
 	desired := configuredDSHTestConfig(t)
 	desired.HookMode = transcriptcapture.HookModeUser
 	if err := planRuntimeHooksOwned(&desired, nil); err != nil {
@@ -156,7 +162,9 @@ func TestDSHPhaseOneVerificationRequestsHookUpgrade(t *testing.T) {
 		integrationPlatformStatus{SupportedOnPlatform: true, SupportLevel: integrationPlatformNative},
 		cfg,
 	)
-	if status.State != integrationVerificationIncomplete || !strings.Contains(status.Message, "reinstall") {
+	// Without transcript hooks on this platform, a reinstall would add nothing.
+	advertised := status.State == integrationVerificationIncomplete && strings.Contains(status.Message, "reinstall")
+	if advertised != supportsTranscriptHooks(transcriptcapture.RuntimeDSH) {
 		t.Fatalf("phase-one binding must advertise missing capture: state=%s message=%q", status.State, status.Message)
 	}
 	// Verification's upgrade nudge must not make the existing MCP mount fail.

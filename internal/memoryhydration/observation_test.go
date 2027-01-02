@@ -51,12 +51,16 @@ func TestTimeoutObservationOutcome(t *testing.T) {
 }
 
 func TestHydrationObservationOutcomesAndElision(t *testing.T) {
+	// The clock of Windows moves in steps, so a short call can measure zero there.
+	measured := func(elapsed time.Duration) bool {
+		return elapsed > 0 || runtime.GOOS == "windows" && elapsed == 0
+	}
 	nilResult, err := Execute(context.Background(), Config{}, exactBinding(), Request{Runtime: transcriptcapture.RuntimeCodex, Event: EventSessionStart}, nil)
-	if err == nil || nilResult.Outcome != OutcomeConfigError || nilResult.Elapsed <= 0 {
+	if err == nil || nilResult.Outcome != OutcomeConfigError || !measured(nilResult.Elapsed) {
 		t.Fatalf("nil source = %+v, %v", nilResult, err)
 	}
 	bindingResult, err := Execute(context.Background(), Config{}, Binding{}, Request{Runtime: transcriptcapture.RuntimeCodex, Event: EventSessionStart}, &hydrationSourceStub{})
-	if err == nil || bindingResult.Outcome != OutcomeBindingMismatch || bindingResult.Elapsed <= 0 {
+	if err == nil || bindingResult.Outcome != OutcomeBindingMismatch || !measured(bindingResult.Elapsed) {
 		t.Fatalf("invalid binding = %+v, %v", bindingResult, err)
 	}
 	tests := []struct {
@@ -93,7 +97,7 @@ func TestHydrationObservationOutcomesAndElision(t *testing.T) {
 				tt.source = &hydrationSourceStub{self: client.SelfDigest{Identity: exactIdentity()}}
 			}
 			result, _ := Execute(context.Background(), tt.cfg, tt.binding, tt.request, tt.source)
-			if result.Outcome != tt.outcome || result.Injected != tt.injected || result.Elided != tt.elided || result.ContextBytes != len(result.Context) || result.Elapsed <= 0 {
+			if result.Outcome != tt.outcome || result.Injected != tt.injected || result.Elided != tt.elided || result.ContextBytes != len(result.Context) || !measured(result.Elapsed) {
 				t.Fatalf("result = %+v; want outcome=%s injected=%t elided=%t", result, tt.outcome, tt.injected, tt.elided)
 			}
 		})

@@ -1,4 +1,4 @@
-//go:build darwin || linux
+//go:build darwin || linux || windows
 
 package main
 
@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -137,12 +138,16 @@ func TestAntigravitySharedMCPDriftFailsClosed(t *testing.T) {
 		}},
 		{"insecure mode", func(t *testing.T, cfg transcriptcapture.Config) {
 			t.Helper()
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows has no Unix file mode")
+			}
 			if err := os.Chmod(cfg.RuntimeMCPConfigPath, 0o664); err != nil {
 				t.Fatal(err)
 			}
 		}},
 		{"symlink", func(t *testing.T, cfg transcriptcapture.Config) {
 			t.Helper()
+			needLinks(t)
 			raw, err := os.ReadFile(cfg.RuntimeMCPConfigPath)
 			if err != nil {
 				t.Fatal(err)
@@ -253,7 +258,7 @@ func TestAntigravitySharedMCPFingerprintRecoveryAcrossLegacyMigration(t *testing
 			if err != nil {
 				t.Fatalf("inspect recovered legacy canonical MCP config: %v", err)
 			}
-			if info.Mode().Perm() != 0o644 {
+			if !integrationFileModeMatches(info.Mode(), 0o644) {
 				t.Fatalf("legacy canonical MCP mode = %v", info.Mode())
 			}
 			assertAntigravityTransactionAbsent(t, fixture.configRoot(), journal)

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -34,10 +36,11 @@ func TestMessageRunnerCleanupRequiresExactlyOneSelector(t *testing.T) {
 }
 
 func TestMessageRunnerCleanupAllPurgesEveryFormerRuntime(t *testing.T) {
+	skipRefusedLegacyCleanup(t)
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
 	witselfHome := filepath.Join(root, "witself")
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
 	t.Setenv("WITSELF_HOME", witselfHome)
 	installTestLegacyCleaner(t, legacyrunnercleanup.Cleaner{
@@ -80,6 +83,7 @@ func TestMessageRunnerCleanupAllPurgesEveryFormerRuntime(t *testing.T) {
 }
 
 func TestLegacyRunnerStartupMigrationRunsOnce(t *testing.T) {
+	skipRefusedLegacyCleanup(t)
 	root := t.TempDir()
 	cleaner := legacyrunnercleanup.Cleaner{
 		Platform: "linux", UserHome: filepath.Join(root, "home"),
@@ -198,6 +202,49 @@ func TestLegacyRunnerServeTombstoneAllowsMissingDefinition(t *testing.T) {
 	}
 	if !stopped {
 		t.Fatal("serve tombstone did not stop loaded unit")
+	}
+}
+
+func TestMessageRunnerCleanupIsRefusedOnWindows(t *testing.T) {
+	cleaner := refusedLegacyCleaner(t, "windows")
+	statePath := filepath.Join(cleaner.WitselfHome, "message-runners", "codex")
+	if err := os.MkdirAll(statePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	installTestLegacyCleaner(t, cleaner)
+	_, stderr, code := captureCLIOutput(t, func() int { return messageRunnerCmd([]string{"disable", "--all", "--force"}) })
+	if code != 1 || !strings.Contains(stderr, "legacy message runner cleanup is unsupported on windows") {
+		t.Fatalf("cleanup on Windows = %d, %q", code, stderr)
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("refused cleanup changed the state: %v", err)
+	}
+	if complete, err := cleaner.Completed(); err != nil || complete {
+		t.Fatalf("refused cleanup completion = %t / %v", complete, err)
+	}
+}
+
+// skipRefusedLegacyCleanup skips a test of the old runner's state, which has Unix
+// modes, where the product refuses the cleanup on Windows.
+func skipRefusedLegacyCleanup(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return
+	}
+	if _, err := refusedLegacyCleaner(t, runtime.GOOS).Cleanup(context.Background(), "codex"); err != nil {
+		t.Skip(err)
+	}
+}
+
+func refusedLegacyCleaner(t *testing.T, platform string) legacyrunnercleanup.Cleaner {
+	t.Helper()
+	root := t.TempDir()
+	return legacyrunnercleanup.Cleaner{
+		Platform: platform, UserHome: filepath.Join(root, "home"),
+		ConfigHome: filepath.Join(root, "config"), WitselfHome: filepath.Join(root, "witself"),
+		UID:       501,
+		Run:       func(context.Context, string, ...string) error { return legacyrunnercleanup.ErrServiceNotLoaded },
+		RemoveAll: os.RemoveAll,
 	}
 }
 

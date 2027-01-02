@@ -1083,6 +1083,8 @@ func readProvisionConfig(home string) (*Config, bool, error) {
 	return &config, true, nil
 }
 
+// readPrivateProvisionFile reads config.json or a saved token. On Windows those
+// of an earlier release may have inherited rights, unlike the signup record.
 func readPrivateProvisionFile(path string, maximum int64) ([]byte, bool, error) {
 	before, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1094,7 +1096,7 @@ func readPrivateProvisionFile(path string, maximum int64) ([]byte, bool, error) 
 	if !privateRegularAccountProvisionJournalFile(before) {
 		return nil, false, ErrAccountProvisionJournalUnsafe
 	}
-	file, _, err := openAccountProvisionPrivateFile(path, false)
+	file, _, err := openLocalLockFileNoFollow(path, false)
 	if err != nil {
 		return nil, false, ErrAccountProvisionJournalUnsafe
 	}
@@ -1107,7 +1109,7 @@ func readPrivateProvisionFile(path string, maximum int64) ([]byte, bool, error) 
 		opened.Size() < 0 || opened.Size() > maximum {
 		return nil, false, ErrAccountProvisionJournalUnsafe
 	}
-	if err := validateAccountProvisionPrivateFileHandle(file, path, opened); err != nil {
+	if err := validateAccountProvisionClosedFileHandle(file, path, opened); err != nil {
 		return nil, false, err
 	}
 	raw, err := io.ReadAll(io.LimitReader(file, maximum+1))
@@ -1128,7 +1130,7 @@ func readPrivateProvisionFile(path string, maximum int64) ([]byte, bool, error) 
 		clear(raw)
 		return nil, false, ErrAccountProvisionJournalUnsafe
 	}
-	if err := validateAccountProvisionPrivateFileHandle(file, path, opened); err != nil {
+	if err := validateAccountProvisionClosedFileHandle(file, path, opened); err != nil {
 		clear(raw)
 		return nil, false, err
 	}
@@ -1233,16 +1235,13 @@ func replaceProvisionConfig(home string, config *Config) error {
 		return ErrAccountProvisionJournalStorage
 	}
 	if existing, err := os.Lstat(path); err == nil {
-		if !privateRegularAccountProvisionJournalFile(existing) {
+		if !closedStoreFile(path, existing) {
 			return ErrAccountProvisionJournalUnsafe
-		}
-		if err := validateAccountProvisionPrivatePath(path, existing); err != nil {
-			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return ErrAccountProvisionJournalStorage
 	}
-	if err := os.Rename(temporaryPath, path); err != nil {
+	if err := replacePrivateStoreFile(temporaryPath, path); err != nil {
 		return ErrAccountProvisionJournalStorage
 	}
 	temporaryExists = false
@@ -1265,7 +1264,7 @@ func syncPrivateProvisionFile(path string) error {
 	if err != nil || !privateRegularAccountProvisionJournalFile(before) {
 		return ErrAccountProvisionJournalUnsafe
 	}
-	file, _, err := openAccountProvisionPrivateFile(path, false)
+	file, _, err := openLocalLockFileNoFollow(path, false)
 	if err != nil {
 		return ErrAccountProvisionJournalUnsafe
 	}
@@ -1277,13 +1276,13 @@ func syncPrivateProvisionFile(path string) error {
 		!privateRegularAccountProvisionJournalFile(opened) {
 		return ErrAccountProvisionJournalUnsafe
 	}
-	if err := validateAccountProvisionPrivateFileHandle(file, path, opened); err != nil {
+	if err := validateAccountProvisionClosedFileHandle(file, path, opened); err != nil {
 		return err
 	}
 	if err := file.Sync(); err != nil {
 		return ErrAccountProvisionJournalStorage
 	}
-	return validateAccountProvisionPrivateFileHandle(file, path, opened)
+	return validateAccountProvisionClosedFileHandle(file, path, opened)
 }
 
 func (lock *accountProvisionJournalLock) pinCredentialDirectory(home, directory string) error {

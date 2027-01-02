@@ -44,7 +44,7 @@ func checkAcceptanceStateFile(path string) error {
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode()&0o077 != 0 {
+	if !info.Mode().IsRegular() || !privateFileMode(info.Mode()) {
 		return fmt.Errorf("acceptance state must be a private mode-0600 regular file: %s", path)
 	}
 	return nil

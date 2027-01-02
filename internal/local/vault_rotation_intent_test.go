@@ -31,21 +31,9 @@ func TestAgentVaultKeyRotationIntentRoundTripAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 || !info.Mode().IsRegular() {
-		t.Fatalf("intent mode = %v, want owner-only regular file", info.Mode())
-	}
+	assertAccountProvisionPrivateTestPath(t, path, false)
 	for directory := filepath.Dir(path); directory != home; directory = filepath.Dir(directory) {
-		info, err := os.Lstat(directory)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !info.IsDir() || info.Mode().Perm() != 0o700 {
-			t.Fatalf("directory %q mode = %v", directory, info.Mode())
-		}
+		assertAccountProvisionPrivateTestPath(t, directory, true)
 	}
 	got, err := ReadAgentVaultKeyRotationIntent("default", "default", "scott")
 	if err != nil {
@@ -120,10 +108,8 @@ func TestAgentVaultKeyRotationIntentRejectsCrossScopeCopyAndUnsafeFile(t *testin
 			t.Fatal(err)
 		}
 		target, _ := AgentVaultKeyRotationIntentPath("second", "default", "scott")
-		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(target, raw, 0o600); err != nil {
+		makeStoreTestDirectories(t, home, agentVaultKeyEnrollmentDirectories(home, filepath.Dir(target)))
+		if err := writeAccountProvisionPrivateTestFile(target, raw); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := ReadAgentVaultKeyRotationIntent("second", "default", "scott"); !errors.Is(err, ErrAgentVaultKeyRotationIntentInvalid) {
@@ -135,11 +121,9 @@ func TestAgentVaultKeyRotationIntentRejectsCrossScopeCopyAndUnsafeFile(t *testin
 		home := t.TempDir()
 		t.Setenv("WITSELF_HOME", home)
 		path, _ := AgentVaultKeyRotationIntentPath("default", "default", "scott")
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectories(t, home, agentVaultKeyEnrollmentDirectories(home, filepath.Dir(path)))
 		target := filepath.Join(home, "target")
-		if err := os.WriteFile(target, []byte("do-not-read"), 0o600); err != nil {
+		if err := writeAccountProvisionPrivateTestFile(target, []byte("do-not-read")); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(target, path); err != nil {
@@ -157,12 +141,10 @@ func TestAgentVaultKeyRotationIntentRejectsCrossScopeCopyAndUnsafeFile(t *testin
 		home := t.TempDir()
 		t.Setenv("WITSELF_HOME", home)
 		path, _ := AgentVaultKeyRotationIntentPath("default", "default", "scott")
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectories(t, home, agentVaultKeyEnrollmentDirectories(home, filepath.Dir(path)))
 		target := filepath.Join(home, "lock-target")
 		marker := []byte("must-remain-unchanged")
-		if err := os.WriteFile(target, marker, 0o600); err != nil {
+		if err := writeAccountProvisionPrivateTestFile(target, marker); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(target, filepath.Join(filepath.Dir(path), agentVaultKeyRotationLockFile)); err != nil {
@@ -224,13 +206,7 @@ func TestReplaceAgentVaultKeyRotationIntentAfterCanonicalConflictIsNarrowAndAtom
 	if err != nil || *got != replacement {
 		t.Fatalf("replacement = %#v, %v", got, err)
 	}
-	info, err := os.Lstat(mustLocalRotationIntentPath(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		t.Fatalf("replacement file mode = %v", info.Mode())
-	}
+	assertAccountProvisionPrivateTestPath(t, mustLocalRotationIntentPath(t), false)
 
 	if err := ReplaceAgentVaultKeyRotationIntentAfterCanonicalConflict(
 		"default", "default", "scott", expected, replacement,
@@ -271,47 +247,38 @@ func TestAgentVaultKeyRotationIntentMutationsShareStableProcessLock(t *testing.T
 			t.Fatal(err)
 		}
 		start := make(chan struct{})
-		errs := make(chan error, 2)
+		replaced, deleted := make(chan error, 1), make(chan error, 1)
 		go func() {
 			<-start
-			errs <- ReplaceAgentVaultKeyRotationIntentAfterCanonicalConflict(
+			replaced <- ReplaceAgentVaultKeyRotationIntentAfterCanonicalConflict(
 				"default", "default", "scott", expected, replacement,
 			)
 		}()
 		go func() {
 			<-start
-			errs <- DeleteAgentVaultKeyRotationIntentAfterAcknowledge(
+			deleted <- DeleteAgentVaultKeyRotationIntentAfterAcknowledge(
 				"default", "default", "scott", expected.RotationID,
 			)
 		}()
 		close(start)
-		first, second := <-errs, <-errs
-		if first == nil && second == nil {
-			t.Fatal("replace and stale delete both succeeded")
-		}
+		replaceErr, deleteErr := <-replaced, <-deleted
 		intent, readErr := ReadAgentVaultKeyRotationIntent("default", "default", "scott")
+		// One mutation wins, and the loser sees what the winner left. A stale
+		// delete never removes the replacement.
 		switch {
-		case first == nil || second == nil:
-			// Exactly one mutation won. The only valid durable outcomes are the
-			// replacement or no journal; a stale delete can never remove a
-			// replacement published by the other process.
-			if readErr == nil && *intent != replacement {
-				t.Fatalf("unexpected concurrent winner: %#v", intent)
+		case replaceErr == nil && errors.Is(deleteErr, ErrAgentVaultKeyRotationIntentConflict):
+			if readErr != nil || *intent != replacement {
+				t.Fatalf("record after the replacement won = %#v, %v", intent, readErr)
 			}
-			if readErr != nil && !errors.Is(readErr, ErrAgentVaultKeyRotationIntentUnavailable) {
-				t.Fatalf("concurrent final read error = %v", readErr)
+		case deleteErr == nil && errors.Is(replaceErr, ErrAgentVaultKeyRotationIntentUnavailable):
+			if !errors.Is(readErr, ErrAgentVaultKeyRotationIntentUnavailable) {
+				t.Fatalf("record after the delete won = %#v, %v", intent, readErr)
 			}
 		default:
-			t.Fatalf("neither concurrent mutation succeeded: %v / %v", first, second)
+			t.Fatalf("replace = %v, delete = %v", replaceErr, deleteErr)
 		}
 		path := filepath.Join(filepath.Dir(mustLocalRotationIntentPath(t)), agentVaultKeyRotationLockFile)
-		info, err := os.Lstat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-			t.Fatalf("stable lock mode = %v", info.Mode())
-		}
+		assertAccountProvisionPrivateTestPath(t, path, false)
 	}
 }
 

@@ -184,8 +184,8 @@ func TestConfigAtomicFailurePreservesPreviousBinding(t *testing.T) {
 		if err := json.Unmarshal(b, &staged); err != nil || !reflect.DeepEqual(&staged, updated) {
 			t.Fatal("staged config is not the complete new binding")
 		}
-		info, err := os.Stat(tmp)
-		if err != nil || info.Mode().Perm() != 0o600 {
+		info, err := os.Lstat(tmp)
+		if err != nil || !privateStoreFile(tmp, info) {
 			t.Fatal("staged config is not private")
 		}
 		return failure
@@ -215,7 +215,7 @@ func TestConfigAtomicReplacementKeepsOpenReaderSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reader, err := os.Open(p)
+	reader, err := openSettingsFile(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,13 @@ func TestConfigConcurrentReadersNeverSeePartialFile(t *testing.T) {
 	go func() {
 		close(ready)
 		for {
-			b, err := os.ReadFile(p)
+			file, err := openSettingsFile(p)
+			if err != nil {
+				result <- errors.New("concurrent reader could not open config")
+				return
+			}
+			b, err := io.ReadAll(file)
+			_ = file.Close()
 			if err != nil {
 				result <- errors.New("concurrent reader could not read config")
 				return

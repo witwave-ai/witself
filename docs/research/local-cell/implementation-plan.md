@@ -429,8 +429,8 @@ import [rejects `is_default=true`](../../../internal/store/import.go#L1637), so 
 bootstrap account as the local cell's account is also a snapshot/restore
 compatibility choice. Vault files require exact 0700/0600 modes, hard-link
 publication and directory sync
-([vault directory](../../../internal/local/vault.go#L346),
-[key publication](../../../internal/local/vault.go#L382)), and the
+([vault directory](../../../internal/local/vault.go#L369),
+[key publication](../../../internal/local/vault.go#L278)), and the
 [Windows journal adapter](../../../internal/local/account_provision_journal_fs_windows.go#L56)
 already treats mode bits as insufficient; Windows vault custody needs native
 proof. The bullets below are proposed work, not runtime acceptance.

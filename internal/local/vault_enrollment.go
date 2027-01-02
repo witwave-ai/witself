@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 
 	"github.com/witwave-ai/witself/internal/sealed"
 )
@@ -154,7 +153,7 @@ func ListAgentVaultKeyEnrollmentStateIDs(account, realm, agent string) ([]string
 		return nil, ErrAgentVaultKeyEnrollmentStorage
 	}
 	before, err := os.Lstat(parent)
-	if err != nil || !privateAgentVaultKeyEnrollmentDirectory(before) {
+	if err != nil || !privateStoreDirectory(parent, before) {
 		return nil, ErrAgentVaultKeyEnrollmentUnsafe
 	}
 	entries, err := os.ReadDir(parent)
@@ -172,20 +171,21 @@ func ListAgentVaultKeyEnrollmentStateIDs(account, realm, agent string) ([]string
 		}
 		directory := filepath.Join(parent, requestID)
 		info, err := os.Lstat(directory)
-		if err != nil || !privateAgentVaultKeyEnrollmentDirectory(info) {
+		if err != nil || !privateStoreDirectory(directory, info) {
 			return nil, ErrAgentVaultKeyEnrollmentUnsafe
 		}
-		privateInfo, err := os.Lstat(filepath.Join(directory, agentVaultKeyEnrollmentPrivateFile))
+		privatePath := filepath.Join(directory, agentVaultKeyEnrollmentPrivateFile)
+		privateInfo, err := os.Lstat(privatePath)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		if err != nil || !privateAgentVaultKeyEnrollmentFile(privateInfo) {
+		if err != nil || !privateStoreFile(privatePath, privateInfo) {
 			return nil, ErrAgentVaultKeyEnrollmentUnsafe
 		}
 		ids = append(ids, requestID)
 	}
 	after, err := os.Lstat(parent)
-	if err != nil || !os.SameFile(before, after) || !privateAgentVaultKeyEnrollmentDirectory(after) {
+	if err != nil || !os.SameFile(before, after) || !privateStoreDirectory(parent, after) {
 		return nil, ErrAgentVaultKeyEnrollmentUnsafe
 	}
 	return ids, nil
@@ -210,7 +210,7 @@ func CreateAgentVaultKeyEnrollmentPreflight(account, realm, agent, requestID str
 	}
 	requestPath := filepath.Join(directory, agentVaultKeyEnrollmentRequestFile)
 	if info, statErr := os.Lstat(requestPath); statErr == nil {
-		if !privateAgentVaultKeyEnrollmentFile(info) {
+		if !privateStoreFile(requestPath, info) {
 			return ErrAgentVaultKeyEnrollmentUnsafe
 		}
 		return ErrAgentVaultKeyEnrollmentConflict
@@ -379,7 +379,7 @@ func deleteAgentVaultKeyEnrollmentFinalizedState(account, realm, agent, requestI
 		if err := removeAgentVaultKeyEnrollmentFile(filepath.Join(directory, name)); err != nil {
 			return err
 		}
-		if err := syncAgentVaultKeyEnrollmentDirectory(directory); err != nil {
+		if err := syncPrivateStoreDirectory(directory); err != nil {
 			return ErrAgentVaultKeyEnrollmentStorage
 		}
 	}
@@ -387,8 +387,8 @@ func deleteAgentVaultKeyEnrollmentFinalizedState(account, realm, agent, requestI
 	// known-safe process has left no temporary inode. Private state is already
 	// durably absent either way.
 	parent := filepath.Dir(directory)
-	if err := os.Remove(directory); err == nil {
-		if err := syncAgentVaultKeyEnrollmentDirectory(parent); err != nil {
+	if err := removePrivateStoreDirectory(directory); err == nil {
+		if err := syncPrivateStoreDirectory(parent); err != nil {
 			return ErrAgentVaultKeyEnrollmentStorage
 		}
 	} else if !errors.Is(err, os.ErrNotExist) && !isDirectoryNotEmpty(err) {
@@ -634,11 +634,11 @@ func publishAgentVaultKeyEnrollmentFile(home, directory, path string, raw []byte
 		return err
 	}
 	directoryBefore, err := os.Lstat(directory)
-	if err != nil || !privateAgentVaultKeyEnrollmentDirectory(directoryBefore) {
+	if err != nil || !privateStoreDirectory(directory, directoryBefore) {
 		return ErrAgentVaultKeyEnrollmentUnsafe
 	}
 	if info, err := os.Lstat(path); err == nil {
-		if !privateAgentVaultKeyEnrollmentFile(info) {
+		if !privateStoreFile(path, info) {
 			return ErrAgentVaultKeyEnrollmentUnsafe
 		}
 		return errAgentVaultKeyEnrollmentCollision
@@ -646,7 +646,7 @@ func publishAgentVaultKeyEnrollmentFile(home, directory, path string, raw []byte
 		return ErrAgentVaultKeyEnrollmentStorage
 	}
 
-	file, err := os.CreateTemp(directory, ".enrollment-write-*.tmp")
+	file, err := createAccountProvisionPrivateTemp(directory, ".enrollment-write-*.tmp")
 	if err != nil {
 		return ErrAgentVaultKeyEnrollmentStorage
 	}
@@ -658,11 +658,11 @@ func publishAgentVaultKeyEnrollmentFile(home, directory, path string, raw []byte
 			_ = os.Remove(temporaryPath)
 		}
 	}()
-	if err := file.Chmod(0o600); err != nil {
+	if err := prepareAccountProvisionPrivateTemp(file); err != nil {
 		return ErrAgentVaultKeyEnrollmentStorage
 	}
 	temporaryInfo, err := file.Stat()
-	if err != nil || !privateAgentVaultKeyEnrollmentFile(temporaryInfo) {
+	if err != nil || !privateStoreFile(temporaryPath, temporaryInfo) {
 		return ErrAgentVaultKeyEnrollmentStorage
 	}
 	written, err := io.Copy(file, bytes.NewReader(raw))
@@ -690,8 +690,8 @@ func publishAgentVaultKeyEnrollmentFile(home, directory, path string, raw []byte
 	finalInfo, finalErr := os.Lstat(path)
 	directoryAfter, directoryErr := os.Lstat(directory)
 	if finalErr != nil || directoryErr != nil || !os.SameFile(temporaryInfo, finalInfo) ||
-		!privateAgentVaultKeyEnrollmentFile(finalInfo) || !os.SameFile(directoryBefore, directoryAfter) ||
-		!privateAgentVaultKeyEnrollmentDirectory(directoryAfter) {
+		!privateStoreFile(path, finalInfo) || !os.SameFile(directoryBefore, directoryAfter) ||
+		!privateStoreDirectory(directory, directoryAfter) {
 		return ErrAgentVaultKeyEnrollmentUnsafe
 	}
 	if err := validateAgentVaultKeyEnrollmentDirectories(home, directory); err != nil {
@@ -701,24 +701,26 @@ func publishAgentVaultKeyEnrollmentFile(home, directory, path string, raw []byte
 		return ErrAgentVaultKeyEnrollmentStorage
 	}
 	// First durably publish the completed canonical link. Removing and syncing
-	// the temporary link afterward cannot make the canonical record partial.
-	if err := syncAgentVaultKeyEnrollmentDirectory(directory); err != nil {
+	// the temporary link afterward cannot make the canonical record partial. From
+	// here on the record stays: another process may hold it, such as the lock of a
+	// rotation.
+	published = false
+	if err := syncPrivateStoreDirectory(directory); err != nil {
 		return ErrAgentVaultKeyEnrollmentStorage
 	}
 	if err := os.Remove(temporaryPath); err != nil {
 		return ErrAgentVaultKeyEnrollmentStorage
 	}
 	temporaryExists = false
-	if err := syncAgentVaultKeyEnrollmentDirectory(directory); err != nil {
+	if err := syncPrivateStoreDirectory(directory); err != nil {
 		return ErrAgentVaultKeyEnrollmentStorage
 	}
-	published = false
 	return nil
 }
 
 func readAgentVaultKeyEnrollmentFile(home, directory, path string) ([]byte, error) {
 	directoryBefore, err := os.Lstat(directory)
-	if err != nil || !privateAgentVaultKeyEnrollmentDirectory(directoryBefore) {
+	if err != nil || !privateStoreDirectory(directory, directoryBefore) {
 		return nil, ErrAgentVaultKeyEnrollmentUnsafe
 	}
 	before, err := os.Lstat(path)
@@ -728,10 +730,10 @@ func readAgentVaultKeyEnrollmentFile(home, directory, path string) ([]byte, erro
 	if err != nil {
 		return nil, ErrAgentVaultKeyEnrollmentStorage
 	}
-	if !privateAgentVaultKeyEnrollmentFile(before) {
+	if !privateStoreFile(path, before) {
 		return nil, ErrAgentVaultKeyEnrollmentUnsafe
 	}
-	file, err := os.Open(path)
+	file, err := openPrivateStoreFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrAgentVaultKeyEnrollmentUnavailable
 	}
@@ -745,7 +747,7 @@ func readAgentVaultKeyEnrollmentFile(home, directory, path string) ([]byte, erro
 	}
 	current, err := os.Lstat(path)
 	if err != nil || !os.SameFile(before, after) || !os.SameFile(after, current) ||
-		!privateAgentVaultKeyEnrollmentFile(after) || !privateAgentVaultKeyEnrollmentFile(current) {
+		!privateStoreFile(path, after) || !privateStoreFile(path, current) {
 		return nil, ErrAgentVaultKeyEnrollmentUnsafe
 	}
 	if after.Size() <= 0 || after.Size() > MaxAgentVaultKeyEnrollmentStateBytes {
@@ -764,8 +766,8 @@ func readAgentVaultKeyEnrollmentFile(home, directory, path string) ([]byte, erro
 	finalDirectory, directoryErr := os.Lstat(directory)
 	if fileErr != nil || pathErr != nil || directoryErr != nil ||
 		!os.SameFile(after, finalFile) || !os.SameFile(finalFile, finalPath) ||
-		!privateAgentVaultKeyEnrollmentFile(finalFile) || !privateAgentVaultKeyEnrollmentFile(finalPath) ||
-		!os.SameFile(directoryBefore, finalDirectory) || !privateAgentVaultKeyEnrollmentDirectory(finalDirectory) {
+		!privateStoreFile(path, finalFile) || !privateStoreFile(path, finalPath) ||
+		!os.SameFile(directoryBefore, finalDirectory) || !privateStoreDirectory(directory, finalDirectory) {
 		clear(raw)
 		return nil, ErrAgentVaultKeyEnrollmentUnsafe
 	}
@@ -786,7 +788,7 @@ func ensureAgentVaultKeyEnrollmentDirectories(home, directory string) error {
 	}
 	// WITSELF_HOME itself is trusted configuration but must still be a real,
 	// owner-only directory; never descend through a symlink selected there.
-	if err := os.MkdirAll(home, 0o700); err != nil {
+	if err := makePrivateStoreHome(home); err != nil {
 		return ErrAgentVaultKeyEnrollmentStorage
 	}
 	homeInfo, err := os.Lstat(home)
@@ -796,10 +798,10 @@ func ensureAgentVaultKeyEnrollmentDirectories(home, directory string) error {
 	for _, path := range paths {
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
-			if err := os.Mkdir(path, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			if err := makePrivateStoreDirectory(path); err != nil && !errors.Is(err, os.ErrExist) {
 				return ErrAgentVaultKeyEnrollmentStorage
 			}
-			if err := syncAgentVaultKeyEnrollmentDirectory(filepath.Dir(path)); err != nil {
+			if err := syncPrivateStoreDirectory(filepath.Dir(path)); err != nil {
 				return ErrAgentVaultKeyEnrollmentStorage
 			}
 			info, err = os.Lstat(path)
@@ -810,11 +812,11 @@ func ensureAgentVaultKeyEnrollmentDirectories(home, directory string) error {
 		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return ErrAgentVaultKeyEnrollmentUnsafe
 		}
-		if err := os.Chmod(path, 0o700); err != nil {
+		if err := restrictPrivateStoreDirectory(path); err != nil {
 			return ErrAgentVaultKeyEnrollmentStorage
 		}
 		info, err = os.Lstat(path)
-		if err != nil || !privateAgentVaultKeyEnrollmentDirectory(info) {
+		if err != nil || !privateStoreDirectory(path, info) {
 			return ErrAgentVaultKeyEnrollmentUnsafe
 		}
 	}
@@ -834,7 +836,10 @@ func validateAgentVaultKeyEnrollmentDirectories(home, directory string) error {
 		if err != nil {
 			return err
 		}
-		if !privateAgentVaultKeyEnrollmentDirectory(info) {
+		if !privateStoreDirectory(path, info) {
+			if leftoverStoreDirectory(path) {
+				return os.ErrNotExist
+			}
 			return ErrAgentVaultKeyEnrollmentUnsafe
 		}
 	}
@@ -856,18 +861,15 @@ func agentVaultKeyEnrollmentDirectories(home, directory string) []string {
 	return paths
 }
 
-func privateAgentVaultKeyEnrollmentDirectory(info os.FileInfo) bool {
-	return info.IsDir() && info.Mode()&os.ModeSymlink == 0 && info.Mode().Perm() == 0o700
-}
-
-func privateAgentVaultKeyEnrollmentFile(info os.FileInfo) bool {
-	return info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 && info.Mode().Perm() == 0o600
-}
-
+// classifyAgentVaultKeyEnrollmentCollision flushes the folder before it answers,
+// as for a key.
 func classifyAgentVaultKeyEnrollmentCollision(path string, collision error) error {
 	info, err := os.Lstat(path)
-	if err != nil || !privateAgentVaultKeyEnrollmentFile(info) {
+	if err != nil || !privateStoreFile(path, info) {
 		return ErrAgentVaultKeyEnrollmentUnsafe
+	}
+	if err := syncPrivateStoreDirectory(filepath.Dir(path)); err != nil {
+		return ErrAgentVaultKeyEnrollmentStorage
 	}
 	return collision
 }
@@ -887,10 +889,10 @@ func removeAgentVaultKeyEnrollmentFile(path string) error {
 	if err != nil {
 		return ErrAgentVaultKeyEnrollmentStorage
 	}
-	if !privateAgentVaultKeyEnrollmentFile(before) {
+	if !privateStoreFile(path, before) {
 		return ErrAgentVaultKeyEnrollmentUnsafe
 	}
-	file, err := os.Open(path)
+	file, err := openPrivateStoreFile(path)
 	if err != nil {
 		return ErrAgentVaultKeyEnrollmentStorage
 	}
@@ -898,8 +900,8 @@ func removeAgentVaultKeyEnrollmentFile(path string) error {
 	closeErr := file.Close()
 	current, currentErr := os.Lstat(path)
 	if statErr != nil || closeErr != nil || currentErr != nil || !os.SameFile(before, after) ||
-		!os.SameFile(after, current) || !privateAgentVaultKeyEnrollmentFile(after) ||
-		!privateAgentVaultKeyEnrollmentFile(current) {
+		!os.SameFile(after, current) || !privateStoreFile(path, after) ||
+		!privateStoreFile(path, current) {
 		return ErrAgentVaultKeyEnrollmentUnsafe
 	}
 	if err := os.Remove(path); err != nil {
@@ -924,8 +926,9 @@ func agentVaultKeyEnrollmentCleanupNames(directory string) ([]string, error) {
 		if !allowedCanonical[name] && !isTemporary {
 			return nil, ErrAgentVaultKeyEnrollmentUnsafe
 		}
-		info, err := os.Lstat(filepath.Join(directory, name))
-		if err != nil || !privateAgentVaultKeyEnrollmentFile(info) {
+		path := filepath.Join(directory, name)
+		info, err := os.Lstat(path)
+		if err != nil || !privateStoreFile(path, info) {
 			return nil, ErrAgentVaultKeyEnrollmentUnsafe
 		}
 		// Public request goes first, crash-left temporary links second, and the
@@ -938,20 +941,4 @@ func agentVaultKeyEnrollmentCleanupNames(directory string) ([]string, error) {
 		names = append(names, agentVaultKeyEnrollmentPrivateFile)
 	}
 	return names, nil
-}
-
-func syncAgentVaultKeyEnrollmentDirectory(directory string) error {
-	dir, err := os.Open(directory)
-	if err != nil {
-		return err
-	}
-	if err := dir.Sync(); err != nil {
-		_ = dir.Close()
-		return err
-	}
-	return dir.Close()
-}
-
-func isDirectoryNotEmpty(err error) bool {
-	return errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST)
 }

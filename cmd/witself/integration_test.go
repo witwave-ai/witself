@@ -115,6 +115,34 @@ func TestTranscriptHookSupportMatchesNativePlatformContract(t *testing.T) {
 	}
 }
 
+func TestInstallNextStepSpeaksOnlyOfHooksThePlatformHas(t *testing.T) {
+	for _, platform := range []string{"darwin", "linux", "windows"} {
+		for _, runtimeName := range []string{
+			transcriptcapture.RuntimeCodex, transcriptcapture.RuntimeClaudeCode, transcriptcapture.RuntimeGrokBuild,
+			transcriptcapture.RuntimeCursor, transcriptcapture.RuntimeOpenClaw, transcriptcapture.RuntimeAntigravity,
+			transcriptcapture.RuntimeCopilot, transcriptcapture.RuntimeDSH,
+		} {
+			for _, routing := range []runtimeMemoryRoutingSnapshot{{}, {managed: true, displayName: "the program"}} {
+				step := installNextStep(runtimeName, platform, false, routing)
+				if strings.Contains(step, "hook") != supportsTranscriptHooksForPlatform(runtimeName, platform) {
+					t.Errorf("%s on %s: %s", runtimeName, platform, step)
+				}
+			}
+		}
+	}
+
+	// The same holds for what a real install prints on this system.
+	t.Setenv(installedCommandAcceptanceBinaryEnv, "")
+	fixture := setupPortableProviderContract(t, "dsh")
+	t.Setenv("DSH_CLI_PATH", fixture.provider.Path)
+	t.Setenv("DSH_HOME", filepath.Join(fixture.home, "dsh"))
+	stdout, stderr, code := captureCLIOutput(t, func() int { return installCmd(fixture.installArgs(transcriptcapture.RuntimeDSH)) })
+	_, step, found := strings.Cut(stdout, "\nnext: start a new DeepSeek Harness session to mount the patched MCP client")
+	if code != 0 || !found || strings.Contains(step, "hook") != supportsTranscriptHooks(transcriptcapture.RuntimeDSH) {
+		t.Fatalf("install = %d: %s%s", code, stdout, stderr)
+	}
+}
+
 func TestIntegrationInstallPlatformRejectsNativeWindowsCursor(t *testing.T) {
 	err := validateIntegrationInstallPlatform(transcriptcapture.RuntimeCursor, "windows")
 	if err == nil || !strings.Contains(err.Error(), "same WSL") {
@@ -143,7 +171,7 @@ func TestProviderIntegrationContractCodex(t *testing.T) {
 	setInstallExecutableForTest(t)
 	witselfHome := filepath.Join(home, ".witself")
 	codexHome := filepath.Join(home, ".codex")
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", witselfHome)
 	t.Setenv("CODEX_HOME", codexHome)
 	provider := buildFakeProviderCLI(t, home)
@@ -331,7 +359,7 @@ func TestProviderIntegrationContractCodex(t *testing.T) {
 func TestBareInstallReusesBindingAndDefaultsToManagedHooks(t *testing.T) {
 	home := t.TempDir()
 	setInstallExecutableForTest(t)
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
 	t.Setenv(managedHooksTestRootEnv, filepath.Join(home, "managed"))
@@ -391,7 +419,11 @@ func TestBareInstallReusesBindingAndDefaultsToManagedHooks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.HookMode != transcriptcapture.HookModeManaged || cfg.Agent != "scott" || cfg.Location.Name != "home" {
+	wantHookMode := transcriptcapture.HookModeManaged
+	if runtime.GOOS == "windows" {
+		wantHookMode = transcriptcapture.HookModeUser
+	}
+	if cfg.HookMode != wantHookMode || cfg.Agent != "scott" || cfg.Location.Name != "home" {
 		t.Fatalf("config = %#v", cfg)
 	}
 }
@@ -451,7 +483,7 @@ func TestRuntimeTargetsNormalizeAliasesAndPreserveOrder(t *testing.T) {
 func TestCommaSeparatedInstallConfiguresEveryRuntime(t *testing.T) {
 	home := t.TempDir()
 	setInstallExecutableForTest(t)
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
@@ -488,41 +520,60 @@ func TestCommaSeparatedInstallConfiguresEveryRuntime(t *testing.T) {
 
 	flags := []string{
 		"--account", "default", "--realm", "default", "--agent", "scott",
-		"--location", "home", "--capture", "raw", "--endpoint", srv.URL, "--token-file", tokenPath,
+		"--location", "home", "--endpoint", srv.URL, "--token-file", tokenPath,
 	}
-	// A shared file can only update installations already at this address.
-	for _, target := range []string{"claude", "codex", "grok", "cursor", "claude,codex,grok,cursor"} {
-		if code := installCmd(append([]string{target}, flags...)); code != 0 {
-			t.Fatalf("install %s code = %d", target, code)
-		}
+	targets := []string{"claude", "codex", "grok", "cursor"}
+	wantHookModes := map[string]string{
+		transcriptcapture.RuntimeClaudeCode: transcriptcapture.HookModeManaged,
+		transcriptcapture.RuntimeCodex:      transcriptcapture.HookModeManaged,
+		transcriptcapture.RuntimeGrokBuild:  transcriptcapture.HookModeUser,
+		transcriptcapture.RuntimeCursor:     transcriptcapture.HookModeUser,
 	}
-
-	for _, tc := range []struct {
-		runtime  string
-		hookMode string
-	}{
-		{transcriptcapture.RuntimeClaudeCode, transcriptcapture.HookModeManaged},
-		{transcriptcapture.RuntimeCodex, transcriptcapture.HookModeManaged},
-		{transcriptcapture.RuntimeGrokBuild, transcriptcapture.HookModeUser},
-		{transcriptcapture.RuntimeCursor, transcriptcapture.HookModeUser},
-	} {
-		cfg, err := transcriptcapture.LoadConfig(tc.runtime)
-		if err != nil {
-			t.Fatalf("load %s config: %v", tc.runtime, err)
-		}
-		if cfg.HookMode != tc.hookMode || cfg.Agent != "scott" || cfg.Location.Name != "home" {
-			t.Fatalf("%s config = %#v", tc.runtime, cfg)
-		}
-	}
-	for _, path := range []string{
+	wantFiles := []string{
 		filepath.Join(managedRoot, "claude-code", "managed-settings.d", "50-witself.json"),
 		filepath.Join(managedRoot, "codex", "requirements.toml"),
 		filepath.Join(home, ".grok", "hooks", "witself.json"),
 		filepath.Join(home, ".cursor", "hooks.json"),
 		filepath.Join(home, ".cursor", "rules", cursorMemoryRoutingRuleFile),
-	} {
+	}
+	var unwantedFiles []string
+	if runtime.GOOS == "windows" {
+		// Windows has no Cursor, no managed hooks and only Codex's user hooks.
+		targets = targets[:3]
+		wantHookModes = map[string]string{
+			transcriptcapture.RuntimeClaudeCode: transcriptcapture.HookModeNone,
+			transcriptcapture.RuntimeCodex:      transcriptcapture.HookModeUser,
+			transcriptcapture.RuntimeGrokBuild:  transcriptcapture.HookModeNone,
+		}
+		unwantedFiles = append(wantFiles[:3:3], filepath.Join(home, ".claude", "settings.json"))
+		wantFiles = []string{filepath.Join(home, ".codex", "hooks.json")}
+	} else {
+		flags = append(flags, "--capture", "raw")
+	}
+	// A shared file can only update installations already at this address.
+	for _, target := range append(targets, strings.Join(targets, ",")) {
+		if code := installCmd(append([]string{target}, flags...)); code != 0 {
+			t.Fatalf("install %s code = %d", target, code)
+		}
+	}
+
+	for runtimeName, hookMode := range wantHookModes {
+		cfg, err := transcriptcapture.LoadConfig(runtimeName)
+		if err != nil {
+			t.Fatalf("load %s config: %v", runtimeName, err)
+		}
+		if cfg.HookMode != hookMode || cfg.Agent != "scott" || cfg.Location.Name != "home" {
+			t.Fatalf("%s config = %#v", runtimeName, cfg)
+		}
+	}
+	for _, path := range wantFiles {
 		if _, err := os.Stat(path); err != nil {
 			t.Fatalf("expected hook configuration %s: %v", path, err)
+		}
+	}
+	for _, path := range unwantedFiles {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("unexpected hook configuration %s: %v", path, err)
 		}
 	}
 }
@@ -530,7 +581,7 @@ func TestCommaSeparatedInstallConfiguresEveryRuntime(t *testing.T) {
 func TestCommaSeparatedUninstallRemovesEveryRuntimeBinding(t *testing.T) {
 	home := t.TempDir()
 	setInstallExecutableForTest(t)
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
@@ -556,12 +607,19 @@ func TestCommaSeparatedUninstallRemovesEveryRuntimeBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, runtimeName := range []string{
+	runtimeNames := []string{
 		transcriptcapture.RuntimeClaudeCode,
 		transcriptcapture.RuntimeCodex,
 		transcriptcapture.RuntimeGrokBuild,
 		transcriptcapture.RuntimeCursor,
-	} {
+	}
+	targets := "claude,codex,grok,cursor"
+	if runtime.GOOS == "windows" {
+		runtimeNames, targets = runtimeNames[:3], "claude,codex,grok" // Windows has no Cursor.
+	}
+	// Old records name no provider paths. They can name user hooks of Claude Code
+	// and Grok Build also on Windows, where a new install writes none.
+	for _, runtimeName := range runtimeNames {
 		if err := transcriptcapture.SaveConfig(transcriptcapture.Config{
 			Runtime: runtimeName, CaptureMode: transcriptcapture.ModeRaw, HookMode: transcriptcapture.HookModeUser,
 			Account: "default", Realm: "default", Agent: "scott",
@@ -592,15 +650,10 @@ func TestCommaSeparatedUninstallRemovesEveryRuntimeBinding(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if code := uninstallCmd([]string{"claude,codex,grok,cursor"}); code != 0 {
+	if code := uninstallCmd([]string{targets}); code != 0 {
 		t.Fatalf("uninstall code = %d", code)
 	}
-	for _, runtimeName := range []string{
-		transcriptcapture.RuntimeClaudeCode,
-		transcriptcapture.RuntimeCodex,
-		transcriptcapture.RuntimeGrokBuild,
-		transcriptcapture.RuntimeCursor,
-	} {
+	for _, runtimeName := range runtimeNames {
 		path, err := transcriptcapture.ConfigPath(runtimeName)
 		if err != nil {
 			t.Fatal(err)
@@ -619,6 +672,7 @@ func TestManagedInstallAndUninstallAcrossRuntimes(t *testing.T) {
 		cliEnv        string
 		configRootEnv string
 		configDir     string
+		windowsHooks  string
 		policyPath    func(string) string
 		routingPath   func(string) string
 		routingText   string
@@ -627,13 +681,15 @@ func TestManagedInstallAndUninstallAcrossRuntimes(t *testing.T) {
 		{
 			name: "codex", installName: "codex", runtime: transcriptcapture.RuntimeCodex,
 			cliEnv: "CODEX_CLI_PATH", configRootEnv: "CODEX_HOME", configDir: ".codex",
-			policyPath:  func(root string) string { return filepath.Join(root, "codex", "requirements.toml") },
-			routingPath: func(root string) string { return filepath.Join(root, "AGENTS.md") },
-			routingText: codexMemoryRoutingInstructions,
+			windowsHooks: transcriptcapture.HookModeUser,
+			policyPath:   func(root string) string { return filepath.Join(root, "codex", "requirements.toml") },
+			routingPath:  func(root string) string { return filepath.Join(root, "AGENTS.md") },
+			routingText:  codexMemoryRoutingInstructions,
 		},
 		{
 			name: "claude", installName: "claude", runtime: transcriptcapture.RuntimeClaudeCode,
 			cliEnv: "CLAUDE_CLI_PATH", configRootEnv: "CLAUDE_CONFIG_DIR", configDir: ".claude",
+			windowsHooks: transcriptcapture.HookModeNone,
 			policyPath: func(root string) string {
 				return filepath.Join(root, "claude-code", "managed-settings.d", "50-witself.json")
 			},
@@ -648,7 +704,7 @@ func TestManagedInstallAndUninstallAcrossRuntimes(t *testing.T) {
 			witselfHome := filepath.Join(home, ".witself")
 			runtimeRoot := filepath.Join(home, tc.configDir)
 			managedRoot := filepath.Join(home, "managed")
-			t.Setenv("HOME", home)
+			setTestHome(t, home)
 			t.Setenv("WITSELF_HOME", witselfHome)
 			t.Setenv(tc.configRootEnv, runtimeRoot)
 			t.Setenv(managedHooksTestRootEnv, managedRoot)
@@ -686,32 +742,56 @@ func TestManagedInstallAndUninstallAcrossRuntimes(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if code := installCmd([]string{
+			configPath, err := transcriptcapture.ConfigPath(tc.runtime)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args := []string{
 				tc.installName, "--account", "default", "--realm", "default", "--agent", "scott",
-				"--location", "home", "--capture", "raw", "--endpoint", srv.URL,
-				"--token-file", tokenPath, "--managed-hooks",
-			}); code != 0 {
+				"--location", "home", "--endpoint", srv.URL, "--token-file", tokenPath,
+			}
+			managed, wantHookMode := supportsManagedHooks(tc.runtime), transcriptcapture.HookModeManaged
+			if managed {
+				args = append(args, "--capture", "raw", "--managed-hooks")
+			} else {
+				// The install refuses managed hooks and then takes what this system has.
+				if code := installCmd(append(args[:len(args):len(args)], "--managed-hooks")); code != 2 {
+					t.Fatalf("install with managed hooks = %d, want 2", code)
+				}
+				if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+					t.Fatalf("refused install left an integration config: %v", err)
+				}
+				wantHookMode = tc.windowsHooks
+			}
+			if code := installCmd(args); code != 0 {
 				t.Fatalf("install code = %d", code)
 			}
 			cfg, err := transcriptcapture.LoadConfig(tc.runtime)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.HookMode != transcriptcapture.HookModeManaged {
-				t.Fatalf("hook mode = %q", cfg.HookMode)
+			if cfg.HookMode != wantHookMode {
+				t.Fatalf("hook mode = %q, want %q", cfg.HookMode, wantHookMode)
 			}
-			policy, err := os.ReadFile(tc.policyPath(managedRoot))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(string(policy), "--account 'default' --realm 'default' --agent 'scott' --location 'home'") {
-				t.Fatalf("managed hook does not pin verified binding:\n%s", policy)
+			const pinned = "--account 'default' --realm 'default' --agent 'scott' --location 'home'"
+			if managed {
+				policy, err := os.ReadFile(tc.policyPath(managedRoot))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(policy), pinned) {
+					t.Fatalf("managed hook does not pin verified binding:\n%s", policy)
+				}
+			} else if _, err := os.Stat(tc.policyPath(managedRoot)); !os.IsNotExist(err) {
+				t.Fatalf("managed policy exists: %v", err)
 			}
 			raw, err := os.ReadFile(settingsPath)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(string(raw), "custom-check") || strings.Contains(string(raw), "transcript hook --runtime") {
+			userHooks := wantHookMode == transcriptcapture.HookModeUser
+			if !strings.Contains(string(raw), "custom-check") || strings.Contains(string(raw), "transcript hook --runtime") != userHooks ||
+				strings.Contains(string(raw), pinned) != userHooks {
 				t.Fatalf("user settings = %s", raw)
 			}
 			routing, err := os.ReadFile(tc.routingPath(runtimeRoot))
@@ -728,9 +808,8 @@ func TestManagedInstallAndUninstallAcrossRuntimes(t *testing.T) {
 			if _, err := os.Stat(tc.policyPath(managedRoot)); !os.IsNotExist(err) {
 				t.Fatalf("managed policy still exists: %v", err)
 			}
-			configPath, err := transcriptcapture.ConfigPath(tc.runtime)
-			if err != nil {
-				t.Fatal(err)
+			if raw, err := os.ReadFile(settingsPath); err != nil || !strings.Contains(string(raw), "custom-check") || strings.Contains(string(raw), "transcript hook --runtime") {
+				t.Fatalf("user settings after uninstall = %s, %v", raw, err)
 			}
 			if _, err := os.Stat(configPath); !os.IsNotExist(err) {
 				t.Fatalf("integration config still exists: %v", err)
@@ -784,10 +863,11 @@ func TestGlobalUserInstallAndUninstallAcrossNativeRuntimes(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			skipRefusedRuntime(t, tc.runtime)
 			home := t.TempDir()
 			setInstallExecutableForTest(t)
 			runtimeRoot := filepath.Join(home, "."+tc.name)
-			t.Setenv("HOME", home)
+			setTestHome(t, home)
 			t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
 			if tc.configRootEnv != "" {
 				t.Setenv(tc.configRootEnv, runtimeRoot)
@@ -814,24 +894,31 @@ func TestGlobalUserInstallAndUninstallAcrossNativeRuntimes(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if code := installCmd([]string{
+			if code := installCmd(append([]string{
 				tc.installName, "--account", "default", "--realm", "default", "--agent", "scott",
-				"--location", "home", "--capture", "raw", "--endpoint", srv.URL, "--token-file", tokenPath,
-			}); code != 0 {
+				"--location", "home", "--endpoint", srv.URL, "--token-file", tokenPath,
+			}, captureFlag(tc.runtime)...)); code != 0 {
 				t.Fatalf("install code = %d", code)
 			}
 			cfg, err := transcriptcapture.LoadConfig(tc.runtime)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.HookMode != transcriptcapture.HookModeUser || cfg.Agent != "scott" || cfg.Location.Name != "home" {
+			wantHookMode := transcriptcapture.HookModeUser
+			if runtime.GOOS == "windows" {
+				wantHookMode = transcriptcapture.HookModeNone
+			}
+			if cfg.HookMode != wantHookMode || cfg.Agent != "scott" || cfg.Location.Name != "home" {
 				t.Fatalf("config = %#v", cfg)
 			}
 			hooks, err := os.ReadFile(tc.hookPath(runtimeRoot))
-			if err != nil {
+			if wantHookMode == transcriptcapture.HookModeNone {
+				if !os.IsNotExist(err) {
+					t.Fatalf("hook file exists: %v", err)
+				}
+			} else if err != nil {
 				t.Fatal(err)
-			}
-			if !strings.Contains(string(hooks), "--runtime "+tc.runtime) || !strings.Contains(string(hooks), "--agent 'scott' --location 'home'") {
+			} else if !strings.Contains(string(hooks), "--runtime "+tc.runtime) || !strings.Contains(string(hooks), "--agent 'scott' --location 'home'") {
 				t.Fatalf("hooks = %s", hooks)
 			}
 			if tc.routingPath != nil {
@@ -940,15 +1027,12 @@ func TestDetectRuntimeVersion(t *testing.T) {
 		{"fallback", transcriptcapture.RuntimeCodex, "development-build", "", "development-build"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "runtime")
 			script := "#!/bin/sh\n"
 			if tc.stderr != "" {
 				script += "printf '%s\\n' '" + tc.stderr + "' >&2\n"
 			}
 			script += "printf '%s\\n' '" + tc.output + "'\n"
-			if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			path := writeTestProgram(t, filepath.Join(t.TempDir(), "runtime"), script)
 			if got := detectRuntimeVersion(tc.runtime, path); got != tc.want {
 				t.Fatalf("version = %q, want %q", got, tc.want)
 			}
@@ -957,13 +1041,9 @@ func TestDetectRuntimeVersion(t *testing.T) {
 }
 
 func TestDetectRuntimeVersionUsesCursorAgentBuild(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cursor-agent")
-	script := "#!/bin/sh\n" +
-		"if [ \"$1\" != --version ]; then exit 2; fi\n" +
-		"printf '%s\\n' '2026.07.16-899851b'\n"
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	path := writeTestProgram(t, filepath.Join(t.TempDir(), "cursor-agent"), "#!/bin/sh\n"+
+		"if [ \"$1\" != --version ]; then exit 2; fi\n"+
+		"printf '%s\\n' '2026.07.16-899851b'\n")
 	if got := detectRuntimeVersion(transcriptcapture.RuntimeCursor, path); got != "2026.07.16-899851b" {
 		t.Fatalf("Cursor Agent version = %q", got)
 	}
@@ -986,14 +1066,10 @@ func TestFindRuntimeCLICursorRequiresAgentMCPHelpContract(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
-			path := filepath.Join(home, "cursor")
-			script := "#!/bin/sh\n" +
-				"if [ \"$1 $2\" != \"mcp --help\" ]; then exit 9; fi\n" +
-				"printf '%s' '" + tc.helpOutput + "'\n"
-			if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("HOME", home)
+			path := writeTestProgram(t, filepath.Join(home, "cursor"), "#!/bin/sh\n"+
+				"if [ \"$1 $2\" != \"mcp --help\" ]; then exit 9; fi\n"+
+				"printf '%s' '"+tc.helpOutput+"'\n")
+			setTestHome(t, home)
 			t.Setenv("PATH", home)
 			t.Setenv("CURSOR_CLI_PATH", path)
 			got, err := findRuntimeCLI(transcriptcapture.RuntimeCursor)
@@ -1023,11 +1099,7 @@ func TestRegisterMCPClaudeUsesUserScopedStdio(t *testing.T) {
 	home := t.TempDir()
 	logPath := filepath.Join(home, "claude-args.log")
 	t.Setenv("FAKE_CLI_LOG", logPath)
-	fakeCLI := filepath.Join(home, "claude")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_CLI_LOG\"\nexit 0\n"
-	if err := os.WriteFile(fakeCLI, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	fakeCLI := writeTestProgram(t, filepath.Join(home, "claude"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_CLI_LOG\"\nexit 0\n")
 	if err := registerMCP(transcriptcapture.RuntimeClaudeCode, fakeCLI, "/usr/local/bin/witself", "account-under-test", "realm-under-test", "agent-under-test", "home"); err != nil {
 		t.Fatal(err)
 	}

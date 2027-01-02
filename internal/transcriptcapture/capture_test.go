@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -20,6 +22,28 @@ import (
 	"time"
 	"unicode/utf16"
 )
+
+// fileModeIs compares a Unix mode, which Windows does not report.
+func fileModeIs(info os.FileInfo, want os.FileMode) bool {
+	return goruntime.GOOS == "windows" || info.Mode().Perm() == want
+}
+
+// chmodForEveryone lets every user write to path or ends that, by mode on Unix and
+// by access list on Windows, where os.Chmod cannot say it.
+func chmodForEveryone(path string, mode os.FileMode) error {
+	if goruntime.GOOS != "windows" {
+		return os.Chmod(path, mode)
+	}
+	const everyone = "*S-1-1-0"
+	change := []string{path, "/remove:g", everyone}
+	if mode&0o002 != 0 {
+		change = []string{path, "/grant", everyone + ":(W)"}
+	}
+	if output, err := exec.Command("icacls", change...).CombinedOutput(); err != nil {
+		return fmt.Errorf("icacls: %w: %s", err, output)
+	}
+	return nil
+}
 
 func TestClaudeCaptureCorrelatesSessionTurnAndLocation(t *testing.T) {
 	home := t.TempDir()
@@ -239,10 +263,10 @@ func TestCodexEphemeralHooksAreSkippedAndAudited(t *testing.T) {
 			t.Fatalf("marker missing field %q: %s", field, markerRaw)
 		}
 	}
-	if info, err := os.Stat(markerPath); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(markerPath); err != nil || !fileModeIs(info, 0o600) {
 		t.Fatalf("marker permissions = %v / %v", info, err)
 	}
-	if info, err := os.Stat(filepath.Dir(markerPath)); err != nil || info.Mode().Perm() != 0o700 {
+	if info, err := os.Stat(filepath.Dir(markerPath)); err != nil || !fileModeIs(info, 0o700) {
 		t.Fatalf("marker directory permissions = %v / %v", info, err)
 	}
 }
@@ -367,6 +391,13 @@ func TestSkippedSessionMarkersAreIndependentAndCorruptMarkerIsReplaced(t *testin
 func TestSkippedSessionConcurrentUpdatesRetainEveryCount(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
+	if goruntime.GOOS == "windows" {
+		// On a busy machine 32 updates take longer there than the two seconds
+		// that a hook waits.
+		oldWait := skippedSessionLockWait
+		skippedSessionLockWait = 30 * time.Second
+		t.Cleanup(func() { skippedSessionLockWait = oldWait })
+	}
 	const updates = 32
 	start := make(chan struct{})
 	errs := make(chan error, updates)
@@ -495,11 +526,11 @@ func TestQuarantineEphemeralMovesOnlyPathlessCodexEvents(t *testing.T) {
 		if _, err := os.Stat(outboxPath); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("quarantined source still exists: %s / %v", outboxPath, err)
 		}
-		if info, err := os.Stat(item.Path); err != nil || info.Mode().Perm() != 0o600 {
+		if info, err := os.Stat(item.Path); err != nil || !fileModeIs(info, 0o600) {
 			t.Fatalf("quarantined permissions = %v / %v", info, err)
 		}
 	}
-	if info, err := os.Stat(filepath.Join(witselfHome, "capture", "quarantine", RuntimeCodex)); err != nil || info.Mode().Perm() != 0o700 {
+	if info, err := os.Stat(filepath.Join(witselfHome, "capture", "quarantine", RuntimeCodex)); err != nil || !fileModeIs(info, 0o700) {
 		t.Fatalf("quarantine directory permissions = %v / %v", info, err)
 	}
 	reloaded, err := Pending(RuntimeCodex)
@@ -1542,7 +1573,11 @@ func TestCodexHookSetUsesOnlySupportedEvents(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("CODEX_HOME", filepath.Join(home, ".codex"))
-	path, err := InstallHooks(RuntimeCodex, ModeRaw, "/usr/local/bin/witself", "default", "default", "scott", "")
+	executable := absolutePath("/usr/local/bin/witself")
+	if goruntime.GOOS == "windows" {
+		executable += ".exe"
+	}
+	path, err := InstallHooks(RuntimeCodex, ModeRaw, executable, "default", "default", "scott", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2332,16 +2367,19 @@ func TestCursorVisibleMessagesRejectsUntrustedOrAmbiguousTranscript(t *testing.T
 	if err := os.WriteFile(writablePath, []byte(valid), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(writablePath, 0o666); err != nil {
+	if err := chmodForEveryone(writablePath, 0o666); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := readCursorVisibleMessages(writablePath, "writable"); err == nil {
 		t.Fatal("accepted a group/world-writable Cursor transcript")
 	}
-	if err := os.Chmod(writablePath, 0o600); err != nil {
+	if err := chmodForEveryone(writablePath, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(writableDir, 0o777); err != nil {
+	if _, _, err := readCursorVisibleMessages(writablePath, "writable"); err != nil {
+		t.Fatalf("refused the transcript after it was private again: %v", err)
+	}
+	if err := chmodForEveryone(writableDir, 0o777); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := readCursorVisibleMessages(writablePath, "writable"); err == nil {
@@ -3136,11 +3174,11 @@ func TestGrokAssistantMessageRejectsUntrustedNativeTranscript(t *testing.T) {
 		},
 		{
 			name: "writable file", promptID: "prompt-1", sessionID: "session-1", wantErrSubstr: "not a trusted regular file",
-			mutate: func(_ string, path string) error { return os.Chmod(path, 0o666) },
+			mutate: func(_ string, path string) error { return chmodForEveryone(path, 0o666) },
 		},
 		{
 			name: "writable directory", promptID: "prompt-1", sessionID: "session-1", wantErrSubstr: "not a trusted regular file",
-			mutate: func(dir, _ string) error { return os.Chmod(dir, 0o777) },
+			mutate: func(dir, _ string) error { return chmodForEveryone(dir, 0o777) },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -7,6 +7,10 @@ import (
 	"syscall"
 )
 
+// lockFileBusy is always false: on Unix an open file can be removed, and its
+// name is free at once.
+func lockFileBusy(error) bool { return false }
+
 func lockSessionFile(file *os.File) error {
 	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX)
 }

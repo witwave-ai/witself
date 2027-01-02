@@ -14,8 +14,10 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/witwave-ai/witself/internal/transcriptcapture"
 )
@@ -53,6 +55,32 @@ func removeOpenClawForms(fixture portableProviderContract, forms ...openClawMCPB
 		return errors.New("there was no entry")
 	}
 	return err
+}
+
+// fillOpenClawConfig makes the rest of OpenClaw's config larger where the temp
+// folder has a long path, until the entry can lose its environment in one write.
+func fillOpenClawConfig(t *testing.T, fixture portableProviderContract) {
+	t.Helper()
+	size := func(servers any) int {
+		raw, err := json.MarshalIndent(map[string]any{"mcp": map[string]any{"servers": servers}}, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(raw)
+	}
+	rest, err := strconv.Atoi(os.Getenv(fakeProviderConfigBytesEnv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	servers := fixture.provider.readRawState(t)
+	var entry map[string]json.RawMessage
+	if err := json.Unmarshal(servers["witself"], &entry); err != nil {
+		t.Fatal(err)
+	}
+	whole := size(servers)
+	delete(entry, "env")
+	servers["witself"] = json.RawMessage(mustJSON(t, entry))
+	t.Setenv(fakeProviderConfigBytesEnv, strconv.Itoa(max(rest, whole-2*size(servers))))
 }
 
 var (
@@ -104,6 +132,7 @@ func TestOpenClawInterruptedRemovalIsFinished(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
+						fillOpenClawConfig(t, fixture.portableProviderContract)
 						for _, write := range writes {
 							fixture.provider.runProvider(t, write...)
 						}
@@ -499,6 +528,7 @@ func followOpenClawAdvice(t *testing.T, fixture portableProviderContract, messag
 	if len(commands) == 0 {
 		t.Fatalf("no command in %q", message)
 	}
+	fillOpenClawConfig(t, fixture)
 	if exec.Command(fixture.provider.Path, commands[0]...).Run() == nil {
 		return
 	}
@@ -750,6 +780,23 @@ func TestInterruptedChangeKeepsAnotherRecord(t *testing.T) {
 	})
 }
 
+// moveFolder moves a folder. Windows refuses that while another program, such as
+// a virus scan, has a file in the folder open, so there it is tried for a while.
+func moveFolder(t *testing.T, from, to string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := os.Rename(from, to)
+		if err == nil {
+			return
+		}
+		if runtime.GOOS != "windows" || time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // The journal is in the tool's folder, Witself's record in WITSELF_HOME. With
 // another WITSELF_HOME nothing may be finished: the record would stay, or a
 // second one would be written, while Witself reports that all is done.
@@ -786,16 +833,12 @@ func TestInterruptedChangeNeedsItsWitselfHome(t *testing.T) {
 			}
 			// Nothing at the first place shows the record of a folder that was moved.
 			moved := first + "-moved"
-			if err := os.Rename(first, moved); err != nil {
-				t.Fatal(err)
-			}
+			moveFolder(t, first, moved)
 			t.Setenv("WITSELF_HOME", moved)
 			if code, output := captureCommandError(t, fixture.uninstall); code != 1 || !strings.Contains(output, "if you moved that folder, move it back; then set WITSELF_HOME to "+first+" and try again") {
 				t.Fatalf("uninstall after an interrupted %s with a moved WITSELF_HOME: code = %d: %s", kind, code, output)
 			}
-			if err := os.Rename(moved, first); err != nil {
-				t.Fatal(err)
-			}
+			moveFolder(t, moved, first)
 			// Another spelling of the same folder is accepted.
 			if link := filepath.Join(t.TempDir(), "link"); os.Symlink(first, link) == nil {
 				t.Setenv("WITSELF_HOME", link)

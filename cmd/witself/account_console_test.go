@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -349,6 +350,9 @@ func TestAccountConsoleRootsFailClosed(t *testing.T) {
 				t.Chdir(cwd)
 				t.Setenv("PWD", "")
 				if err := os.Remove(cwd); err != nil {
+					if runtime.GOOS == "windows" {
+						t.Skip("Windows keeps the current folder of a process, so a relative root always resolves there")
+					}
 					t.Fatal("cannot remove synthetic cwd")
 				}
 				if _, err := os.Getwd(); err == nil {

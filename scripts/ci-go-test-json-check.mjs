@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // A successful native command and a complete JSON stream are both required by
-// the workflow. Only source-approved diagnostic text may leave the JSON stream.
+// the workflow. Only source-approved diagnostic text may leave the JSON stream;
+// --whole alone shows what a failed test printed, as the Linux job does.
 import {createReadStream, readFileSync, readdirSync, realpathSync} from 'node:fs';
 import {fileURLToPath} from 'node:url';
 
@@ -805,6 +806,72 @@ async function checkPg16StageMeasureJSON(input) {
   return {valid: true, lines: [receipt, 'PASS: pg16 stage measure proof']};
 }
 
+// For packages that run whole with free test names and with rows that do not
+// apply on this system: every package named here passed with at least one test,
+// and every required test passed. Skipped tests are listed.
+export async function checkWholePackagesJSON(input, packageNames, requiredTests = []) {
+  const module = 'github.com/witwave-ai/witself/';
+  const packages = new Map(packageNames.map(name =>
+    [name.replace(/^\.\//, module), {result: 'missing', seconds: 0, pass: 0, skip: 0, fail: 0, tests: new Map(), output: []}]));
+  const other = [];
+  let invalid = false;
+
+  function consume(line) {
+    const {Action: action, Package: name, Test: test, Output: output, Elapsed: seconds} = JSON.parse(line);
+    if (action === 'build-output' || action === 'build-fail') return other.push(output ?? '');
+    const state = packages.get(name);
+    if (test !== undefined && !state.tests.has(test)) state.tests.set(test, {result: 'unfinished', output: []});
+    const target = test === undefined ? state : state.tests.get(test);
+    if (action === 'output') target.output.push(output);
+    if (!terminalActions.has(action)) return;
+    target.result = action;
+    if (test === undefined) state.seconds = seconds;
+    else state[action]++;
+  }
+
+  // A line that is no event of a named package is shown, and the rest is still read.
+  function read(line) {
+    try {
+      consume(line);
+    } catch {
+      invalid = true;
+      other.push(`${line}\n`);
+    }
+  }
+
+  let pending = '';
+  for await (const chunk of input) {
+    const rows = (pending + chunk).split('\n');
+    pending = rows.pop();
+    rows.forEach(read);
+  }
+  if (pending.length !== 0) read(pending);
+
+  const lines = [];
+  // The bar keeps the runner from reading a printed line as a workflow command.
+  const show = output => {
+    const text = output.join('').trimEnd();
+    if (text) lines.push(`| ${text.replace(/\r\n?|\n/g, '\n| ')}`);
+  };
+  for (const [name, state] of packages) {
+    const passed = state.result === 'pass' && state.pass !== 0;
+    if (!passed) invalid = true;
+    lines.push(`${passed ? 'ok' : 'FAIL'} ${name} ${state.result} pass=${state.pass} skip=${state.skip} fail=${state.fail} ${Math.round(state.seconds)}s`);
+    for (const [test, {result, output}] of state.tests) {
+      if (result !== 'pass') lines.push(`${result} ${name} ${test}`);
+      if (result === 'fail' || result === 'unfinished') show(output);
+    }
+    if (!passed) show(state.output);
+  }
+  if (invalid) show(other);
+  for (const test of requiredTests) {
+    const result = [...packages.values()].map(state => state.tests.get(test)?.result).find(Boolean) ?? 'missing';
+    if (result !== 'pass') invalid = true;
+    lines.push(`required ${test} ${result}`);
+  }
+  return {valid: !invalid, lines, reason: invalid ? 'FAIL: a package or a required test did not pass' : null};
+}
+
 function invokedAsMain() {
   try {
     return Boolean(process.argv[1]) && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
@@ -818,7 +885,7 @@ function parseArguments(args) {
   let argumentsValid = true;
   for (let index = 0; index < args.length; index++) {
     const key = args[index];
-    if (!['--require', '--input', '--diagnose', '--package', '--manager-required', '--standalone-restart', '--pg16-stage-measure'].includes(key) || options[key] !== undefined) {
+    if (!['--require', '--input', '--diagnose', '--package', '--manager-required', '--standalone-restart', '--pg16-stage-measure', '--whole'].includes(key) || options[key] !== undefined) {
       argumentsValid = false;
       break;
     }
@@ -833,6 +900,9 @@ function parseArguments(args) {
     argumentsValid = false;
   }
   if (options['--pg16-stage-measure'] && Object.keys(options).some(key => !['--pg16-stage-measure', '--input'].includes(key))) {
+    argumentsValid = false;
+  }
+  if (options['--whole'] && Object.keys(options).some(key => !['--whole', '--require', '--input'].includes(key))) {
     argumentsValid = false;
   }
   return {options, argumentsValid};
@@ -852,6 +922,7 @@ if (cliArguments) {
     const input = options['--input'] ? createReadStream(options['--input'], {encoding: 'utf8'}) : process.stdin.setEncoding('utf8');
     const result = options['--standalone-restart']
       ? await checkStandaloneRestartJSON(input)
+      : options['--whole'] ? await checkWholePackagesJSON(input, options['--whole'].split(','), options['--require']?.split(','))
       : await checkGoTestJSON(input, options['--require']?.split(',') ?? [], {diagnose: options['--diagnose'], packageName: options['--package'], managerRequired: options['--manager-required'] ?? false});
     console.log(result.lines.join('\n'));
     if (!result.valid && !options['--standalone-restart']) console.error(result.reason);

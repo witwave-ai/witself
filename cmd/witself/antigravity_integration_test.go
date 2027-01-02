@@ -1,4 +1,4 @@
-//go:build darwin || linux
+//go:build darwin || linux || windows
 
 package main
 
@@ -30,6 +30,7 @@ type antigravityIntegrationFixture struct {
 }
 
 func TestConfigureAntigravityBindingPreservesStableInvocationSymlinks(t *testing.T) {
+	needLinks(t)
 	base := t.TempDir()
 	realHome := filepath.Join(base, "home")
 	if err := os.MkdirAll(realHome, 0o700); err != nil {
@@ -50,7 +51,7 @@ func TestConfigureAntigravityBindingPreservesStableInvocationSymlinks(t *testing
 	if err := os.Symlink(firstWitself, stableWitself); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", realHome)
+	setTestHome(t, realHome)
 	t.Setenv("WITSELF_HOME", filepath.Join(realHome, ".witself"))
 
 	first := copilotTestConfig()
@@ -107,13 +108,11 @@ func setupAntigravityIntegrationFixture(t *testing.T) antigravityIntegrationFixt
 		t.Fatal(err)
 	}
 	fixture := antigravityIntegrationFixture{
-		home: home, witself: executable,
-		cli: filepath.Join(home, "agy"), log: filepath.Join(home, "agy.log"),
+		home: home, witself: executable, log: filepath.Join(home, "agy.log"),
 		token: filepath.Join(home, "agent.token"),
 	}
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("WITSELF_HOME", filepath.Join(home, ".witself"))
-	t.Setenv("ANTIGRAVITY_CLI_PATH", fixture.cli)
 	t.Setenv(witselfExecutableTestEnv, executable)
 	t.Setenv("FAKE_AGY_LOG", fixture.log)
 	t.Setenv("FAKE_AGY_BREAK_CONFIG", "")
@@ -159,9 +158,8 @@ if [ "$1 $2" = "plugin validate" ]; then
 fi
 exit 24
 `
-	if err := os.WriteFile(fixture.cli, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	fixture.cli = writeTestProgram(t, filepath.Join(home, "agy"), script)
+	t.Setenv("ANTIGRAVITY_CLI_PATH", fixture.cli)
 	if err := os.WriteFile(fixture.token, []byte("agent-token\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -471,6 +469,7 @@ func TestAntigravityRefusesForeignDriftedDisabledAndManifestOwnedPlugins(t *test
 		}},
 		{"symlink", func(t *testing.T, _ antigravityIntegrationFixture, cfg transcriptcapture.Config) {
 			t.Helper()
+			needLinks(t)
 			path := filepath.Join(cfg.RuntimePluginPath, "rules", "witself.md")
 			if err := os.Remove(path); err != nil {
 				t.Fatal(err)
@@ -726,6 +725,7 @@ func TestAntigravityRefusesRecoverySourceMutationDuringCLIValidation(t *testing.
 }
 
 func TestAntigravityRejectsOwnershipRootSymlinkDrift(t *testing.T) {
+	needLinks(t)
 	fixture := setupAntigravityIntegrationFixture(t)
 	if code := installCmd(fixture.installArgs()); code != 0 {
 		t.Fatalf("install code = %d", code)
@@ -772,7 +772,7 @@ func TestAntigravityUninstallRejectsChangedHOMEBeforeMutatingInstalledRoot(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", otherHome)
+	setTestHome(t, otherHome)
 	if code := uninstallCmd([]string{"antigravity"}); code != 1 {
 		t.Fatalf("uninstall with changed HOME code = %d", code)
 	}
@@ -1461,8 +1461,7 @@ func TestAntigravityTransactionRecoveryUsesPersistedRootAfterSelectorDrift(t *te
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("HOME", driftHome)
-			t.Setenv("USERPROFILE", driftHome)
+			setTestHome(t, driftHome)
 
 			recoveryRoot, err := antigravityOperationLockRoot()
 			if err != nil {
@@ -1520,8 +1519,7 @@ func TestAntigravityInstallStopsWhenRecoveryChangesLockRootAfterHOMEDrift(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", driftHome)
-	t.Setenv("USERPROFILE", driftHome)
+	setTestHome(t, driftHome)
 
 	_, stderr, code := captureIntegrationsCLI(t, func() int {
 		return installCmd(fixture.installArgs())
@@ -1780,7 +1778,7 @@ func TestAntigravityLegacyPluginMCPMigratesAndUninstalls(t *testing.T) {
 		if err != nil {
 			t.Fatalf("inspect legacy shared MCP config after uninstall: %v", err)
 		}
-		if info.Mode().Perm() != 0o644 {
+		if !integrationFileModeMatches(info.Mode(), 0o644) {
 			t.Fatalf("legacy uninstall changed preexisting shared MCP mode: %v", info.Mode())
 		}
 	})
@@ -2042,7 +2040,7 @@ func TestAntigravityOperationLockSerializesMutations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	if !info.Mode().IsRegular() || !integrationFileModeMatches(info.Mode(), 0o600) {
 		t.Fatalf("operation lock mode = %v", info.Mode())
 	}
 

@@ -30,13 +30,13 @@ func TestAcceptanceResumeAddsPeerFile(t *testing.T) {
 	peer.Agent = "peer"
 	managed := writeGuardAgent(t, peer, cell.peer)
 	path := filepath.Join(f.witselfHome, "acceptance.json")
-	prepare := func(extra ...string) int {
+	prepare := func(extra ...string) (int, string) {
 		args := []string{"memory", "acceptance", "prepare", "--runtime", cfg.Runtime, "--state", path}
-		_, _, code := capturePlanCLI(t, func() int { return run(append(args, extra...)) })
-		return code
+		_, stderr, code := capturePlanCLI(t, func() int { return run(append(args, extra...)) })
+		return code, stderr
 	}
-	if code := prepare("--peer-agent", "peer", "--rehearsal"); code != 0 {
-		t.Fatalf("initial preparation exited %d", code)
+	if code, stderr := prepare("--peer-agent", "peer", "--rehearsal"); code != 0 {
+		t.Fatalf("initial preparation exited %d: %s", code, stderr)
 	}
 	initial, err := readAcceptanceState(path)
 	if err != nil || initial.PeerTokenFile != "" || initial.PeerTokenEndpoint != "" {
@@ -57,14 +57,14 @@ func TestAcceptanceResumeAddsPeerFile(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := cell.peers.Load()
-			if code := prepare("--peer-token-file", file); code != 0 {
-				t.Fatalf("resume with first peer file exited %d", code)
+			if code, stderr := prepare("--peer-token-file", file); code != 0 {
+				t.Fatalf("resume with first peer file exited %d: %s", code, stderr)
 			}
 			saved, err := readAcceptanceState(path)
 			if err != nil || saved.Phase != runtimeacceptance.PhaseReady || saved.PeerTokenFile != file || saved.PeerTokenEndpoint != cell.url {
 				t.Fatal("resume did not persist the peer file and endpoint together")
 			}
-			if code := prepare(); code != 0 || cell.peers.Load() < before+2 || lookups.Load() != 0 {
+			if code, _ := prepare(); code != 0 || cell.peers.Load() < before+2 || lookups.Load() != 0 {
 				t.Error("later resume did not reuse the recorded file on the subject server")
 			}
 		})

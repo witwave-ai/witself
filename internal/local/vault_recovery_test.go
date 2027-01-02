@@ -61,13 +61,7 @@ func TestCreateAndReadAgentVaultKeyRecovery(t *testing.T) {
 	if path != wantPath {
 		t.Fatalf("created path = %q, want %q", path, wantPath)
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		t.Fatalf("artifact mode = %v, want regular 0600", info.Mode())
-	}
+	assertAccountProvisionPrivateTestPath(t, path, false)
 	assertAgentVaultKeyDirectoriesPrivate(t, home, filepath.Dir(path))
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil {
@@ -173,7 +167,7 @@ func TestManagedAgentVaultKeyRecoveryRejectsUnsafeAndMismatchedPaths(t *testing.
 		home := t.TempDir()
 		t.Setenv("WITSELF_HOME", home)
 		artifact, _ := newLocalRecoveryArtifact(t, 1)
-		if err := os.Mkdir(filepath.Join(home, "keys"), 0o700); err != nil {
+		if err := makePrivateStoreDirectory(filepath.Join(home, "keys")); err != nil {
 			t.Fatal(err)
 		}
 		outside := t.TempDir()
@@ -199,7 +193,7 @@ func TestManagedAgentVaultKeyRecoveryRejectsUnsafeAndMismatchedPaths(t *testing.
 		if err := ensureAgentVaultKeyRecoveryDirectories(home, directory); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(wrongPath, artifact, 0o600); err != nil {
+		if err := writeAccountProvisionPrivateTestFile(wrongPath, artifact); err != nil {
 			t.Fatal(err)
 		}
 		got, _, err := ReadAgentVaultKeyRecovery(
@@ -218,9 +212,7 @@ func TestManagedAgentVaultKeyRecoveryRejectsUnsafeAndMismatchedPaths(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Chmod(path, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		makeAccountProvisionTestPathReadable(t, path)
 		got, _, err := ReadAgentVaultKeyRecovery("default", "default", "scott", metadata.AVK.ID, metadata.AVK.Version)
 		if got != nil || !errors.Is(err, ErrAgentVaultKeyRecoveryUnsafe) {
 			t.Fatalf("permission-drift read = %q, %v, want nil unsafe", got, err)
@@ -233,24 +225,15 @@ func TestWriteAndReadExplicitRecoveryArtifact(t *testing.T) {
 	if err := os.Chmod(directory, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	directoryRights := accountProvisionTestPathRights(t, directory)
 	artifact, metadata := newLocalRecoveryArtifact(t, 5)
 	path := filepath.Join(directory, "scott-portable.recovery")
 	if err := WriteRecoveryArtifact(path, artifact); err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o600 || !info.Mode().IsRegular() {
-		t.Fatalf("explicit artifact mode = %v, want regular 0600", info.Mode())
-	}
-	directoryInfo, err := os.Lstat(directory)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if directoryInfo.Mode().Perm() != 0o755 {
-		t.Fatalf("explicit export changed parent mode to %o", directoryInfo.Mode().Perm())
+	assertAccountProvisionPrivateTestPath(t, path, false)
+	if got := accountProvisionTestPathRights(t, directory); got != directoryRights {
+		t.Fatalf("explicit export changed parent rights from %s to %s", directoryRights, got)
 	}
 	entries, err := os.ReadDir(directory)
 	if err != nil {
@@ -290,7 +273,7 @@ func TestExplicitRecoveryArtifactRejectsUnsafeAndInvalidFiles(t *testing.T) {
 	t.Run("final symlink", func(t *testing.T) {
 		directory := resolvedRecoveryTempDir(t)
 		target := filepath.Join(directory, "target")
-		if err := os.WriteFile(target, artifact, 0o600); err != nil {
+		if err := writeAccountProvisionPrivateTestFile(target, artifact); err != nil {
 			t.Fatal(err)
 		}
 		link := filepath.Join(directory, "link")
@@ -311,15 +294,16 @@ func TestExplicitRecoveryArtifactRejectsUnsafeAndInvalidFiles(t *testing.T) {
 		if err := os.WriteFile(path, artifact, 0o644); err != nil {
 			t.Fatal(err)
 		}
+		makeAccountProvisionTestPathReadable(t, path)
 		if got, _, err := ReadRecoveryArtifact(path); got != nil || !errors.Is(err, ErrAgentVaultKeyRecoveryUnsafe) {
-			t.Fatalf("read mode 0644 = %q, %v, want nil unsafe", got, err)
+			t.Fatalf("read a file that others may read = %q, %v, want nil unsafe", got, err)
 		}
 	})
 
 	t.Run("oversized", func(t *testing.T) {
 		directory := resolvedRecoveryTempDir(t)
 		path := filepath.Join(directory, "artifact")
-		if err := os.WriteFile(path, bytes.Repeat([]byte{'x'}, sealed.MaxAVKRecoveryPackageBytes+1), 0o600); err != nil {
+		if err := writeAccountProvisionPrivateTestFile(path, bytes.Repeat([]byte{'x'}, sealed.MaxAVKRecoveryPackageBytes+1)); err != nil {
 			t.Fatal(err)
 		}
 		if got, _, err := ReadRecoveryArtifact(path); got != nil || !errors.Is(err, ErrAgentVaultKeyRecoveryInvalid) {
@@ -331,7 +315,7 @@ func TestExplicitRecoveryArtifactRejectsUnsafeAndInvalidFiles(t *testing.T) {
 		directory := resolvedRecoveryTempDir(t)
 		path := filepath.Join(directory, "artifact")
 		marker := "private-recovery-marker"
-		if err := os.WriteFile(path, []byte(marker), 0o600); err != nil {
+		if err := writeAccountProvisionPrivateTestFile(path, []byte(marker)); err != nil {
 			t.Fatal(err)
 		}
 		if got, _, err := ReadRecoveryArtifact(path); got != nil || !errors.Is(err, ErrAgentVaultKeyRecoveryInvalid) || strings.Contains(err.Error(), marker) {

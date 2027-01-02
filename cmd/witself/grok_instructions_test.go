@@ -211,7 +211,7 @@ func TestGrokAgentsPath(t *testing.T) {
 
 	t.Run("default", func(t *testing.T) {
 		home := t.TempDir()
-		t.Setenv("HOME", home)
+		setTestHome(t, home)
 		t.Setenv("GROK_HOME", "")
 		got, err := grokAgentsPath()
 		if err != nil {
@@ -238,10 +238,11 @@ func TestGrokManagedInstructionsSpec(t *testing.T) {
 }
 
 func TestGrokAgentsPathDefaultUsesUserHome(t *testing.T) {
-	// os.UserHomeDir reads HOME on Unix. Keep this separate from the table test so
-	// a future platform-specific implementation cannot accidentally use GROK_HOME.
+	// os.UserHomeDir reads HOME on Unix and USERPROFILE on Windows. Keep this
+	// separate from the table test so a future platform-specific implementation
+	// cannot accidentally use GROK_HOME.
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("GROK_HOME", " \t\n")
 	path, err := grokAgentsPath()
 	if err != nil {

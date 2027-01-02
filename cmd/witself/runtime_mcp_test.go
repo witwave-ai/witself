@@ -9,7 +9,7 @@ import (
 
 func TestCursorMCPRegistrationPreservesUnrelatedServers(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	t.Setenv("CURSOR_CONFIG_DIR", filepath.Join(home, ".cursor"))
 	path, err := cursorMCPPath()
 	if err != nil {
@@ -22,7 +22,7 @@ func TestCursorMCPRegistrationPreservesUnrelatedServers(t *testing.T) {
 		t.Fatal(err)
 	}
 	command := []string{
-		"/usr/local/bin/witself", "mcp", "serve", "--runtime", "cursor",
+		filepath.Join(home, "bin", "witself"), "mcp", "serve", "--runtime", "cursor",
 		"--account", "default", "--realm", "default", "--agent", "scott", "--location", "home",
 	}
 	if err := registerCursorMCP(command); err != nil {

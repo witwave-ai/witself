@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -22,8 +23,28 @@ func TestAcceptanceEvidenceOutputIsPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if !integrationFileModeMatches(info.Mode(), 0o600) {
 		t.Fatalf("evidence mode = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestAcceptanceStateFileIsPrivateAndRegular(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkAcceptanceStateFile(path); err != nil {
+		t.Error(err)
+	}
+	// Windows reports the same mode for every file, so only Unix can refuse.
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkAcceptanceStateFile(path); (err == nil) != (runtime.GOOS == "windows") {
+		t.Errorf("state file that the group can read: %v", err)
+	}
+	if err := checkAcceptanceStateFile(filepath.Dir(path)); err == nil {
+		t.Error("accepted a folder as the state file")
 	}
 }
 

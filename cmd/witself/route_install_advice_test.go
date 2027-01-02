@@ -127,11 +127,19 @@ func TestBulkManagedFileAdvice(t *testing.T) {
 }
 
 func TestBulkClearSavedPair(t *testing.T) {
-	for _, selector := range []string{"codex,cursor", "all"} {
+	// Windows refuses Cursor, so Claude Code is the second program there.
+	second, secondCLIEnv, selectors := transcriptcapture.RuntimeCursor, "CURSOR_CLI_PATH", []string{"codex,cursor", "all"}
+	if runtime.GOOS == "windows" {
+		second, secondCLIEnv, selectors[0] = transcriptcapture.RuntimeClaudeCode, "CLAUDE_CLI_PATH", "codex,claude"
+	}
+	for _, selector := range selectors {
 		t.Run(selector, func(t *testing.T) {
 			bulkRouteCatalog(t)
+			if runtime.GOOS == "windows" {
+				integrationCatalogGOOS = runtime.GOOS // the catalog must agree with the real installs
+			}
 			probeRuntimeForIntegrationCatalog = func(runtime string) integrationDetection {
-				if runtime == transcriptcapture.RuntimeCodex || runtime == transcriptcapture.RuntimeCursor {
+				if runtime == transcriptcapture.RuntimeCodex || runtime == second {
 					return integrationDetection{State: integrationDetectionAvailable}
 				}
 				return integrationDetection{State: integrationDetectionNotFound}
@@ -139,7 +147,10 @@ func TestBulkClearSavedPair(t *testing.T) {
 			f, routed := routeInstallFixture(t)
 			t.Setenv(fakeGenericRuntimeEnv, "")
 			other := f.cfg
-			other.Runtime, other.Account, other.AccountID = transcriptcapture.RuntimeCursor, "hosted", "acc_hosted"
+			other.Runtime, other.Account, other.AccountID = second, "hosted", "acc_hosted"
+			if !supportsTranscriptHooks(second) {
+				other.HookMode = transcriptcapture.HookModeNone
+			}
 			hosted := newGuardPair(t, other)
 			if err := local.Save(other.Account, local.Account{ID: other.AccountID}, rand.Text()); err != nil {
 				t.Fatal(err)
@@ -149,13 +160,10 @@ func TestBulkClearSavedPair(t *testing.T) {
 			// Each old pair points away from both accounts' current addresses.
 			records := []transcriptcapture.Config{f.cfg, other}
 			previous := []*guardServer{routed.hosted, hosted.routed}
+			cliEnvs := []string{"CODEX_CLI_PATH", secondCLIEnv}
 			for i, cfg := range records {
-				name := cfg.Runtime
-				if runtime.GOOS == "windows" {
-					name += ".exe" // the copied fixture runs only under an executable name
-				}
-				cli := copyGenericProviderFixture(t, filepath.Join(f.root, name))
-				t.Setenv(strings.ToUpper(cfg.Runtime)+"_CLI_PATH", cli)
+				cli := copyGenericProviderFixture(t, filepath.Join(f.root, cfg.Runtime))
+				t.Setenv(cliEnvs[i], cli)
 				if err := configureGenericProviderBinding(&cfg, cli, f.witself); err != nil {
 					t.Fatal(err)
 				}
@@ -169,7 +177,10 @@ func TestBulkClearSavedPair(t *testing.T) {
 				saveInstallFixture(t, cfg)
 			}
 
-			args := []string{selector, "--user-hooks", "--token-file="}
+			args := []string{selector, "--token-file="}
+			if selector == "all" || supportsTranscriptHooks(second) {
+				args = append(args, "--user-hooks")
+			}
 			unchanged := assertHomeUnchanged(t, f.witselfHome)
 			preview := bulkRouteResults(t, append(args, "--dry-run"), 0)
 			unchanged()

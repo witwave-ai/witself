@@ -362,7 +362,7 @@ test('database-backed workflow env maps require package databases', () => {
 });
 
 const wrapperDependencies = {
-  go: ['go-rest', 'go-rest-localcell', 'go-store', 'go-capture-principals', 'go-standalone-restart', 'go-capture-mixed', 'go-infra', 'localcell-windows', 'localcell-windows-native', 'localcell-unix', 'macos-arm64-native', 'postgres-backup-image', 'postgres-image-mirror', 'provider-contract-evidence', 'static-analysis'],
+  go: ['go-rest', 'go-rest-localcell', 'go-store', 'go-capture-principals', 'go-standalone-restart', 'go-capture-mixed', 'go-infra', 'localcell-windows', 'localcell-windows-native', 'client-windows', 'localcell-unix', 'macos-arm64-native', 'postgres-backup-image', 'postgres-image-mirror', 'provider-contract-evidence', 'static-analysis'],
   'release-config': ['release-config-full'],
   'homebrew-formula': ['homebrew-formula-full'],
   helm: ['helm-full'],
@@ -966,10 +966,10 @@ test('checkpoint requirements reject missing and stale names on the affected row
   assert.throws(() => assertCheckpointNames('unix', [name, name], [name]), {message: /^unix duplicate checkpoint requirement\n/}, 'a duplicate name is accepted');
 });
 
-function localcellWindowsJob(ci, label) {
+function windowsJob(ci, label) {
   assert.equal(ci.env, undefined, `${label}: no inherited workflow environment`);
   const job = ci.jobs[label];
-  assert(job, `Missing Windows Local Cell job: ${label}`);
+  assert(job, `Missing Windows job: ${label}`);
   needs(job, ['changes'], label);
   assert.equal(expression(job.if), "needs.changes.outputs.application == 'true'", `${label}: positive application classification only`);
   assert.equal(job['runs-on'], 'windows-latest', `${label}: must use windows-latest`);
@@ -997,7 +997,7 @@ function localcellWindowsJob(ci, label) {
   return job;
 }
 
-function assertLocalcellWindowsSteps(job, label, expectedNames, expectedRuns) {
+function assertWindowsSteps(job, label, expectedNames, expectedRuns) {
   const checks = job.steps.slice(3);
   assert.deepEqual(checks.map(step => step.name), expectedNames, `${label}: exact ordered steps`);
   assert.deepEqual(checks.map(step => step.run.trim()), expectedRuns,
@@ -1008,7 +1008,7 @@ function assertLocalcellWindowsSteps(job, label, expectedNames, expectedRuns) {
 
 function assertLocalcellWindowsUnitJob(ci) {
   const label = 'localcell-windows';
-  const job = localcellWindowsJob(ci, label);
+  const job = windowsJob(ci, label);
   const expectedNames = [
     'Build Local Cell packages', 'Vet Local Cell packages', 'Test Go JSON result checker',
     'Test Local Cell packages and require complete results', checkpointStage,
@@ -1029,7 +1029,7 @@ function assertLocalcellWindowsUnitJob(ci) {
     ].join('\n'),
     ['$goExit = 1', '& {', `  ${checkpointTest}`, '  $script:goExit = $LASTEXITCODE', `} | ${checkpointCheck(label)}`, '$parserExit = $LASTEXITCODE', 'if ($goExit -ne 0 -or $parserExit -ne 0) { exit 1 }'].join('\n'),
   ];
-  assertLocalcellWindowsSteps(job, label, expectedNames, expectedRuns);
+  assertWindowsSteps(job, label, expectedNames, expectedRuns);
   for (const step of job.steps) {
     assert.equal(step.if, undefined, `${label}: required steps cannot skip`);
     assert.equal(step.env, undefined, `${label}: package steps run without PostgreSQL`);
@@ -1044,7 +1044,7 @@ const windowsCleanupStage = 'Clean PostgreSQL proof tree';
 
 function assertLocalcellWindowsNativeJob(ci) {
   const label = 'localcell-windows-native';
-  const job = localcellWindowsJob(ci, label);
+  const job = windowsJob(ci, label);
   const expectedNames = [windowsNativeModulesStage, windowsProvisionStage, windowsLifecycleStage, windowsServiceStage, windowsCleanupStage];
   const expectedRuns = [
     'go list -mod=readonly -deps ./cmd/witself ./cmd/witself-server ./cmd/witself-worker ./internal/tools/localcellharness > $null',
@@ -1076,7 +1076,7 @@ function assertLocalcellWindowsNativeJob(ci) {
     ].join('\n'),
     './scripts/ci-postgres16-windows.ps1 -Cleanup',
   ];
-  const [, , proof, serviceProof, cleanup] = assertLocalcellWindowsSteps(job, label, expectedNames, expectedRuns);
+  const [, , proof, serviceProof, cleanup] = assertWindowsSteps(job, label, expectedNames, expectedRuns);
   assert.equal(proof.run, `${expectedRuns[2]}\n`, `${label}: lifecycle proof run text is byte-exact`);
   assert.equal(serviceProof.run, `${expectedRuns[3]}\n`, `${label}: service proof run text is byte-exact`);
   assert.deepEqual(proof.env, {
@@ -1092,6 +1092,32 @@ function assertLocalcellWindowsNativeJob(ci) {
   for (const step of job.steps) {
     if (step !== cleanup) assert.equal(step.if, undefined, `${label}: required steps cannot skip`);
     if (step !== proof && step !== serviceProof) assert.equal(step.env, undefined, `${label}: only the two native proofs receive PostgreSQL`);
+  }
+}
+
+const clientPackages = ['agenttui', 'client', 'dashboard', 'legacyrunnercleanup', 'listenerdiagnostic', 'local', 'memorycurator',
+  'memoryhydration', 'processtree', 'sealed', 'secretclient', 'transcriptcapture'].map(name => `./internal/${name}`);
+
+function assertClientWindowsJob(ci) {
+  const label = 'client-windows';
+  const job = windowsJob(ci, label);
+  const whole = (packages, limit, list, required) => [
+    '$goExit = 1',
+    '& {',
+    `  go test -json ${packages.join(' ')} -count=1 -timeout=${limit}`,
+    '  $script:goExit = $LASTEXITCODE',
+    `} | node scripts/ci-go-test-json-check.mjs --whole ${list} --require ${required}`,
+    '$parserExit = $LASTEXITCODE',
+    'if ($goExit -ne 0 -or $parserExit -ne 0) { exit 1 }',
+  ].join('\n');
+  assertWindowsSteps(job, label, ['Vet client packages', 'Test client packages except the command', 'Test the witself command'], [
+    `go vet ./cmd/witself ${clientPackages.join(' ')}`,
+    whole(clientPackages, '20m', `'${clientPackages.join(',')}'`, 'TestPrivateStoreLeftoverFolders,TestPrivateStoreForeignCopy'),
+    whole(['./cmd/witself'], '60m', './cmd/witself', 'TestVaultTerminalWindows'),
+  ]);
+  for (const step of job.steps) {
+    assert.equal(step.if, undefined, `${label}: required steps cannot skip`);
+    assert.equal(step.env, undefined, `${label}: steps get no environment of their own`);
   }
 }
 
@@ -2346,6 +2372,7 @@ function assertWorkflowContracts(sources) {
   assertOneMacosArm64Runner(sources);
   assertLocalcellWindowsUnitJob(ci);
   assertLocalcellWindowsNativeJob(ci);
+  assertClientWindowsJob(ci);
   assertLocalcellUnixJob(ci);
   assertMacosArm64Job(ci);
   assertCaptureMixedJob(ci);
@@ -2571,8 +2598,8 @@ test('main push runs remain independent while newer updates cancel only their ow
   assertCIConcurrency(workflows['ci.yml']);
 });
 
-test('either Windows job blocks go on failure and both skip brochure-only and docs-only changes', () => {
-  const windowsJobs = ['localcell-windows', 'localcell-windows-native'];
+test('each Windows job blocks go on failure and all skip brochure-only and docs-only changes', () => {
+  const windowsJobs = ['localcell-windows', 'localcell-windows-native', 'client-windows'];
   for (const [path, application] of [
     ['web/product/content.mjs', false],
     ['docs/research/local-cell/implementation-plan.md', false],
@@ -3135,7 +3162,7 @@ const mutations = [
   ['Windows job loses its timeout-minutes', data => { delete data['ci.yml'].jobs['localcell-windows']['timeout-minutes']; }],
   ['Windows split loses the native job', data => {
     delete data['ci.yml'].jobs['localcell-windows-native'];
-  }, /^Missing Windows Local Cell job: localcell-windows-native$/],
+  }, /^Missing Windows job: localcell-windows-native$/],
   ['Windows split leaves the native job disconnected from go', data => {
     data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(id => id !== 'localcell-windows-native');
   }, /^go: exact dependency fence[\s\S]*-\s+'localcell-windows-native'/],
@@ -3174,6 +3201,34 @@ const mutations = [
     const job = data['ci.yml'].jobs['localcell-windows-native'];
     job.steps = job.steps.filter(step => step.name !== windowsNativeModulesStage);
   }, /^localcell-windows-native: exact ordered steps[\s\S]*-\s+'Prepare Go modules for offline native builds'/],
+  ['client-windows is missing', data => { delete data['ci.yml'].jobs['client-windows']; }, /^Missing Windows job: client-windows$/],
+  ['go does not need client-windows', data => {
+    data['ci.yml'].jobs.go.needs = data['ci.yml'].jobs.go.needs.filter(id => id !== 'client-windows');
+  }, /^go: exact dependency fence[\s\S]*-\s+'client-windows'/],
+  ['client-windows ignores a failure', data => { data['ci.yml'].jobs['client-windows']['continue-on-error'] = true; }, /^client-windows: no continue-on-error/],
+  ['client-windows always runs', data => { data['ci.yml'].jobs['client-windows'].if = 'always()'; }, /^client-windows: positive application classification only/],
+  ['client-windows has no time limit', data => { delete data['ci.yml'].jobs['client-windows']['timeout-minutes']; }],
+  ...[4, 5].flatMap(index => {
+    const change = (name, mutate, rejection = /^client-windows: execution is narrow, complete, and fails closed/) =>
+      [`client-windows test step ${index} ${name}`, data => mutate(data['ci.yml'].jobs['client-windows'].steps[index]), rejection];
+    const replace = (name, before, after) => change(name, step => {
+      assert.equal(step.run.split(before).length, 2, 'Mutation must target exactly one place');
+      step.run = step.run.replace(before, after);
+    });
+    return [
+      change('ignores a failure', step => { step['continue-on-error'] = true; }, /^client-windows: .* cannot override continue-on-error/),
+      change('always runs', step => { step.if = 'always()'; }, /^client-windows: required steps cannot skip/),
+      replace('selects tests', ' -count=1', " -run '^TestA' -count=1"),
+      replace('loses its Go limit', / -timeout=\d+m/.exec(workflows['ci.yml'].jobs['client-windows'].steps[index].run)[0], ''),
+      replace('loses the Go exit', '$goExit -ne 0 -or ', ''),
+      replace('loses the checker exit', ' -or $parserExit -ne 0', ''),
+      replace('requires no test', / --require \S+/.exec(workflows['ci.yml'].jobs['client-windows'].steps[index].run)[0], ''),
+    ];
+  }),
+  ...[3, 4].map(index => [`client-windows step ${index} lacks a package`, data => {
+    const step = data['ci.yml'].jobs['client-windows'].steps[index];
+    step.run = step.run.replaceAll(/[ ,]\.\/internal\/sealed\b/g, '');
+  }, /^client-windows: execution is narrow, complete, and fails closed/]),
   // CI-WALL-5: the non-store Go split by whole package (ruling W5).
   ['non-store split loses go-rest-localcell', data => { delete data['ci.yml'].jobs['go-rest-localcell']; }, /^Missing non-store Go job: go-rest-localcell(?:\n|$)/],
   ...goRestSides.map(({job: id}) => [`go stops needing ${id}`, data => {

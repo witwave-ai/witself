@@ -143,3 +143,61 @@ func TestSavedTokenStreamControls(t *testing.T) {
 		}
 	}
 }
+
+// The program that holds the descriptor reads the token through it, so the
+// file behind it must not be replaced by another one.
+func TestTokenOutputIntoDescriptor(t *testing.T) {
+	for _, mode := range []string{"named", "deleted", "link", "folder-link", "double-slash"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newTokenOutputServer(t)
+			file, err := os.CreateTemp(t.TempDir(), "held")
+			liMust(t, err)
+			t.Cleanup(func() { _ = file.Close() })
+			out := fmt.Sprintf("/dev/fd/%d", file.Fd())
+			link := filepath.Join(t.TempDir(), "link")
+			switch mode {
+			case "deleted":
+				liMust(t, os.Remove(file.Name()))
+				fallthrough
+			case "link":
+				liMust(t, os.Symlink(out, link))
+				out = link
+			case "folder-link":
+				liMust(t, os.Symlink(filepath.Dir(out), link))
+				out = filepath.Join(link, filepath.Base(out))
+			case "double-slash":
+				out = "/" + out
+			}
+			if stdout, _, code := s.run(t, "auth login", out); code != 0 || stdout != "" {
+				t.Errorf("exit %d and stdout of %d bytes", code, len(stdout))
+			}
+			raw := make([]byte, 1024)
+			n, _ := file.ReadAt(raw, 0)
+			if string(raw[:n]) != accountCreateTestOperatorToken+"\n" {
+				t.Error("the open file did not get the token")
+			}
+		})
+	}
+}
+
+// A program that waits for the file reads it at the first close after writing.
+func TestTokenOutputCheckWakesNobody(t *testing.T) {
+	s := newTokenOutputServer(t)
+	s.refusing = true
+	dir := t.TempDir()
+	old := filepath.Join(dir, "old")
+	liMust(t, os.WriteFile(old, []byte(savedTestToken+"\n"), 0o600))
+	watch, err := unix.InotifyInit1(unix.IN_NONBLOCK)
+	liMust(t, err)
+	t.Cleanup(func() { _ = unix.Close(watch) })
+	_, err = unix.InotifyAddWatch(watch, dir, unix.IN_CLOSE_WRITE|unix.IN_CREATE|unix.IN_DELETE)
+	liMust(t, err)
+	for _, out := range []string{old, filepath.Join(dir, "new")} {
+		if _, _, code := s.run(t, "auth login", out); code != 1 {
+			t.Errorf("exit %d", code)
+		}
+		if n, err := unix.Read(watch, make([]byte, 4096)); err != unix.EAGAIN {
+			t.Errorf("%s: an event of %d bytes, error %v", filepath.Base(out), n, err)
+		}
+	}
+}

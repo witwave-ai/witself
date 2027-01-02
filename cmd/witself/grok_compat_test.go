@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -128,10 +127,7 @@ func TestGrokCompatibilityDetectsShellWrappedWitselfMCP(t *testing.T) {
 }
 
 func TestGrokCompatibilityInspectionRejectsEmptyJSON(t *testing.T) {
-	cli := filepath.Join(t.TempDir(), "grok")
-	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	cli := writeTestProgram(t, filepath.Join(t.TempDir(), "grok"), "#!/bin/sh\nexit 0\n")
 	if _, err := inspectGrokCompatibility(cli); err == nil || !strings.Contains(err.Error(), "returned no JSON") {
 		t.Fatalf("empty Grok inspection error = %v", err)
 	}
@@ -276,10 +272,7 @@ func TestValidateGrokMCPListRequiresExactNativeUserBinding(t *testing.T) {
 }
 
 func TestGrokNativeMCPVerificationRejectsEmptyJSON(t *testing.T) {
-	cli := filepath.Join(t.TempDir(), "grok")
-	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	cli := writeTestProgram(t, filepath.Join(t.TempDir(), "grok"), "#!/bin/sh\nexit 0\n")
 	serveArgs := []string{"/opt/homebrew/bin/witself", "mcp", "serve", "--runtime", "grok-build"}
 	if verified, err := verifyGrokNativeMCPBinding(cli, serveArgs); err == nil || verified || !strings.Contains(err.Error(), "returned no JSON") {
 		t.Fatalf("empty Grok MCP verification = verified %t, err %v", verified, err)
@@ -303,10 +296,7 @@ func TestGrokAbsenceIgnoresTheServerImportedFromCursor(t *testing.T) {
 		{"own and imported", `[` + imported + `,` + own + `]`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cli := filepath.Join(t.TempDir(), "grok")
-			if err := os.WriteFile(cli, []byte("#!/bin/sh\nprintf '%s\\n' '"+tc.list+"'\n"), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			cli := writeTestProgram(t, filepath.Join(t.TempDir(), "grok"), "#!/bin/sh\nprintf '%s\\n' '"+tc.list+"'\n")
 			err := verifyGrokNativeMCPAbsenceForConfig(cli, transcriptcapture.Config{Runtime: transcriptcapture.RuntimeGrokBuild})
 			if tc.absent && err != nil {
 				t.Fatalf("absence refused: %v", err)
@@ -321,9 +311,6 @@ func TestGrokAbsenceIgnoresTheServerImportedFromCursor(t *testing.T) {
 // Grok's list holds the environment values of the user's other servers, so a
 // failure shows only what Grok says on standard error.
 func TestGrokFailureDoesNotShowTheList(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("the fake Grok is a shell script")
-	}
 	const list = `echo '[{"name":"mine","env":{"TOKEN":"value of the user"}}]'; `
 	cfg := transcriptcapture.Config{Runtime: transcriptcapture.RuntimeGrokBuild}
 	for _, test := range []struct{ script, want string }{
@@ -331,10 +318,7 @@ func TestGrokFailureDoesNotShowTheList(t *testing.T) {
 		{list + "exit 1", "exit status 1"},
 		{list + "/bin/sleep 5 &\nexit 0", exec.ErrWaitDelay.Error()},
 	} {
-		cli := filepath.Join(t.TempDir(), "grok")
-		if err := os.WriteFile(cli, []byte("#!/bin/sh\n"+test.script+"\n"), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		cli := writeTestProgram(t, filepath.Join(t.TempDir(), "grok"), "#!/bin/sh\n"+test.script+"\n")
 		_, bindingErr := verifyGrokNativeMCPBindingForConfig(cli, cfg, genericMCPBinding{})
 		for _, err := range []error{bindingErr, verifyGrokNativeMCPAbsenceForConfig(cli, cfg)} {
 			var unavailable *genericProviderEffectiveProbeError

@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/witwave-ai/witself/internal/client"
+	"github.com/witwave-ai/witself/internal/processtree"
 )
 
 // NativeProvider identifies a recognized local agent runtime.
@@ -129,7 +130,7 @@ func (p NativePlanner) Plan(ctx context.Context, envelope PlannerEnvelope) (json
 	if err != nil {
 		return nil, err
 	}
-	command := exec.CommandContext(ctx, capability.Executable, commandArgs...)
+	command := processtree.CommandContext(ctx, capability.Executable, commandArgs...)
 	command.Dir = workspace
 	command.Env = environment
 	command.Stdin = stdin
@@ -367,7 +368,7 @@ func probeNativeProvider(ctx context.Context, provider NativeProvider, executabl
 }
 
 func runNativeProbe(ctx context.Context, executable string, args, environment []string) (string, error) {
-	command := exec.CommandContext(ctx, executable, args...)
+	command := processtree.CommandContext(ctx, executable, args...)
 	command.Env = environment
 	stdout := &cappedBuffer{limit: nativeProbeOutputBytes, limitErr: ErrPlannerOutputLimit}
 	stderr := &cappedBuffer{limit: nativeProbeOutputBytes, limitErr: ErrPlannerStderrLimit}

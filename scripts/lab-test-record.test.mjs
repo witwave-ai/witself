@@ -34,15 +34,20 @@ function run(program, args, options) {
 const steps = {
   linux: ['starts clean', 'install with the public command', 'a new terminal finds the right version', 'the short name ws works', 'help works',
     'lists the AI tools', 'a wrong command is refused by name', 'before sign-in: fact list stops cleanly', 'before sign-in: self show stops cleanly',
-    'before sign-in: install claude stops cleanly', 'installing twice works', 'a version that does not exist is refused',
-    'and the installed one still works', 'an older version can be installed', 'updating from the older version works',
+    'before sign-in: install claude stops cleanly', 'witself update says it is up to date', 'installing twice works',
+    'a version that does not exist is refused', 'and the installed one still works', 'an older version can be installed',
+    'witself update brings the newest version', 'updating from the older version works',
     'the installer leaves nothing extra behind', 'after removing it, it is gone', 'reached the end'],
   windows: ['starts clean', 'install with the public command', 'a new window finds the right version', 'the short name ws works', 'help works',
     'lists the AI tools', 'a wrong command is refused by name', 'before sign-in: fact list stops cleanly', 'before sign-in: self show stops cleanly',
-    'before sign-in: install claude stops cleanly', 'installing twice works', 'a version that does not exist is refused',
-    'and the installed one still works', 'an older version can be installed', 'updating from the older version works',
+    'before sign-in: install claude stops cleanly', 'witself update says it is up to date', 'installing twice works',
+    'a version that does not exist is refused', 'and the installed one still works', 'an older version can be installed',
+    'witself update brings the newest version', 'updating from the older version works',
     'the installer leaves nothing extra behind', 'one entry in PATH, not several', 'after removing it, it is gone', 'reached the end'],
 };
+// A version before 0.0.349 does not know "witself update", so a record of an update from one has the other steps only.
+const withoutUpdate = list => list.filter(step => !step.startsWith('witself update '));
+const from = older => c => { c[3].uri = `https://github.com/${repository}/releases/tag/v${older}`; };
 const notes = ['fact-list-names-no-sign-up', 'self-show-names-no-sign-up', 'install-claude-names-no-sign-up', 'account-help-not-accepted',
   'install-help-not-accepted', 'update-not-accepted', 'files-left-after-removal'];
 const machines = {
@@ -88,8 +93,11 @@ const refusal = (text, wanted = version, at = now) => {
 };
 
 test('the closed lists are the steps and the notes of the two install tests', () => {
-  assert.deepEqual(stepsOf('linux'), steps.linux);
-  assert.deepEqual(stepsOf('windows'), steps.windows);
+  for (const family of ['linux', 'windows']) {
+    for (const older of ['0.0.349', '0.0.350', '0.1.0', '1.2.2']) assert.deepEqual(stepsOf(family, older), steps[family], older);
+    for (const older of ['0.0.348', '0.0.99', '0.0.345']) assert.deepEqual(stepsOf(family, older), withoutUpdate(steps[family]), older);
+    assert.equal(withoutUpdate(steps[family]).length, steps[family].length - 2);
+  }
   assert.deepEqual(notesOf('linux'), machines.linux.notes);
   assert.deepEqual(notesOf('windows'), machines.windows.notes);
 });
@@ -123,6 +131,9 @@ for (const [name, change] of [
   ['a run whose installation failed', (_, p) => { p.result = 'FAILED'; p.passedTests = ['starts clean']; p.failedTests = ['install with the public command', 'reached the end']; p.warnedTests = []; }],
   ['a run that was cut off right after the installation', (_, p) => { p.result = 'FAILED'; p.passedTests = steps.linux.slice(0, 2); p.failedTests = ['reached the end']; p.warnedTests = []; }],
   ['a version updated from an older line', (_, _p, c) => { c[3].uri = `https://github.com/${repository}/releases/tag/v0.99.100`; }],
+  ['an update from the last version without "witself update"', (_, p, c) => { from('0.0.348')(c); p.passedTests = withoutUpdate(p.passedTests); }],
+  ['an update from the first version with "witself update"', (_, _p, c) => { from('0.0.349')(c); }],
+  ['a run in which "witself update" failed', (_, p) => { p.result = 'FAILED'; p.failedTests = p.passedTests.splice(p.passedTests.indexOf('witself update brings the newest version'), 1); }],
   ['a run of an hour', (_, _p, c) => { c[4].annotations.started = '2026-12-22T01:14:44Z'; }],
   ['a clock that is a little ahead', (_, _p, c) => { c[4].annotations.finished = '2026-12-22T03:05:00Z'; }],
 ]) test(`accepted: ${name}`, () => { assert.deepEqual(checkRecord(record('linux', change), version, now).predicate, statement('linux', change).predicate); });
@@ -164,6 +175,8 @@ for (const [name, message, change, family = 'linux'] of [
   ['a machine that was lost before the first step', 'predicate.passedTests lacks "starts clean", so the run says nothing about the release', (_, p) => { p.result = 'FAILED'; p.passedTests = []; p.failedTests = ['reached the end']; p.warnedTests = []; }],
   ['a machine that was lost before the installation', 'predicate has no result of "install with the public command", so the run did not reach the product', (_, p) => { p.result = 'FAILED'; p.passedTests = ['starts clean']; p.failedTests = ['reached the end']; p.warnedTests = []; }],
   ['a run that skipped the installation and still cleaned up', 'predicate has no result of "install with the public command", so the run did not reach the product', (_, p) => { p.result = 'FAILED'; p.passedTests = ['starts clean', 'after removing it, it is gone']; p.failedTests = ['reached the end']; }, 'windows'],
+  ['a run without the steps of "witself update"', 'predicate.passedTests lacks a step and predicate.failedTests does not name it', (_, p) => { p.passedTests = withoutUpdate(p.passedTests); }],
+  ['a step of "witself update" from a version without it', 'predicate.passedTests[10] is not on the closed list', (_, _p, c) => { from('0.0.348')(c); }],
   ['a step on both sides', 'predicate.failedTests has a step that also passed', (_, p) => { p.result = 'FAILED'; p.failedTests = ['help works']; }],
   ['a step twice', 'predicate.passedTests[5] is repeated or out of order', (_, p) => { p.passedTests.splice(5, 0, 'help works'); }],
   ['steps in another order', 'predicate.passedTests[1] is repeated or out of order', (_, p) => { p.passedTests.reverse(); }],
@@ -299,7 +312,7 @@ for (const family of ['linux', 'windows']) {
   test(`refused in every field of a ${family} record: free text, a list, a number, one letter more`, () => {
     for (const change of [() => 'zebra', () => 'zebra '.repeat(80).trim(), value => [value], () => 7, () => null, value => `${value}\n`, value => ` ${value}`, value => `${value}x`]) {
       const refused = altered(({value, set}) => (typeof value === 'string' ? set(change(value)) : false));
-      assert.equal(refused.length, 54);
+      assert.equal(refused.length, 56);
       for (const {path, message} of refused) {
         assert.ok(message.startsWith(`${path} is not `), `${path}: ${message}`);
         assert.ok(!message.includes('zebra'), 'a refusal never repeats the refused text');
@@ -406,7 +419,7 @@ function pack(directory, family, content = 'the released program') {
 const questions = family => [
   ['api', `repos/${repository}/releases/tags/v1.2.3`, '--jq', '{tag_name, draft, prerelease, published_at}'],
   ['api', `repos/${repository}/releases/tags/v1.2.2`, '--jq', '{tag_name, draft, prerelease, published_at}'],
-  ['api', `repos/${repository}/commits/tags/v1.2.3`, '--jq', '.sha'],
+  ['api', `repos/${repository}/commits/refs/tags/v1.2.3`, '--jq', '.sha'],
   ['release', 'download', 'v1.2.3', '--repo', repository, '--pattern', machines[family].archive, '--dir', 'DIRECTORY'],
   ['attestation', 'verify', `DIRECTORY/${machines[family].archive}`, '--repo', repository,
     '--signer-workflow', `${repository}/.github/workflows/release.yml`, '--signer-digest', commit,
@@ -782,9 +795,10 @@ test('the real release 0.0.346 passes, and its signatures can be read without a 
     ['linux', 'witself_0.0.346_linux_amd64.tar.gz', {archive: 'e09ce7d4d2639414924be270e10a4f73aa34e04393c7f799e3c827d87b4d22d1', program: '0e49689cd0d6cfb4b7a8f8784db022c5a55eb0b8dfc0b4635c72d8c1ca308296'}],
     ['windows', 'witself_0.0.346_windows_amd64.zip', {archive: '6f0cfb5e297d070c807b674dc73c532c25ade46e086b9c368156a22018828843', program: '49cb010cf4b81c27f7ce696da02fc2fe7ca739a5e86fee17b65f7af819abaf94'}],
   ]) {
-    const real = (started, finished) => record(family, (s, _, c) => {
+    const real = (started, finished) => record(family, (s, p, c) => {
       s.subject[0].name = name;
-      c[3].uri = `https://github.com/${repository}/releases/tag/v0.0.345`;
+      from('0.0.345')(c);
+      p.passedTests = withoutUpdate(p.passedTests);
       Object.assign(c[4].annotations, {started, finished});
     }, digests);
     const output = join(directory, family);

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -26,6 +27,10 @@ func deletionSnapshot(t *testing.T, home string) map[string]string {
 		}
 		var value string
 		switch {
+		case runtime.GOOS == "windows" && info.Mode().IsRegular() && (path == filepath.Join(home, configLockFile) ||
+			path == filepath.Join(home, "journal", "account-provision", accountProvisionJournalLockFile)):
+			// Nobody can read a locked file there.
+			value = strconv.FormatInt(info.Size(), 10)
 		case info.Mode().IsRegular():
 			raw, readErr := os.ReadFile(path)
 			if readErr != nil {
@@ -69,9 +74,7 @@ func TestDeleteSharedTokens(t *testing.T) {
 		{"test", "other/realms/default"},
 	} {
 		t.Run(tc.link, func(t *testing.T) {
-			if runtime.GOOS == "windows" {
-				t.Skip("symbolic links require a privilege")
-			}
+			needLinks(t)
 			home := configTestHome(t)
 			accounts := filepath.Join(home, "tokens", "accounts")
 			first := "test"
@@ -104,9 +107,7 @@ func TestDeleteLinkAdvice(t *testing.T) {
 func TestDeleteNeighbour(t *testing.T) {
 	for _, target := range []string{"other", "test/owner.token/child", "missing", "test"} {
 		t.Run(target, func(t *testing.T) {
-			if runtime.GOOS == "windows" {
-				t.Skip("symbolic links require a privilege")
-			}
+			needLinks(t)
 			home := configTestHome(t)
 			signInCheck(t, SaveLocalSignIn("test", signInTestAccount(), signInOperator, signInAgent))
 			accounts := filepath.Join(home, "tokens", "accounts")
@@ -118,10 +119,11 @@ func TestDeleteNeighbour(t *testing.T) {
 				}
 			}
 			signInCheck(t, os.Symlink(target, filepath.Join(accounts, link)))
-			switch target {
-			case "missing":
+			switch {
+			case target == "missing", runtime.GOOS == "windows" && target == "test/owner.token/child":
+				// Windows also calls a path that leads through a file missing.
 				signInCheck(t, Delete("test"))
-			case "test":
+			case target == "test":
 				checkDeleteRefusal(t, home, ErrTokenFolderUnsafe, "")
 			default:
 				checkDeleteRefusal(t, home, ErrTokenFolderUnchecked, "other")
@@ -146,9 +148,7 @@ func TestDeleteNeighbour(t *testing.T) {
 }
 
 func TestDeleteStrandedLinkUnderLock(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symbolic links require a privilege")
-	}
+	needLinks(t)
 	home := configTestHome(t)
 	dir := filepath.Join(home, "tokens", "accounts", "test")
 	signInCheck(t, os.MkdirAll(dir, 0700))
@@ -193,9 +193,7 @@ func TestDeleteSecondListing(t *testing.T) {
 					signInCheck(t, os.Remove(path))
 					signInCheck(t, os.MkdirAll(filepath.Join(path, "keep"), 0700))
 				default:
-					if runtime.GOOS == "windows" {
-						t.Skip("symbolic links require a privilege")
-					}
+					needLinks(t)
 					if change == "new-link" {
 						signInCheck(t, os.Symlink("missing", filepath.Join(dir, "agents")))
 					} else {
@@ -263,9 +261,7 @@ func TestDeleteUnreadableNeighbour(t *testing.T) {
 func TestDeleteTokenAliases(t *testing.T) {
 	for _, layout := range []string{"named-operator", "linked-operators", "linked-account", "unbound-uppercase", "bound-uppercase", "bound-alias", "agent-loop", "hidden"} {
 		t.Run(layout, func(t *testing.T) {
-			if runtime.GOOS == "windows" {
-				t.Skip("symbolic links require a privilege")
-			}
+			needLinks(t)
 			home := configTestHome(t)
 			signInCheck(t, SaveLocalSignIn("test", signInTestAccount(), signInOperator, signInAgent))
 			accounts := filepath.Join(home, "tokens", "accounts")
@@ -410,8 +406,8 @@ func TestDeleteIfUnbound(t *testing.T) {
 func TestDeleteLateFailure(t *testing.T) {
 	for _, cause := range []string{"link", "listing", "regular", "removal"} {
 		t.Run(cause, func(t *testing.T) {
-			if cause == "link" && runtime.GOOS == "windows" {
-				t.Skip("symbolic links require a privilege")
+			if cause == "link" {
+				needLinks(t)
 			}
 			if (cause == "listing" || cause == "removal") && (runtime.GOOS == "windows" || os.Geteuid() == 0) {
 				t.Skip("directory modes do not prevent this user from reading or deleting")

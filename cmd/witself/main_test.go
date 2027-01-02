@@ -289,7 +289,7 @@ func TestTokenCreateAgentWritesManagedCanonicalPathFromSelf(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	if !integrationFileModeMatches(info.Mode(), 0o600) {
 		t.Fatalf("canonical token mode = %o", info.Mode().Perm())
 	}
 	legacy := filepath.Join(home, "tokens", "accounts", "default", "agents", "response-name.token")

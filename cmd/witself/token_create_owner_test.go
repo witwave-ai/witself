@@ -285,6 +285,10 @@ func TestTokenFileDocumentation(t *testing.T) {
 		{"### `witself token create`", "uses the account that owns a saved `--token-file`"},
 		{"### `witself token create`", "With or without `--endpoint`, an `--out` path in saved account storage must belong to that account"},
 		{"### `witself token create`", "the server issuing the token must match its local route or hosted directory address"},
+		{"### `witself token create`", "Missing parent folders are made only after the server has created the token."},
+		{"### `witself token create`", "for example a missing parent folder that cannot be made, a link to a missing file that cannot be created or, on Windows, a folder that does not allow new files. The CLI then prints the token once on stdout and exits 1"},
+		{"### `witself auth login`", "Some problems show only when the token is written, for example a link to a missing file that cannot be created or, on Windows, a folder that does not allow new files."},
+		{"### `witself account create`", "Some problems show only when the file is written, as with [`witself auth login`](#witself-auth-login); the account exists by then."},
 	} {
 		section := dsrRunbookSection(t, commandSurfaceDoc, doc, tc.heading)
 		if !strings.Contains(strings.Join(strings.Fields(section), " "), tc.phrase) {

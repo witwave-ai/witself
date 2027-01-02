@@ -17,10 +17,21 @@ import (
 const dshForeignHookCanary = "operator-command-canary"
 const dshForeignPatchFixture = "# operator bytes\n- insert:\n    - id: operator\n      name: '@operator/plugin'\n      config:\n        value: !!js/function >\n          function () { return 'untouched' }\n"
 
+// skipWithoutDSHHooks ends a test of hook files where install writes none.
+func skipWithoutDSHHooks(t *testing.T) {
+	t.Helper()
+	if !supportsTranscriptHooks(transcriptcapture.RuntimeDSH) {
+		t.Skip("dsh has no transcript hooks on this platform: its hook commands use POSIX shell quoting")
+	}
+}
+
 // Handwritten composed tree, independent of the patch renderer. Like the actual
 // provider dump it is a top-level list, with provenance comments and inert tags.
 func dshPrivateComposedFixture(t *testing.T, cfg transcriptcapture.Config) string {
 	t.Helper()
+	if cfg.HookMode == transcriptcapture.HookModeNone {
+		return dshComposedFixture()
+	}
 	quote := func(s string) string {
 		q, err := dshQuoteYAMLScalar("fixture", s)
 		if err != nil {
@@ -68,10 +79,18 @@ func dshAddForeignHook(t *testing.T, path string) {
 	}
 }
 
+// Where dsh has no transcript hooks, this is the binding that install leaves
+// there, without hooks of its own, and only foreign applies.
 func dshInstalledHookFixture(t *testing.T, legacy, foreign bool) transcriptcapture.Config {
 	t.Helper()
 	cfg := installedDSHTestBinding(t, dshForeignPatchFixture)
 	t.Setenv("DSH_HOME", cfg.RuntimeConfigRoot)
+	if !supportsTranscriptHooks(transcriptcapture.RuntimeDSH) {
+		if foreign {
+			dshAddForeignHook(t, filepath.Join(cfg.RuntimeConfigRoot, dshHookConfigFileName))
+		}
+		return cfg
+	}
 	cfg.HookMode = transcriptcapture.HookModeUser
 	if legacy {
 		cfg.HookConfigPath = filepath.Join(cfg.RuntimeConfigRoot, dshHookConfigFileName)
@@ -99,7 +118,7 @@ func TestDSHPrivateComposedBoundary(t *testing.T) {
 	// Canonical literal quoting, including spaces and apostrophes.
 	cfg.RuntimeConfigRoot = filepath.Join(cfg.RuntimeConfigRoot, "root's space")
 	cfg.MCPEnvironment["WITSELF_HOME"] = filepath.Join(cfg.MCPEnvironment["WITSELF_HOME"], "store's space")
-	if err := planRuntimeHooksOwned(&cfg, nil); err != nil {
+	if err := planDSHHooksOwned(&cfg, nil); err != nil {
 		t.Fatal(err)
 	}
 	raw := dshPrivateComposedFixture(t, cfg)
@@ -170,14 +189,15 @@ func TestDSHPrivateComposedBoundary(t *testing.T) {
 func TestDSHPrivateComposedRefusesExecutableIncludes(t *testing.T) {
 	cfg := configuredDSHTestConfig(t)
 	cfg.HookMode = transcriptcapture.HookModeUser
-	if err := planRuntimeHooksOwned(&cfg, nil); err != nil {
+	if err := planDSHHooksOwned(&cfg, nil); err != nil {
 		t.Fatal(err)
 	}
 	raw := dshPrivateComposedFixture(t, cfg)
 	// These module paths are synthetic and need not exist: classification must
 	// neither load backing files nor import plugins to discover child entries.
 	module := filepath.ToSlash(filepath.Join(t.TempDir(), "provider space", "node_modules", "@deepseek-ai", "cordis-plugin-include", "lib", "index.js"))
-	fileURL := (&url.URL{Scheme: "file", Path: module}).String()
+	// A Windows path has no leading slash, its URL has one.
+	fileURL := (&url.URL{Scheme: "file", Path: "/" + strings.TrimPrefix(module, "/")}).String()
 	names := map[string]string{
 		"builtin":                     "cordis:include",
 		"package":                     "@deepseek-ai/cordis-plugin-include",
@@ -238,6 +258,7 @@ func TestDSHPrivateComposedRefusesExecutableIncludes(t *testing.T) {
 }
 
 func TestDSHMigrationRecoveryEveryCut(t *testing.T) {
+	skipWithoutDSHHooks(t)
 	for _, mixed := range []bool{false, true} {
 		for _, cut := range []string{"journal", "desired", "legacy", "patch", "config"} {
 			t.Run(fmt.Sprintf("mixed=%t/%s", mixed, cut), func(t *testing.T) {
@@ -324,6 +345,9 @@ func TestDSHHookMutationFailureAndRollback(t *testing.T) {
 				continue
 			}
 			t.Run(layout+"/"+cut, func(t *testing.T) {
+				if cut != "patch" {
+					skipWithoutDSHHooks(t)
+				}
 				var previous *transcriptcapture.Config
 				desired := configuredDSHTestConfig(t)
 				if layout != "first" {
@@ -331,7 +355,7 @@ func TestDSHHookMutationFailureAndRollback(t *testing.T) {
 					previous = &cfg
 					desired = cfg
 				}
-				desired.HookMode = transcriptcapture.HookModeUser
+				desired.HookMode = hookModeOfInstall(transcriptcapture.RuntimeDSH)
 				desired.Agent, desired.AgentName = "new-agent", "new-agent"
 				if err := planRuntimeHooksOwned(&desired, previous); err != nil {
 					t.Fatal(err)
@@ -348,7 +372,7 @@ func TestDSHHookMutationFailureAndRollback(t *testing.T) {
 				}
 				t.Cleanup(func() { dshAfterHookMutationForTest = nil })
 				_, touched, err := installRuntimeHooksOwned(&desired, previous)
-				if !touched {
+				if touched != supportsTranscriptHooks(transcriptcapture.RuntimeDSH) {
 					t.Fatal("lost touched across hook mutation")
 				}
 				if cut != "patch" && err == nil {
@@ -390,6 +414,7 @@ func TestDSHHookMutationFailureAndRollback(t *testing.T) {
 }
 
 func TestDSHRefusesUnownedDedicatedBeforePublication(t *testing.T) {
+	skipWithoutDSHHooks(t)
 	for _, exact := range []bool{false, true} {
 		t.Run(fmt.Sprint(exact), func(t *testing.T) {
 			cfg := configuredDSHTestConfig(t)
@@ -430,6 +455,7 @@ func TestDSHRefusesUnownedDedicatedBeforePublication(t *testing.T) {
 }
 
 func TestDSHConcurrentLegacySelectionAndHookDrift(t *testing.T) {
+	skipWithoutDSHHooks(t)
 	for _, cut := range []string{"before", "after-desired", "before-patch"} {
 		t.Run(cut, func(t *testing.T) {
 			previous := dshInstalledHookFixture(t, true, false)
@@ -506,10 +532,14 @@ func TestDSHMigrationDurabilityClosesBothDocuments(t *testing.T) {
 			if err := recoverDSHInstallTransaction(journal); err != nil {
 				t.Fatal(err)
 			}
+			closing := []string{previous.HookConfigPath, desired.HookConfigPath}
+			if desired.HookMode == transcriptcapture.HookModeNone {
+				closing = []string{filepath.Join(desired.RuntimeConfigRoot, dshMemoryRoutingFile), desired.RuntimeMCPConfigPath}
+			}
 			seen := map[string]bool{}
 			dshSyncCommittedFileForTest = func(path string) error {
 				seen[path] = true
-				if failLegacy && path == previous.HookConfigPath {
+				if failLegacy && path == closing[0] {
 					return errors.New("synthetic sync failure")
 				}
 				return nil
@@ -526,8 +556,8 @@ func TestDSHMigrationDurabilityClosesBothDocuments(t *testing.T) {
 			} else if err != nil {
 				t.Fatal(err)
 			}
-			if !seen[previous.HookConfigPath] || !seen[desired.HookConfigPath] {
-				t.Fatal("both hook file states must be synchronized")
+			if !seen[closing[0]] || !seen[closing[1]] {
+				t.Fatal("both file states must be synchronized")
 			}
 			dshSyncCommittedFileForTest = nil
 		})
@@ -636,7 +666,8 @@ func TestDSHDedicatedRecoveryRebindNoneAndUninstall(t *testing.T) {
 				if err := planRuntimeHooksOwned(&desired, &previous); err != nil {
 					t.Fatal(err)
 				}
-				if (operation != "none") != desired.DSHLegacyHookBridge {
+				bridge := operation != "none" && supportsTranscriptHooks(transcriptcapture.RuntimeDSH)
+				if bridge != desired.DSHLegacyHookBridge {
 					t.Fatal("flag was not copied or cleared with ownership")
 				}
 				journalOperation := dshTransactionInstall
@@ -686,7 +717,7 @@ func TestDSHDedicatedRecoveryRebindNoneAndUninstall(t *testing.T) {
 					if err := planRuntimeHooksOwned(&repeated, &desired); err != nil {
 						t.Fatal(err)
 					}
-					if !repeated.DSHLegacyHookBridge {
+					if repeated.DSHLegacyHookBridge != bridge {
 						t.Fatal("rebind forgot the saved bridge selection")
 					}
 					if _, touched, err := installRuntimeHooksOwned(&repeated, &desired); err != nil || touched {
@@ -712,7 +743,7 @@ func TestDSHFirstDedicatedRecoveryAndPendingServe(t *testing.T) {
 	for _, cut := range []string{"journal", "hooks", "patch", "config"} {
 		t.Run(cut, func(t *testing.T) {
 			cfg := configuredDSHTestConfig(t)
-			cfg.HookMode = transcriptcapture.HookModeUser
+			cfg.HookMode = hookModeOfInstall(transcriptcapture.RuntimeDSH)
 			if err := planRuntimeHooksOwned(&cfg, nil); err != nil {
 				t.Fatal(err)
 			}
@@ -749,6 +780,7 @@ func TestDSHFirstDedicatedRecoveryAndPendingServe(t *testing.T) {
 }
 
 func TestDSHLegacyBareHooksMigrationAndMarkerRefusal(t *testing.T) {
+	skipWithoutDSHHooks(t)
 	for _, marker := range []bool{false, true} {
 		t.Run(fmt.Sprint(marker), func(t *testing.T) {
 			previous := dshInstalledHookFixture(t, true, false)
@@ -799,6 +831,10 @@ func TestDSHCommandRollbackAfterHookMutations(t *testing.T) {
 				continue
 			}
 			t.Run(layout+"/"+cut, func(t *testing.T) {
+				hooks := supportsTranscriptHooks(transcriptcapture.RuntimeDSH)
+				if cut != "finalize" {
+					skipWithoutDSHHooks(t)
+				}
 				t.Setenv(installedCommandAcceptanceBinaryEnv, "")
 				fixture := setupPortableProviderContract(t, "dsh")
 				t.Setenv("DSH_CLI_PATH", fixture.provider.Path)
@@ -813,19 +849,24 @@ func TestDSHCommandRollbackAfterHookMutations(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if _, err := removeRuntimeHooksOwned(cfg); err != nil {
-						t.Fatal(err)
-					}
-					cfg.HookConfigPath = filepath.Join(cfg.RuntimeConfigRoot, dshHookConfigFileName)
-					dshAddForeignHook(t, cfg.HookConfigPath)
-					if _, _, err := installRuntimeHooksOwned(&cfg, nil); err != nil {
-						t.Fatal(err)
-					}
-					if _, err := installDSHPatchBlock(cfg); err != nil {
-						t.Fatal(err)
-					}
-					if err := transcriptcapture.SaveConfig(cfg); err != nil {
-						t.Fatal(err)
+					if hooks {
+						if _, err := removeRuntimeHooksOwned(cfg); err != nil {
+							t.Fatal(err)
+						}
+						cfg.HookConfigPath = filepath.Join(cfg.RuntimeConfigRoot, dshHookConfigFileName)
+						dshAddForeignHook(t, cfg.HookConfigPath)
+						if _, _, err := installRuntimeHooksOwned(&cfg, nil); err != nil {
+							t.Fatal(err)
+						}
+						if _, err := installDSHPatchBlock(cfg); err != nil {
+							t.Fatal(err)
+						}
+						if err := transcriptcapture.SaveConfig(cfg); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						// Without hooks to move, the next install changes the location.
+						args = append(args, "--location", "office")
 					}
 					previous = &cfg
 				}
@@ -843,7 +884,7 @@ func TestDSHCommandRollbackAfterHookMutations(t *testing.T) {
 				t.Cleanup(func() { finalizeRuntimeIntegrationConfig = originalFinalize })
 				// Every actual command-level publication must see exclusive ownership.
 				dshPatchBeforeMutationForTest = func() {
-					if cut != "finalize" {
+					if cut != "finalize" || !hooks {
 						return
 					}
 					cfg, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeDSH)
@@ -876,13 +917,23 @@ func TestDSHCommandRollbackAfterHookMutations(t *testing.T) {
 					if err := validateDSHServeTopology(*previous); err != nil {
 						t.Fatal(err)
 					}
-					remain, err := transcriptcapture.InspectDSHLegacyHooks(previous.HookConfigPath, nil)
-					// Still contains exact prior markers: inspection without ownership must refuse.
-					if err == nil || remain {
-						t.Fatal("rollback did not restore legacy capture handlers")
+					if stored, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeDSH); err != nil || !equalDSHTransactionConfig(stored, *previous) {
+						t.Fatalf("rollback left another record: %v", err)
 					}
-				} else if _, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeDSH); !errors.Is(err, os.ErrNotExist) {
-					t.Fatal("first rollback retained config")
+					if hooks {
+						remain, err := transcriptcapture.InspectDSHLegacyHooks(previous.HookConfigPath, nil)
+						// Still contains exact prior markers: inspection without ownership must refuse.
+						if err == nil || remain {
+							t.Fatal("rollback did not restore legacy capture handlers")
+						}
+					}
+				} else {
+					if _, err := transcriptcapture.LoadConfig(transcriptcapture.RuntimeDSH); !errors.Is(err, os.ErrNotExist) {
+						t.Fatal("first rollback retained config")
+					}
+					if patch, err := readDSHPatchSnapshot(filepath.Join(root, dshPatchFileName)); err != nil || patch.blockPresent() {
+						t.Fatalf("first rollback retained the managed patch block: %v", err)
+					}
 				}
 				if _, err := os.Stat(filepath.Join(root, transcriptcapture.DSHDedicatedHooksFilename)); !errors.Is(err, os.ErrNotExist) {
 					t.Fatal("attempted dedicated document survived rollback")
@@ -893,6 +944,7 @@ func TestDSHCommandRollbackAfterHookMutations(t *testing.T) {
 }
 
 func TestDSHUninstallRollbackRequiresHooksBeforeActivation(t *testing.T) {
+	skipWithoutDSHHooks(t)
 	cfg := dshInstalledHookFixture(t, false, false)
 	journal, err := beginDSHTransaction(dshTransactionUninstall, &cfg, nil)
 	if err != nil {
@@ -929,6 +981,7 @@ func TestDSHUninstallRollbackRequiresHooksBeforeActivation(t *testing.T) {
 }
 
 func TestDSHBareOperatorRollbackPreservesExecutionAndJournal(t *testing.T) {
+	skipWithoutDSHHooks(t)
 	previous := dshInstalledHookFixture(t, true, false)
 	bare := []byte(`{"Stop":[{"hooks":[{"type":"command","command":"operator-command-canary"}]}]}`)
 	if err := os.WriteFile(previous.HookConfigPath, bare, 0600); err != nil {
@@ -969,7 +1022,7 @@ func TestDSHBareOperatorRollbackPreservesExecutionAndJournal(t *testing.T) {
 func TestDSHPrivateDiagnosticsAndTraversalLimits(t *testing.T) {
 	cfg := configuredDSHTestConfig(t)
 	cfg.HookMode = transcriptcapture.HookModeUser
-	if err := planRuntimeHooksOwned(&cfg, nil); err != nil {
+	if err := planDSHHooksOwned(&cfg, nil); err != nil {
 		t.Fatal(err)
 	}
 	stubDSHDumpConfig(t, "", errors.New("CANARY_SUBMITTED_VALUE"))
@@ -997,7 +1050,7 @@ func TestDSHPrivateDiagnosticsAndTraversalLimits(t *testing.T) {
 func TestDSHBridgeCapabilityTransitionValidation(t *testing.T) {
 	cfg := configuredDSHTestConfig(t)
 	cfg.HookMode = transcriptcapture.HookModeUser
-	if err := planRuntimeHooksOwned(&cfg, nil); err != nil {
+	if err := planDSHHooksOwned(&cfg, nil); err != nil {
 		t.Fatal(err)
 	}
 	cfg.DSHLegacyHookBridge = true
@@ -1012,6 +1065,7 @@ func TestDSHBridgeCapabilityTransitionValidation(t *testing.T) {
 }
 
 func TestDSHLegacySelectionRecheckedAtPrivatePublication(t *testing.T) {
+	skipWithoutDSHHooks(t)
 	for _, mixed := range []bool{false, true} {
 		t.Run(fmt.Sprint(mixed), func(t *testing.T) {
 			previous := dshInstalledHookFixture(t, true, mixed)
@@ -1055,6 +1109,7 @@ func TestDSHLegacySelectionRecheckedAtPrivatePublication(t *testing.T) {
 }
 
 func TestDSHLegacySamePathRollbackRetainsExactReplacement(t *testing.T) {
+	skipWithoutDSHHooks(t)
 	previous := dshInstalledHookFixture(t, true, true)
 	attempted := previous
 	attempted.Agent, attempted.AgentName = "legacy-rebind", "legacy-rebind"
@@ -1072,6 +1127,7 @@ func TestDSHLegacySamePathRollbackRetainsExactReplacement(t *testing.T) {
 // Exercise the actual command rollback, with the operator edit scheduled after
 // the early guard and old-binding verification but before InstallOwnedHooks.
 func TestDSHCommandRollbackRefusesConcurrentBareHooks(t *testing.T) {
+	skipWithoutDSHHooks(t)
 	t.Setenv(installedCommandAcceptanceBinaryEnv, "")
 	fixture := setupPortableProviderContract(t, "dsh")
 	t.Setenv("DSH_CLI_PATH", fixture.provider.Path)

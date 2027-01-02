@@ -61,13 +61,7 @@ func TestCreateAndReadSecretCreateJournalPreservesRawBytes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		t.Fatalf("journal file mode = %v, want regular 0600", info.Mode())
-	}
+	assertAccountProvisionPrivateTestPath(t, path, false)
 	assertSecretCreateJournalDirectoriesPrivate(t, home, filepath.Dir(path))
 
 	got, err := ReadSecretCreateJournal("default", "default", "scott", testSecretCreateJournalHash)
@@ -180,21 +174,9 @@ func TestReplaceSecretCreateJournalAfterVaultKeyAdvanceDurablySwapsExactBytes(t 
 	if !bytes.Equal(got, replacement) {
 		t.Fatalf("replacement bytes = %q, want exact %q", got, replacement)
 	}
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-		t.Fatalf("replacement file mode = %v, want regular 0600", info.Mode())
-	}
+	assertAccountProvisionPrivateTestPath(t, path, false)
 	lockPath := filepath.Join(filepath.Dir(path), secretCreateJournalLockFile)
-	lockInfo, err := os.Lstat(lockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !privateRegularSecretCreateJournalFile(lockInfo) {
-		t.Fatalf("lock file mode = %v, want regular 0600", lockInfo.Mode())
-	}
+	assertAccountProvisionPrivateTestPath(t, lockPath, false)
 	assertSecretCreateJournalDirectoriesPrivate(t, home, filepath.Dir(path))
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil {
@@ -317,6 +299,10 @@ func TestReplaceSecretCreateJournalAfterVaultKeyAdvanceSupportsSuccessiveEpochs(
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Windows reads the identity behind an os.Lstat result at its first comparison.
+	if !os.SameFile(lockBefore, lockBefore) {
+		t.Fatal("the lock file has no identity")
+	}
 	if err := ReplaceSecretCreateJournalAfterVaultKeyAdvance(
 		"default", "default", "scott", testSecretCreateJournalHash, second, third,
 	); err != nil {
@@ -376,9 +362,7 @@ func TestReplaceSecretCreateJournalAfterVaultKeyAdvanceRejectsUnsafeState(t *tes
 			t.Fatal(err)
 		}
 		path, _ := SecretCreateJournalPath("default", "default", "scott", testSecretCreateJournalHash)
-		if err := os.Chmod(path, 0o640); err != nil {
-			t.Fatal(err)
-		}
+		makeAccountProvisionTestPathReadable(t, path)
 		if err := ReplaceSecretCreateJournalAfterVaultKeyAdvance(
 			"default", "default", "scott", testSecretCreateJournalHash, original, []byte(`{"request":"next"}`),
 		); !errors.Is(err, ErrSecretCreateJournalUnsafe) {
@@ -393,9 +377,7 @@ func TestReplaceSecretCreateJournalAfterVaultKeyAdvanceRejectsUnsafeState(t *tes
 			t.Fatal(err)
 		}
 		path, _ := SecretCreateJournalPath("default", "default", "scott", testSecretCreateJournalHash)
-		if err := os.Chmod(filepath.Dir(path), 0o750); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectoryReadable(t, filepath.Dir(path))
 		if err := ReplaceSecretCreateJournalAfterVaultKeyAdvance(
 			"default", "default", "scott", testSecretCreateJournalHash, original, []byte(`{"request":"next"}`),
 		); !errors.Is(err, ErrSecretCreateJournalUnsafe) {
@@ -412,7 +394,7 @@ func TestReplaceSecretCreateJournalAfterVaultKeyAdvanceRejectsUnsafeState(t *tes
 		}
 		path, _ := SecretCreateJournalPath("default", "default", "scott", testSecretCreateJournalHash)
 		target := filepath.Join(home, "lock-target")
-		if err := os.WriteFile(target, []byte("must-not-change"), 0o600); err != nil {
+		if err := writeAccountProvisionPrivateTestFile(target, []byte("must-not-change")); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Symlink(target, filepath.Join(filepath.Dir(path), secretCreateJournalLockFile)); err != nil {
@@ -495,10 +477,8 @@ func TestReadSecretCreateJournalRejectsCorruptAndOversizedEntries(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(path, raw, 0o600); err != nil {
+			makeStoreTestDirectories(t, home, secretCreateJournalDirectories(home, filepath.Dir(path)))
+			if err := writeAccountProvisionPrivateTestFile(path, raw); err != nil {
 				t.Fatal(err)
 			}
 			_, err = ReadSecretCreateJournal("default", "default", "scott", testSecretCreateJournalHash)
@@ -520,9 +500,7 @@ func TestSecretCreateJournalRejectsUnsafePermissionsAndTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 		path, _ := SecretCreateJournalPath("default", "default", "scott", testSecretCreateJournalHash)
-		if err := os.Chmod(path, 0o640); err != nil {
-			t.Fatal(err)
-		}
+		makeAccountProvisionTestPathReadable(t, path)
 		if _, err := ReadSecretCreateJournal("default", "default", "scott", testSecretCreateJournalHash); !errors.Is(err, ErrSecretCreateJournalUnsafe) {
 			t.Fatalf("read error = %v, want ErrSecretCreateJournalUnsafe", err)
 		}
@@ -537,9 +515,7 @@ func TestSecretCreateJournalRejectsUnsafePermissionsAndTypes(t *testing.T) {
 			t.Fatal(err)
 		}
 		path, _ := SecretCreateJournalPath("default", "default", "scott", testSecretCreateJournalHash)
-		if err := os.Chmod(filepath.Dir(path), 0o750); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectoryReadable(t, filepath.Dir(path))
 		if _, err := ReadSecretCreateJournal("default", "default", "scott", testSecretCreateJournalHash); !errors.Is(err, ErrSecretCreateJournalUnsafe) {
 			t.Fatalf("read error = %v, want ErrSecretCreateJournalUnsafe", err)
 		}
@@ -549,9 +525,7 @@ func TestSecretCreateJournalRejectsUnsafePermissionsAndTypes(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("WITSELF_HOME", home)
 		path, _ := SecretCreateJournalPath("default", "default", "scott", testSecretCreateJournalHash)
-		if err := os.MkdirAll(path, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		makeStoreTestDirectories(t, home, secretCreateJournalDirectories(home, path))
 		if _, err := ReadSecretCreateJournal("default", "default", "scott", testSecretCreateJournalHash); !errors.Is(err, ErrSecretCreateJournalUnsafe) {
 			t.Fatalf("read error = %v, want ErrSecretCreateJournalUnsafe", err)
 		}
@@ -574,10 +548,8 @@ func TestCreateSecretCreateJournalRejectsSymlinkedDirectory(t *testing.T) {
 	if !errors.Is(err, ErrSecretCreateJournalUnsafe) {
 		t.Fatalf("create through symlinked directory error = %v, want ErrSecretCreateJournalUnsafe", err)
 	}
-	written := filepath.Join(target, "accounts", "default", "realms", "default", "agents", "scott",
-		"secret-create", testSecretCreateJournalHash+".json")
-	if _, err := os.Lstat(written); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("journal file created through symlinked directory: %v", err)
+	if entries, err := os.ReadDir(target); err != nil || len(entries) != 0 {
+		t.Fatalf("the target of the symlinked directory holds %v, %v", entries, err)
 	}
 }
 
@@ -586,13 +558,11 @@ func TestSecretCreateJournalFinalPathSymlinkIsNeverFollowed(t *testing.T) {
 	t.Setenv("WITSELF_HOME", home)
 	original := []byte(`{"request":"original-private-marker"}`)
 	target := filepath.Join(home, "target.json")
-	if err := os.WriteFile(target, original, 0o600); err != nil {
+	if err := writeAccountProvisionPrivateTestFile(target, original); err != nil {
 		t.Fatal(err)
 	}
 	path, _ := SecretCreateJournalPath("default", "default", "scott", testSecretCreateJournalHash)
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	makeStoreTestDirectories(t, home, secretCreateJournalDirectories(home, filepath.Dir(path)))
 	if err := os.Symlink(target, path); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
@@ -622,13 +592,7 @@ func TestReadSecretCreateJournalMissingIsUnavailable(t *testing.T) {
 func assertSecretCreateJournalDirectoriesPrivate(t *testing.T, home, directory string) {
 	t.Helper()
 	for _, path := range secretCreateJournalDirectories(home, directory) {
-		info, err := os.Lstat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !info.IsDir() || info.Mode().Perm() != 0o700 {
-			t.Fatalf("directory %q mode = %v, want directory 0700", path, info.Mode())
-		}
+		assertAccountProvisionPrivateTestPath(t, path, true)
 	}
 }
 

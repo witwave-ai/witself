@@ -16,6 +16,8 @@ import (
 
 const liInsideMessage = "The Witself directory (WITSELF_HOME) is inside the installation. Removing the installation would delete saved sign-ins. Move any saved sign-ins to a private directory outside the installation first. Point WITSELF_HOME outside the installation and run the command again."
 
+const liNoWindowsInstall = "the local installation is not offered on Windows"
+
 func liCheckHomeRefusal(t *testing.T, f liFixture, want localCellReceipt) {
 	t.Helper()
 	// Snapshot the entire fixture so a link at ~/.witself cannot hide changes
@@ -57,10 +59,10 @@ func liCheckUnchanged(t *testing.T, f liFixture, want localCellReceipt) {
 
 func TestLocalInstallNestedHome(t *testing.T) {
 	for _, layout := range []string{"missing", "equal", "relative", "home-alias", "root-alias"} {
-		if runtime.GOOS == "windows" && strings.HasSuffix(layout, "-alias") {
-			continue
-		}
 		t.Run(layout, func(t *testing.T) {
+			if strings.HasSuffix(layout, "-alias") {
+				needLinks(t)
+			}
 			f := liSetup(t)
 			home := filepath.Join(f.root, "home", ".witself")
 			switch layout {
@@ -89,10 +91,13 @@ func TestLocalInstallNestedHome(t *testing.T) {
 func TestLocalInstallRemoveUnresolvedPaths(t *testing.T) {
 	for _, verb := range []string{"install", "remove"} {
 		for _, path := range []string{"home", "root", "dangling-home", "dangling-root"} {
-			if runtime.GOOS == "windows" && strings.HasPrefix(path, "dangling-") {
-				continue
-			}
 			t.Run(verb+"/"+path, func(t *testing.T) {
+				if strings.HasPrefix(path, "dangling-") {
+					needLinks(t)
+				}
+				if runtime.GOOS == "windows" && verb == "install" && path == "dangling-home" {
+					t.Skip(liNoWindowsInstall)
+				}
 				f := liSetup(t)
 				bad := filepath.Join(f.parent, "bad")
 				if strings.HasPrefix(path, "dangling-") {
@@ -157,7 +162,7 @@ func TestLocalInstallRemoveHomeReference(t *testing.T) {
 // parent traversal that distinguishes the two directories in these fixtures.
 func TestLocalHomeLinkOrder(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		return // Windows symlink creation requires privileges.
+		t.Skip(liNoWindowsInstall)
 	}
 	for _, layout := range []string{"absolute", "relative", "linked-cwd", "link-target", "dangling", "raw-spaces"} {
 		t.Run(layout, func(t *testing.T) {
@@ -208,10 +213,10 @@ func TestLocalHomeLinkOrder(t *testing.T) {
 
 func TestLocalHomeTraversalErrors(t *testing.T) {
 	for _, layout := range []string{"missing-parent", "file-parent", "loop", "dangling-parent", "permission"} {
-		if runtime.GOOS == "windows" && (layout == "loop" || layout == "dangling-parent" || layout == "permission") {
-			continue
-		}
 		t.Run(layout, func(t *testing.T) {
+			if layout == "loop" || layout == "dangling-parent" {
+				needLinks(t)
+			}
 			f := liSetup(t)
 			bad := filepath.Join(f.parent, "bad")
 			home := bad + "/../.witself"
@@ -251,7 +256,7 @@ func TestLocalHomeTraversalErrors(t *testing.T) {
 
 func TestLocalHomeLinkLimit(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		return
+		t.Skip(liNoWindowsInstall)
 	}
 	f := liSetup(t)
 	parent, err := filepath.EvalSymlinks(f.parent)

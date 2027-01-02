@@ -1536,6 +1536,9 @@ async function handleAdminTickets(request, env, ctx, url) {
   // Same partial-failure honesty as /v1/admin/tickets: a broken cell
   // shows up in cells[], never as silently missing events.
   if (url.pathname === "/v1/admin/events" && request.method === "GET") {
+    if (!adminScopeAllows(admin.scope, "events")) {
+      return err("credential scope does not allow this action", 403);
+    }
     const since = url.searchParams.get("since");
     const verb = url.searchParams.get("verb");
     const limit = Number.parseInt(url.searchParams.get("limit") || "50", 10);

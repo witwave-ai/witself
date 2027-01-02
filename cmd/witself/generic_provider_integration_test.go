@@ -1122,7 +1122,11 @@ func TestGenericProviderRollbackRefusesConcurrentTargetReplacement(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreign := bytes.Replace(raw, []byte(fixture.cfg.MCPCommand), []byte("/foreign/concurrent-command"), 1)
+	command, err := json.Marshal(fixture.cfg.MCPCommand)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign := bytes.Replace(raw, command, []byte(`"/foreign/concurrent-command"`), 1)
 	if bytes.Equal(foreign, raw) {
 		t.Fatal("test could not replace attempted target")
 	}

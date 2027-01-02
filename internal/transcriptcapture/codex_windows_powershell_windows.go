@@ -17,7 +17,7 @@ func codexWindowsPowerShellExecutable() (string, error) {
 		return "", err
 	}
 	if systemDirectory == "" {
-		return "", errors.New("Windows system directory is empty")
+		return "", errors.New("the Windows system directory is empty")
 	}
 	executable := filepath.Join(systemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe")
 	info, err := os.Lstat(executable)
