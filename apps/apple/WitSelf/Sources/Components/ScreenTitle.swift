@@ -1,10 +1,12 @@
 import SwiftUI
 
-/// The screen's title with its "SAMPLE" tag.
+/// The screen's title, with the "SAMPLE" tag where it shows sample data.
 struct ScreenTitle: View {
     let title: String
     let identifier: String
     let unit: CGFloat
+    /// Whether the screen shows built-in sample data.
+    var isSample = true
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10 * unit) {
@@ -14,7 +16,9 @@ struct ScreenTitle: View {
                 .foregroundStyle(Theme.ink)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier(identifier)
-            SampleTag(unit: unit)
+            if isSample {
+                SampleTag(unit: unit)
+            }
         }
         .lineLimit(1)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)

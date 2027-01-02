@@ -1,50 +1,5 @@
 import SwiftUI
 
-/// The pill that names the agent the screen is about and opens the list of
-/// agents to choose another.
-struct AgentMenu: View {
-    let agents: [SampleAgent]
-    @Binding var selection: SampleAgent.ID
-    let unit: CGFloat
-
-    var body: some View {
-        let agent = agents.first { $0.id == selection } ?? agents[0]
-        Menu {
-            Picker("Agent", selection: $selection) {
-                ForEach(agents) { agent in
-                    Text(agent.name)
-                        .tag(agent.id)
-                }
-            }
-        } label: {
-            HStack(spacing: 7 * unit) {
-                AgentPortrait(portrait: agent.portrait)
-                    .frame(width: 22 * unit, height: 22 * unit)
-                Text(agent.name)
-                    .conceptFont(14, weight: .semibold, unit: unit, relativeTo: .subheadline)
-                    .foregroundStyle(Theme.ink)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9 * unit, weight: .bold))
-                    .foregroundStyle(Theme.mute)
-                    .accessibilityHidden(true)
-            }
-            .lineLimit(1)
-            .padding(.leading, 5 * unit)
-            .padding(.trailing, 12 * unit)
-            .frame(minHeight: 32 * unit)
-            .background(.white.opacity(0.08), in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(.white.opacity(0.09), lineWidth: 1)
-            }
-            .contentShape(Capsule())
-        }
-        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-        .accessibilityLabel("Agent")
-        .accessibilityValue(agent.name)
-        .accessibilityIdentifier("usage.agentMenu")
-    }
-}
-
 /// The three periods side by side; the selected one is raised.
 struct PeriodControl: View {
     @Binding var selection: UsagePeriod
@@ -89,14 +44,5 @@ struct PeriodControl: View {
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Period")
-    }
-}
-
-extension View {
-    /// The small spaced capitals that head a card or a section.
-    func cardLabel(unit: CGFloat, color: Color = Theme.mute) -> some View {
-        conceptFont(10.5, weight: .semibold, design: .monospaced, unit: unit, relativeTo: .caption2)
-            .tracking(1.47 * unit)
-            .foregroundStyle(color)
     }
 }

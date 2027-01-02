@@ -15,7 +15,7 @@ struct ContentView: View {
     init() {
         let model = SampleModel()
         _model = State(initialValue: model)
-        _tab = State(initialValue: model.options.tab ?? .now)
+        _tab = State(initialValue: model.options.tab.flatMap { model.tabs.contains($0) ? $0 : nil } ?? .now)
         _period = State(initialValue: model.options.period ?? .week)
     }
 
@@ -27,7 +27,7 @@ struct ContentView: View {
                     // The screens keep clear of the bar. What they scroll
                     // still passes under it.
                     .safeAreaPadding(shell.edge, shell.reserve)
-                AppTabBar(selection: $tab, layout: shell, animates: !reduceMotion)
+                AppTabBar(tabs: model.tabs, selection: $tab, layout: shell, animates: !reduceMotion)
                     .offset(shell.offset)
             }
         }
@@ -63,6 +63,12 @@ struct ContentView: View {
                 .transition(.opacity)
         case .usage:
             UsageScreen(model: model, period: $period)
+                .transition(.opacity)
+        case .hub:
+            HubScreen(model: model, show: show)
+                .transition(.opacity)
+        case .avatar:
+            AvatarScreen(model: model)
                 .transition(.opacity)
         case .account:
             AccountScreen(model: model, show: show)

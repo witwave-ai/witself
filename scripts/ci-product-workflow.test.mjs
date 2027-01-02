@@ -31,18 +31,29 @@ const workflows = JSON.parse(execFileSync('ruby', ['-rjson', '-ryaml', '-e', `
 // `go list`: go-rest tests every non-store package but internal/localcell, and
 // go-rest-localcell tests that one package with the same flags, environment
 // and service. CI-WALL-8: the release workflow runs the same two jobs.
+// CI-WALL-9: go-rest-localcell is a matrix of four parts of that package's
+// top-level tests. scripts/ci-localcell-tests.sh names the tests of a part in
+// one -run pattern, and each part writes and uploads its own coverage.
 const inlineNonStoreSelection = 'go list ./... | grep -vE \'/internal/store(/|$)\' > "$RUNNER_TEMP/go-test-packages.txt"';
 const goRestList = '"$RUNNER_TEMP/go-test-packages.txt"';
 const goRestSelection = mode => `bash scripts/ci-go-rest-packages.sh ${mode} > ${goRestList}`;
+const localcellParts = [1, 2, 3, 4];
+const localcellStrategy = {'fail-fast': false, matrix: {part: localcellParts}};
+const localcellPartLine = 'part=${{ matrix.part }}';
+const localcellPatternLine = `pattern=$(bash scripts/ci-localcell-tests.sh "$part" ${localcellParts.length})`;
+const localcellFilter = '-run "$pattern"';
+// artifact is the uploaded name, profile the same file's name in the script.
 const goRestSides = [
-  {job: 'go-rest', step: 'test non-store', mode: 'rest', artifact: 'go-coverage-rest'},
-  {job: 'go-rest-localcell', step: 'test Local Cell package', mode: 'localcell', artifact: 'go-coverage-rest-localcell'},
+  {job: 'go-rest', step: 'test non-store', mode: 'rest', artifact: 'go-coverage-rest', profile: 'go-coverage-rest'},
+  {job: 'go-rest-localcell', step: 'test Local Cell package', mode: 'localcell',
+    artifact: 'go-coverage-rest-localcell-${{ matrix.part }}', profile: 'go-coverage-rest-localcell-$part', strategy: localcellStrategy},
 ];
 const goRestRequirements = ['WITSELF_TEST_REQUIRE_PACKAGE_DATABASE', 'WITSELF_TEST_REQUIRE_DATABASE', 'WITSELF_TEST_REQUIRE_NODE',
   'WITSELF_TEST_REQUIRE_OPENSSL', 'WITSELF_TEST_REQUIRE_BOOTSTRAP_PARITY'];
 const goRestFlags = ['-race', '-shuffle=on', '-timeout=60m', '-covermode=atomic'];
-const goRestProfile = artifact => `-coverprofile="$RUNNER_TEMP/${artifact}.out"`;
+const goRestProfile = profile => `-coverprofile="$RUNNER_TEMP/${profile}.out"`;
 const goRestSelfTest = 'bash scripts/test-ci-go-rest-packages.sh';
+const localcellSelfTest = 'bash scripts/test-ci-localcell-tests.sh';
 // The jobs release's required gate `go` waits for, each with the variable that
 // carries its result into the gate's loop.
 const releaseGoGates = {
@@ -326,6 +337,12 @@ test('CI and release store tests require accounting and keep store out of the no
     'the package helper drops exactly the packages go-store tests, ./internal/store/...');
   assert.equal(helper.match(/^readonly split_package='([^']*)'$/m)?.[1], 'github.com/witwave-ai/witself/internal/localcell',
     'the package helper splits out exactly the package internal/localcell');
+  const parts = readFileSync(join(root, 'scripts/ci-localcell-tests.sh'), 'utf8').replace(/\r\n/g, '\n');
+  assert.equal(parts.match(/^readonly package='([^']*)'$/m)?.[1], 'github.com/witwave-ai/witself/internal/localcell',
+    'the test helper lists the tests of exactly the package internal/localcell');
+  // So the listing names the tests of the binary the step then runs.
+  const buildFlags = goRestFlags.filter(flag => /^-(?:race|covermode)\b/.test(flag)).join(' ');
+  assert.equal(parts.split(`$(go test ${buildFlags} -list . "$package")`).length, 2, 'the test helper lists once, with the build flags of the test step');
 });
 
 test('database-backed workflow env maps require package databases', () => {
@@ -1208,7 +1225,8 @@ function assertLocalcellUnixJob(ci) {
 
 // GitHub's arm64 macOS pool has handed a run one runner at a time, so one job
 // instance of a run may ask for one. This resolves the labels of every instance,
-// those of called workflows too, and refuses a form that it cannot resolve.
+// those of called workflows too, and refuses a form that it cannot resolve. A
+// matrix names its rows in include, or is the one list part, of numbered parts.
 // Labels have no case. Every macOS label is arm64 but -intel and -large ones.
 function runnerInstances(sources, file) {
   return Object.entries(sources[file].jobs).flatMap(([id, job]) => {
@@ -1219,8 +1237,9 @@ function runnerInstances(sources, file) {
     }
     const unresolved = `${file} ${id}: the runner of every job instance must be known`;
     const matrix = job.strategy?.matrix ?? {include: [{}]};
-    assert(Array.isArray(matrix.include) && Object.keys(matrix).length === 1, unresolved);
-    return matrix.include.map(row => {
+    const rows = Array.isArray(matrix.part) ? matrix.part.map(part => ({part})) : matrix.include;
+    assert(Array.isArray(rows) && Object.keys(matrix).length === 1, unresolved);
+    return rows.map(row => {
       const reference = /^\$\{\{\s*matrix\.([\w-]+)\s*\}\}$/;
       const labels = list(job['runs-on']).flatMap(label => reference.test(label) ? list(row[reference.exec(label)[1]]) : [label]);
       assert(labels.length > 0 && labels.every(label => typeof label === 'string' && !label.includes('${{')), unresolved);
@@ -2124,8 +2143,22 @@ function goRestUpload(ci, id) {
   return uploads[0];
 }
 
+// Of a part's go test, the one filter is the pattern scripts/ci-localcell-tests.sh
+// prints for the part of the matrix entry, out of as many parts as the matrix has.
+function assertLocalcellPart(lines, words, label) {
+  assert.deepEqual(lines.filter(line => /\bpart=/.test(line)), [localcellPartLine], `${label} takes its part only from the matrix`);
+  const asks = lines.filter(line => line.includes('scripts/ci-localcell-tests.sh'));
+  assert.equal(asks.length, 1, `${label} asks scripts/ci-localcell-tests.sh once`);
+  const ask = /^pattern=\$\(bash scripts\/ci-localcell-tests\.sh ([^ |;&()`]+) ([^ |;&()`]+)\)$/.exec(asks[0]);
+  assert(ask, `${label}: only a plain assignment of the pattern ends the step when its helper fails`);
+  assert.equal(ask[1], '"$part"', `${label} asks for the tests of its own part`);
+  assert.equal(ask[2], String(localcellParts.length), `${label} asks for one part of ${localcellParts.length}, the length of the matrix`);
+  const filters = words.flatMap((word, index) => /^--?(?:test\.)?(?:run|skip|list)(?:=|$)/.test(word) ? [`${word} ${words[index + 1]}`] : []);
+  assert.deepEqual(filters, [localcellFilter], `${label}: go test takes its filter only from the helper's pattern`);
+}
+
 function assertGoRestSide(ci, side) {
-  const {job: id, step: name, mode, artifact} = side;
+  const {job: id, step: name, mode, artifact, profile, strategy} = side;
   const job = ci.jobs[id];
   const step = goRestTestStep(ci, side);
   const label = `${id}: ${name}`;
@@ -2147,14 +2180,16 @@ function assertGoRestSide(ci, side) {
   const firstFlag = words.findIndex(word => word.startsWith('-'));
   assert.deepEqual(words.slice(0, firstFlag < 0 ? words.length : firstFlag), ['"${packages[@]}"'],
     `${label}: go test takes its packages only from the helper's list`);
-  assert(!words.some(word => /^--?(?:test\.)?(?:run|skip|list)(?:=|$)/.test(word)), `${label}: go test filters no tests`);
+  if (strategy) assertLocalcellPart(lines, words, label);
+  else assert(!words.some(word => /^--?(?:test\.)?(?:run|skip|list)(?:=|$)/.test(word)), `${label}: go test filters no tests`);
   for (const flag of goRestFlags) assert(words.includes(flag), `${label}: go test passes ${flag}`);
-  assert(words.includes(goRestProfile(artifact)), `${label}: go test writes its coverage profile to $RUNNER_TEMP/${artifact}.out`);
+  assert(words.includes(goRestProfile(profile)), `${label}: go test writes its coverage profile to $RUNNER_TEMP/${profile}.out`);
   assert.deepEqual(lines, [
     goRestSelection(mode),
     `mapfile -t packages < ${goRestList}`,
-    ['go test "${packages[@]}"', ...goRestFlags, goRestProfile(artifact)].join(' '),
-    `go tool cover -func="$RUNNER_TEMP/${artifact}.out"`,
+    ...strategy ? [localcellPartLine, localcellPatternLine] : [],
+    ['go test "${packages[@]}"', ...strategy ? [localcellFilter] : [], ...goRestFlags, goRestProfile(profile)].join(' '),
+    `go tool cover -func="$RUNNER_TEMP/${profile}.out"`,
   ], `${label} runs exactly the selection, the list, the tests and the coverage report`);
   for (const variable of goRestRequirements) assert.equal(step.env?.[variable], '1', `${label} sets ${variable}=1`);
 
@@ -2179,7 +2214,8 @@ function assertGoRestSplit(sources) {
   const [rest, localcell] = goRestSides.map(side => assertGoRestSide(ci, side));
   const id = 'go-rest-localcell';
   const words = ({step}) => commandLines(step.run).find(line => line.startsWith('go test ')).replace(/ -coverprofile=\S+/, '');
-  assert.equal(words(localcell), words(rest), 'go-rest and go-rest-localcell run go test with the same flags apart from the profile path');
+  assert.equal(words(localcell).replace(` ${localcellFilter}`, ''), words(rest),
+    'go-rest and go-rest-localcell run go test with the same flags apart from the part\'s filter and the profile path');
   assert.deepEqual(localcell.step.env, rest.step.env, `${id}: the test step has go-rest's test environment`);
   assert(rest.job.services?.postgres, 'go-rest keeps its database service');
   assert.deepEqual(localcell.job.services, rest.job.services, `${id}: service block equals go-rest's`);
@@ -2188,9 +2224,13 @@ function assertGoRestSplit(sources) {
   assert.deepEqual(sorted(list(localcell.job.needs)), sorted(list(rest.job.needs)), `${id}: needs equal go-rest's`);
   assert.equal(localcell.job['runs-on'], rest.job['runs-on'], `${id}: runner label equals go-rest's`);
   assert.deepEqual(localcell.job.permissions, rest.job.permissions, `${id}: permissions equal go-rest's`);
-  for (const key of ['env', 'timeout-minutes', 'strategy', 'container', 'defaults', 'environment', 'concurrency']) {
+  for (const key of ['env', 'timeout-minutes', 'container', 'defaults', 'environment', 'concurrency']) {
     assert.deepEqual(localcell.job[key], rest.job[key], `${id}: ${key} as in go-rest`);
   }
+  assert.equal(rest.job.strategy, undefined, 'go-rest: one job, no matrix');
+  assert.equal(localcell.job.strategy?.['fail-fast'], false, `${id}: a part that fails does not cancel the others`);
+  assert.deepEqual(localcell.job.strategy.matrix?.part, localcellParts, `${id}: the matrix has each part from 1 to ${localcellParts.length} once`);
+  assert.deepEqual(localcell.job.strategy, localcellStrategy, `${id}: the strategy is the parts and no more`);
   for (const prefix of ['actions/checkout@', 'actions/setup-go@', 'actions/setup-node@']) {
     assert.deepEqual(action(localcell.job, prefix, id), action(rest.job, prefix, 'go-rest'), `${id}: ${prefix} pinned and configured as in go-rest`);
   }
@@ -2208,11 +2248,13 @@ function assertGoRestSplit(sources) {
     assert.equal(step['continue-on-error'], undefined, `${id}: ${shape(step)} cannot ignore a failure`);
   }
 
-  const selfTests = Object.entries(ci.jobs).flatMap(([job, {steps = []}]) =>
-    steps.filter(step => step.run === goRestSelfTest).map(step => ({job, step})));
-  assert.deepEqual(selfTests.map(({job}) => job), ['helm-full'], 'ci.yml runs the package helper\'s self-test once, in helm-full');
-  assert.equal(selfTests[0].step.if, undefined, 'the package helper\'s self-test cannot be skipped');
-  assert.equal(selfTests[0].step['continue-on-error'], undefined, 'the package helper\'s self-test cannot ignore a failure');
+  for (const [helper, command] of [['package', goRestSelfTest], ['test', localcellSelfTest]]) {
+    const selfTests = Object.entries(ci.jobs).flatMap(([job, {steps = []}]) =>
+      steps.filter(step => step.run === command).map(step => ({job, step})));
+    assert.deepEqual(selfTests.map(({job}) => job), ['helm-full'], `ci.yml runs the ${helper} helper's self-test once, in helm-full`);
+    assert.equal(selfTests[0].step.if, undefined, `the ${helper} helper's self-test cannot be skipped`);
+    assert.equal(selfTests[0].step['continue-on-error'], undefined, `the ${helper} helper's self-test cannot ignore a failure`);
+  }
 
   assertReleaseGoRestSplit(sources);
 }
@@ -2242,7 +2284,7 @@ function assertReleaseGoRestSplit(sources) {
     const {needs: _needs, if: _condition, steps: _steps, ...settings} = ci.jobs[id];
     const {steps: _releaseSteps, ...releaseSettings} = job;
     assert.deepEqual(releaseSettings, settings,
-      `${label}: the job has the runner, service and permissions of ci.yml, waits for no job and has no condition`);
+      `${label}: the job has the runner, matrix, service and permissions of ci.yml, waits for no job and has no condition`);
   }
   const split = 'go-rest-localcell';
   assert.deepEqual(release.jobs[split].steps.map(commands), ci.jobs[split].steps.map(commands),
@@ -2564,6 +2606,7 @@ test('either non-store Go job blocks go on failure and both skip brochure-only a
     ['apps/apple/WitSelf/WitSelfApp.swift', false],
     ['.github/workflows/ci.yml', true],
     ['scripts/ci-go-rest-packages.sh', true],
+    ['scripts/ci-localcell-tests.sh', true],
     ['internal/localcell/checkpoint.go', true],
   ]) {
     const scope = classifyChanges([{
@@ -2851,6 +2894,12 @@ const mutations = [
     /^ci\.yml go-infra: the runner of every job instance must be known(?:\n|$)/],
   ['another job hides its rows in a matrix axis', data => { data['ci.yml'].jobs['go-infra'].strategy = {matrix: {runner: ['macos-15']}}; },
     /^ci\.yml go-infra: the runner of every job instance must be known(?:\n|$)/],
+  ['another job takes its runner from a list of parts', data => {
+    Object.assign(data['ci.yml'].jobs['go-infra'], {strategy: {matrix: {part: ['macos-15']}}, 'runs-on': '${{ matrix.part }}'});
+  }, oneMacosArm64Runner],
+  ['a list of parts hides a row beside it', data => {
+    data['ci.yml'].jobs['go-infra'].strategy = {matrix: {part: [1], include: [{part: 2}]}};
+  }, /^ci\.yml go-infra: the runner of every job instance must be known(?:\n|$)/],
   ['a called workflow outside this contract', data => { data['ci.yml'].jobs['go-infra'] = {needs: 'changes', uses: './.github/workflows/other.yml'}; },
     /^ci\.yml go-infra: the runners of a called workflow must be known(?:\n|$)/],
   ['another job gains a job-level concurrency group', data => { data['ci.yml'].jobs['go-infra'].concurrency = {group: 'infra', 'cancel-in-progress': false}; },
@@ -3140,16 +3189,16 @@ const mutations = [
     const step = goRestStepOf(data, 'go-rest-localcell');
     step.run = step.run.replace('go test "${packages[@]}"', 'go test ./internal/localcell/...');
   }, /^go-rest-localcell: test Local Cell package: go test takes its packages only from the helper's list(?:\n|$)/],
-  ...goRestSides.flatMap(({job: id, step: name, mode, artifact}) => {
+  ...goRestSides.flatMap(({job: id, step: name, mode, profile, strategy}) => {
     const label = escapeRegExp(`${id}: ${name}`);
     const change = (data, edit) => { const step = goRestStepOf(data, id); step.run = edit(step.run); };
     return [
       ...goRestFlags.map(flag => [`${id} drops ${flag}`, data => change(data, run => dropRunLine(run, flag)),
         new RegExp(`^${label}: go test passes ${escapeRegExp(flag)}(?:\\n|$)`)]),
-      [`${id} drops its coverage profile`, data => change(data, run => dropRunLine(run, goRestProfile(artifact))),
+      [`${id} drops its coverage profile`, data => change(data, run => dropRunLine(run, goRestProfile(profile))),
         new RegExp(`^${label}: go test writes its coverage profile to `)],
       [`${id} filters its tests with -run`, data => change(data, run => run.replace('go test "${packages[@]}"', 'go test "${packages[@]}" -run TestLocal')),
-        new RegExp(`^${label}: go test filters no tests(?:\\n|$)`)],
+        new RegExp(`^${label}: go test ${strategy ? "takes its filter only from the helper's pattern" : 'filters no tests'}(?:\\n|$)`)],
       [`${id} hides the helper's exit status with || true`, data => change(data, run => run.replace(goRestSelection(mode), `${goRestSelection(mode)} || true`)),
         new RegExp(`^${label}: a command list hides the helper's exit status(?:\\n|$)`)],
       [`${id} pipes the helper into mapfile`, data => change(data, run => run.replace(`${goRestSelection(mode)}\nmapfile -t packages < ${goRestList}`,
@@ -3189,6 +3238,49 @@ const mutations = [
   ['go-rest-localcell sets up Go without its cache', data => {
     data['ci.yml'].jobs['go-rest-localcell'].steps.find(step => step.uses?.startsWith('actions/setup-go@')).with.cache = false;
   }, /^go-rest-localcell: actions\/setup-go@ pinned and configured as in go-rest(?:\n|$)/],
+  // CI-WALL-9: the package's tests in four parts.
+  ...[
+    ['loses a part', strategy => { strategy.matrix.part = [1, 2, 4]; }, 'the matrix has each part from 1 to 4 once'],
+    ['runs a part twice', strategy => { strategy.matrix.part = [1, 2, 3, 3]; }, 'the matrix has each part from 1 to 4 once'],
+    ['runs a fifth part', strategy => { strategy.matrix.part = [1, 2, 3, 4, 5]; }, 'the matrix has each part from 1 to 4 once'],
+    ['cancels its parts at the first failure', strategy => { strategy['fail-fast'] = true; }, 'a part that fails does not cancel the others'],
+    ['leaves fail-fast to its default', strategy => { delete strategy['fail-fast']; }, 'a part that fails does not cancel the others'],
+    ['runs its parts one after the other', strategy => { strategy['max-parallel'] = 1; }, 'the strategy is the parts and no more'],
+  ].map(([name, edit, text]) => [`go-rest-localcell ${name}`, data => edit(data['ci.yml'].jobs['go-rest-localcell'].strategy),
+    new RegExp(`^go-rest-localcell: ${text}(?:\\n|$)`)]),
+  ['go-rest-localcell loses its matrix', data => { delete data['ci.yml'].jobs['go-rest-localcell'].strategy; },
+    /^go-rest-localcell: a part that fails does not cancel the others(?:\n|$)/],
+  ['go-rest gains a matrix', data => { data['ci.yml'].jobs['go-rest'].strategy = structuredClone(localcellStrategy); },
+    /^go-rest: one job, no matrix(?:\n|$)/],
+  ...[
+    ['asks for five parts', localcellPatternLine, localcellPatternLine.replace(' 4)', ' 5)'), ' asks for one part of 4, the length of the matrix'],
+    ['asks for one part in every entry', localcellPatternLine, localcellPatternLine.replace('"$part"', '1'), ' asks for the tests of its own part'],
+    ['sets its part by hand', localcellPartLine, 'part=1', ' takes its part only from the matrix'],
+    ['ignores a failed test helper', localcellPatternLine, `${localcellPatternLine} || true`,
+      ': only a plain assignment of the pattern ends the step when its helper fails'],
+    ['exports the pattern', localcellPatternLine, `export ${localcellPatternLine}`,
+      ': only a plain assignment of the pattern ends the step when its helper fails'],
+    ['loses the test helper', `${localcellPatternLine}\n`, '', ' asks scripts/ci-localcell-tests.sh once'],
+    ['writes its pattern as a literal', localcellFilter, "-run '^(TestCell)$'", ": go test takes its filter only from the helper's pattern"],
+    ['runs every test in every part', `${localcellFilter} \\\n  `, '', ": go test takes its filter only from the helper's pattern"],
+    ['skips a test', localcellFilter, `${localcellFilter} -skip '^TestCell$'`, ": go test takes its filter only from the helper's pattern"],
+    ['changes its pattern before the tests', `${localcellPatternLine}\n`, `${localcellPatternLine}\npattern="\${pattern%%|*})$"\n`,
+      ' runs exactly the selection, the list, the tests and the coverage report'],
+  ].map(([name, before, after, text]) => [`go-rest-localcell ${name}`, data => {
+    const step = goRestStepOf(data, 'go-rest-localcell');
+    assert.equal(step.run.split(before).length, 2, `The step has one place to break: ${name}`);
+    step.run = step.run.replace(before, () => after);
+  }, new RegExp(`^go-rest-localcell: test Local Cell package${escapeRegExp(text)}(?:\\n|$)`)]),
+  ['go-rest-localcell parts upload under one artifact name', data => {
+    goRestUpload(data['ci.yml'], 'go-rest-localcell').with.name = 'go-coverage-rest-localcell';
+  }, /^go-rest-localcell: uploads its coverage as go-coverage-rest-localcell-\$\{\{ matrix\.part \}\}(?:\n|$)/],
+  ['go-rest-localcell parts upload the profile of part 1', data => {
+    goRestUpload(data['ci.yml'], 'go-rest-localcell').with.path = '${{ runner.temp }}/go-coverage-rest-localcell-1.out';
+  }, /^go-rest-localcell: uploads the profile its tests wrote(?:\n|$)/],
+  ['test helper self-test leaves CI', data => {
+    const job = data['ci.yml'].jobs['helm-full'];
+    job.steps = job.steps.filter(step => step.run !== localcellSelfTest);
+  }, /^ci\.yml runs the test helper's self-test once, in helm-full(?:\n|$)/],
   ['package helper self-test leaves CI', data => {
     const job = data['ci.yml'].jobs['helm-full'];
     job.steps = job.steps.filter(step => step.run !== goRestSelfTest);
@@ -3200,7 +3292,7 @@ const mutations = [
     const selects = new RegExp(`^${label} lists its packages only through scripts\\/ci-go-rest-packages\\.sh ${mode}(?:\\n|$)`);
     const flags = new RegExp(`^${label} runs go test with the flags of ci\\.yml(?:\\n|$)`);
     const environment = new RegExp(`^${label} has the environment of ci\\.yml(?:\\n|$)`);
-    const settings = new RegExp(`^${job}: the job has the runner, service and permissions of ci\\.yml`);
+    const settings = new RegExp(`^${job}: the job has the runner, matrix, service and permissions of ci\\.yml`);
     const other = mode === 'rest' ? 'localcell' : 'rest';
     const change = (data, edit) => { const step = goRestStepOf(data, id, 'release.yml'); step.run = edit(step.run); };
     return [
@@ -3227,6 +3319,26 @@ const mutations = [
   }),
   ['release sets a variable for every job', data => { data['release.yml'].env = {WITSELF_TEST_DISPOSABLE_CLUSTER: '1'}; },
     /^release\.yml: the workflow's env is that of ci\.yml(?:\n|$)/],
+  ...[
+    ['loses a part', strategy => { strategy.matrix.part.pop(); }],
+    ['runs a part twice', strategy => { strategy.matrix.part[3] = 3; }],
+    ['cancels its parts at the first failure', strategy => { strategy['fail-fast'] = true; }],
+    ['leaves fail-fast to its default', strategy => { delete strategy['fail-fast']; }],
+  ].map(([name, edit]) => [`release go-rest-localcell ${name}`, data => edit(data['release.yml'].jobs['go-rest-localcell'].strategy),
+    /^release\.yml go-rest-localcell: the job has the runner, matrix, service and permissions of ci\.yml/]),
+  ['release go-rest gains a matrix', data => { data['release.yml'].jobs['go-rest'].strategy = structuredClone(localcellStrategy); },
+    /^release\.yml go-rest: the job has the runner, matrix, service and permissions of ci\.yml/],
+  ['release go-rest-localcell asks for five parts', data => {
+    const step = goRestStepOf(data, 'go-rest-localcell', 'release.yml');
+    step.run = step.run.replace(localcellPatternLine, () => localcellPatternLine.replace(' 4)', ' 5)'));
+  }, /^release\.yml go-rest-localcell: test Local Cell package is the step of ci\.yml, comments apart(?:\n|$)/],
+  ['release go-rest-localcell writes its pattern as a literal', data => {
+    const step = goRestStepOf(data, 'go-rest-localcell', 'release.yml');
+    step.run = step.run.replace(localcellFilter, () => "-run '^(TestCell)$'");
+  }, /^release\.yml go-rest-localcell: test Local Cell package runs go test with the flags of ci\.yml(?:\n|$)/],
+  ['release go-rest-localcell parts upload under one artifact name', data => {
+    goRestUpload(data['release.yml'], 'go-rest-localcell').with.name = 'go-coverage-rest-localcell';
+  }, /^release\.yml go-rest-localcell: uploads its coverage as ci\.yml does(?:\n|$)/],
   ['release go-rest-localcell loses its build step', data => {
     const job = data['release.yml'].jobs['go-rest-localcell'];
     job.steps = job.steps.filter(step => step.name !== 'build');
@@ -4179,6 +4291,14 @@ test('the app check asks the release snapshot test for rows it has under exactly
   // The checkout row's rule has its own tests; this holds the row to asking it about every tracked path.
   assert.equal(snapshot.split('\n  const refusals = checkoutRefusals(tracked.map((entry) => entry.path));\n  assert.equal(refusals.length, 0,\n').length, 2,
     'the checkout row reads every tracked path');
+});
+
+test('the self-test of the Local Cell test helper keeps its place in the local gate', () => {
+  const makefile = readFileSync(join(root, 'Makefile'), 'utf8').replace(/\r\n/g, '\n');
+  const recipe = /^check-infra:.*\n((?:\t.*\n)+)/m.exec(makefile)?.[1].split('\n') ?? [];
+  // The whole line: a "-" before the command would make make ignore a failure.
+  assert.equal(recipe.filter(line => line === `\t${localcellSelfTest}`).length, 1,
+    'make check-infra runs the test helper\'s self-test once and stops at its failure');
 });
 
 test('the app check and the nearest application run test keep their place in the gates', () => {

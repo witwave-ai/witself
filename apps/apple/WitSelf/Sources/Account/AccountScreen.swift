@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The Account screen: where the data on screen lives, the account's agents,
-/// and the pages about the app, with its version under them.
+/// and the pages about the app, with its version.
 /// Everything shown is built-in sample data: no account is connected.
 struct AccountScreen: View {
     let model: SampleModel
@@ -45,15 +45,11 @@ struct AccountScreen: View {
             header(unit)
                 .padding(.leading, 2 * unit)
             DataHomeCard(unit: unit)
-                .padding(.top, 12 * unit)
-            agentsCaption(unit)
-                .padding(.top, 18 * unit)
+                .padding(.top, 10 * unit)
             agentsCard(unit)
-                .padding(.top, 6 * unit)
+                .padding(.top, 10 * unit)
             AboutCard(unit: unit)
-                .padding(.top, 14 * unit)
-            VersionLabel(unit: unit)
-                .padding(.top, 16 * unit)
+                .padding(.top, 10 * unit)
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(width: layout.contentWidth)
@@ -68,22 +64,12 @@ struct AccountScreen: View {
         return VStack(spacing: 0) {
             header(unit)
             HStack(alignment: .top, spacing: layout.columnGap) {
+                agentsCard(unit)
+                    .frame(width: layout.columnWidth)
                 VStack(spacing: 0) {
-                    agentsCaption(unit)
-                    agentsCard(unit)
-                        .padding(.top, 6 * unit)
-                }
-                .frame(width: layout.columnWidth)
-                VStack(spacing: 0) {
-                    // Keeps the two columns' cards level.
-                    agentsCaption(unit)
-                        .hidden()
                     DataHomeCard(unit: unit)
-                        .padding(.top, 6 * unit)
                     AboutCard(unit: unit)
                         .padding(.top, 10 * unit)
-                    VersionLabel(unit: unit)
-                        .padding(.top, 14 * unit)
                 }
                 .frame(width: layout.columnWidth)
             }
@@ -104,25 +90,8 @@ struct AccountScreen: View {
         }
     }
 
-    private func agentsCaption(_ unit: CGFloat) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8 * unit) {
-            Text("AGENTS")
-                .cardLabel(unit: unit)
-                .accessibilityLabel("Agents")
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            Text("\(model.agents.count) of \(model.plan.agentLimit) on the \(model.plan.name) plan")
-                .conceptFont(11.5, unit: unit, relativeTo: .caption)
-                .foregroundStyle(Theme.mute)
-        }
-        .lineLimit(1)
-        .minimumScaleFactor(0.7)
-        .padding(.horizontal, 4 * unit)
-        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
-    }
-
     private func agentsCard(_ unit: CGFloat) -> some View {
-        AgentsCard(agents: model.agents, unit: unit, show: show)
+        AgentsCard(agents: model.agents, plan: model.plan, unit: unit, show: show)
     }
 }
 

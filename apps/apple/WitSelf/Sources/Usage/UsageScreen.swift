@@ -26,7 +26,7 @@ struct UsageScreen: View {
             let layout = PageLayout(
                 size: window.size,
                 safeAreaTop: window.safeAreaInsets.top,
-                columnHeight: 699,
+                columnHeight: 704,
                 wideHeight: 392
             )
             ZStack(alignment: .top) {
@@ -82,10 +82,8 @@ struct UsageScreen: View {
                 .padding(.top, 9 * unit)
             planCard(unit)
                 .padding(.top, 10 * unit)
-            activityCaption(unit)
-                .padding(.top, 13 * unit)
             activityCard(layout)
-                .padding(.top, 5 * unit)
+                .padding(.top, 10 * unit)
             toolCard(unit)
                 .padding(.top, 10 * unit)
         }
@@ -108,18 +106,10 @@ struct UsageScreen: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .top, spacing: layout.columnGap) {
+                activityCard(layout)
+                    .frame(width: layout.columnWidth)
                 VStack(spacing: 0) {
-                    activityCaption(unit)
-                    activityCard(layout)
-                        .padding(.top, 5 * unit)
-                }
-                .frame(width: layout.columnWidth)
-                VStack(spacing: 0) {
-                    // Keeps the two columns' cards level.
-                    activityCaption(unit)
-                        .hidden()
                     planCard(unit)
-                        .padding(.top, 5 * unit)
                     toolCard(unit)
                         .padding(.top, 10 * unit)
                 }
@@ -139,7 +129,7 @@ struct UsageScreen: View {
     // where the screen is short. The activity card's rows give way instead.
 
     private func agentMenu(_ unit: CGFloat) -> some View {
-        AgentMenu(agents: model.agents, selection: selection, unit: unit)
+        AgentMenu(agents: model.agents, selection: selection, identifier: "usage.agentMenu", unit: unit)
     }
 
     private func periodControl(_ unit: CGFloat) -> some View {
@@ -155,24 +145,6 @@ struct UsageScreen: View {
             today: model.today,
             unit: unit
         )
-        .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func activityCaption(_ unit: CGFloat) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8 * unit) {
-            Text("ACTIVITY")
-                .cardLabel(unit: unit)
-                .accessibilityLabel("Activity")
-                .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
-            Text("each kind on its own scale")
-                .conceptFont(11.5, unit: unit, relativeTo: .caption)
-                .foregroundStyle(Theme.mute)
-        }
-        .lineLimit(1)
-        .minimumScaleFactor(0.7)
-        .padding(.horizontal, 4 * unit)
-        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         .fixedSize(horizontal: false, vertical: true)
     }
 

@@ -18,12 +18,7 @@ struct DataHomeCard: View {
     var body: some View {
         let device = Self.device
         VStack(alignment: .leading, spacing: 0) {
-            Text("WHERE YOUR DATA LIVES")
-                .cardLabel(unit: unit)
-                .accessibilityLabel("Where your data lives")
-                .accessibilityAddTraits(.isHeader)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
+            CardTitle(title: "Where this sample lives", unit: unit)
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 12 * unit) {
                     CardIcon(symbol: device.symbol, unit: unit)
@@ -56,32 +51,14 @@ struct DataHomeCard: View {
                     .foregroundStyle(Theme.mute)
                     .padding(.top, 4 * unit)
             }
-            .padding(.top, 11 * unit)
+            .padding(.top, CardTitle.gap * unit)
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("account.dataHome")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 18 * unit)
-        .padding(.vertical, 15 * unit)
-        .glassCard(cornerRadius: 26 * unit)
-        .overlay {
-            // The concept's bright edge, for the card a screen leads with.
-            RoundedRectangle(cornerRadius: 26 * unit, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [Theme.mint, Theme.violet.opacity(0.75), Theme.blue.opacity(0.8)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 1.25
-                )
-        }
-        .background {
-            RoundedRectangle(cornerRadius: 26 * unit, style: .continuous)
-                .fill(Theme.mint.opacity(0.10))
-                .blur(radius: 26 * unit)
-                .accessibilityHidden(true)
-        }
+        .padding(.horizontal, Theme.cardInset * unit)
+        .padding(.vertical, Theme.cardTop * unit)
+        .card(unit: unit)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 }

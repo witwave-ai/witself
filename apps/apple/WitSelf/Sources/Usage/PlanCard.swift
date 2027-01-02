@@ -13,19 +13,12 @@ struct PlanCard: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: 8 * unit) {
-                Text("\(plan.name.uppercased()) PLAN")
-                    .cardLabel(unit: unit, color: Theme.mint)
-                    .accessibilityLabel("\(plan.name) plan")
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
-                Text("renews \(plan.renewal(after: today, short: true))")
-                    .conceptFont(12.5, unit: unit, relativeTo: .footnote)
-                    .foregroundStyle(Theme.mute)
-                    .accessibilityLabel("Renews \(plan.renewal(after: today, short: false))")
-            }
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
+            CardTitle(
+                title: "\(plan.name) plan",
+                detail: "renews \(plan.renewal(after: today, short: true))",
+                spokenDetail: "Renews \(plan.renewal(after: today, short: false))",
+                unit: unit
+            )
             VStack(spacing: 4 * unit) {
                 meter("Agents", spoken: "Agents", used: agentCount, limit: plan.agentLimit)
                 meter(
@@ -38,12 +31,12 @@ struct PlanCard: View {
                     used: agent.inventory.secrets, limit: plan.secretLimit
                 )
             }
-            .padding(.top, 9 * unit)
+            .padding(.top, CardTitle.gap * unit)
         }
-        .padding(.horizontal, 18 * unit)
-        .padding(.top, 15 * unit)
-        .padding(.bottom, 10 * unit)
-        .glassCard(cornerRadius: 26 * unit)
+        .padding(.horizontal, Theme.cardInset * unit)
+        .padding(.top, Theme.cardTop * unit)
+        .padding(.bottom, 12 * unit)
+        .card(unit: unit)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 

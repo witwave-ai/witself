@@ -3,7 +3,7 @@ import SwiftUI
 /// The small glowing dot that marks something live. With `pulses` its glow
 /// breathes softly; without, it rests at the concept's value.
 struct LiveDot: View {
-    var color: Color = Theme.mint
+    var color: Color = Theme.accent
     var size: CGFloat = 7
     var glows = true
     var pulses = false

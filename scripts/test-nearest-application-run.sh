@@ -76,7 +76,7 @@ while [ "$number" -le 51 ]; do
     > "$base/jobs-$((100 + number))"
   number=$((number + 1))
 done
-ran='{"jobs":[{"name":"changes","conclusion":"success"},{"name":"go-rest","conclusion":"success"},{"name":"go-rest-localcell","conclusion":"success"},{"name":"go","conclusion":"success"}]}'
+ran='{"jobs":[{"name":"changes","conclusion":"success"},{"name":"go-rest","conclusion":"success"},{"name":"go-rest-localcell (1)","conclusion":"success"},{"name":"go-rest-localcell (2)","conclusion":"success"},{"name":"go","conclusion":"success"}]}'
 cp "$base/jobs-102" "$base/jobs-100"
 printf '%s\n' "$ran" > "$base/jobs-101"
 
@@ -308,7 +308,7 @@ for where in start landing; do
     refused "CI run $id on ${sha:0:8} is successful, but its job go-rest is 'none'"
   done
   new_data
-  printf '{"jobs":[{"name":"go","conclusion":"success"},{"name":"go-rest-localcell","conclusion":"success"},{"name":"go-rest (linux)","conclusion":"success"}]}\n' > "$data/jobs-$id"
+  printf '{"jobs":[{"name":"go","conclusion":"success"},{"name":"go-rest-localcell (1)","conclusion":"success"},{"name":"go-rest (linux)","conclusion":"success"}]}\n' > "$data/jobs-$id"
   run_case "no go-rest job, only names that contain it ($where)" 1 -- "$c5" --repo fixture/repo
   refused "CI run $id on ${sha:0:8} has no job named go-rest"
   new_data

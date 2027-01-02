@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The near-black green ground of the app. Wide layouts add the concept's
+/// The near-black ground of the app. Wide layouts add the concept's
 /// faint dot grid, fading out towards the edges.
 struct StageBackground: View {
     var showsGrid = false
@@ -27,7 +27,7 @@ private struct DotGrid: View {
                     dots.addEllipse(in: CGRect(x: x - 1, y: y - 1, width: 2, height: 2))
                 }
             }
-            context.fill(dots, with: .color(Theme.mint.opacity(0.09)))
+            context.fill(dots, with: .color(Theme.accent.opacity(0.09)))
         }
         .mask {
             EllipticalGradient(
@@ -40,67 +40,5 @@ private struct DotGrid: View {
                 endRadiusFraction: 0.72
             )
         }
-    }
-}
-
-/// The soft light behind the dial: mint at the centre, a breath of cyan,
-/// gone before the edge.
-struct DialGlow: View {
-    var body: some View {
-        Rectangle()
-            .fill(
-                EllipticalGradient(
-                    stops: [
-                        .init(color: Theme.mint.opacity(0.20), location: 0),
-                        .init(color: Theme.cyan.opacity(0.07), location: 0.58),
-                        .init(color: Theme.cyan.opacity(0), location: 0.74),
-                    ],
-                    center: .center,
-                    startRadiusFraction: 0,
-                    endRadiusFraction: 0.5
-                )
-            )
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-    }
-}
-
-/// The violet light behind the lower cards.
-struct CardGlow: View {
-    var body: some View {
-        Rectangle()
-            .fill(
-                EllipticalGradient(
-                    stops: [
-                        .init(color: Theme.violet.opacity(0.16), location: 0),
-                        .init(color: Theme.violet.opacity(0), location: 0.72),
-                    ],
-                    center: .center,
-                    startRadiusFraction: 0,
-                    endRadiusFraction: 0.5
-                )
-            )
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-    }
-}
-
-/// The blue light in the top corner of the Usage screen.
-struct UsageGlow: View {
-    var body: some View {
-        Rectangle()
-            .fill(
-                EllipticalGradient(
-                    stops: [
-                        .init(color: Theme.blue.opacity(0.16), location: 0),
-                        .init(color: Theme.blue.opacity(0), location: 0.72),
-                    ],
-                    center: .center,
-                    startRadiusFraction: 0,
-                    endRadiusFraction: 0.5
-                )
-            )
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
     }
 }

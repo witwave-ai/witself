@@ -1,25 +1,17 @@
 import SwiftUI
 
-/// Colours, type and surfaces of the WitSelf look, from the approved concept
-/// (concept 1). The app is dark only for now.
+/// Type, surfaces and measures of the WitSelf look, from the approved concept
+/// (concept 1). The look is dark only for now.
+///
+/// The colours are in `ThemeColors.swift`. WitSelf HQ compiles this file
+/// too and brings colours of its own.
 enum Theme {
-    static let background = Color(hex: 0x07110E)
-    static let ink = Color(hex: 0xEEF6F3)
-    static let softInk = Color(hex: 0xE3EEEA)
-    /// Labels inside a card.
-    static let label = Color(hex: 0xC9D8D3)
-    static let mute = Color(hex: 0x8EA39C)
-    static let faint = Color(hex: 0x5C6F68)
-    static let mint = Color(hex: 0x8CF1D2)
-    static let idle = Color(hex: 0x48564F)
-    static let violet = Color(hex: 0xBD9AFF)
-    static let violetInk = Color(hex: 0xCDB6FF)
-    static let cyan = Color(hex: 0x55CFDF)
-    static let blue = Color(hex: 0x72A8FF)
-    /// A tab that is not the selected one.
-    static let tabIdle = Color(hex: 0x7F928B)
-    /// The tint of the tab bar's glass.
-    static let barGround = Color(hex: 0x14201C)
+    /// The corner radius of every card, at unit 1.
+    static let cardRadius: CGFloat = 24
+    /// The room between a card's edge and its content: at the sides, and
+    /// above its title.
+    static let cardInset: CGFloat = 16
+    static let cardTop: CGFloat = 14
 }
 
 extension Color {

@@ -27,9 +27,12 @@ final class SampleModel {
     }
 
     let agents: [SampleAgent]
+    /// The hubs there are to look at; at least one.
+    let hubs: [SampleHub]
     let plan: SamplePlan
     let options: DemoOptions
     var selectedID: SampleAgent.ID
+    var selectedHubID: SampleHub.ID
 
     /// The local time as an hour of the day, 0 ..< 24, with its fraction.
     private(set) var hour: Double
@@ -57,15 +60,18 @@ final class SampleModel {
 
     init(
         agents: [SampleAgent] = SampleAgent.all,
+        hubs: [SampleHub] = SampleHub.all,
         plan: SamplePlan = .professional,
         options: DemoOptions = .launch,
         now: Date = .now
     ) {
-        precondition(!agents.isEmpty)
+        precondition(!agents.isEmpty && !hubs.isEmpty)
         self.agents = agents
+        self.hubs = hubs
         self.plan = plan
         self.options = options
-        self.selectedID = agents[0].id
+        self.selectedID = agents.first { $0.id == options.agentID }?.id ?? agents[0].id
+        self.selectedHubID = hubs.first { $0.id == options.hubKind }?.id ?? hubs[0].id
         self.hour = options.pinnedHour ?? Self.localHour(at: now)
         self.today = options.pinnedDay ?? CalendarDay(now)
         self.lastLook = now
@@ -74,6 +80,21 @@ final class SampleModel {
 
     var selected: SampleAgent {
         agents.first { $0.id == selectedID } ?? agents[0]
+    }
+
+    var selectedHub: SampleHub {
+        hubs.first { $0.id == selectedHubID } ?? hubs[0]
+    }
+
+    /// The screens the app has, in the order of their tabs.
+    var tabs: [AppTab] {
+        AppTab.allCases.filter { tab in
+            switch tab {
+            case .hub: options.hasHub
+            case .avatar: options.hasAvatar
+            case .now, .usage, .account: true
+            }
+        }
     }
 
     var liveCount: Int {

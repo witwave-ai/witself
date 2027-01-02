@@ -1,6 +1,7 @@
-"""WitSelf release preflight and Xcode Cloud hooks."""
+"""Release preflight and Xcode Cloud hooks of the two apps, WitSelf and WitSelf HQ."""
 
 import argparse
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -16,14 +17,39 @@ REPO = "witwave-ai/witself"
 REMOTE = f"https://github.com/{REPO}.git"
 MAIN = "refs/heads/main"
 TAGS = "refs/tags/"
-BUNDLE = "ai.witwave.witself"
-WORKFLOW = "WitSelf TestFlight"
 BUILD_ACTIONS = {"analyze", "build", "build-for-testing"}
 REQUIRED_JOBS = {
     "go", "release-config", "homebrew-formula", "helm",
     "avatar-renderer-portability (ubuntu-latest)",
     "avatar-renderer-portability (ubuntu-24.04-arm)",
 }
+
+
+@dataclass(frozen=True)
+class App:
+    """One app. Its project in apps/apple, scheme, target and product share one name."""
+    name: str
+    bundle: str
+    workflow: str
+    tags: str  # what its beta tags begin with
+    uploaded: int  # the highest build number of 0.1.0 that did not come from a beta tag
+    old_tags: str = ""  # what the tags of its first betas of 0.1.0 began with; no new one is made
+    old_betas: int = 0  # the last sequence they used, which the new name goes on from
+
+    @property
+    def launch_test(self):
+        return f"{self.name}UITests/testLaunchAndLayout()"
+
+
+# Xcode Cloud knows one ci_scripts folder in a repository and looks for it beside the project, so
+# both projects are in apps/apple and both apps' builds run these files.
+# Every app's tags begin with "witself-ios-", which puts them under the same protections on GitHub
+# and under the same exceptions in the product's release tooling. The app's own name follows, so no
+# tag can be taken for the other app's. WitSelf is the companion app; its tags had no name at first.
+WITSELF = App("WitSelf", "ai.witwave.witself", "WitSelf TestFlight", "witself-ios-companion-", 2,
+              old_tags="witself-ios-0.1.0-beta.", old_betas=8)
+HQ = App("WitSelfHQ", "ai.witwave.witself.hq", "WitSelf HQ TestFlight", "witself-ios-hq-", 1)
+APPS = (WITSELF, HQ)
 
 
 def require(condition, reason):
@@ -40,60 +66,68 @@ def holds(*args):
     return subprocess.run(args, cwd=APPLE, capture_output=True).returncode == 0
 
 
-def app_settings():
+def app_settings(app):
     project = json.loads(command("/usr/bin/plutil", "-convert", "json", "-o", "-",
-                                 "WitSelf.xcodeproj/project.pbxproj"))["objects"]
+                                 f"{app.name}.xcodeproj/project.pbxproj"))["objects"]
     target, = (x for x in project.values() if x["isa"] == "PBXNativeTarget"
-               and x["name"] == "WitSelf" and x["productType"] == "com.apple.product-type.application")
+               and x["name"] == app.name and x["productType"] == "com.apple.product-type.application")
     configs = project[target["buildConfigurationList"]]["buildConfigurations"]
     release, = (project[key] for key in configs if project[key]["name"] == "Release")
     return release["buildSettings"]
 
 
-def check_tag(tag, settings):
-    match = re.fullmatch(r"witself-ios-([0-9]+\.[0-9]+\.[0-9]+)-beta\.[1-9][0-9]*", tag)
-    require(match, "expected witself-ios-X.Y.Z-beta.N with a positive sequence")
-    version = match.group(1)
+def app_of(tag):
+    app = next((app for app in APPS if tag.startswith(app.tags)), None)
+    require(app and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-beta\.[1-9][0-9]*", tag[len(app.tags):]),
+            "expected witself-ios-companion-X.Y.Z-beta.N or witself-ios-hq-X.Y.Z-beta.N with a positive sequence")
+    return app
+
+
+def check_tag(app, tag, settings):
+    version, _, sequence = tag[len(app.tags):].partition("-beta.")  # Already validated by app_of.
     require(version == settings["MARKETING_VERSION"], "tag differs from the Release version")
-    require(settings["PRODUCT_BUNDLE_IDENTIFIER"] == BUNDLE, "wrong Release bundle identifier")
+    require(version != "0.1.0" or int(sequence) > app.old_betas, f"raise the sequence above {app.old_betas}")
+    require(settings["PRODUCT_BUNDLE_IDENTIFIER"] == app.bundle, "wrong Release bundle identifier")
     require(settings["TARGETED_DEVICE_FAMILY"] == "1,2", "expected both iPhone and iPad")
     return version
 
 
-def check_cloud(env, tag, version, sha):
+def check_cloud(app, env, tag, version, sha):
     expected = {
-        "CI_WORKFLOW": WORKFLOW, "CI_BUNDLE_ID": BUNDLE, "CI_XCODE_SCHEME": "WitSelf",
+        "CI_WORKFLOW": app.workflow, "CI_BUNDLE_ID": app.bundle, "CI_XCODE_SCHEME": app.name,
         "CI_PRODUCT_PLATFORM": "iOS", "CI_COMMIT": sha, "CI_GIT_REF": f"refs/tags/{tag}",
     }
     for key, value in expected.items():
         require(env.get(key) == value, f"missing or unexpected {key}")
     number = env.get("CI_BUILD_NUMBER", "")
     require(re.fullmatch("[1-9][0-9]*", number), "invalid Cloud build number")
-    # The manual TestFlight upload already used 0.1.0 (2).
-    require(version != "0.1.0" or int(number) > 2, "raise Next Build Number above 2")
+    require(version != "0.1.0" or int(number) > app.uploaded, f"raise Next Build Number above {app.uploaded}")
 
 
-def prepare_archive(env):
+def prepare_archive(app, env):
     # Distribution may stamp an exported copy after the archive hook runs.
     # Use the same number for the archive itself, only in Cloud's checkout.
     require(env.get("CI_XCODE_CLOUD", "").upper() in {"TRUE", "YES", "1"},
             "archive preparation requires Xcode Cloud")
     require((Path(env["CI_PRIMARY_REPOSITORY_PATH"]) / "apps/apple").resolve() == APPLE.resolve(),
             "wrong Cloud project directory")
-    require(list(APPLE.glob("*.xcodeproj")) == [APPLE / "WitSelf.xcodeproj"],
-            "agvtool needs a single WitSelf project")
+    # Apple's agvtool refuses a folder with two projects, so this sets what agvtool would set.
     number = env["CI_BUILD_NUMBER"]  # Already validated by check_cloud.
-    command("xcrun", "agvtool", "new-version", number)
-    require(str(app_settings()["CURRENT_PROJECT_VERSION"]) == number,
+    project = APPLE / f"{app.name}.xcodeproj/project.pbxproj"
+    text, count = re.subn(r"(?m)^(\s*CURRENT_PROJECT_VERSION = )[0-9]+;$", rf"\g<1>{number};",
+                          project.read_text(encoding="utf-8"))
+    require(count, "no build number in the project")
+    project.write_text(text, encoding="utf-8")
+    require(str(app_settings(app)["CURRENT_PROJECT_VERSION"]) == number,
             "failed to set the archive build number")
 
 
-def check_archive(path, version, number):
-    info = Path(path) / "Products/Applications/WitSelf.app/Info.plist"
+def check_archive(app, path, version, number):
+    info = Path(path) / f"Products/Applications/{app.name}.app/Info.plist"
     with info.open("rb") as source:
         metadata = plistlib.load(source)
     expected = {
-        "CFBundleIdentifier": BUNDLE, "CFBundleShortVersionString": version,
+        "CFBundleIdentifier": app.bundle, "CFBundleShortVersionString": version,
         "CFBundleVersion": number, "UIDeviceFamily": [1, 2],
         "ITSAppUsesNonExemptEncryption": False,
     }
@@ -102,7 +136,7 @@ def check_archive(path, version, number):
         require(type(actual) is type(value) and actual == value, f"unexpected archive {key}")
 
 
-def check_result(report, udid):
+def check_result(app, report, udid):
     def nodes(items):
         for item in items:
             yield item
@@ -115,8 +149,8 @@ def check_result(report, udid):
             "wrong test destination")
     results = [node.get("result") for node in nodes(plans)
                if node.get("nodeType") == "Test Case"
-               and node.get("nodeIdentifier") == "WitSelfUITests/testLaunchAndLayout()"]
-    require(results == ["Passed"], "WitSelf launch test missing, skipped or unsuccessful")
+               and node.get("nodeIdentifier") == app.launch_test]
+    require(results == ["Passed"], f"{app.name} launch test missing, skipped or unsuccessful")
     print(f"Verified launch test on {devices[0]['modelName']}.")
 
 
@@ -145,10 +179,11 @@ def check_ci(sha):
     return run["id"]
 
 
-def check_candidate(tag, sha):
+def check_candidate(app, tag, sha):
     require(not command("git", "status", "--porcelain", "--untracked-files=normal"), "use a clean checkout")
     # An annotated tag is listed twice: its own object, then its commit under the name with ^{}.
-    listed = command("git", "ls-remote", REMOTE, MAIN, TAGS + "witself-ios-*")
+    beginnings = tuple(TAGS + beginning for beginning in (app.tags, app.old_tags) if beginning)
+    listed = command("git", "ls-remote", REMOTE, MAIN, *(beginning + "*" for beginning in beginnings))
     refs = {}
     for line in listed.splitlines():
         name, _, ref = line.partition("\t")
@@ -163,9 +198,8 @@ def check_candidate(tag, sha):
             "upstream main is not in this checkout; fetch it first")
     require(sha in command("git", "rev-list", "--first-parent", upstream).split(),
             "HEAD is not a commit of upstream main")
-    # A beta never goes backwards: every app tag issued so far is part of this one.
-    for ref in sorted(name for name in refs
-                      if name.startswith(TAGS + "witself-ios-") and not name.endswith("^{}")):
+    # A beta never goes backwards: every tag issued for this app so far is part of this one.
+    for ref in sorted(name for name in refs if name.startswith(beginnings) and not name.endswith("^{}")):
         earlier = refs.get(ref + "^{}", refs[ref])
         require(holds("git", "cat-file", "-e", earlier + "^{commit}"),
                 f"{ref[len(TAGS):]} is not in this checkout; fetch upstream main first")
@@ -184,27 +218,30 @@ def main():
     action = os.environ.get("CI_XCODEBUILD_ACTION")
     # Test runners receive the compiled products and ci_scripts without a Git checkout.
     if args.mode == "results":
-        if os.environ["CI_WORKFLOW"] == WORKFLOW:
+        app = next((app for app in APPS if app.workflow == os.environ["CI_WORKFLOW"]), None)
+        if app:
             report = subprocess.check_output(["xcrun", "xcresulttool", "get", "test-results", "tests",
                                               "--path", os.environ["CI_RESULT_BUNDLE_PATH"]])
-            check_result(json.loads(report), os.environ["CI_TEST_DESTINATION_UDID"])
+            check_result(app, json.loads(report), os.environ["CI_TEST_DESTINATION_UDID"])
         return
     if args.mode == "cloud" and action == "test-without-building":
         return
     if args.mode == "cloud" and action in BUILD_ACTIONS:
         # Let a separate onboarding or PR workflow test the app without a release tag.
-        if os.environ.get("CI_WORKFLOW") != WORKFLOW and not os.environ.get("CI_TAG"):
+        releases = {app.workflow for app in APPS}
+        if os.environ.get("CI_WORKFLOW") not in releases and not os.environ.get("CI_TAG"):
             return
     sha = command("git", "rev-parse", "--verify", "HEAD")
     tag = args.tag if args.mode == "preflight" else os.environ.get("CI_TAG", "")
-    version = check_tag(tag, app_settings())
+    app = app_of(tag)
+    version = check_tag(app, tag, app_settings(app))
     if args.mode == "preflight":
-        check_candidate(tag, sha)
+        check_candidate(app, tag, sha)
     else:
-        check_cloud(os.environ, tag, version, sha)
+        check_cloud(app, os.environ, tag, version, sha)
         if args.mode == "archive":
             require(action == "archive", "expected an archive action")
-            check_archive(os.environ["CI_ARCHIVE_PATH"], version, os.environ["CI_BUILD_NUMBER"])
+            check_archive(app, os.environ["CI_ARCHIVE_PATH"], version, os.environ["CI_BUILD_NUMBER"])
             print(f"Verified archive for {tag} at {sha}.")
             return
         if action in BUILD_ACTIONS:
@@ -213,7 +250,7 @@ def main():
         require(action == "archive", "unexpected CI_XCODEBUILD_ACTION")
     run_id = check_ci(sha)
     if args.mode == "cloud":
-        prepare_archive(os.environ)
+        prepare_archive(app, os.environ)
     print(f"Checked {tag} at {sha} against main CI run {run_id}.")
 
 
@@ -221,4 +258,4 @@ if __name__ == "__main__":
     try:
         main()
     except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as exc:
-        sys.exit(f"WitSelf release check stopped: {exc}")
+        sys.exit(f"App release check stopped: {exc}")

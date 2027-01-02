@@ -64,7 +64,7 @@ struct ActivityDial: View {
     private var picture: some View {
         ZStack {
             ring
-            AgentPortrait(portrait: agent.portrait)
+            AgentPortrait(agent: agent)
                 .frame(width: 82 * scale, height: 82 * scale)
         }
     }

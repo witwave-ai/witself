@@ -28,6 +28,10 @@ struct ActivityCard: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            CardTitle(title: "Activity", detail: "each kind on its own scale", unit: unit)
+                .padding(.horizontal, Theme.cardInset * unit)
+                .padding(.top, Theme.cardTop * unit)
+                .fixedSize(horizontal: false, vertical: true)
             line {
                 Color.clear
             } bars: {
@@ -36,14 +40,14 @@ struct ActivityCard: View {
                 Color.clear
             }
             .frame(height: 13 * unit)
-            .padding(.top, 11 * unit)
-            .padding(.bottom, 8 * unit)
+            .padding(.top, CardTitle.gap * unit)
+            .padding(.bottom, 6 * unit)
             ForEach(ActivityKind.allCases) { kind in
                 row(kind)
             }
         }
         .padding(.bottom, 8 * unit)
-        .glassCard(cornerRadius: 26 * unit)
+        .card(unit: unit)
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 
@@ -107,7 +111,7 @@ struct ActivityCard: View {
             total()
                 .frame(width: 63 * unit, alignment: .trailing)
         }
-        .padding(.horizontal, 16 * unit)
+        .padding(.horizontal, Theme.cardInset * unit)
     }
 
     /// What stands over the bars: every weekday for the week, a few hours or

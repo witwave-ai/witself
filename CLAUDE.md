@@ -116,6 +116,15 @@ CI's store job (`go-store` in `.github/workflows/ci.yml`) also runs two
 workers through the allocator. The release workflow's store job runs one
 worker and does not call the allocator.
 
+### Local Cell test parts
+
+The local gate runs the race tests of `internal/localcell` in
+`LOCALCELL_TEST_PARTS` processes side by side, four by default as in CI. Each
+part has the whole time limit and takes up to about 1.5 GB of memory. Set
+`LOCALCELL_TEST_PARTS=1` to run them in one process. When a part fails, the log
+names it in a line such as `localcell part 2 of 4: FAIL (exit 1) 612.3s` and
+holds its whole output behind the lines of all parts.
+
 ## Tests that pass by not running
 
 Three traps in this repository produce a green result that proves nothing:

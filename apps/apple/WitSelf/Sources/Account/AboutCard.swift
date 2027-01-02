@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// The public pages about WitSelf. Each opens in the browser. None of them
-/// sells anything: an app may not lead to a purchase outside the App Store.
+/// The app's version and the public pages about WitSelf. Each page opens in
+/// the browser. None of them sells anything: an app may not lead to a
+/// purchase outside the App Store.
 struct AboutCard: View {
     let unit: CGFloat
 
@@ -23,10 +24,12 @@ struct AboutCard: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            CardTitle(title: "About", detail: AppVersion.text, unit: unit)
+                .padding(.horizontal, Theme.cardInset * unit)
+                .padding(.top, Theme.cardTop * unit)
+                .padding(.bottom, CardTitle.gap * unit)
             ForEach(Self.pages) { page in
-                if page.id != Self.pages.first?.id {
-                    CardDivider()
-                }
+                CardDivider()
                 Link(destination: page.address) {
                     HStack(spacing: 11 * unit) {
                         Text(page.title)
@@ -37,7 +40,7 @@ struct AboutCard: View {
                     }
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                    .padding(.horizontal, 16 * unit)
+                    .padding(.horizontal, Theme.cardInset * unit)
                     .padding(.vertical, 7 * unit)
                     .frame(minHeight: max(44 * unit, 44))
                 }
@@ -48,8 +51,8 @@ struct AboutCard: View {
                 .accessibilityIdentifier("account.page.\(page.id)")
             }
         }
-        .glassCard(cornerRadius: 22 * unit)
-        .clipShape(RoundedRectangle(cornerRadius: 22 * unit, style: .continuous))
+        .card(unit: unit)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.cardRadius * unit, style: .continuous))
         .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
     }
 }

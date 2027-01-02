@@ -6,3 +6,7 @@ build/
 *.xcresult
 *.xcarchive
 *.ipa
+.swiftpm/
+.build/
+project.xcworkspace/contents.xcworkspacedata
+__pycache__/
