@@ -17,14 +17,14 @@ func TestCommandSwitchReleaseRequiresEvent17(t *testing.T) {
 	subject := f.events[0].subject
 	t.Run("event_16", func(t *testing.T) {
 		if err := scope.permitCommandSwitchRelease(t.Context(), subject); err != errUpdateProgress {
-			t.Fatalf("release with sixteen complete events = %v, want %v", err, errUpdateProgress)
+			t.Fatalf("release with sixteen complete events returned %v, want %v", err, errUpdateProgress)
 		}
 	})
 	event := f.events[16]
 	updateHoldCheck(t, f.append(t, event, progressTestLine(event)))
 	t.Run("event_17", func(t *testing.T) {
 		if err := scope.permitCommandSwitchRelease(t.Context(), subject); err != nil {
-			t.Fatalf("release with seventeen complete events = %v", err)
+			t.Fatalf("release with seventeen complete events returned %v", err)
 		}
 	})
 }

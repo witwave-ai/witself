@@ -620,7 +620,7 @@ func TestCommandSwitchReleaseContext(t *testing.T) {
 		return scoped.Release(release)
 	})
 	if called != 1 || err != refused {
-		t.Fatalf("release permission calls = %d, error = %v", called, err)
+		t.Fatalf("release asked for permission %d times, want one with its refusal, got %v", called, err)
 	}
 }
 

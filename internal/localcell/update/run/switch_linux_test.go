@@ -25,7 +25,9 @@ type switchRecorder struct {
 	before          trust.UpdateObservation
 	intent, commit  trust.UpdateSwitchResult
 	stopAt, failAt  string
+	zeroAt          string
 	stepErr         error
+	refuse          func(*switchRecorder) error
 	memberErr       error
 	appendErr       error
 	releaseErr      error
@@ -132,7 +134,7 @@ func (r *switchRecorder) resolve(moment update.SwitchMoment, publication port.Pu
 		r.record("resolve_I")
 		switch publication {
 		case port.Published{Replaced: true}:
-			return port.Direction{Commit: true}
+			return port.Direction{Commit: r.zeroAt != "I"}
 		case port.Published{NotReplaced: true}:
 			return port.Direction{GiveUp: true}
 		}
@@ -140,7 +142,7 @@ func (r *switchRecorder) resolve(moment update.SwitchMoment, publication port.Pu
 		r.record("resolve_C")
 		switch publication {
 		case port.Published{Replaced: true}:
-			return port.Direction{Forward: true}
+			return port.Direction{Forward: r.zeroAt != "C"}
 		case port.Published{NotReplaced: true}:
 			return port.Direction{Hold: true}
 		}
@@ -197,6 +199,9 @@ func (r *switchRecorder) run() (CommitTargetResult, error) {
 		}
 		if use == nil {
 			r.t.Fatal("proof member did not receive a callback")
+		}
+		if r.refuse != nil {
+			return r.refuse(r)
 		}
 		callbackErr := use(r.round())
 		if r.memberErr != nil {
@@ -290,6 +295,31 @@ func TestCommitTargetBeforeIntent(t *testing.T) {
 	})
 }
 
+func TestCommitTargetMemberRefusesBeforeCallback(t *testing.T) {
+	marked := errors.New("health proof failed")
+	for _, row := range []struct {
+		name   string
+		refuse func(*switchRecorder) error
+		want   error
+	}{
+		{"work_ended", func(r *switchRecorder) error { r.endWork(); return r.work.Err() }, context.Canceled},
+		{"member_error", func(*switchRecorder) error { return marked }, marked},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r := newSwitchRecorder(t)
+			r.refuse = row.refuse
+			got, err := r.run()
+			if err != row.want || !reflect.DeepEqual(got, CommitTargetResult{}) {
+				t.Errorf("refusal before the callback returned %v and direction %+v, want %v and an empty result", err, got.Direction, row.want)
+			}
+			if r.members != 1 {
+				t.Errorf("the refusing proof member was called %d times, want one", r.members)
+			}
+			r.wantCalls()
+		})
+	}
+}
+
 func TestCommitTargetWorkEndsAfterIntent(t *testing.T) {
 	for _, step := range []string{"I", "resolve_I", "C", "append"} {
 		t.Run(step, func(t *testing.T) {
@@ -356,6 +386,46 @@ func TestCommitTargetNoRepeatedPublication(t *testing.T) {
 				t.Errorf("commit refusal: direction = %+v, error = %v", got.Direction, err)
 			}
 			r.wantCalls("observe", "source", "revalidate", "I", "resolve_I", "C", "resolve_C")
+		})
+	}
+}
+
+func TestCommitTargetZeroAfterReplacement(t *testing.T) {
+	for _, row := range []struct {
+		moment string
+		calls  []string
+	}{
+		{"I", []string{"observe", "source", "revalidate", "I", "resolve_I"}},
+		{"C", []string{"observe", "source", "revalidate", "I", "resolve_I", "C", "resolve_C"}},
+	} {
+		t.Run(row.moment, func(t *testing.T) {
+			r := newSwitchRecorder(t)
+			r.zeroAt = row.moment
+			got, err := r.run()
+			if err != errUpdateSwitchUnproved || got.Direction != (port.Direction{}) {
+				t.Errorf("zero answer for a replaced publication gave direction %+v and error %v", got.Direction, err)
+			}
+			r.wantCalls(row.calls...)
+		})
+	}
+}
+
+func TestCommitTargetUnsettledCommit(t *testing.T) {
+	marked := errors.New("settlement was not proved")
+	for _, row := range []struct {
+		name        string
+		first, want error
+	}{
+		{"marked", marked, marked},
+		{"empty", nil, errUpdateSwitchUnproved},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r := newSwitchRecorder(t)
+			settled := trust.UpdateHandoffSettlement{UpdatePublicationEvidence: trust.UpdatePublicationEvidence{FirstError: row.first}}
+			got, err := judgeSwitchCommit(r.commit.After, settled, trust.HandoffHostMember{Generation: switchTestSource}, port.Switch{})
+			if err != row.want || got != (update.HandoffSelection{}) {
+				t.Errorf("judge of an unsettled commit returned %v, want %v and no selection", err, row.want)
+			}
 		})
 	}
 }

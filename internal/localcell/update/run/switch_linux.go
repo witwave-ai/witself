@@ -31,11 +31,18 @@ type CommitTargetResult struct {
 //	Direction                    Durable facts and next action
 //	GiveUp                       S and at most 16 events. The caller records the abort and proves departure.
 //	Hold                         I stands. A person decides what follows.
-//	Zero                         Publication is unproved or the gate was already asked. The next holder reads again.
-//	Forward with 17 complete     C and 17 stand. Release was requested. FinishCommitted continues.
-//	Forward with 17 unproved     C stands. The lines close without release. FinishCommitted rereads,
-//	                             frees reserve space if needed, and writes 17 if still incomplete.
+//	Zero, Intent.Publication.Record set
+//	                             Publication is unproved or the gate was already asked. Nobody publishes
+//	                             again under this hold. The next holder reads again.
+//	Zero, both publications empty
+//	                             The round did not run. S and at most 16 events stand. The caller goes on
+//	                             with Reconcile in the same session.
+//	Forward with 17 complete     C and 17 stand. Release was requested.
+//	Forward with 17 unproved     C stands. The lines close without release. The next step rereads, frees
+//	                             reserve space if needed, and writes 17 if still incomplete.
 //
+// After Forward with a nil error, the caller goes on with FinishCommitted. Beside
+// an error it goes on with Reconcile(operation, local, session).
 // The next holder derives its direction from the records after any cut.
 func CommitTarget(work, operation context.Context, session trust.UpdateSession, local port.Local, target string, programs port.Programs) (CommitTargetResult, error) {
 	observed, err := session.Observe()

@@ -1205,7 +1205,7 @@ func assertCopyStageEvent(work context.Context, t *testing.T, c *Cell, copied co
 }
 
 func TestCommitTargetWithCommandSwitch(t *testing.T) {
-	for _, cut := range []string{"good", "changed_source", "lost_lock", "intent_deadline", "commit_deadline", "append_error", "shortage", "escaped_round"} {
+	for _, cut := range []string{"good", "changed_source", "lost_lock", "intent_deadline", "commit_deadline", "work_ends", "settle_fails", "append_error", "shortage", "escaped_round"} {
 		t.Run(cut, func(t *testing.T) { testCommitTargetWithCommandSwitch(t, cut, -1) })
 	}
 	for process, role := range [...]string{"server", "worker", "postmaster"} {
@@ -1219,7 +1219,7 @@ func testCommitTargetWithCommandSwitch(t *testing.T, cut string, process int) {
 	t.Helper()
 	f := newRealStageTargetFixture(t)
 	prepareCopyStageColdSource(t, f.cell)
-	work, operation, _, _, _ := updateCancellationContexts(t)
+	work, operation, _, endWork, _ := updateCancellationContexts(t)
 	outer := withCopiedStageTargetPlan(work, operation, t, f,
 		func(session trust.UpdateSession, req run.StageTargetRequest, input *updatePreparationInput) {
 			prepareJoinedSwitchPlan(t, session, req, input)
@@ -1231,7 +1231,7 @@ func testCommitTargetWithCommandSwitch(t *testing.T, cut string, process int) {
 				t.Fatal("the switch fixture did not publish S")
 			}
 			stagedBytes := updateEventTestRead(t, f.cell.path("payload", "handoff.json"))
-			join := joinedCommandSwitch{scope: scope, copied: copied, binding: appendJoinedSwitchHealth(operation, t, scope.store, copied)}
+			join := joinedCommandSwitch{scope: scope, copied: copied, binding: appendJoinedSwitchHealth(operation, t, scope.store, copied), endWork: endWork}
 			forwardTestReturnWorking(t, *scope.store, copied.subject.key)
 			join.run(work, operation, t, session, local, stagedBytes, cut, process)
 		})
@@ -1305,7 +1305,11 @@ type joinedCommandSwitch struct {
 	scope   *updateCommandScope
 	copied  commandCopyFixture
 	binding update.Binding
+	endWork context.CancelFunc
 }
+
+// joinedSwitchFinishes names the cuts that reach event 17 and the release.
+func joinedSwitchFinishes(cut string) bool { return cut == "good" || cut == "work_ends" }
 
 func (j joinedCommandSwitch) run(work, operation context.Context, t *testing.T, session trust.UpdateSession, local port.Local,
 	staged []byte, cut string, process int) {
@@ -1318,7 +1322,6 @@ func (j joinedCommandSwitch) run(work, operation context.Context, t *testing.T, 
 	gateContext := operation
 	limits := defaultCommandSwitchTestLimits()
 	if cut == "intent_deadline" || cut == "commit_deadline" {
-		limits = updateHealthLimits{delivery: time.Second, hold: 2 * time.Second, exchange: 500 * time.Millisecond}
 		var cancel context.CancelFunc
 		gateContext, cancel = context.WithTimeout(operation, limits.hold)
 		defer cancel()
@@ -1396,6 +1399,8 @@ func (j joinedCommandSwitch) run(work, operation context.Context, t *testing.T, 
 			switch cut {
 			case "after_intent":
 				killSelected()
+			case "work_ends":
+				j.endWork()
 			case "commit_deadline":
 				<-gateContext.Done()
 			}
@@ -1405,6 +1410,13 @@ func (j joinedCommandSwitch) run(work, operation context.Context, t *testing.T, 
 	session.PublishActivationCommit = func(before trust.UpdateObservation, source trust.HandoffPredecessor, target, binding string, proof update.SwitchProof) trust.UpdateSwitchResult {
 		calls[1]++
 		return publishCommit(before, source, target, binding, proof)
+	}
+	if cut == "settle_fails" {
+		settle := session.SettleHandoff
+		session.SettleHandoff = func(committed trust.UpdateObservation) trust.UpdateHandoffSettlement {
+			settle(committed)
+			return trust.UpdateHandoffSettlement{UpdatePublicationEvidence: trust.UpdatePublicationEvidence{FirstError: marked}}
+		}
 	}
 	if cut == "changed_source" {
 		manifest := store.cell.path("manifest.json")
@@ -1422,29 +1434,30 @@ func (j joinedCommandSwitch) run(work, operation context.Context, t *testing.T, 
 		wantChecks = 1
 	}
 	if checks != wantChecks {
-		t.Errorf("kernel checks = %d, want %d", checks, wantChecks)
+		t.Errorf("the kernel process check ran %d times, want %d", checks, wantChecks)
 	}
+	finished := joinedSwitchFinishes(cut)
 	wantRelease := 0
-	if cut == "good" {
+	if finished {
 		wantRelease = 1
 	}
 	if releaseCalls != wantRelease {
-		t.Errorf("release calls = %d, want %d", releaseCalls, wantRelease)
+		t.Errorf("the driver asked for release %d times, want %d", releaseCalls, wantRelease)
 	}
 	if cut == "escaped_round" {
 		checkEscapedSwitchRound(operation, t, escaped, liveJudge)
 	}
 	log := updateLogObserve(t, store.cell)
 	head := 16
-	if cut == "good" {
+	if finished {
 		head = 17
 	}
 	if log.tornTail || len(log.lines) != head {
-		t.Fatalf("switch left %d complete lines, want %d", len(log.lines), head)
+		t.Fatalf("the switch left %d complete lines, want %d", len(log.lines), head)
 	}
 	checkJoinedSwitchReplies(operation, t, released, processes, cut)
 	switch cut {
-	case "good":
+	case "good", "work_ends":
 		if store.hold.PublicationUnproved() || store.hold.RevalidatePair(operation, store.cell.cfg.Root) != nil {
 			t.Fatal("the completed switch lost its pair")
 		}
@@ -1455,6 +1468,12 @@ func (j joinedCommandSwitch) run(work, operation context.Context, t *testing.T, 
 			t.Fatal("event 17 does not name the proved commit")
 		}
 	case "before_sample", "intent_check", "intent_deadline":
+		observed, observeErr := session.Observe()
+		updateHoldCheck(t, observeErr)
+		settled, ok := observed.SettledHandoff(session.SettleHandoff(observed))
+		if !ok || settled.Generations[j.copied.input.Generation].State != "staged" {
+			t.Fatal("the session did not settle the staged handoff after the refused intent")
+		}
 		j.recordAbort(operation, t)
 	}
 }
@@ -1508,6 +1527,12 @@ func (j joinedCommandSwitch) checkResult(t *testing.T, result run.CommitTargetRe
 		direction, expectedCalls, row = port.Direction{Forward: true}, [2]int{1, 1}, "activated"
 		outcomes = [2]trust.UpdateSwitchOutcome{trust.UpdateSwitchReplaced, trust.UpdateSwitchReplaced}
 		switch cut {
+		case "work_ends":
+			if memberErr != context.Canceled {
+				t.Fatalf("the proof member returned %v after WORK ended, want %v", memberErr, context.Canceled)
+			}
+		case "settle_fails":
+			expectedErr = errUpdateProgress
 		case "append_error", "escaped_round":
 			expectedErr = marked
 		case "shortage":
@@ -1518,7 +1543,7 @@ func (j joinedCommandSwitch) checkResult(t *testing.T, result run.CommitTargetRe
 		t.Fatalf("switch calls %v, direction %+v, outcomes %d and %d, want %v, %+v, and %v",
 			calls, result.Direction, result.Intent.Outcome, result.Commit.Outcome, expectedCalls, direction, outcomes)
 	}
-	if !errors.Is(err, expectedErr) || result.Event17Complete != (cut == "good") || result.Shortage != expectedShort || result.ReleaseError != nil {
+	if !errors.Is(err, expectedErr) || result.Event17Complete != joinedSwitchFinishes(cut) || result.Shortage != expectedShort || result.ReleaseError != nil {
 		t.Fatalf("switch event or error differs: event 17 %t, shortage %+v, error %v", result.Event17Complete, result.Shortage, err)
 	}
 	current := updateEventTestRead(t, j.scope.store.cell.path("payload", "handoff.json"))
@@ -1561,8 +1586,8 @@ func checkJoinedSwitchReplies(operation context.Context, t *testing.T, released 
 	for _, reply := range released {
 		select {
 		case got := <-reply:
-			if got != (cut == "good") {
-				t.Errorf("restricted line saw release %t, want %t", got, cut == "good")
+			if want := joinedSwitchFinishes(cut); got != want {
+				t.Errorf("restricted line saw release %t, want %t", got, want)
 			}
 		case <-ctx.Done():
 			t.Fatal("restricted line did not end at callback return")
