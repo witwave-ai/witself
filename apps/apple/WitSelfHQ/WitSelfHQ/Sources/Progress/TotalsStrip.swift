@@ -27,6 +27,7 @@ struct TotalsStrip: View {
             Text(number, format: .number)
                 .conceptFont(22, weight: .bold, unit: unit, relativeTo: .title2)
                 .foregroundStyle(Theme.ink)
+                .contentTransition(.numericText(value: Double(number)))
             Text(name)
                 .conceptFont(12, unit: unit, relativeTo: .caption)
                 .foregroundStyle(Theme.label)

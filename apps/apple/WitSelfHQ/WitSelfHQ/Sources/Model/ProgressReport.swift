@@ -69,30 +69,72 @@ struct ProgressReport: Decodable, Equatable, Sendable {
     }
 
     enum Unreadable: Error {
-        case schema(String), empty
+        case schema(String), senseless
     }
 
     init(json: Data) throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         decoder.dateDecodingStrategy = .iso8601
+        // The form first: of another form, the rest need not fit.
+        let form = try decoder.decode(Form.self, from: json)
+        guard form.schema == Self.schema else { throw Unreadable.schema(form.schema) }
         let report = try decoder.decode(ProgressReport.self, from: json)
-        guard report.schema == Self.schema else { throw Unreadable.schema(report.schema) }
-        guard !report.days.isEmpty else { throw Unreadable.empty }
+        guard report.makesSense else { throw Unreadable.senseless }
         self = report
     }
 
-    /// The report this build was made with.
-    static let bundled: ProgressReport = {
-        guard let file = Bundle.main.url(forResource: "progress", withExtension: "json") else {
+    private struct Form: Decodable {
+        let schema: String
+    }
+
+    /// Whether the charts can show it. The file comes from outside the app,
+    /// so nothing in it is taken on trust: no number is out of proportion, the
+    /// days are in order, and no name is missing or endless.
+    private var makesSense: Bool {
+        let counts = 0...100_000_000
+        func inOrder(_ days: [CalendarDay]) -> Bool {
+            zip(days, days.dropFirst()).allSatisfy { $0.isBefore($1) }
+        }
+        func isName(_ text: String, atMost length: Int) -> Bool {
+            !text.isEmpty && text.count <= length
+        }
+        guard let last = days.last?.day, days.count <= 20_000, releaseDays.count <= 20_000 else { return false }
+        return counts.contains(changes) && counts.contains(releases)
+            && days.allSatisfy { counts.contains($0.changes) && counts.contains($0.lines) }
+            && releaseDays.allSatisfy { counts.contains($0.releases) }
+            && inOrder(days.map(\.day)) && inOrder(releaseDays.map(\.day))
+            && !through.isBefore(last)
+            && (1...366).contains(partsDays)
+            && parts.count <= 20 && Set(parts.map(\.name)).count == parts.count
+            && parts.allSatisfy { isName($0.name, atMost: 60) && counts.contains($0.changes) }
+            && latest.count <= 100
+            && latest.allSatisfy { isName($0.title, atMost: 200) && isName($0.part ?? "-", atMost: 60) }
+    }
+
+    /// The file this build was made with.
+    static let bundledFile: Data = {
+        guard let place = Bundle.main.url(forResource: "progress", withExtension: "json"),
+              let file = try? Data(contentsOf: place) else {
             fatalError("progress.json is not in the app")
         }
+        return file
+    }()
+
+    /// The report this build was made with.
+    static let bundled: ProgressReport = {
         do {
-            return try ProgressReport(json: Data(contentsOf: file))
+            return try ProgressReport(json: bundledFile)
         } catch {
             fatalError("progress.json cannot be read: \(error)")
         }
     }()
+}
+
+private extension CalendarDay {
+    func isBefore(_ other: CalendarDay) -> Bool {
+        (year, month, day) < (other.year, other.month, other.day)
+    }
 }
 
 /// A day reads and writes as in "2027-01-01".

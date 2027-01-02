@@ -7,11 +7,31 @@ struct ProgressScreen: View {
     let report: ProgressReport
     /// The moment the words on screen, such as "today", are relative to.
     let now: Date
+    /// Whether it is asking for newer numbers, and what kept them away the
+    /// last time.
+    let isChecking: Bool
+    let trouble: FeedTrouble?
+    /// When GitHub last answered with its numbers.
+    let checkedAt: Date?
+    let refresh: () async -> Void
     private let history: WorkHistory
 
-    init(report: ProgressReport, now: Date) {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(
+        report: ProgressReport,
+        now: Date,
+        isChecking: Bool = false,
+        trouble: FeedTrouble? = nil,
+        checkedAt: Date? = nil,
+        refresh: @escaping () async -> Void = {}
+    ) {
         self.report = report
         self.now = now
+        self.isChecking = isChecking
+        self.trouble = trouble
+        self.checkedAt = checkedAt
+        self.refresh = refresh
         history = WorkHistory(report)
     }
 
@@ -34,7 +54,8 @@ struct ProgressScreen: View {
                         page(layout)
                     }
                 }
-                .scrollBounceBehavior(.basedOnSize)
+                .refreshable { await refresh() }
+                .tint(Theme.accent)
                 .scrollIndicators(.hidden)
                 .scrollClipDisabled()
                 StatusBarShade(height: window.safeAreaInsets.top)
@@ -48,6 +69,17 @@ struct ProgressScreen: View {
         let unit = layout.unit
         return VStack(spacing: 10 * unit) {
             header(unit)
+            if let trouble {
+                FeedNotice(
+                    trouble: trouble,
+                    madeAt: report.generatedAt,
+                    now: now,
+                    isChecking: isChecking,
+                    unit: unit,
+                    retry: refresh
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+            }
             TotalsStrip(
                 report: report,
                 lately: history.lately,
@@ -76,11 +108,18 @@ struct ProgressScreen: View {
                 .padding(.top, 4 * unit)
         }
         .frame(width: layout.contentWidth)
+        // New numbers roll in, and the cards make room for a notice.
+        .animation(motion, value: report)
+        .animation(motion, value: trouble)
         // Every part keeps its own height: the page scrolls where the window
         // is shorter.
         .fixedSize(horizontal: false, vertical: true)
         .padding(.top, layout.topPadding)
         .padding(.bottom, layout.bottomPadding)
+    }
+
+    private var motion: Animation? {
+        reduceMotion ? nil : .smooth(duration: 0.45)
     }
 
     // MARK: Parts
@@ -90,9 +129,13 @@ struct ProgressScreen: View {
             ScreenTitle(title: "Progress", identifier: "progress.title", unit: unit, isSample: false)
                 .layoutPriority(1)
             Spacer(minLength: 0)
-            if let change = report.latest.first(where: { $0.kind == .change }) {
-                LastChangePill(words: Moment.short(change.at, now: now), unit: unit)
-            }
+            StatusPill(
+                lastChange: report.latest.first { $0.kind == .change }.map { Moment.short($0.at, now: now) },
+                isChecking: isChecking,
+                isCurrent: trouble == nil,
+                unit: unit
+            )
+            .animation(reduceMotion ? nil : .smooth(duration: 0.25), value: isChecking)
         }
         .padding(.leading, 2 * unit)
     }
@@ -103,6 +146,10 @@ struct ProgressScreen: View {
         VStack(spacing: 3 * unit) {
             Text("From the public Witself repository, as of \(Moment.words(report.generatedAt, now: now))")
                 .accessibilityIdentifier("progress.source")
+            if let checkedAt {
+                Text("Last checked \(Moment.words(checkedAt, now: now))")
+                    .accessibilityIdentifier("progress.checked")
+            }
             if let version = AppVersion.text {
                 Text(version)
                     .accessibilityIdentifier("progress.version")
@@ -137,33 +184,53 @@ private struct TopGlow: View {
     }
 }
 
-/// The pill at the end of the title row: when the last change was finished.
-private struct LastChangePill: View {
-    let words: String
+/// The pill at the end of the title row: that the app is asking for newer
+/// numbers, or else when the last change was finished.
+private struct StatusPill: View {
+    let lastChange: String?
+    let isChecking: Bool
+    /// Whether the numbers are GitHub's newest, as far as is known.
+    let isCurrent: Bool
     let unit: CGFloat
 
     var body: some View {
-        HStack(spacing: 7 * unit) {
-            LiveDot(size: 7 * unit)
-            Text("Last change \(words)")
-                .conceptFont(13, weight: .semibold, unit: unit, relativeTo: .footnote)
-                .foregroundStyle(Theme.ink)
+        if isChecking || lastChange != nil {
+            HStack(spacing: 7 * unit) {
+                if isChecking {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(Theme.accent)
+                } else {
+                    // It stops glowing where the numbers may be behind.
+                    LiveDot(color: isCurrent ? Theme.accent : Theme.mute, size: 7 * unit, glows: isCurrent)
+                }
+                Text(isChecking ? "Updating…" : "Last change \(lastChange ?? "")")
+                    .conceptFont(13, weight: .semibold, unit: unit, relativeTo: .footnote)
+                    .foregroundStyle(Theme.ink)
+                    .contentTransition(.opacity)
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .padding(.horizontal, 12 * unit)
+            .frame(minHeight: 32 * unit)
+            .background(.white.opacity(0.08), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(.white.opacity(0.09), lineWidth: 1)
+            }
+            .dynamicTypeSize(...DynamicTypeSize.xLarge)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(isChecking ? "Updating" : "Last change \(lastChange ?? "")")
+            .accessibilityIdentifier(isChecking ? "progress.updating" : "progress.last")
         }
-        .lineLimit(1)
-        .minimumScaleFactor(0.7)
-        .padding(.horizontal, 12 * unit)
-        .frame(minHeight: 32 * unit)
-        .background(.white.opacity(0.08), in: Capsule())
-        .overlay {
-            Capsule().strokeBorder(.white.opacity(0.09), lineWidth: 1)
-        }
-        .dynamicTypeSize(...DynamicTypeSize.xLarge)
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("progress.last")
     }
 }
 
 #Preview("Progress") {
     ProgressScreen(report: .bundled, now: .now)
+        .preferredColorScheme(.dark)
+}
+
+#Preview("No connection") {
+    ProgressScreen(report: .bundled, now: .now, trouble: .offline)
         .preferredColorScheme(.dark)
 }
